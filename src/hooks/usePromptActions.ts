@@ -66,28 +66,23 @@ export function usePromptActions(
       currentAppIdRef.current === requestAppId;
     // 先显示上次的列表（本地缓存），后台读到最新的再替换；没有缓存才显示「加载中」
     const cacheKey = `prompts.${requestAppId}.v1`;
-    const cached = readLocalCache(cacheKey, isPromptCache);
-    if (cached && promptsAppIdRef.current !== requestAppId) {
+    const hasVisiblePrompts = promptsAppIdRef.current === requestAppId;
+    const cached = hasVisiblePrompts
+      ? undefined
+      : readLocalCache(cacheKey, isPromptCache);
+    if (cached) {
       updatePromptsForApp(requestAppId, () => cached);
     }
-    setLoading(!cached);
+    setLoading(!hasVisiblePrompts && !cached);
     try {
-      const data = await promptsApi.getPrompts(requestAppId);
+      const { prompts: data, fileContent } =
+        await promptsApi.getSnapshot(requestAppId);
       if (!isCurrentRequest()) return false;
       latestLoadedRef.current = { appId: requestAppId, prompts: data };
       updatePromptsForApp(requestAppId, () => data);
+      setCurrentFileContent(fileContent);
+      setCurrentFileAppId(requestAppId);
       writeLocalCache(cacheKey, data);
-      try {
-        const content = await promptsApi.getCurrentFileContent(requestAppId);
-        if (!isCurrentRequest()) return false;
-        setCurrentFileContent(content);
-        setCurrentFileAppId(requestAppId);
-      } catch {
-        if (isCurrentRequest()) {
-          setCurrentFileContent(null);
-          setCurrentFileAppId(requestAppId);
-        }
-      }
       return true;
     } catch {
       if (isCurrentRequest()) {

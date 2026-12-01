@@ -86,10 +86,6 @@ pub const NO_ACTIVE_PROMPT: &str = "";
 #[serde(default)]
 pub struct PerApp<T> {
     pub claude: T,
-    // Preserve old snapshots when another scope is updated; this is no longer
-    // an actionable scope and is not exposed as a current profile selection.
-    #[serde(rename = "claude-desktop")]
-    pub claude_desktop: T,
     pub codex: T,
 }
 
@@ -306,13 +302,13 @@ impl ProfileService {
 
     /// Leaving profile mode also saves the outgoing project's current scope.
     pub fn clear_current(state: &AppState, scope: ProfileScope) -> Result<(), AppError> {
+        let pending = state.db.get_pending_profile_id(scope.as_str())?.is_some();
         if let Some(id) = state.db.get_current_profile_id(scope.as_str())? {
-            if state.db.get_profile(&id)?.is_some() {
+            if !pending && state.db.get_profile(&id)?.is_some() {
                 Self::update(state, &id, None, true, Some(scope))?;
             }
-            state.db.set_current_profile_id(scope.as_str(), None)?;
         }
-        Ok(())
+        state.db.finish_profile_apply(scope.as_str(), None, true)
     }
 
     /// 应用项目快照（best-effort，返回 warnings）
@@ -347,15 +343,22 @@ impl ProfileService {
         let payload: ProfilePayload = serde_json::from_str(&profile.payload)
             .map_err(|e| AppError::Config(format!("解析 profile payload 失败: {e}")))?;
         // 自动保存旧项目当前状态（仅当前分组），失败不阻塞切换
-        if let Some(current_id) = state.db.get_current_profile_id(scope.as_str())? {
-            if current_id != profile_id {
-                if let Err(e) = Self::update(state, &current_id, None, true, Some(scope)) {
-                    warnings.push(format!(
-                        "autosave profile '{current_id}' before switch failed: {e}"
-                    ));
+        // A failed/interrupted apply may have left a mixture of two projects.
+        // Never autosave that mixture over either project's intended snapshot.
+        let pending = state.db.get_pending_profile_id(scope.as_str())?.is_some();
+        if !pending {
+            if let Some(current_id) = state.db.get_current_profile_id(scope.as_str())? {
+                if current_id != profile_id {
+                    if let Err(e) = Self::update(state, &current_id, None, true, Some(scope)) {
+                        warnings.push(format!(
+                            "autosave profile '{current_id}' before switch failed: {e}"
+                        ));
+                    }
                 }
             }
         }
+
+        state.db.begin_profile_apply(scope.as_str(), profile_id)?;
 
         if !payload.scope_captured(scope) {
             warnings.push(format!(
@@ -364,13 +367,17 @@ impl ProfileService {
             ));
         }
 
+        // The no-snapshot message is informational; it must not create a retry
+        // loop or prevent the first automatic snapshot when leaving the project.
+        let informational_warnings = warnings.len();
+
         for app in scope.apps().iter() {
             let app_str = app.as_str();
 
             // 1. 供应商
             if let Some(Some(target_pid)) = payload.providers.get(app) {
-                let providers = state.db.get_all_providers(app)?;
-                if !providers.contains_key(target_pid) {
+                // Load only the target, retaining corrupt/retired-row handling.
+                if state.db.get_provider_by_id(target_pid, app)?.is_none() {
                     warnings.push(format!(
                         "[{app_str}] provider '{target_pid}' no longer exists, skipped"
                     ));
@@ -380,7 +387,7 @@ impl ProfileService {
                         app,
                         crate::mode::current::Purpose::InUse,
                     )?;
-                    if current.as_deref() != Some(target_pid.as_str()) {
+                    if pending || current.as_deref() != Some(target_pid.as_str()) {
                         match ProviderService::switch(state, app.clone(), target_pid) {
                             Ok(result) => warnings.extend(result.warnings),
                             Err(e) => warnings.push(format!(
@@ -462,9 +469,11 @@ impl ProfileService {
             }
         }
 
-        state
-            .db
-            .set_current_profile_id(scope.as_str(), Some(profile_id))?;
+        state.db.finish_profile_apply(
+            scope.as_str(),
+            Some(profile_id),
+            warnings.len() == informational_warnings,
+        )?;
 
         Ok(warnings)
     }
@@ -556,6 +565,14 @@ mod tests {
             .to_string()
             .contains("fixture current profile failure"));
         assert_eq!(state.db.get_current_profile_id("claude").unwrap(), None);
+        assert_eq!(
+            state
+                .db
+                .get_pending_profile_id("claude")
+                .unwrap()
+                .as_deref(),
+            Some("project")
+        );
         assert!(state.db.get_prompts(&AppType::Claude).unwrap()["target"].enabled);
         assert_eq!(
             std::fs::read_to_string(
@@ -563,6 +580,27 @@ mod tests {
             )
             .unwrap(),
             prompt.content
+        );
+        state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER reject_current_profile;")
+            .unwrap();
+        assert!(
+            ProfileService::apply(&state, "project", ProfileScope::Claude)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(state.db.get_pending_profile_id("claude").unwrap(), None);
+        assert_eq!(
+            state
+                .db
+                .get_current_profile_id("claude")
+                .unwrap()
+                .as_deref(),
+            Some("project")
         );
     }
 
@@ -575,29 +613,23 @@ mod tests {
         let payload = ProfilePayload {
             providers: PerApp {
                 claude: Some("p1".into()),
-                claude_desktop: Some("d1".into()),
                 codex: None,
             },
             mcp: PerApp {
                 claude: Some(ids(&["m1", "m2"])),
-                claude_desktop: Some(vec![]),
                 codex: None,
             },
             skills: PerApp {
                 claude: Some(vec![]),
-                claude_desktop: Some(vec![]),
                 codex: Some(ids(&["s1"])),
             },
             prompts: PerApp {
                 claude: None,
-                claude_desktop: None,
                 codex: Some("pr1".into()),
             },
         };
         let json = serde_json::to_string(&payload).unwrap();
-        // per-app key 必须与 AppType 的 serde 形式一致（claude-desktop 是连字符）
         assert!(json.contains("\"claude\""));
-        assert!(json.contains("\"claude-desktop\""));
         assert!(json.contains("\"codex\""));
         let back: ProfilePayload = serde_json::from_str(&json).unwrap();
         assert_eq!(back, payload);
@@ -611,10 +643,8 @@ mod tests {
             serde_json::from_str(r#"{"providers":{"claude":"p1"},"mcp":{"claude":["m1"]}}"#)
                 .unwrap();
         assert_eq!(back.providers.claude, Some("p1".to_string()));
-        assert_eq!(back.providers.claude_desktop, None);
         assert_eq!(back.providers.codex, None);
         assert_eq!(back.mcp.claude, Some(ids(&["m1"])));
-        assert_eq!(back.mcp.claude_desktop, None);
         assert_eq!(back.mcp.codex, None, "missing slot means untouched");
         assert_eq!(back.prompts.codex, None);
 
@@ -633,12 +663,16 @@ mod tests {
         assert!(payload.scope_captured(ProfileScope::Claude));
         assert!(!payload.scope_captured(ProfileScope::Codex));
 
-        // 退役 Desktop 槽位仅保留历史数据，不激活任何现用分组。
-        let mut desktop_only = ProfilePayload::default();
-        desktop_only.providers.claude_desktop = Some("d1".into());
+        let desktop_only: ProfilePayload = serde_json::from_value(serde_json::json!({
+            "providers": { "claude-desktop": "d1" }
+        }))
+        .unwrap();
         assert!(ProfileScope::parse("claude-desktop").is_err());
         assert!(!desktop_only.scope_captured(ProfileScope::Codex));
         assert!(!desktop_only.scope_captured(ProfileScope::Claude));
+        assert!(serde_json::to_value(&desktop_only).unwrap()["providers"]
+            .get("claude-desktop")
+            .is_none());
     }
 
     #[test]

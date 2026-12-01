@@ -522,7 +522,10 @@ export function WebdavSyncSection({
         setJustSaved(false);
         justSavedTimerRef.current = null;
       }, 2000);
-      await queryClient.invalidateQueries();
+      await invalidateQueriesAfterChange(queryClient, {
+        queryKey: ["settings"],
+        exact: true,
+      });
     } catch (error) {
       pendingPasswordPreservationRef.current = null;
       toast.error(
@@ -568,7 +571,10 @@ export function WebdavSyncSection({
       setDirty(false);
       setPasswordTouched(false);
       setJustSaved(false);
-      await queryClient.invalidateQueries();
+      await invalidateQueriesAfterChange(queryClient, {
+        queryKey: ["settings"],
+        exact: true,
+      });
       toast.success(t("settings.webdavSync.clearSuccess"));
     } catch (error) {
       toast.error(
@@ -614,7 +620,10 @@ export function WebdavSyncSection({
     try {
       await settingsApi.webdavSyncUpload();
       toast.success(t("settings.webdavSync.uploadSuccess"));
-      await queryClient.invalidateQueries();
+      await invalidateQueriesAfterChange(queryClient, {
+        queryKey: ["settings"],
+        exact: true,
+      });
     } catch (error) {
       toast.error(
         t("settings.webdavSync.uploadFailed", {
@@ -767,7 +776,10 @@ export function WebdavSyncSection({
         setS3JustSaved(false);
         s3JustSavedTimerRef.current = null;
       }, 2000);
-      await queryClient.invalidateQueries();
+      await invalidateQueriesAfterChange(queryClient, {
+        queryKey: ["settings"],
+        exact: true,
+      });
     } catch (error) {
       toast.error(
         t("settings.s3Sync.saveFailed", {
@@ -824,7 +836,10 @@ export function WebdavSyncSection({
     try {
       await settingsApi.s3SyncUpload();
       toast.success(t("settings.s3Sync.uploadSuccess"));
-      await queryClient.invalidateQueries();
+      await invalidateQueriesAfterChange(queryClient, {
+        queryKey: ["settings"],
+        exact: true,
+      });
     } catch (error) {
       toast.error(
         t("settings.s3Sync.uploadFailed", {
@@ -934,7 +949,10 @@ export function WebdavSyncSection({
         setS3Enabled(false);
         setS3AutoSync(false);
       }
-      await queryClient.invalidateQueries();
+      await invalidateQueriesAfterChange(queryClient, {
+        queryKey: ["settings"],
+        exact: true,
+      });
       setSyncType(pendingSyncType);
     } catch (error) {
       toast.error(

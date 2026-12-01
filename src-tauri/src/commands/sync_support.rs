@@ -5,6 +5,55 @@ use crate::services::{model_pricing, PromptService, ProviderService};
 use crate::settings;
 use crate::store::AppState;
 
+type PostSyncResult = Result<Result<(), AppError>, String>;
+
+async fn run_blocking_with_sync_guard<T, F>(
+    guard: tokio::sync::MutexGuard<'static, ()>,
+    operation: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(move || {
+        // A started blocking task outlives cancellation of its async waiter.
+        // Keep exclusion until the actual disk work (including projection) ends.
+        let _guard = guard;
+        operation()
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) async fn run_blocking_with_sync_lock<T, F>(operation: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let guard = crate::services::sync_protocol::sync_mutex().lock().await;
+    run_blocking_with_sync_guard(guard, operation).await
+}
+
+/// Suppress upload echoes only during download, then project under the same lock.
+/// Projection failure is reported separately because the restore already committed.
+pub(crate) async fn run_download_with_sync_lock<B, T, Download, Project>(
+    download: Download,
+    project: Project,
+) -> Result<(T, PostSyncResult), AppError>
+where
+    B: crate::services::auto_sync::AutoSyncBackend,
+    Download: std::future::Future<Output = Result<T, AppError>>,
+    Project: FnOnce() -> Result<(), AppError> + Send + 'static,
+{
+    let guard = crate::services::sync_protocol::sync_mutex().lock().await;
+    let result = {
+        let _suppression = crate::services::auto_sync::SuppressionGuard::<B>::new();
+        download.await?
+    };
+    let projection = run_blocking_with_sync_guard(guard, project).await;
+    Ok((result, projection))
+}
+
 pub(crate) fn run_post_import_sync(app_state: &AppState) -> Result<(), AppError> {
     let mut failures = Vec::new();
 
@@ -85,8 +134,126 @@ pub(crate) fn success_payload_with_warning(backup_id: String, warning: Option<St
 
 #[cfg(test)]
 mod tests {
-    use super::{attach_warning, post_sync_warning_from_result};
+    use super::{
+        attach_warning, post_sync_warning_from_result, run_blocking_with_sync_lock,
+        run_download_with_sync_lock,
+    };
+    use crate::services::auto_sync::AutoSyncBackend;
+    use crate::services::sync_protocol::sync_mutex;
     use serde_json::json;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn cancelled_restore_waiter_does_not_release_a_running_workers_lock() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let waiter = tokio::spawn(run_blocking_with_sync_lock(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert!(sync_mutex().try_lock().is_err());
+        release_tx.send(()).unwrap();
+        let _guard = tokio::time::timeout(Duration::from_secs(2), sync_mutex().lock())
+            .await
+            .expect("completed worker must release the lock");
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_restore_waiting_for_the_lock_never_starts_disk_work() {
+        let guard = sync_mutex().lock().await;
+        let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered_in_worker = entered.clone();
+        let operation = run_blocking_with_sync_lock(move || {
+            entered_in_worker.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert!(tokio::time::timeout(Duration::from_millis(30), operation)
+            .await
+            .is_err());
+        drop(guard);
+        assert!(!entered.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn blocking_failure_and_panic_release_the_lock() {
+        let result = run_blocking_with_sync_lock(|| Err::<(), _>("disk failure"))
+            .await
+            .unwrap();
+        assert_eq!(result, Err("disk failure"));
+        assert!(run_blocking_with_sync_lock(|| panic!("worker panic"))
+            .await
+            .is_err());
+        assert_eq!(run_blocking_with_sync_lock(|| 42).await.unwrap(), 42);
+    }
+
+    async fn assert_cancelled_projection_keeps_lock<B: AutoSyncBackend>() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let waiter = tokio::spawn(run_download_with_sync_lock::<B, _, _, _>(
+            async {
+                assert!(crate::services::auto_sync::is_suppressed::<B>());
+                Ok(())
+            },
+            move || {
+                assert!(!crate::services::auto_sync::is_suppressed::<B>());
+                started_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert!(sync_mutex().try_lock().is_err());
+        release_tx.send(()).unwrap();
+        let _guard = tokio::time::timeout(Duration::from_secs(2), sync_mutex().lock())
+            .await
+            .expect("projection must release the lock after finishing");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cancelled_webdav_projection_keeps_lock() {
+        assert_cancelled_projection_keeps_lock::<crate::services::webdav_auto_sync::WebDavAutoSync>().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cancelled_s3_projection_keeps_lock() {
+        assert_cancelled_projection_keeps_lock::<crate::services::s3_auto_sync::S3AutoSync>().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn failed_download_skips_projection_and_projection_failure_keeps_restore_success() {
+        use crate::error::AppError;
+        use crate::services::webdav_auto_sync::WebDavAutoSync;
+        let failed = run_download_with_sync_lock::<WebDavAutoSync, _, _, _>(
+            async { Err::<(), _>(AppError::Message("download failed".into())) },
+            || panic!("failed download must not project"),
+        )
+        .await;
+        assert!(failed.is_err());
+        assert!(!crate::services::auto_sync::is_suppressed::<WebDavAutoSync>());
+        let (restored, projection) = run_download_with_sync_lock::<WebDavAutoSync, _, _, _>(
+            async { Ok("restored") },
+            || Err(AppError::Message("projection failed".into())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(restored, "restored");
+        assert!(post_sync_warning_from_result(projection)
+            .unwrap()
+            .contains("projection failed"));
+    }
 
     #[test]
     #[serial_test::serial]

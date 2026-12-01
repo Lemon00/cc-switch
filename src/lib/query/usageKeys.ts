@@ -146,3 +146,10 @@ export const localUsageQueryFilters = {
   queryKey: usageKeys.all,
   predicate: (query) => !isRemoteScriptUsageQueryKey(query.queryKey),
 } satisfies QueryFilters;
+
+/** 新日志和滚动时间范围只改变统计数据，不改变模型价格。定价编辑仍用上面的完整失效范围。 */
+export const usageLogQueryFilters = {
+  queryKey: usageKeys.all,
+  predicate: (query) =>
+    localUsageQueryFilters.predicate(query) && query.queryKey[1] !== "pricing",
+} satisfies QueryFilters;

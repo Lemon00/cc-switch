@@ -1,4 +1,4 @@
-import { Suspense, type ComponentType } from "react";
+import { Suspense, useEffect, useState, type ComponentType } from "react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -23,6 +23,15 @@ import { server } from "../msw/server";
 import { createTestQueryClient } from "../utils/testQueryClient";
 const toastSuccessMock = vi.fn();
 const toastErrorMock = vi.fn();
+const activeEditors = new Set<string>();
+function useEditorResource(name: string) {
+  useEffect(() => {
+    activeEditors.add(name);
+    return () => {
+      activeEditors.delete(name);
+    };
+  }, [name]);
+}
 const skillsPanelMocks = vi.hoisted(() => ({
   initialViews: [] as string[],
 }));
@@ -90,8 +99,9 @@ vi.mock("@/components/providers/ProviderList", () => ({
   ),
 }));
 vi.mock("@/components/providers/AddProviderDialog", () => ({
-  AddProviderDialog: ({ open, onOpenChange, onSubmit, appId }: any) =>
-    open ? (
+  AddProviderDialog: ({ open, onOpenChange, onSubmit, appId }: any) => {
+    useEditorResource("add");
+    return open ? (
       <div data-testid="add-provider-dialog">
         <button
           onClick={() =>
@@ -107,7 +117,8 @@ vi.mock("@/components/providers/AddProviderDialog", () => ({
         </button>
         <button onClick={() => onOpenChange(false)}>close-add</button>
       </div>
-    ) : null,
+    ) : null;
+  },
 }));
 vi.mock("@/components/providers/EditProviderDialog", async () => {
   const { useUnsavedChangesTracker } = await vi.importActual<
@@ -134,19 +145,29 @@ vi.mock("@/components/providers/EditProviderDialog", async () => {
     </div>
   );
   return {
-    EditProviderDialog: (props: any) =>
-      props.open ? <Body {...props} /> : null,
+    EditProviderDialog: (props: any) => {
+      useEditorResource("edit");
+      return props.open ? <Body {...props} /> : null;
+    },
   };
 });
 vi.mock("@/components/UsageScriptModal", () => ({
-  default: ({ isOpen, provider, onSave, onClose }: any) =>
-    isOpen ? (
+  default: ({ isOpen, provider, onSave, onClose }: any) => {
+    useEditorResource("usage");
+    const [draft, setDraft] = useState("saved-script");
+    return isOpen ? (
       <div data-testid="usage-modal">
         <span data-testid="usage-provider">{provider?.id}</span>
+        <input
+          aria-label="usage-draft"
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+        />
         <button onClick={() => onSave("script-code")}>save-script</button>
         <button onClick={() => onClose()}>close-usage</button>
       </div>
-    ) : null,
+    ) : null;
+  },
 }));
 vi.mock("@/components/ConfirmDialog", () => ({
   ConfirmDialog: ({ isOpen, message, onConfirm, onCancel }: any) =>
@@ -347,6 +368,66 @@ describe("App integration with MSW", () => {
     expect(toastErrorMock).not.toHaveBeenCalled();
     expect(toastSuccessMock).toHaveBeenCalled();
   }, 20000);
+  it("releases editor resources on close and starts reopened usage forms with saved data", async () => {
+    const { default: App } = await import("@/App");
+    renderApp(App);
+    await waitFor(() =>
+      expect(screen.getByTestId("provider-list")).toHaveTextContent("claude-1"),
+    );
+    expect(activeEditors.size).toBe(0);
+    for (const [open, close, name] of [
+      ["create", "close-add", "add"],
+      ["edit", "close-edit", "edit"],
+      ["usage", "close-usage", "usage"],
+    ]) {
+      fireEvent.click(screen.getByText(open));
+      const closeButton = await screen.findByText(close);
+      expect(activeEditors).toEqual(new Set([name]));
+      if (name === "usage") {
+        fireEvent.change(screen.getByLabelText("usage-draft"), {
+          target: { value: "unsaved-script" },
+        });
+      }
+      fireEvent.click(closeButton);
+      expect(activeEditors.size).toBe(0);
+    }
+    fireEvent.click(screen.getByText("usage"));
+    expect(await screen.findByLabelText("usage-draft")).toHaveValue(
+      "saved-script",
+    );
+    fireEvent.click(sidebarApp("Codex"));
+    await waitFor(() =>
+      expect(screen.getByTestId("provider-list")).toHaveTextContent("codex-1"),
+    );
+    expect(activeEditors.size).toBe(0);
+  });
+  it("does not close a reopened editor when an earlier save completes", async () => {
+    let finish!: (saved: boolean) => void;
+    const update = vi.spyOn(providersApi, "update").mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const { default: App } = await import("@/App");
+    renderApp(App);
+    await waitFor(() =>
+      expect(screen.getByTestId("provider-list")).toHaveTextContent("claude-1"),
+    );
+    fireEvent.click(screen.getByText("edit"));
+    fireEvent.click(await screen.findByText("confirm-edit"));
+    await waitFor(() => expect(update).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByText("close-edit"));
+    fireEvent.click(screen.getByText("edit"));
+    const input = await screen.findByLabelText("edit-field");
+    fireEvent.input(input, { target: { value: "new draft" } });
+    await act(async () => finish(true));
+    await waitFor(() => expect(toastSuccessMock).toHaveBeenCalled());
+    // Include the cache refresh/onSettled chain after the success toast.
+    await act(async () => {});
+    expect(screen.getByLabelText("edit-field")).toBe(input);
+    expect(input).toHaveValue("new draft");
+    update.mockRestore();
+  });
   it("refreshes the route pointer when the proxy fails over to another provider", async () => {
     let routeProviderId = "claude-1";
     let modeRequests = 0;

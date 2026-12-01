@@ -17,7 +17,6 @@ const APP_ICON_NAME: Record<AppId, string> = {
   dsh: "deepseek",
   agy: "antigravity",
 };
-// Claude Code 和 Claude Desktop 用同一个图标，靠右下角的小角标区分终端与桌面
 const APP_BADGE_ICON: Partial<Record<AppId, typeof Terminal>> = {
   claude: Terminal,
 };

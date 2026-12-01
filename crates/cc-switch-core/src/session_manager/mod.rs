@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod content;
 pub mod model;
+mod project;
 pub mod providers;
 pub mod terminal;
 
@@ -124,12 +125,15 @@ pub struct LoadedTranscript {
 pub fn load_transcript(provider_id: &str, source_path: &str) -> Result<LoadedTranscript, String> {
     let started = Instant::now();
     let source = content::validate_source(provider_id, source_path)?;
-    let fingerprint = cache::source_fingerprint(&source)
-        .map_err(|e| format!("Failed to read session source: {e}"))?;
     let key = (source.provider_id.clone(), source.raw.clone());
-    let (transcript, cached) = cache::global().get_or_load(key, fingerprint, || {
-        load_messages(&source.provider_id, &source.load_path()).map(cache::Transcript::new)
-    })?;
+    let (transcript, cached) = cache::global().get_or_load(
+        key,
+        || {
+            cache::source_fingerprint(&source)
+                .map_err(|e| format!("Failed to read session source: {e}"))
+        },
+        || load_messages(&source.provider_id, &source.load_path()).map(cache::Transcript::new),
+    )?;
     Ok(LoadedTranscript {
         transcript,
         cached,

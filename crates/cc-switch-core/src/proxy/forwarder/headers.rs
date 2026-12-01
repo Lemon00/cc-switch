@@ -93,36 +93,18 @@ pub(super) fn is_codex_client_fingerprint_header(key_str: &str) -> bool {
 /// Decide whether a Codex fingerprint header must be removed before the request
 /// reaches an upstream.
 ///
-/// Stack requests to a third party still must not carry ChatGPT session or
-/// account identity. A native Responses third party, however, may use the
-/// non-identity `x-codex-beta-features` marker to recognize the Codex protocol
-/// and reject requests without it. Keep only that marker; all other Codex and
-/// OpenAI identity headers remain stripped. Converted Chat/Anthropic requests
-/// continue to receive a clean client fingerprint.
-///
-/// Any other Codex request to a third party (`codex_unmanaged_upstream`: Codex and
-/// not a CC Switch-managed ChatGPT account) drops only the ChatGPT account identity
-/// ([`is_chatgpt_identity_header`]): the client may be the built-in `openai`
-/// provider carrying the user's ChatGPT login. Session and client headers stay,
-/// so requests from a plain custom table are unchanged.
+/// Anthropic conversion removes the Codex client fingerprint. Otherwise, Routing
+/// and Stack requests to third parties drop only ChatGPT account identity
+/// ([`is_chatgpt_identity_header`]). Session and client headers stay available for
+/// cache routing and protocol negotiation in both modes.
 pub(super) fn should_strip_codex_client_fingerprint_header(
     key_str: &str,
-    endpoint: &str,
     codex_responses_to_anthropic: bool,
-    codex_responses_to_chat: bool,
-    codex_stack_request: bool,
     codex_official_auth_passthrough: bool,
     codex_unmanaged_upstream: bool,
 ) -> bool {
     if codex_responses_to_anthropic {
         return is_codex_client_fingerprint_header(key_str);
-    }
-
-    if codex_stack_request && !codex_official_auth_passthrough {
-        let native_third_party_responses = !codex_responses_to_chat
-            && super::super::providers::is_codex_responses_endpoint(endpoint);
-        return is_codex_client_fingerprint_header(key_str)
-            && !(native_third_party_responses && key_str == "x-codex-beta-features");
     }
 
     codex_unmanaged_upstream

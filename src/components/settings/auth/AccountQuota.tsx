@@ -133,7 +133,7 @@ export function AccountQuotaColumn({
         )}
         {state.kind === "note" && (
           // 写在额度行数值（「剩余 91%」）那一格：右边让出倒计时格（52）和间距（8），和别的号的数值对齐
-          <span className="me-[60px] self-end text-caption text-fg-3">
+          <span title={state.text} className="me-[60px] max-w-[calc(100%-60px)] truncate self-end text-caption text-fg-3">
             {state.text}
           </span>
         )}
@@ -338,7 +338,6 @@ function subscriptionAccountQuota(
   };
 }
 
-/** Kimi 官方账号的剩余额度（kimi_oauth_quota(accountId)，不用先切号） */
 
 /** Antigravity 账号的剩余额度（agy_account_quota(accountId)，不用先切号） */
 export const AgyAccountQuota = subscriptionAccountQuota(useAgyAccountQuota);

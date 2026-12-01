@@ -2498,7 +2498,7 @@ fn switch_claude_moves_compat_switches_with_their_provider() {
     );
 }
 
-/// 窗口值按供应商走：千问 → Kimi 换值，Kimi → 官方删掉；旧版给 Kimi 注入、行里
+/// 窗口值按供应商走：千问 → Relay 换值，Relay → 官方删掉；旧版给 Relay 注入、行里
 /// 没有的值由残留清理兜住。
 #[test]
 fn switch_claude_window_values_follow_the_provider() {
@@ -2511,27 +2511,27 @@ fn switch_claude_window_values_follow_the_provider() {
         "ANTHROPIC_AUTH_TOKEN": "sk-qwen",
         "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "983616"
     }});
-    let kimi = json!({ "env": {
-        "ANTHROPIC_BASE_URL": "https://api.kimi.com/coding/",
-        "ANTHROPIC_AUTH_TOKEN": "sk-kimi",
+    let relay = json!({ "env": {
+        "ANTHROPIC_BASE_URL": "https://relay.example.com/anthropic/",
+        "ANTHROPIC_AUTH_TOKEN": "sk-relay",
         "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "262144"
     }});
-    let old_kimi = json!({ "env": {
-        "ANTHROPIC_BASE_URL": "https://api.kimi.com/coding/",
-        "ANTHROPIC_AUTH_TOKEN": "sk-old-kimi"
+    let old_relay = json!({ "env": {
+        "ANTHROPIC_BASE_URL": "https://relay.example.com/anthropic/",
+        "ANTHROPIC_AUTH_TOKEN": "sk-old-relay"
     }});
     let state = seed_claude_switch_state(
         &[
             ("qwen", qwen.clone()),
-            ("kimi", kimi),
-            ("old-kimi", old_kimi),
+            ("relay", relay),
+            ("old-relay", old_relay),
             ("claude-official", json!({ "env": {} })),
         ],
         "qwen",
         &serde_json::to_string_pretty(&qwen).expect("serialize"),
     );
 
-    ProviderService::switch(&state, AppType::Claude, "kimi").expect("to kimi");
+    ProviderService::switch(&state, AppType::Claude, "relay").expect("to relay");
     assert_eq!(
         claude_live()["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"],
         json!("262144")
@@ -2539,8 +2539,8 @@ fn switch_claude_window_values_follow_the_provider() {
     ProviderService::switch(&state, AppType::Claude, "claude-official").expect("to official");
     assert_eq!(claude_live(), json!({ "env": {} }));
 
-    // 旧版切到早期的 Kimi 行时注入的默认值：上一家的行里查不到。
-    ProviderService::switch(&state, AppType::Claude, "old-kimi").expect("to old kimi");
+    // 旧版切到早期的 Relay 行时注入的默认值：上一家的行里查不到。
+    ProviderService::switch(&state, AppType::Claude, "old-relay").expect("to old relay");
     let mut live = claude_live();
     live["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = json!("262144");
     live["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = json!("262144");

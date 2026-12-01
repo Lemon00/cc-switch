@@ -1,18 +1,16 @@
 import JsonEditor from "@/components/JsonEditor";
 import React, { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-interface GeminiEnvSectionProps {
-  isAgy?: boolean;
+interface AgyEnvSectionProps {
   value: string;
   onChange: (value: string) => void;
   onBlur?: () => void;
   error?: string;
 }
 /**
- * GeminiEnvSection - .env editor section for Gemini environment variables
+ * AgyEnvSection - .env editor section for Agy environment variables
  */
-export const GeminiEnvSection: React.FC<GeminiEnvSectionProps> = ({
-  isAgy = false,
+export const AgyEnvSection: React.FC<AgyEnvSectionProps> = ({
   value,
   onChange,
   onBlur,
@@ -39,13 +37,8 @@ export const GeminiEnvSection: React.FC<GeminiEnvSectionProps> = ({
   };
   return (
     <div className="space-y-2">
-      <label
-        htmlFor="geminiEnv"
-        className="block text-sm font-medium text-fg-1"
-      >
-        {isAgy
-          ? t("provider.form.agy.envFile")
-          : t("geminiConfig.envFile", { defaultValue: "环境变量 (.env)" })}
+      <label htmlFor="agyEnv" className="block text-sm font-medium text-fg-1">
+        {t("provider.form.agy.envFile")}
       </label>
 
       <JsonEditor
@@ -64,27 +57,21 @@ GEMINI_MODEL=gemini-3.6-flash`}
 
       {!error && (
         <p className="text-xs text-fg-2">
-          {isAgy
-            ? t("provider.form.agy.envFileHint")
-            : t("geminiConfig.envFileHint", {
-                defaultValue: "使用 .env 格式配置 Gemini 环境变量",
-              })}
+          {t("provider.form.agy.envFileHint")}
         </p>
       )}
     </div>
   );
 };
-interface GeminiConfigSectionProps {
-  isAgy?: boolean;
+interface AgyConfigSectionProps {
   value: string;
   onChange: (value: string) => void;
   configError?: string;
 }
 /**
- * GeminiConfigSection - settings.json editor section
+ * AgyConfigSection - settings.json editor section
  */
-export const GeminiConfigSection: React.FC<GeminiConfigSectionProps> = ({
-  isAgy = false,
+export const AgyConfigSection: React.FC<AgyConfigSectionProps> = ({
   value,
   onChange,
   configError,
@@ -105,27 +92,16 @@ export const GeminiConfigSection: React.FC<GeminiConfigSectionProps> = ({
   return (
     <div className="space-y-2">
       <label
-        htmlFor="geminiConfig"
+        htmlFor="agyConfig"
         className="block text-sm font-medium text-fg-1"
       >
-        {isAgy
-          ? t("provider.form.agy.configJson")
-          : t("geminiConfig.configJson", {
-              defaultValue: "配置文件 (settings.json)",
-            })}
+        {t("provider.form.agy.configJson")}
       </label>
 
       <JsonEditor
         value={value}
         onChange={onChange}
-        placeholder={
-          isAgy
-            ? '{"model":{"name":"gemini-3.8-flash"}}'
-            : `{
-  "timeout": 30000,
-  "maxRetries": 3
-}`
-        }
+        placeholder={'{"model":{"name":"gemini-3.8-flash"}}'}
         darkMode={isDarkMode}
         rows={3}
         showValidation={true}
@@ -136,12 +112,7 @@ export const GeminiConfigSection: React.FC<GeminiConfigSectionProps> = ({
 
       {!configError && (
         <p className="text-xs text-fg-2">
-          {isAgy
-            ? t("provider.form.agy.configJsonHint")
-            : t("geminiConfig.configJsonHint", {
-                defaultValue:
-                  "Gemini CLI 的 settings.json（MCP 服务器在 MCP 面板里管理）",
-              })}
+          {t("provider.form.agy.configJsonHint")}
         </p>
       )}
     </div>

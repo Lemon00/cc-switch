@@ -450,7 +450,11 @@ const StandardPromptPanel: React.FC<PromptPanelProps> = ({
       : !fileText.trim()
         ? t("prompts.fileEmpty")
         : formatSize(utf8Bytes(fileText));
-  const resultCount = filterPromptEntries(promptEntries, searchQuery).length;
+  const filteredPromptEntries = useMemo(
+    () => filterPromptEntries(promptEntries, searchQuery),
+    [promptEntries, searchQuery],
+  );
+  const resultCount = filteredPromptEntries.length;
   return (
     <PromptPageFrame
       app={appId}
@@ -507,7 +511,7 @@ const StandardPromptPanel: React.FC<PromptPanelProps> = ({
         )
       ) : (
         <PromptLibrary
-          prompts={prompts}
+          entries={filteredPromptEntries}
           searchQuery={searchQuery}
           listLabel={t("prompts.listLabel", { app: APP_DISPLAY_NAME[appId] })}
           disabled={controlsDisabled}

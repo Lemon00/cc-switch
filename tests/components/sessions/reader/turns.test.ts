@@ -137,8 +137,8 @@ describe("buildTurns · 6 份契约 fixture", () => {
     expect(t3.steps.some((step) => step.kind === "image")).toBe(true);
     expect(t3.final?.messageIndex).toBe(30);
   });
-  it("Gemini：纯注入轮不出行；同一条消息里调用、结果与最终回复", () => {
-    const turns = turnsOf("gemini");
+  it("失败与中断：纯注入轮不出行；同一条消息里调用、结果与最终回复", () => {
+    const turns = turnsOf("failures");
     expect(turns[0]).toMatchObject({ key: "t0", injected: [0], steps: [] });
     expect(turns[0].question).toBeUndefined();
     expect(turns[1].final?.messageIndex).toBe(2);
@@ -163,8 +163,8 @@ describe("buildTurns · 6 份契约 fixture", () => {
     expect(t2.final).toBeUndefined();
     expect(t2.steps.at(-1)?.cost).toMatchObject({ tokens: 30112 });
   });
-  it("Pi：用户自己跑的命令单步成功直接显示；中断轮也有最终回复", () => {
-    const turns = turnsOf("pi");
+  it("状态事件：用户自己跑的命令单步成功直接显示；中断轮也有最终回复", () => {
+    const turns = turnsOf("events");
     expect(turns[0].leadingEvents.map((e) => e.block.kind)).toEqual([
       "model_change",
       "thinking_level",
@@ -505,7 +505,7 @@ describe("buildTurnIndex", () => {
       ts: 1791014700000,
     });
     expect(index[2]).toMatchObject({ aborted: true, hasFinalReply: false });
-    expect(buildTurnIndex(turnsOf("gemini")).map((t) => t.turnId)).toEqual([
+    expect(buildTurnIndex(turnsOf("failures")).map((t) => t.turnId)).toEqual([
       "t1",
       "t2",
     ]);
@@ -749,8 +749,11 @@ describe("flattenRows · 折叠规则 §6.5", () => {
     ]);
     expect(rows[0]).toMatchObject({ messageIndex: 0, turn: 0 });
     // 纯注入轮打开开关后也出行
-    const gemini = flattenRows(turnsOf("gemini"), { showInjected: true });
-    expect(rowKinds(gemini).slice(0, 2)).toEqual(["injected", "turn_divider"]);
+    const failures = flattenRows(turnsOf("failures"), { showInjected: true });
+    expect(rowKinds(failures).slice(0, 2)).toEqual([
+      "injected",
+      "turn_divider",
+    ]);
   });
   it("只看对话：只留提问与最终回复，空轮不出分轮线", () => {
     const rows = flattenRows(turnsOf("claude"), { filter: "conversation" });

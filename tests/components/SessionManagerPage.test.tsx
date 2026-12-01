@@ -12,6 +12,7 @@ import { DEFAULT_VISIBLE_APPS } from "@/config/appConfig";
 import { UNKNOWN_PROJECT_DIR_KEY } from "@/components/sessions/utils";
 import { SessionManagerPage } from "@/components/sessions/SessionManagerPage";
 import { sessionsApi } from "@/lib/api/sessions";
+import { sessionKeys } from "@/lib/query/sessions";
 import { buildTurnIndex, buildTurns } from "@/lib/sessions/turns";
 import type { SessionMessage, SessionMeta } from "@/types";
 import { setSessionFixtures, setSettings } from "../msw/state";
@@ -350,7 +351,9 @@ describe("SessionManagerPage", () => {
     expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
     expect(screen.getByRole("button", { name: "返回会话列表" })).toBeVisible();
     // 正文和右侧对话目录各出现一次
-    expect(await screen.findAllByText("alpha question")).toHaveLength(2);
+    expect(
+      await screen.findAllByText("alpha question", {}, { timeout: 5000 }),
+    ).toHaveLength(2);
     expect(
       within(screen.getByRole("navigation", { name: "对话目录" })).getByText(
         "alpha question",
@@ -507,6 +510,46 @@ describe("SessionManagerPage", () => {
       screen.getByRole("button", { name: "删除 3 个会话…" }),
     ).toBeEnabled();
     deleteMany.mockRestore();
+  });
+  it("retains failed sessions and their cached bodies after a partial batch delete", async () => {
+    vi.spyOn(sessionsApi, "deleteMany").mockImplementation(async (items) => {
+      await sessionsApi.delete(items[0]);
+      return items.map((item, index) => ({
+        ...item,
+        success: index === 0,
+        error: index === 0 ? undefined : "file in use",
+      }));
+    });
+    const { client } = renderPage("codex");
+    await screen.findByText("Alpha Session");
+    const alphaKey = sessionKeys.messages(
+      "codex",
+      "/mock/codex/session-1.jsonl",
+    );
+    const betaKey = sessionKeys.messages(
+      "codex",
+      "/mock/codex/session-2.jsonl",
+    );
+    client.setQueryData(alphaKey, ["alpha body"]);
+    client.setQueryData(betaKey, ["beta body"]);
+    fireEvent.click(
+      screen.getByRole("checkbox", { name: "选择 Alpha Session" }),
+    );
+    fireEvent.click(
+      screen.getByRole("checkbox", { name: "选择 Beta Session" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "删除 2 个会话…" }));
+    fireEvent.click(
+      within(await screen.findByRole("alertdialog")).getByRole("button", {
+        name: "删除 2 个会话",
+      }),
+    );
+    await waitFor(() => expect(toastErrorMock).toHaveBeenCalled());
+    expect(screen.queryByText("Alpha Session")).not.toBeInTheDocument();
+    expect(screen.getByText("Beta Session")).toBeInTheDocument();
+    expect(screen.getByText("已选 1 个会话")).toBeInTheDocument();
+    expect(client.getQueryData(alphaKey)).toBeUndefined();
+    expect(client.getQueryData(betaKey)).toEqual(["beta body"]);
   });
   it("drops hidden selections from the count and keeps search usable while selecting", async () => {
     renderPage("codex");

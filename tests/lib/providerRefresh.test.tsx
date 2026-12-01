@@ -52,11 +52,85 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 describe("native provider refresh", () => {
+  it("breaks equal catalog priorities by ID, independent of SQL insertion order", async () => {
+    api.getAll.mockResolvedValue({
+      b: { id: "b", name: "Same", settingsConfig: {} },
+      a: { id: "a", name: "Same", settingsConfig: {} },
+    });
+    const data = await setup().client.fetchQuery(
+      providersQueryOptions("claude"),
+    );
+    expect(Object.keys(data.providers)).toEqual(["a", "b"]);
+  });
+  it.each(["opencode", "dsh"] as const)(
+    "does not read or poll a disabled %s catalog",
+    async (app) => {
+      vi.useFakeTimers();
+      const { wrapper } = setup();
+      const { rerender } = renderHook(
+        ({ enabled }) =>
+          useProvidersQuery(app, { enabled, isProxyRunning: true }),
+        {
+          wrapper,
+          initialProps: { enabled: false },
+        },
+      );
+      await act(async () => {
+        focusManager.setFocused(false);
+        focusManager.setFocused(true);
+        await vi.advanceTimersByTimeAsync(30000);
+      });
+      expect(api.getAll).not.toHaveBeenCalled();
+      expect(api.getCurrent).not.toHaveBeenCalled();
+      expect(api.refresh).not.toHaveBeenCalled();
+      rerender({ enabled: true });
+      await act(async () => {});
+      expect(api.getAll).toHaveBeenCalledWith(app);
+      expect(api.getCurrent).toHaveBeenCalledWith(app);
+      rerender({ enabled: false });
+      api.getAll.mockClear();
+      api.getCurrent.mockClear();
+      api.refresh.mockClear();
+      await act(async () => {
+        focusManager.setFocused(false);
+        focusManager.setFocused(true);
+        await vi.advanceTimersByTimeAsync(30000);
+      });
+      expect(api.getAll).not.toHaveBeenCalled();
+      expect(api.refresh).not.toHaveBeenCalled();
+    },
+  );
   it("prefetches only a saved snapshot", async () => {
     const { client } = setup();
     await client.prefetchQuery(providersQueryOptions("dsh"));
     expect(api.refresh).not.toHaveBeenCalled();
     expect(api.getAll).toHaveBeenCalledWith("dsh");
+  });
+  it("releases inactive provider configurations after five minutes", async () => {
+    vi.useFakeTimers();
+    const { client } = setup();
+    const options = providersQueryOptions("claude");
+    await client.fetchQuery(options);
+    await vi.advanceTimersByTimeAsync(4 * 60 * 1000);
+    expect(client.getQueryData(options.queryKey)).toBeDefined();
+    await vi.advanceTimersByTimeAsync(60 * 1000 + 1);
+    expect(client.getQueryState(options.queryKey)).toBeUndefined();
+  });
+  it("keeps an observed catalog until its last consumer leaves", async () => {
+    vi.useFakeTimers();
+    const { client, wrapper } = setup();
+    const key = ["providers", "claude"];
+    const { unmount } = renderHook(() => useProvidersQuery("claude"), {
+      wrapper,
+    });
+    await act(async () => {});
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6 * 60 * 1000);
+    });
+    expect(client.getQueryData(key)).toBeDefined();
+    unmount();
+    await vi.advanceTimersByTimeAsync(5 * 60 * 1000 + 1);
+    expect(client.getQueryState(key)).toBeUndefined();
   });
   it("deduplicates concurrent observers but isolates clients and apps", async () => {
     const pending = deferred<Record<string, never>>();

@@ -19,7 +19,6 @@ pub struct SessionMessage {
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts: Option<i64>,
-    /// 源记录 id（Claude uuid / Codex payload.id / OpenCode message id / Pi entry id）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     /// 同一轮（turn）的标识：Codex turn_id、其余由解析器按 user 消息递增生成 `t{n}`
@@ -146,7 +145,6 @@ pub enum SessionBlock {
         full: Option<ContentRef>,
     },
     ToolCall {
-        /// 配对键：Claude tool_use.id / Codex call_id / OpenCode callID / Pi toolCall.id
         id: String,
         raw_name: String,
         kind: ToolKind,
@@ -166,7 +164,6 @@ pub enum SessionBlock {
         /// 文件改动摘要（Edit/Write/apply_patch/FileChange）
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diff: Option<DiffSummary>,
-        /// 用户自己运行的命令（Pi bashExecution、Codex "You ran"）
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         by_user: bool,
     },
@@ -189,7 +186,6 @@ pub enum SessionBlock {
         /// 结果里夹带的图片（MCP 截图、Read 图片）
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageRef>,
-        /// 工具落盘的完整输出路径（Claude persistedOutputPath / Pi fullOutputPath）
         #[serde(default, skip_serializing_if = "Option::is_none")]
         saved_path: Option<String>,
     },
@@ -269,11 +265,8 @@ pub enum ToolStatus {
 pub enum EventKind {
     /// 用户中断 / turn_aborted
     Aborted,
-    /// 上下文压缩（Codex compaction/compacted、Pi compaction、Claude /compact）
     Compaction,
-    /// Pi model_change、Codex thread_settings_applied
     ModelChange,
-    /// Pi thinking_level_change
     ThinkingLevel,
     /// Claude system.stop_hook_summary（有错误时才产出）
     Hook,
@@ -371,7 +364,6 @@ pub struct ImageRef {
     rename_all_fields = "camelCase"
 )]
 pub enum ImageSource {
-    /// base64 内联在源记录里（Claude image / tool_result image、Codex input_image data URL、Pi toolResult image）
     Inline { content: ContentRef },
     /// 本地文件（Codex ImageView、Claude tool-results/*.jpg、Markdown 里的 file://）
     LocalFile { path: String },
@@ -616,16 +608,16 @@ mod tests {
                 include_str!("../../../../tests/fixtures/sessions/codex.messages.json"),
             ),
             (
-                "gemini",
-                include_str!("../../../../tests/fixtures/sessions/gemini.messages.json"),
+                "failures",
+                include_str!("../../../../tests/fixtures/sessions/failures.messages.json"),
             ),
             (
                 "opencode",
                 include_str!("../../../../tests/fixtures/sessions/opencode.messages.json"),
             ),
             (
-                "pi",
-                include_str!("../../../../tests/fixtures/sessions/pi.messages.json"),
+                "events",
+                include_str!("../../../../tests/fixtures/sessions/events.messages.json"),
             ),
             (
                 "generic",

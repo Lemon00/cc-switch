@@ -3,6 +3,15 @@
 use super::*;
 
 static INTERACTIVE_LAUNCH: AtomicBool = AtomicBool::new(false);
+static BACKGROUND_WORK_STOPPED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn stop_background_jobs() {
+    BACKGROUND_WORK_STOPPED.store(true, Ordering::SeqCst);
+}
+
+fn background_work_stopped() -> bool {
+    BACKGROUND_WORK_STOPPED.load(Ordering::SeqCst) || USER_EXIT_IN_PROGRESS.load(Ordering::SeqCst)
+}
 
 pub(crate) fn request_main_window() {
     INTERACTIVE_LAUNCH.store(true, Ordering::SeqCst);
@@ -170,11 +179,10 @@ fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> 
     }
 
     // 跨次启动补救：上次 migrate_from_json 失败时 DB 已存在但 config.json
-    // 未归档。若供应商表仍空，说明迁移没完成，允许再读 json 重试；
+    // 未归档。先检查与数据一同提交的完成标记，再以空供应商表兼容旧库；
     // 若已有供应商，不再自动灌入，避免覆盖用户已在新库里的数据。
     if migration_config.is_none() && has_json {
-        let providers_empty = db.is_providers_empty().unwrap_or(false);
-        if providers_empty {
+        if cc_switch_core::startup::legacy_config_needs_migration(&db)? {
             log::warn!("检测到未归档的 config.json 且数据库供应商为空，重试 JSON→SQLite 迁移");
             migration_config = loop {
                 match crate::app_config::MultiAppConfig::load() {
@@ -194,7 +202,7 @@ fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> 
             };
         } else {
             log::warn!(
-                "配置目录仍有 config.json，但数据库已有供应商数据；跳过自动迁移以免覆盖。如不再需要可手动改名为 config.json.migrated"
+                "配置目录仍有 config.json，但已完成迁移或数据库已有供应商数据；跳过自动迁移以免覆盖。如不再需要可手动改名为 config.json.migrated"
             );
         }
     }
@@ -577,27 +585,28 @@ fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> 
     }
 
     // 异常退出恢复 + 代理状态自动恢复
+    // These steps do synchronous database/file work; keep them on this blocking
+    // worker instead of occupying the shared runtime's two async threads.
+    cc_switch_core::initialize_common_config_snippets(&app_state);
     let app_handle = app.clone();
     let routing_task = tauri::async_runtime::spawn(async move {
         let state = app_handle.state::<AppState>();
-
-        cc_switch_core::initialize_common_config_snippets(&state);
 
         // 定下各应用的直连 / 代理模式（处理旧版遗留的接管状态），再把代理模式的
         // 应用接上。要排在通用配置片段的自动提取之后：它读的是直连的 live。
         if !USER_EXIT_IN_PROGRESS.load(Ordering::SeqCst) {
             crate::mode::controller::startup(&state).await;
         }
-        // #8268 测试版给 agy 装过包装脚本、改过 shell 启动文件，撤掉带标记的部分。
-        if let Err(e) = crate::services::provider::agy_direct::migrate_legacy_launcher(&state.db) {
-            log::warn!("清理旧版 agy 启动器失败: {e}");
-        }
-        // 启动流程走完：托盘这时才开始报「路由服务没在运行」，并记下退回直连的应用。
-        crate::tray::mark_startup_settled(&app_handle);
     });
 
     // 最终退出与业务界面等待所有初始化写入结束。
     tauri::async_runtime::block_on(routing_task)?;
+    // #8268 测试版给 agy 装过包装脚本、改过 shell 启动文件，撤掉带标记的部分。
+    if let Err(e) = crate::services::provider::agy_direct::migrate_legacy_launcher(&app_state.db) {
+        log::warn!("清理旧版 agy 启动器失败: {e}");
+    }
+    // 启动流程走完：托盘这时才开始报「路由服务没在运行」，并记下退回直连的应用。
+    crate::tray::mark_startup_settled(app);
     if USER_EXIT_IN_PROGRESS.load(Ordering::SeqCst) {
         return Ok(());
     }
@@ -708,9 +717,6 @@ fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> 
 /// 退出轻量模式且尚未执行过启动会话同步时，在后台补跑一次。
 #[cfg(feature = "session-monitor")]
 pub(crate) fn trigger_session_sync_if_needed(app: &tauri::AppHandle) {
-    if crate::services::session_usage::last_sync_completed_at().is_some() {
-        return;
-    }
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
@@ -724,47 +730,70 @@ pub(crate) fn trigger_session_sync_if_needed(app: &tauri::AppHandle) {
 pub(crate) fn trigger_session_sync_if_needed(_app: &tauri::AppHandle) {}
 
 #[cfg(feature = "session-monitor")]
-async fn run_session_sync_once(db: std::sync::Arc<crate::database::Database>, backfill: bool) {
+static SESSION_COST_BACKFILL_DONE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "session-monitor")]
+fn session_sync_work(startup_only: bool) -> (bool, bool) {
+    let backfill = !SESSION_COST_BACKFILL_DONE.load(Ordering::Acquire);
+    let scan = crate::settings::get_settings().session_auto_sync_enabled
+        && (!startup_only || crate::services::session_usage::last_sync_completed_at().is_none());
+    (backfill, scan)
+}
+
+#[cfg(feature = "session-monitor")]
+async fn run_session_sync_once(db: std::sync::Arc<crate::database::Database>, startup_only: bool) {
     // 轻量模式下不后台扫全部客户端会话文件，等退出轻量模式或用户打开用量页时再同步。
-    if crate::lightweight::is_lightweight_mode() {
+    if background_work_stopped() || crate::lightweight::is_lightweight_mode() {
         return;
     }
     // 手动扫描模式下跳过定时扫描；backfill 轮（启动首轮）仍进入，
     // 费用回填只修补数据库既有行（含代理记账行），不读会话文件
-    if !backfill && !crate::settings::get_settings().session_auto_sync_enabled {
+    if session_sync_work(startup_only) == (false, false) {
         return;
     }
-    let _guard = crate::services::session_usage::session_sync_mutex()
-        .lock()
-        .await;
-    let db_for_task = db.clone();
-    let task = tauri::async_runtime::spawn_blocking(move || {
-        if backfill {
-            if let Err(error) = db_for_task.backfill_missing_usage_costs() {
-                log::warn!("Usage cost startup backfill failed: {error}");
+    let result = crate::lifecycle::try_run_background_work(
+        crate::services::session_usage::session_sync_mutex(),
+        move || {
+            // The blocking pool can be busy. Recheck preferences after it accepts
+            // the job, and keep the session lock until all disk work has ended.
+            if background_work_stopped() || crate::lightweight::is_lightweight_mode() {
+                return crate::services::session_usage::SessionSyncResult::default();
             }
-        }
-        if !crate::settings::get_settings().session_auto_sync_enabled {
-            return crate::services::session_usage::SessionSyncResult::default();
-        }
-        crate::services::session_usage::sync_all_unlocked(&db_for_task)
-    });
-    match task.await {
-        Ok(result) if !result.errors.is_empty() => {
+            let (backfill, scan) = session_sync_work(startup_only);
+            if backfill {
+                match db.backfill_missing_usage_costs() {
+                    Ok(_) => SESSION_COST_BACKFILL_DONE.store(true, Ordering::Release),
+                    Err(error) => log::warn!("Usage cost startup backfill failed: {error}"),
+                }
+            }
+            let result = if scan {
+                crate::services::session_usage::sync_all_unlocked(&db)
+            } else {
+                crate::services::session_usage::SessionSyncResult::default()
+            };
+            let _ = db.shrink_memory();
+            crate::trim_process_memory();
+            result
+        },
+    )
+    .await;
+    match result {
+        Some(Ok(result)) if !result.errors.is_empty() => {
             log::warn!(
                 "Session usage sync completed with {} error(s)",
                 result.errors.len()
             );
         }
-        Ok(_) => {}
-        Err(error) => log::warn!("Session usage blocking task failed: {error}"),
+        Some(Ok(_)) | None => {}
+        Some(Err(error)) => log::warn!("Session usage blocking task failed: {error}"),
     }
-    let _ = db.shrink_memory();
-    crate::trim_process_memory();
 }
 
 /// 非首屏必需的同步、历史扫描与维护，只在初始化成功之后启动。
 fn start_background_jobs(app: &tauri::AppHandle) {
+    if background_work_stopped() {
+        return;
+    }
     let state = app.state::<AppState>();
     let event_sink = std::sync::Arc::new(frontend_hooks::TauriEventSink(app.clone()));
     crate::services::auto_sync::start_worker::<crate::services::webdav_auto_sync::WebDavAutoSync>(
@@ -785,6 +814,9 @@ fn start_background_jobs(app: &tauri::AppHandle) {
     {
         let db_for_codex_history_migration = state.db.clone();
         tauri::async_runtime::spawn_blocking(move || {
+            if background_work_stopped() {
+                return;
+            }
             run_codex_history_migrations_on_startup(&db_for_codex_history_migration);
             let _ = db_for_codex_history_migration.shrink_memory();
             crate::trim_process_memory();
@@ -804,16 +836,25 @@ fn start_background_jobs(app: &tauri::AppHandle) {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
+            if background_work_stopped() {
+                break;
+            }
             let db = db_for_timer.clone();
-            let db_for_trim = db.clone();
-            match tauri::async_runtime::spawn_blocking(move || db.periodic_backup_if_needed()).await
+            match tauri::async_runtime::spawn_blocking(move || {
+                if background_work_stopped() {
+                    return Ok(());
+                }
+                let result = db.periodic_backup_if_needed();
+                let _ = db.shrink_memory();
+                crate::trim_process_memory();
+                result
+            })
+            .await
             {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => log::warn!("Periodic maintenance failed: {e}"),
                 Err(e) => log::warn!("Periodic maintenance task failed: {e}"),
             }
-            let _ = db_for_trim.shrink_memory();
-            crate::trim_process_memory();
         }
     });
 
@@ -839,8 +880,10 @@ fn start_background_jobs(app: &tauri::AppHandle) {
             interval.tick().await; // skip immediate first tick
             loop {
                 interval.tick().await;
-                let backfill = crate::services::session_usage::last_sync_completed_at().is_none();
-                run_session_sync_once(db_for_session_sync.clone(), backfill).await;
+                if background_work_stopped() {
+                    break;
+                }
+                run_session_sync_once(db_for_session_sync.clone(), false).await;
             }
         });
     }

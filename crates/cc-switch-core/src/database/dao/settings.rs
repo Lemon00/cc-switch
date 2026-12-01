@@ -45,14 +45,15 @@ impl Database {
         ))
     }
 
-    /// 设置值
+    /// 设置值；相同值不重写，也不产生无意义的数据库脏通知。
     pub fn set_setting(&self, key: &str, value: &str) -> Result<(), AppError> {
         let conn = lock_conn!(self.conn);
-        conn.execute(
-            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-            params![key, value],
-        )
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        conn.prepare_cached(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value
+             WHERE settings.value IS NOT excluded.value",
+        )?
+        .execute(params![key, value])?;
         Ok(())
     }
 

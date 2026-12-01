@@ -1,6 +1,6 @@
 //! Token Plan / 编程套餐额度查询服务
 //!
-//! 支持 Kimi For Coding、智谱 GLM、MiniMax、ZenMux、火山方舟、OpenCode Go、Command Code
+//! 支持智谱 GLM、MiniMax、ZenMux、火山方舟、OpenCode Go、Command Code
 //! 的套餐额度查询。复用 subscription 模块的 SubscriptionQuota / QuotaTier 类型。
 
 use super::subscription::{
@@ -12,7 +12,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 // ── 供应商检测 ──────────────────────────────────────────────
 
 enum CodingPlanProvider {
-    Kimi,
     ZhipuCn,
     ZhipuEn,
     MiniMaxCn,
@@ -45,9 +44,7 @@ fn detect_provider(base_url: &str) -> Option<CodingPlanProvider> {
     let url = parse_provider_url(base_url)?;
     let host = url.host_str()?.trim_end_matches('.');
     let path = url.path().to_ascii_lowercase();
-    if host == "api.kimi.com" && path_matches(&path, "/coding") {
-        Some(CodingPlanProvider::Kimi)
-    } else if host_matches(host, "bigmodel.cn") {
+    if host_matches(host, "bigmodel.cn") {
         Some(CodingPlanProvider::ZhipuCn)
     } else if host == "api.z.ai" {
         Some(CodingPlanProvider::ZhipuEn)
@@ -84,7 +81,6 @@ fn detect_provider(base_url: &str) -> Option<CodingPlanProvider> {
 /// 智谱团队版与个人版地址相同、无法自动区分，这里永远返回个人版。
 pub fn detect_provider_id(base_url: &str) -> Option<&'static str> {
     Some(match detect_provider(base_url)? {
-        CodingPlanProvider::Kimi => "kimi",
         CodingPlanProvider::ZhipuCn | CodingPlanProvider::ZhipuEn => "zhipu",
         CodingPlanProvider::MiniMaxCn | CodingPlanProvider::MiniMaxEn => "minimax",
         CodingPlanProvider::ZenMux => "zenmux",
@@ -1617,7 +1613,6 @@ pub async fn query_coding_plan(
         CodingPlanProvider::ZhipuCn | CodingPlanProvider::ZhipuEn => {
             return query_zhipu(base_url, api_key).await
         }
-        CodingPlanProvider::Kimi => query_kimi(api_key).await,
         CodingPlanProvider::MiniMaxCn => query_minimax(api_key, true).await,
         CodingPlanProvider::MiniMaxEn => query_minimax(api_key, false).await,
         CodingPlanProvider::ZenMux => query_zenmux(base_url, api_key).await,
@@ -1660,7 +1655,6 @@ mod tests {
             assert!(detect_provider(base_url).is_none(), "{base_url}");
         }
         for (base_url, expected) in [
-            ("api.kimi.com/coding/v1", "kimi"),
             ("https://open.bigmodel.cn:8443/api/paas/v4", "zhipu"),
             ("https://zenmux.ai/api/v1", "zenmux"),
             (
@@ -3200,85 +3194,4 @@ mod tests {
         assert!(matches!(quota.credential_status, CredentialStatus::Expired));
         assert!(quota.error.unwrap().contains("Authentication failed"));
     }
-}
-
-async fn query_kimi(api_key: &str) -> Result<SubscriptionQuota, String> {
-    query_kimi_at("https://api.kimi.com/coding/v1", api_key).await
-}
-
-pub async fn query_kimi_at(base_url: &str, token: &str) -> Result<SubscriptionQuota, String> {
-    let client = crate::proxy::http_client::get();
-    let api_key = token;
-
-    let request = client
-        .get(format!("{}/usages", base_url.trim_end_matches('/')))
-        .header("Authorization", format!("Bearer {api_key}"))
-        .header("Accept", "application/json")
-        .timeout(std::time::Duration::from_secs(15));
-    let body = match send_for_json(request).await? {
-        JsonReply::Body(body) => body,
-        JsonReply::Denied(status) => return Ok(auth_error(status)),
-        JsonReply::Failed(message) => return Ok(make_error(message)),
-    };
-
-    let mut tiers = Vec::new();
-
-    // 5 小时窗口限额（优先显示）
-    if let Some(limits) = body.get("limits").and_then(|v| v.as_array()) {
-        for limit_item in limits {
-            if let Some(detail) = limit_item.get("detail") {
-                let limit = detail.get("limit").and_then(parse_f64).unwrap_or(1.0);
-                let remaining = detail.get("remaining").and_then(parse_f64).unwrap_or(0.0);
-                let resets_at = detail.get("resetTime").and_then(extract_reset_time);
-
-                let used = (limit - remaining).max(0.0);
-                let utilization = if limit > 0.0 {
-                    (used / limit) * 100.0
-                } else {
-                    0.0
-                };
-                tiers.push(QuotaTier {
-                    name: "five_hour".to_string(),
-                    utilization,
-                    resets_at,
-                    used_value_usd: None,
-                    max_value_usd: None,
-                });
-            }
-        }
-    }
-
-    // 总体用量（周限额）
-    if let Some(usage) = body.get("usage") {
-        let limit = usage.get("limit").and_then(parse_f64).unwrap_or(1.0);
-        let remaining = usage.get("remaining").and_then(parse_f64).unwrap_or(0.0);
-        let resets_at = usage.get("resetTime").and_then(extract_reset_time);
-
-        let used = (limit - remaining).max(0.0);
-        let utilization = if limit > 0.0 {
-            (used / limit) * 100.0
-        } else {
-            0.0
-        };
-        tiers.push(QuotaTier {
-            name: "weekly_limit".to_string(),
-            utilization,
-            resets_at,
-            used_value_usd: None,
-            max_value_usd: None,
-        });
-    }
-
-    Ok(SubscriptionQuota {
-        tool: "coding_plan".to_string(),
-        credential_status: CredentialStatus::Valid,
-        credential_message: None,
-        success: true,
-        tiers,
-        extra_usage: None,
-        reset_credits: None,
-        credits_balance: None,
-        error: None,
-        queried_at: Some(now_millis()),
-    })
 }

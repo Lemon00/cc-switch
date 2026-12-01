@@ -10,10 +10,6 @@ interface FullUrlToggleProps {
   geminiNative?: boolean;
   className?: string;
 }
-/**
- * 「完整 URL」开关（Claude Code、Codex、Grok Build 的高级选项共用）。
- * 只对端点路径不标准的网关有用，只在路由、聚合下生效；说明全在「?」里。
- */
 export function FullUrlToggle({
   checked,
   onCheckedChange,

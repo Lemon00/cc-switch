@@ -146,7 +146,7 @@ describe("tool management request ownership", () => {
       { codex: { wslShell: "bash" } },
     );
   });
-  it("clears loading when a background request supersedes a page request", async () => {
+  it("shares a pending page scan with background checks and remounts", async () => {
     const pending = deferred<ReturnType<typeof versions>>();
     mocks.getToolVersions.mockImplementation(async (tools: string[]) =>
       tools.length === 1 && tools[0] === "codex"
@@ -156,16 +156,22 @@ describe("tool management request ownership", () => {
     const { useToolManagement, checkToolUpdatesInBackground } = await import(
       "@/components/apps/useToolManagement"
     );
-    const { result } = renderHook(useToolManagement);
-    await waitFor(() => expect(result.current.loadingTools.codex).toBe(true));
-    await act(async () => {
-      await checkToolUpdatesInBackground();
-    });
-    expect(result.current.loadingTools.codex).toBe(false);
+    const first = renderHook(useToolManagement);
+    await waitFor(() =>
+      expect(first.result.current.loadingTools.codex).toBe(true),
+    );
+    const background = checkToolUpdatesInBackground();
+    first.unmount();
+    const second = renderHook(useToolManagement);
+    expect(mocks.getToolVersions).toHaveBeenCalledTimes(5);
+    expect(second.result.current.loadingTools.codex).toBe(true);
     await act(async () => {
       pending.resolve(versions(["codex"]));
+      await background;
     });
-    expect(result.current.loadingTools.codex).toBe(false);
+    expect(second.result.current.loadingTools.codex).toBe(false);
+    expect(second.result.current.isLoadingTools).toBe(false);
+    expect(second.result.current.lastCheckedAt).not.toBeNull();
   });
   it("keeps background scans from superseding post-install verification", async () => {
     mocks.getToolVersions.mockImplementation(async (tools: string[]) =>
@@ -190,7 +196,10 @@ describe("tool management request ownership", () => {
     await act(async () => {
       await checkToolUpdatesInBackground();
     });
-    expect(mocks.getToolVersions.mock.lastCall?.[0]).not.toContain("codex");
+    const backgroundRequests = mocks.getToolVersions.mock.calls.slice(-4);
+    expect(
+      backgroundRequests.every(([tools]) => !tools.includes("codex")),
+    ).toBe(true);
     expect(result.current.loadingTools.codex).toBe(true);
     await act(async () => {
       pending.resolve(versions(["codex"]));
@@ -220,5 +229,165 @@ describe("tool management request ownership", () => {
       "claude",
     );
     expect(mocks.listToolInstallations.mock.lastCall?.[0]).toContain("codex");
+  });
+
+  it("shares pending installation scans across remounts", async () => {
+    const pending = deferred<ToolInstallationReport[]>();
+    mocks.listToolInstallations.mockReturnValueOnce(pending.promise);
+    const { useToolManagement, TOOL_NAMES } = await import(
+      "@/components/apps/useToolManagement"
+    );
+    const first = renderHook(useToolManagement);
+    await waitFor(() =>
+      expect(first.result.current.isLoadingTools).toBe(false),
+    );
+    first.unmount();
+    const second = renderHook(useToolManagement);
+    expect(mocks.listToolInstallations).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      pending.resolve(TOOL_NAMES.map((name) => report(name)));
+    });
+    expect(
+      Object.keys(second.result.current.installReports ?? {}),
+    ).toHaveLength(5);
+  });
+
+  it("retries a failed shared installation scan on remount", async () => {
+    mocks.listToolInstallations.mockRejectedValueOnce(new Error("scan failed"));
+    const { useToolManagement } = await import(
+      "@/components/apps/useToolManagement"
+    );
+    const first = renderHook(useToolManagement);
+    await waitFor(() =>
+      expect(first.result.current.isLoadingTools).toBe(false),
+    );
+    first.unmount();
+    const second = renderHook(useToolManagement);
+    await waitFor(() =>
+      expect(second.result.current.installReports?.codex).toBeDefined(),
+    );
+    expect(mocks.listToolInstallations).toHaveBeenCalledTimes(2);
+  });
+
+  it("lets manual refresh supersede a shared scan without accepting its late results", async () => {
+    const oldVersions = deferred<ReturnType<typeof versions>>();
+    const oldInstalls = deferred<ToolInstallationReport[]>();
+    mocks.getToolVersions.mockImplementation(() => oldVersions.promise);
+    mocks.listToolInstallations.mockReturnValueOnce(oldInstalls.promise);
+    const { useToolManagement } = await import(
+      "@/components/apps/useToolManagement"
+    );
+    const { result } = renderHook(useToolManagement);
+    const freshVersions = deferred<ReturnType<typeof versions>>();
+    mocks.getToolVersions.mockImplementation(async (tools: string[]) =>
+      tools[0] === "codex" ? freshVersions.promise : versions(tools),
+    );
+    let refresh!: Promise<void>;
+    act(() => {
+      refresh = result.current.checkForUpdates();
+    });
+    await act(async () => {
+      oldVersions.resolve(
+        versions(["codex"]).map((version) => ({
+          ...version,
+          version: "1.0.0",
+        })),
+      );
+      oldInstalls.resolve([report("codex", "old-install")]);
+    });
+    expect(result.current.isLoadingTools).toBe(true);
+    expect(result.current.lastCheckedAt).toBeNull();
+    expect(result.current.toolVersionByName.has("codex")).toBe(false);
+    expect(result.current.installReports?.codex?.installs[0].path).toBe(
+      "new-install",
+    );
+    await act(async () => {
+      freshVersions.resolve(versions(["codex"]));
+      await refresh;
+    });
+    expect(result.current.isLoadingTools).toBe(false);
+    expect(result.current.lastCheckedAt).not.toBeNull();
+    expect(mocks.getToolVersions).toHaveBeenCalledTimes(10);
+  });
+
+  it("does not freshen a full scan after an already completed tool request is superseded", async () => {
+    const slowAgy = deferred<ReturnType<typeof versions>>();
+    mocks.getToolVersions.mockImplementation(async (tools: string[]) =>
+      tools[0] === "agy" ? slowAgy.promise : versions(tools),
+    );
+    const { useToolManagement } = await import(
+      "@/components/apps/useToolManagement"
+    );
+    const { result } = renderHook(useToolManagement);
+    await waitFor(() =>
+      expect(result.current.toolVersionByName.has("codex")).toBe(true),
+    );
+    mocks.getToolVersions.mockRejectedValueOnce(new Error("new shell failed"));
+    await act(async () => {
+      await result.current.handleToolShellChange("codex", "bash");
+    });
+    await act(async () => {
+      slowAgy.resolve(versions(["agy"]));
+    });
+    expect(result.current.isLoadingTools).toBe(false);
+    expect(result.current.lastCheckedAt).toBeNull();
+  });
+
+  it("rejects passive version results arriving during an installation", async () => {
+    const oldVersion = deferred<ReturnType<typeof versions>>();
+    const installation = deferred<void>();
+    mocks.getToolVersions.mockImplementation(async (tools: string[]) =>
+      tools[0] === "codex" ? oldVersion.promise : versions(tools),
+    );
+    mocks.runToolLifecycleAction.mockReturnValueOnce(installation.promise);
+    const { useToolManagement } = await import(
+      "@/components/apps/useToolManagement"
+    );
+    const { result } = renderHook(useToolManagement);
+    let operation!: Promise<void>;
+    act(() => {
+      operation = result.current.handleRunToolAction(["codex"], "install");
+    });
+    await act(async () => {
+      oldVersion.resolve(versions(["codex"]));
+    });
+    expect(result.current.toolVersionByName.has("codex")).toBe(false);
+    expect(result.current.lastCheckedAt).toBeNull();
+    mocks.getToolVersions.mockImplementation(async (tools: string[]) =>
+      versions(tools),
+    );
+    await act(async () => {
+      installation.resolve();
+      await operation;
+    });
+    expect(result.current.toolVersionByName.get("codex")?.version).toBe(
+      "2.0.0",
+    );
+    expect(mocks.success).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not announce no conflicts for a superseded partial diagnostic", async () => {
+    const diagnostic = deferred<ToolInstallationReport[]>();
+    const { useToolManagement, TOOL_NAMES } = await import(
+      "@/components/apps/useToolManagement"
+    );
+    const { result } = renderHook(useToolManagement);
+    await waitFor(() => expect(result.current.isLoadingTools).toBe(false));
+    mocks.probeToolInstallations.mockReturnValueOnce(diagnostic.promise);
+    let diagnosing!: Promise<void>;
+    act(() => {
+      diagnosing = result.current.handleDiagnoseAll();
+    });
+    await act(async () => {
+      await result.current.handleRunToolAction(["codex"], "install");
+    });
+    await act(async () => {
+      diagnostic.resolve(TOOL_NAMES.map((name) => report(name)));
+      await diagnosing;
+    });
+    expect(mocks.info).not.toHaveBeenCalled();
+    expect(result.current.installReports?.codex?.installs[0].path).toBe(
+      "new-install",
+    );
   });
 });

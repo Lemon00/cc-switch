@@ -11,8 +11,6 @@ import type { Provider } from "@/types";
 const apiMocks = vi.hoisted(() => ({
   getCurrent: vi.fn(),
   getEditorView: vi.fn(),
-  getLiveProviderSettings: vi.fn(),
-  getOpenClawLiveProvider: vi.fn(),
 }));
 let mockFormReady = true;
 let mockProviderKey: string | undefined;
@@ -22,12 +20,6 @@ vi.mock("@/lib/api", () => ({
   providersApi: {
     getCurrent: apiMocks.getCurrent,
     getEditorView: apiMocks.getEditorView,
-  },
-  vscodeApi: {
-    getLiveProviderSettings: apiMocks.getLiveProviderSettings,
-  },
-  openclawApi: {
-    getLiveProvider: apiMocks.getOpenClawLiveProvider,
   },
 }));
 vi.mock("@/components/common/FullScreenPanel", () => ({
@@ -147,8 +139,38 @@ describe("EditProviderDialog", () => {
         inactive: [],
       }),
     );
-    apiMocks.getLiveProviderSettings.mockReset();
-    apiMocks.getOpenClawLiveProvider.mockReset();
+  });
+  it("keeps the opening snapshot when the same provider refreshes during editing", async () => {
+    const provider: Provider = {
+      id: "stable",
+      name: "Opening",
+      settingsConfig: {},
+    };
+    const props = {
+      open: true,
+      appId: "opencode" as const,
+      onOpenChange: vi.fn(),
+      onSubmit: vi.fn(),
+    };
+    const { rerender } = render(
+      <EditProviderDialog {...props} provider={provider} />,
+    );
+    await screen.findByTestId("settings-config");
+    rerender(
+      <EditProviderDialog
+        {...props}
+        provider={{ ...provider, name: "Changed elsewhere" }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "common.save" }));
+    await waitFor(() =>
+      expect(props.onSubmit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          provider: expect.objectContaining({ name: "Opening" }),
+          expectedProvider: provider,
+        }),
+      ),
+    );
   });
   it("loads a new projection when the edited provider changes without closing", async () => {
     const props = {
@@ -324,7 +346,6 @@ describe("EditProviderDialog", () => {
       provider.id,
       undefined,
     );
-    expect(apiMocks.getLiveProviderSettings).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "common.save" }));
     await waitFor(() => expect(handleSubmit).toHaveBeenCalledTimes(1));
     const payload = handleSubmit.mock.calls[0][0];
@@ -368,7 +389,6 @@ describe("EditProviderDialog", () => {
         undefined,
       );
       expect(apiMocks.getCurrent).not.toHaveBeenCalled();
-      expect(apiMocks.getLiveProviderSettings).not.toHaveBeenCalled();
       fireEvent.click(screen.getByRole("button", { name: "common.save" }));
       await waitFor(() => expect(handleSubmit).toHaveBeenCalledTimes(1));
       expect(handleSubmit.mock.calls[0][0].editorSave).toEqual({
@@ -433,7 +453,6 @@ describe("EditProviderDialog", () => {
     await waitFor(() => {
       expect(screen.getByTestId("is-proxy-takeover").textContent).toBe("true");
     });
-    expect(apiMocks.getLiveProviderSettings).not.toHaveBeenCalled();
     await waitFor(() => {
       expect(
         JSON.parse(screen.getByTestId("settings-config").textContent ?? "{}"),

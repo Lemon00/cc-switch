@@ -259,7 +259,8 @@ export function useUninstallSkill() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => skillsApi.uninstallUnified(id),
-    onSuccess: (_result, id) => {
+    onSuccess: async (_result, id) => {
+      await removeCompletedSkillUpdate(queryClient, id);
       // 直接更新 installed 缓存，移除该 skill
       queryClient.setQueryData<InstalledSkill[]>(
         ["skills", "installed"],
@@ -267,17 +268,6 @@ export function useUninstallSkill() {
           if (!oldData) return oldData;
           return oldData.filter((s) => s.id !== id);
         },
-      );
-
-      // A completed update check may still contain this Skill. Remove it so
-      // Update All cannot target an ID that was just uninstalled.
-      queryClient.setQueryData<SkillUpdateCheckResult>(
-        ["skills", "updates"],
-        (oldData) =>
-          oldData && {
-            ...oldData,
-            updates: oldData.updates.filter((update) => update.id !== id),
-          },
       );
     },
     // Uninstall creates a backup before removing SSOT/DB state. It may reject
@@ -562,12 +552,33 @@ export function useInstallSkillsFromZip() {
 
 // ========== 更新检测 ==========
 
+const SKILL_UPDATES_QUERY_KEY = ["skills", "updates"];
+
+/** Discard pre-write checks before patching, including a first check with no data. */
+async function removeCompletedSkillUpdate(
+  queryClient: QueryClient,
+  id: string,
+) {
+  await queryClient.cancelQueries({
+    queryKey: SKILL_UPDATES_QUERY_KEY,
+    exact: true,
+  });
+  queryClient.setQueryData<SkillUpdateCheckResult>(
+    SKILL_UPDATES_QUERY_KEY,
+    (previous) =>
+      previous && {
+        ...previous,
+        updates: previous.updates.filter((update) => update.id !== id),
+      },
+  );
+}
+
 /**
  * 检查 Skills 更新（手动触发）；结果里带着没读到的仓库
  */
 export function useCheckSkillUpdates() {
   return useQuery({
-    queryKey: ["skills", "updates"],
+    queryKey: SKILL_UPDATES_QUERY_KEY,
     queryFn: () => skillsApi.checkUpdates(),
     enabled: false,
     staleTime: 5 * 60 * 1000,
@@ -581,7 +592,8 @@ export function useUpdateSkill() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => skillsApi.updateSkill(id),
-    onSuccess: (updatedSkill) => {
+    onSuccess: async (updatedSkill) => {
+      await removeCompletedSkillUpdate(queryClient, updatedSkill.id);
       queryClient.setQueryData<InstalledSkill[]>(
         ["skills", "installed"],
         (oldData) => {
@@ -589,16 +601,6 @@ export function useUpdateSkill() {
           return oldData.map((s) =>
             s.id === updatedSkill.id ? updatedSkill : s,
           );
-        },
-      );
-      queryClient.setQueryData<SkillUpdateCheckResult>(
-        ["skills", "updates"],
-        (oldData) => {
-          if (!oldData) return oldData;
-          return {
-            ...oldData,
-            updates: oldData.updates.filter((u) => u.id !== updatedSkill.id),
-          };
         },
       );
     },

@@ -37,7 +37,6 @@ vi.mock("@/components/ui/dialog", () => ({
 let mockFormValues: ProviderFormValues;
 let mockFormReady = true;
 let mockHasPresetSelector = false;
-// 表单把预设投影到配置文件上之后交给对话框的底（Codex、Gemini CLI、Grok Build）。
 let mockProjectedBase: Record<string, unknown> | null = null;
 // 投影成那份底的草稿（预设或模板）。
 let mockProjectedDraft: Record<string, unknown> | undefined;

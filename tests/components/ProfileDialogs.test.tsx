@@ -9,6 +9,8 @@ const mocks = vi.hoisted(() => ({
   apply: vi.fn(),
   clear: vi.fn(),
   remove: vi.fn(),
+  currentIds: {} as Record<string, string>,
+  pendingIds: {} as Record<string, string>,
 }));
 vi.mock("@/lib/query/profiles", () => ({
   useProfilesQuery: () => ({
@@ -18,7 +20,8 @@ vi.mock("@/lib/query/profiles", () => ({
         name,
         payload: { providers: {}, mcp: {}, skills: {}, prompts: {} },
       })),
-      currentIds: {},
+      currentIds: mocks.currentIds,
+      pendingIds: mocks.pendingIds,
     },
   }),
   useCreateProfileMutation: () => ({ mutate: mocks.create, isPending: false }),
@@ -50,7 +53,24 @@ vi.mock("@/components/ui/hover-tip", () => ({
   HoverTip: ({ children }: any) => children,
 }));
 describe("Profile dialog sessions", () => {
-  beforeEach(() => vi.clearAllMocks());
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.currentIds = {};
+    mocks.pendingIds = {};
+  });
+  it("retries an incomplete current profile but leaves a completed current profile alone", () => {
+    mocks.currentIds = { claude: "First" };
+    const { rerender } = render(<ProfileSwitcher activeApp="claude" />);
+    fireEvent.click(screen.getByRole("button", { name: /^First/ }));
+    expect(mocks.apply).not.toHaveBeenCalled();
+    mocks.pendingIds = { claude: "First" };
+    rerender(<ProfileSwitcher activeApp="claude" />);
+    expect(screen.getByText("profiles.incomplete")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("profiles.retryApply"));
+    expect(mocks.apply).toHaveBeenCalledWith({ id: "First", scope: "claude" });
+    rerender(<ProfileSwitcher activeApp="codex" />);
+    expect(screen.queryByText("profiles.incomplete")).not.toBeInTheDocument();
+  });
   it("submits a new profile only once when Enter is repeated and permits retry after failure", () => {
     render(<ProfileSwitcher activeApp="claude" />);
     fireEvent.click(screen.getByText("profiles.createFromCurrent"));

@@ -78,11 +78,13 @@ export function useProviderActions(
       provider: Provider,
       originalId?: string,
       editorSave?: ProviderEditorSave,
+      expectedProvider?: Provider,
     ) => {
       await updateProviderMutation.mutateAsync({
         provider,
         originalId,
         editorSave,
+        expectedProvider,
       });
     },
     [updateProviderMutation],

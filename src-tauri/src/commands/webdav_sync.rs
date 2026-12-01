@@ -4,7 +4,8 @@ use serde_json::{json, Value};
 use tauri::State;
 
 use crate::commands::sync_support::{
-    attach_warning, post_sync_warning_from_result, run_post_import_sync,
+    attach_warning, post_sync_warning_from_result, run_blocking_with_sync_lock,
+    run_download_with_sync_lock, run_post_import_sync,
 };
 use crate::error::AppError;
 use crate::services::webdav_sync as webdav_sync_service;
@@ -64,33 +65,6 @@ fn webdav_sync_mutex() -> &'static tokio::sync::Mutex<()> {
     crate::services::sync_protocol::sync_mutex()
 }
 
-async fn run_with_webdav_lock<T, Fut>(operation: Fut) -> Result<T, AppError>
-where
-    Fut: std::future::Future<Output = Result<T, AppError>>,
-{
-    crate::services::sync_protocol::run_with_sync_lock(operation).await
-}
-
-async fn run_download_with_webdav_lock<T, U, DownloadFut, Project, ProjectFut>(
-    download: DownloadFut,
-    project: Project,
-) -> Result<U, AppError>
-where
-    DownloadFut: std::future::Future<Output = Result<T, AppError>>,
-    Project: FnOnce(T) -> ProjectFut,
-    ProjectFut: std::future::Future<Output = Result<U, AppError>>,
-{
-    run_with_webdav_lock(async {
-        let result = {
-            let _auto_sync_suppression =
-                crate::services::webdav_auto_sync::AutoSyncSuppressionGuard::new();
-            download.await?
-        };
-        project(result).await
-    })
-    .await
-}
-
 fn map_sync_result<T, F>(result: Result<T, AppError>, on_error: F) -> Result<T, String>
 where
     F: FnOnce(&AppError),
@@ -144,25 +118,19 @@ pub async fn webdav_sync_download(state: State<'_, AppState>) -> Result<Value, S
     // Keep the derived live configuration refresh in the same global sync
     // operation. Otherwise another WebDAV/S3 restore can start after the DB
     // apply but before this snapshot has finished projecting its live files.
-    let sync_result = run_download_with_webdav_lock(
-        async {
-            let mut settings = require_enabled_webdav_settings().map_err(AppError::Message)?;
-            let result = webdav_sync_service::download(&db, &mut settings).await;
-            if let Err(error) = &result {
-                persist_sync_error(&mut settings, error, "manual");
-            }
-            result
-        },
-        |result| async move {
-            let post_sync_result = tauri::async_runtime::spawn_blocking(move || {
-                run_post_import_sync(&app_state_for_sync)
-            })
-            .await
-            .map_err(|e| e.to_string());
-            Ok((result, post_sync_result))
-        },
-    )
-    .await;
+    let sync_result =
+        run_download_with_sync_lock::<crate::services::webdav_auto_sync::WebDavAutoSync, _, _, _>(
+            async {
+                let mut settings = require_enabled_webdav_settings().map_err(AppError::Message)?;
+                let result = webdav_sync_service::download(&db, &mut settings).await;
+                if let Err(error) = &result {
+                    persist_sync_error(&mut settings, error, "manual");
+                }
+                result
+            },
+            move || run_post_import_sync(&app_state_for_sync),
+        )
+        .await;
     let (mut result, post_sync_result) = sync_result.map_err(|error| error.to_string())?;
 
     // Post-download sync is best-effort: snapshot restore has already succeeded.
@@ -180,32 +148,34 @@ pub async fn webdav_sync_save_settings(
     settings: WebDavSyncSettings,
     #[allow(non_snake_case)] passwordTouched: Option<bool>,
 ) -> Result<Value, String> {
-    let _guard = crate::services::sync_protocol::sync_mutex().lock().await;
-    let password_touched = passwordTouched.unwrap_or(false);
-    let existing = settings::get_webdav_sync_settings();
-    let mut sync_settings =
-        resolve_password_for_request(settings, existing.clone(), !password_touched);
+    run_blocking_with_sync_lock(move || {
+        let password_touched = passwordTouched.unwrap_or(false);
+        let existing = settings::get_webdav_sync_settings();
+        let mut sync_settings =
+            resolve_password_for_request(settings, existing.clone(), !password_touched);
 
-    sync_settings.normalize();
-    // A revision belongs to one remote, never to the form or a new destination.
-    sync_settings.status = Default::default();
-    if let Some(existing_settings) = existing {
-        if sync_settings.same_remote(&existing_settings) {
-            sync_settings.status = existing_settings.status;
+        sync_settings.normalize();
+        // A revision belongs to one remote, never to the form or a new destination.
+        sync_settings.status = Default::default();
+        if let Some(existing_settings) = existing {
+            if sync_settings.same_remote(&existing_settings) {
+                sync_settings.status = existing_settings.status;
+            }
         }
-    }
 
-    sync_settings.validate().map_err(|e| e.to_string())?;
-    settings::set_webdav_sync_settings(Some(sync_settings)).map_err(|e| e.to_string())?;
-    Ok(json!({ "success": true }))
+        sync_settings.validate().map_err(|e| e.to_string())?;
+        settings::set_webdav_sync_settings(Some(sync_settings)).map_err(|e| e.to_string())?;
+        Ok(json!({ "success": true }))
+    })
+    .await?
 }
 
 /// Forget the saved WebDAV config (URL, credentials, remote root, status) on
 /// this device. Remote snapshots are left untouched.
 #[tauri::command]
 pub async fn webdav_sync_clear_settings() -> Result<Value, String> {
-    run_with_webdav_lock(async { settings::set_webdav_sync_settings(None) })
-        .await
+    run_blocking_with_sync_lock(|| settings::set_webdav_sync_settings(None))
+        .await?
         .map_err(|e| e.to_string())?;
     Ok(json!({ "success": true }))
 }
@@ -292,10 +262,11 @@ mod tests {
 
     use super::{
         map_sync_result, persist_sync_error, require_enabled_webdav_settings,
-        resolve_password_for_request, run_download_with_webdav_lock, run_with_webdav_lock,
-        webdav_sync_mutex,
+        resolve_password_for_request, webdav_sync_mutex,
     };
+    use crate::commands::sync_support::run_download_with_sync_lock;
     use crate::error::AppError;
+    use crate::services::sync_protocol::run_with_sync_lock as run_with_webdav_lock;
     use crate::settings::{AppSettings, WebDavSyncSettings};
     use serial_test::serial;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -339,15 +310,21 @@ mod tests {
         assert!(!crate::services::webdav_auto_sync::is_auto_sync_suppressed());
         let guard = webdav_sync_mutex().lock().await;
         let download_entered = AtomicBool::new(false);
-        let projection_entered = AtomicBool::new(false);
-        let download = run_download_with_webdav_lock(
+        let projection_entered = Arc::new(AtomicBool::new(false));
+        let projection_in_task = projection_entered.clone();
+        let download = run_download_with_sync_lock::<
+            crate::services::webdav_auto_sync::WebDavAutoSync,
+            _,
+            _,
+            _,
+        >(
             async {
                 download_entered.store(true, Ordering::SeqCst);
                 assert!(crate::services::webdav_auto_sync::is_auto_sync_suppressed());
                 Ok::<(), AppError>(())
             },
-            |_| async {
-                projection_entered.store(true, Ordering::SeqCst);
+            move || {
+                projection_in_task.store(true, Ordering::SeqCst);
                 assert!(!crate::services::webdav_auto_sync::is_auto_sync_suppressed());
                 Ok::<(), AppError>(())
             },
@@ -371,7 +348,10 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), download.as_mut())
             .await
             .expect("download should start after lock release")
-            .expect("download operation should complete");
+            .expect("download operation should complete")
+            .1
+            .expect("projection task should complete")
+            .expect("projection should succeed");
 
         assert!(download_entered.load(Ordering::SeqCst));
         assert!(projection_entered.load(Ordering::SeqCst));

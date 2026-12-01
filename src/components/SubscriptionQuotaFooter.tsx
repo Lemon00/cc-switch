@@ -34,7 +34,7 @@ interface SubscriptionQuotaViewProps {
   inline?: boolean;
   /** 按档写剩余还是已用；由外层按设置传入，这里不读设置（见 useQuotaDisplay） */
   display?: QuotaDisplay;
-  /** 查询成功但一档都没有时写的一句（Kimi 没订阅的号返回空对象）；不给时不显示 */
+  /** 查询成功但一档都没有时写的一句；不给时不显示 */
   emptyText?: string;
 }
 /** 已知 tier 名称的显示映射（官方订阅 + Token Plan 共用） */

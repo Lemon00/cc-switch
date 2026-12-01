@@ -1,0 +1,52 @@
+{
+  "claude": {
+    "proxy": true,
+    "mode": true,
+    "stack": true,
+    "additive": false,
+    "editorView": true,
+    "mcp": true,
+    "skills": true,
+    "nativeCatalog": false
+  },
+  "codex": {
+    "proxy": true,
+    "mode": true,
+    "stack": true,
+    "additive": false,
+    "editorView": true,
+    "mcp": true,
+    "skills": true,
+    "nativeCatalog": false
+  },
+  "opencode": {
+    "proxy": false,
+    "mode": false,
+    "stack": false,
+    "additive": true,
+    "editorView": false,
+    "mcp": true,
+    "skills": true,
+    "nativeCatalog": false
+  },
+  "dsh": {
+    "proxy": false,
+    "mode": false,
+    "stack": false,
+    "additive": true,
+    "editorView": false,
+    "mcp": true,
+    "skills": true,
+    "nativeCatalog": true
+  },
+  "agy": {
+    "proxy": false,
+    "mode": false,
+    "stack": false,
+    "additive": false,
+    "editorView": false,
+    "mcp": true,
+    "skills": true,
+    "nativeCatalog": false
+  }
+}

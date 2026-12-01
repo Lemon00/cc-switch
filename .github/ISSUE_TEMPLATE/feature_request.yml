@@ -36,15 +36,10 @@ body:
       multiple: true
       options:
         - Claude Code
-        - Claude Desktop
         - Codex
-        - Gemini CLI
-        - Grok Build
         - OpenCode
-        - OpenClaw
-        - Hermes
-        - Pi
-        - MiniMax Code
+        - DeepSeek Harness
+        - Antigravity
         - General / 通用
     validations:
       required: true

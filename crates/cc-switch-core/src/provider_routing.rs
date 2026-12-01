@@ -14,7 +14,6 @@ pub fn is_official_account(app: &AppType, provider: &Provider) -> bool {
         || (*app == AppType::Codex && crate::proxy::providers::is_codex_official_provider(provider))
 }
 
-/// Codex / Grok Build 配置里当前供应商的 `wire_api`；TOML 读不懂时退回唯一的一条赋值。
 fn codex_wire_api(config_text: &str) -> Option<String> {
     if let Ok(doc) = config_text.parse::<toml::Value>() {
         if let Some(active) = doc.get("model_provider").and_then(|v| v.as_str()) {

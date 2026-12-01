@@ -144,7 +144,6 @@ export interface StepTitleOptions {
   /** 翻译 generic 动词（`sessionManager.reader.verb.*`）；缺省时原样返回 key */
   t?: Translate;
 }
-/** 无配对的工具输出（Grok Build）用的通用动词 key */
 export const TOOL_OUTPUT_VERB_KEY = `${READER_VERB_I18N_PREFIX}output`;
 /** 风格自带动词之外、按原始工具名覆盖的叫法 */
 const RAW_NAME_VERBS: Partial<Record<ReaderStyleId, Record<string, string>>> = {
@@ -196,12 +195,6 @@ const codexDiffTitle = (call: ToolCallBlock, verb: string, target: string) => {
     target: files.length > 1 ? `${files.length} files` : target,
   };
 };
-/**
- * 步骤标题（动作 + 对象）。
- * - call（Claude）：`Bash(cargo build)`、`Read(src/a.ts:1-40)`、`Update(path)`、MCP `server.tool(arg)`
- * - verb（Codex / Gemini / Pi / generic）：`Ran cargo build`、`Edited 2 files`、`Called server.tool(arg)`
- * - icon（OpenCode）：`$ cargo build`、`→ Read path`、`✱ Grep "p" in dir`
- */
 export const formatStepTitle = (
   step: ToolStep,
   style: AgentReaderStyle,

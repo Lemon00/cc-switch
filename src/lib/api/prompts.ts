@@ -18,7 +18,18 @@ export interface PromptWriteExpectation {
   prompt: Prompt | null;
   fileContent: string | null;
 }
+export interface PromptSnapshot {
+  prompts: Record<string, Prompt>;
+  fileContent: string | null;
+}
+export type PromptSummary = Pick<Prompt, "id" | "name" | "enabled">;
 export const promptsApi = {
+  async getSummaries(app: AppId): Promise<Record<string, PromptSummary>> {
+    return await invoke("get_prompt_summaries", { app });
+  },
+  async getSnapshot(app: AppId): Promise<PromptSnapshot> {
+    return await invoke("get_prompt_snapshot", { app });
+  },
   async getPrompts(app: AppId): Promise<Record<string, Prompt>> {
     return await invoke("get_prompts", { app });
   },

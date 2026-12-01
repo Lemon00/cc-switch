@@ -1964,8 +1964,8 @@ mod tests {
     fn override_paths_expand_windows_style_tilde_separators() {
         let home = dirs::home_dir().expect("home directory");
         assert_eq!(
-            resolve_override_path(r"~\pi\agent"),
-            home.join("pi").join("agent")
+            resolve_override_path(r"~\codex\skills"),
+            home.join("codex").join("skills")
         );
     }
 

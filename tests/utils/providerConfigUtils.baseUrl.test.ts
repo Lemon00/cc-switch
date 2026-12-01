@@ -3,17 +3,17 @@ import { extractProviderBaseUrl } from "@/utils/providerConfigUtils";
 describe("extractProviderBaseUrl", () => {
   it.each([
     [
-      "claude / claude-desktop",
+      "claude",
       { env: { ANTHROPIC_BASE_URL: "https://claude.example.com" } },
       "https://claude.example.com",
     ],
     [
-      "gemini",
-      { env: { GOOGLE_GEMINI_BASE_URL: "https://gemini.example.com" } },
-      "https://gemini.example.com",
+      "agy",
+      { env: { GOOGLE_GEMINI_BASE_URL: "https://agy.example.com" } },
+      "https://agy.example.com",
     ],
     [
-      "codex / grokbuild",
+      "codex",
       {
         auth: {},
         config: [
@@ -26,19 +26,19 @@ describe("extractProviderBaseUrl", () => {
       "https://codex.example.com/v1",
     ],
     [
-      "opencode / mcode",
+      "opencode",
       { options: { baseURL: "https://opencode.example.com/v1" } },
       "https://opencode.example.com/v1",
     ],
     [
-      "openclaw / pi",
-      { baseUrl: "https://openclaw.example.com/v1" },
-      "https://openclaw.example.com/v1",
+      "baseUrl",
+      { baseUrl: "https://api.example.com/v1" },
+      "https://api.example.com/v1",
     ],
     [
-      "hermes",
-      { base_url: "https://hermes.example.com/v1" },
-      "https://hermes.example.com/v1",
+      "base_url",
+      { base_url: "https://api.example.com/v1" },
+      "https://api.example.com/v1",
     ],
   ])("reads the %s shape", (_app, settingsConfig, expected) => {
     expect(extractProviderBaseUrl(settingsConfig)).toBe(expected);

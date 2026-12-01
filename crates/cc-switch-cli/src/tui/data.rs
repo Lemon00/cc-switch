@@ -1,7 +1,7 @@
 use cc_switch_core::app_config::{InstalledSkill, McpServer};
 use cc_switch_core::prompt::Prompt;
 use cc_switch_core::services::{
-    LogFilters, McpService, PaginatedLogs, PromptService, SkillRepo, SkillService, UsageSummary,
+    LogFilters, PaginatedLogs, PromptService, SkillRepo, SkillService, UsageSummary,
 };
 use cc_switch_core::{AppState, AppType};
 
@@ -91,29 +91,40 @@ impl Data {
                 }
             };
         }
-        load!(
-            mcp,
-            "MCP",
-            McpService::get_all_servers(state).map(|v| v.into_values().collect())
-        );
-        if let Ok(unreadable) = McpService::list_unreadable(state) {
-            if !unreadable.is_empty() {
-                data.warnings.push(format!(
-                    "{} 条 MCP 配置无法读取，请在桌面端修复",
-                    unreadable.len()
-                ));
+        // Page changes always enqueue a refresh. Load only the collections the
+        // current page uses; Home still needs all three counts, and Discover
+        // needs installed skills to distinguish install from update actions.
+        if matches!(page, Page::Home | Page::Mcp) {
+            // Both readable rows and diagnostics belong to the same DB snapshot.
+            match state.db.get_mcp_server_rows() {
+                Ok(rows) => {
+                    data.mcp = rows.readable.into_values().collect();
+                    if !rows.unreadable.is_empty() {
+                        data.warnings.push(format!(
+                            "{} 条 MCP 配置无法读取，请在桌面端修复",
+                            rows.unreadable.len()
+                        ));
+                    }
+                }
+                Err(error) => data.warnings.push(format!("MCP：{error}")),
             }
+            data.mcp.sort_by(|a, b| a.name.cmp(&b.name));
         }
-        load!(
-            prompts,
-            "提示词",
-            PromptService::get_prompts(state, app.clone()).map(|v| v.into_values().collect())
-        );
-        load!(skills, "技能", SkillService::get_all_installed(&state.db));
-        load!(repos, "技能仓库", state.db.get_skill_repos());
-        data.mcp.sort_by(|a, b| a.name.cmp(&b.name));
-        data.prompts.sort_by(|a, b| a.name.cmp(&b.name));
-        data.skills.sort_by(|a, b| a.name.cmp(&b.name));
+        if matches!(page, Page::Home | Page::Prompts) {
+            load!(
+                prompts,
+                "提示词",
+                PromptService::get_prompts(state, app.clone()).map(|v| v.into_values().collect())
+            );
+            data.prompts.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+        if matches!(page, Page::Home | Page::Skills | Page::Discover) {
+            load!(skills, "技能", SkillService::get_all_installed(&state.db));
+            data.skills.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+        if page == Page::Repos {
+            load!(repos, "技能仓库", state.db.get_skill_repos());
+        }
         if page == Page::Usage {
             load!(
                 usage,
@@ -142,6 +153,73 @@ impl Data {
             };
         }
         data
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cc_switch_core::Database;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[test]
+    fn page_reads_preserve_home_counts_and_discovery_install_state() {
+        let state = AppState::new(Arc::new(Database::memory().unwrap()));
+        let server: McpServer = serde_json::from_value(json!({
+            "id": "test", "name": "MCP", "server": {"command": "echo"}, "apps": {}
+        }))
+        .unwrap();
+        state.db.save_mcp_server(&server).unwrap();
+        let prompt: Prompt = serde_json::from_value(json!({
+            "id": "test", "name": "Prompt", "content": "Keep", "enabled": false
+        }))
+        .unwrap();
+        state.db.save_prompt(&AppType::Agy, &prompt).unwrap();
+        let skill: InstalledSkill = serde_json::from_value(json!({
+            "id": "local:test", "name": "Skill", "directory": "test", "apps": {}, "installedAt": 1
+        }))
+        .unwrap();
+        state.db.save_skill(&skill).unwrap();
+        state
+            .db
+            .save_skill_repo(&SkillRepo {
+                owner: "example".into(),
+                name: "test".into(),
+                branch: "main".into(),
+                enabled: true,
+            })
+            .unwrap();
+
+        // Agy Home avoids spawning the real CLI to inspect proxy status.
+        let home = Data::load(&state, &AppType::Agy, Page::Home, 0);
+        assert_eq!(
+            (home.mcp.len(), home.prompts.len(), home.skills.len()),
+            (1, 1, 1)
+        );
+        assert!(home.warnings.is_empty());
+        assert!(home.repos.is_empty());
+        let discovery = Data::load(&state, &AppType::Agy, Page::Discover, 0);
+        assert_eq!(discovery.skills[0].id, "local:test");
+        assert!(discovery.mcp.is_empty() && discovery.prompts.is_empty());
+        let providers = Data::load(&state, &AppType::Agy, Page::Providers, 0);
+        assert!(
+            providers.mcp.is_empty()
+                && providers.prompts.is_empty()
+                && providers.skills.is_empty()
+                && providers.repos.is_empty()
+        );
+        let mcp = Data::load(&state, &AppType::Agy, Page::Mcp, 0);
+        assert_eq!(mcp.mcp[0].id, "test");
+        assert!(mcp.prompts.is_empty() && mcp.skills.is_empty());
+        let prompts = Data::load(&state, &AppType::Agy, Page::Prompts, 0);
+        assert_eq!(prompts.prompts[0].content, "Keep");
+        let repos = Data::load(&state, &AppType::Agy, Page::Repos, 0);
+        assert!(repos
+            .repos
+            .iter()
+            .any(|repo| repo.owner == "example" && repo.name == "test"));
+        assert!(repos.mcp.is_empty() && repos.prompts.is_empty() && repos.skills.is_empty());
     }
 }
 

@@ -7,7 +7,7 @@ import {
 } from "@/components/ui/collapsible";
 import { FormLabel } from "@/components/ui/form";
 import { HelpTip } from "@/components/ui/help-tip";
-import { Input } from "@/components/ui/input";
+import { ImeSafeInput } from "@/components/ui/ime-safe-input";
 import {
   Select,
   SelectContent,
@@ -268,6 +268,22 @@ export function ClaudeFormFields({
 
   const [fetchedModels, setFetchedModels] = useState<FetchedModel[]>([]);
   const [isFetchingModels, setIsFetchingModels] = useState(false);
+  const modelsRequestRef = useRef(0);
+  useEffect(() => {
+    setFetchedModels(keepEmpty);
+    setIsFetchingModels(false);
+    return () => {
+      modelsRequestRef.current += 1;
+    };
+  }, [
+    baseUrl,
+    apiKey,
+    isFullUrl,
+    customUserAgent,
+    apiFormat,
+    localProxyHeadersOverride,
+    isCodexOauthPreset,
+  ]);
   // 聚合布局的模型列表拉取成功后直接打开选择弹窗，不再提示成功。
   const opensModelPicker = variant === "stack" && !!onStackModelRowsChange;
   const showModelFetchResult = useCallback(
@@ -299,6 +315,7 @@ export function ClaudeFormFields({
       return env?.ANTHROPIC_BASE_URL === baseUrl;
     });
     const modelsUrl = matchedPreset?.modelsUrl;
+    const requestId = ++modelsRequestRef.current;
     setIsFetchingModels(true);
     fetchModelsForConfig(
       baseUrl,
@@ -312,14 +329,18 @@ export function ClaudeFormFields({
       },
     )
       .then((models) => {
+        if (modelsRequestRef.current !== requestId) return;
         setFetchedModels(models);
         showModelFetchResult(models.length);
       })
       .catch((err) => {
+        if (modelsRequestRef.current !== requestId) return;
         console.warn("[ModelFetch] Failed:", err);
         showFetchModelsError(err, t);
       })
-      .finally(() => setIsFetchingModels(false));
+      .finally(() => {
+        if (modelsRequestRef.current === requestId) setIsFetchingModels(false);
+      });
   }, [
     baseUrl,
     apiKey,
@@ -367,13 +388,13 @@ export function ClaudeFormFields({
   ]);
 
   // 已经是空列表时保留原数组：挂载时新建的 [] 会让表单白白多渲染一轮
-  useEffect(() => {}, []);
   useEffect(() => {
-    codexOauthModelsRequestRef.current += 1;
     setCodexOauthModels(keepEmpty);
     setCodexOauthModelsLoading(false);
+    return () => {
+      codexOauthModelsRequestRef.current += 1;
+    };
   }, [isCodexOauthPreset, isCodexOauthAuthenticated, selectedCodexAccountId]);
-  useEffect(() => {}, []);
   const modelFetchLoading = isCodexOauthPreset
     ? codexOauthModelsLoading
     : isFetchingModels;
@@ -547,7 +568,7 @@ export function ClaudeFormFields({
                 <FormLabel htmlFor={`template-${key}`}>
                   {config.label}
                 </FormLabel>
-                <Input
+                <ImeSafeInput
                   id={`template-${key}`}
                   type="text"
                   required
@@ -557,7 +578,7 @@ export function ClaudeFormFields({
                     config.defaultValue ??
                     ""
                   }
-                  onChange={(e) => onTemplateValueChange(key, e.target.value)}
+                  onValueChange={(next) => onTemplateValueChange(key, next)}
                   placeholder={config.placeholder || config.label}
                   autoComplete="off"
                 />
@@ -982,13 +1003,10 @@ export function ClaudeFormFields({
                       {row.label}
                     </div>
                     {row.displayNameField ? (
-                      <Input
+                      <ImeSafeInput
                         value={row.displayName ?? ""}
-                        onChange={(event) =>
-                          onModelChange(
-                            row.displayNameField!,
-                            event.target.value,
-                          )
+                        onValueChange={(next) =>
+                          onModelChange(row.displayNameField!, next)
                         }
                         placeholder={
                           modelBase ||

@@ -145,6 +145,99 @@ describe("page-local MCP connectivity", () => {
     act(() => delivery(1)({ serverId: "example", status: "failed" }));
     expect(result.current.states.example).toBe("disconnected");
   });
+  it.each(["edit", "delete", "disable"] as const)(
+    "forgets completed results permanently after %s",
+    (change) => {
+      const original = servers();
+      const { result, rerender } = renderHook(
+        ({ data }) => useMcpConnectivity(data),
+        { initialProps: { data: original } },
+      );
+      act(() => result.current.checkAll());
+      act(() => delivery()({ serverId: "example", status: "connected" }));
+      rerender({
+        data:
+          change === "edit"
+            ? servers(true, "changed")
+            : change === "delete"
+              ? {}
+              : servers(false),
+      });
+      rerender({ data: original });
+      expect(result.current.states.example).toBe("unchecked");
+      expect(mcpApi.startConnectivityChecks).toHaveBeenCalledTimes(1);
+    },
+  );
+  it("cancels obsolete checks before registration and rejects results after recreation", async () => {
+    let register!: (id: string) => void;
+    vi.mocked(mcpApi.startConnectivityChecks).mockReturnValueOnce(
+      new Promise((resolve) => {
+        register = resolve;
+      }),
+    );
+    const { result, rerender } = renderHook(
+      ({ data }) => useMcpConnectivity(data),
+      { initialProps: { data: servers() } },
+    );
+    act(() => result.current.checkAll());
+    rerender({ data: {} });
+    rerender({ data: servers() });
+    await act(async () => register("obsolete-batch"));
+    expect(mcpApi.cancelConnectivityChecks).toHaveBeenCalledWith(
+      "obsolete-batch",
+    );
+    act(() => delivery()({ serverId: "example", status: "connected" }));
+    expect(result.current.states.example).toBe("unchecked");
+    act(() => result.current.checkServer("example"));
+    expect(mcpApi.startConnectivityChecks).toHaveBeenCalledTimes(2);
+  });
+  it("keeps unaffected rows running and cancels the discarded remainder", async () => {
+    const other = { ...servers().example, id: "other" };
+    const { result, rerender } = renderHook(
+      ({ data }) => useMcpConnectivity(data),
+      { initialProps: { data: { ...servers(), other } } },
+    );
+    act(() => result.current.checkAll());
+    rerender({ data: { ...servers(true, "changed"), other } });
+    await act(async () => {});
+    expect(mcpApi.cancelConnectivityChecks).not.toHaveBeenCalled();
+    expect(result.current.states.other).toBe("checking");
+    act(() => delivery()({ serverId: "example", status: "connected" }));
+    expect(result.current.states.example).toBe("unchecked");
+    await act(async () =>
+      delivery()({ serverId: "other", status: "connected" }),
+    );
+    expect(result.current.states.other).toBe("connected");
+    expect(mcpApi.cancelConnectivityChecks).toHaveBeenCalledWith("batch");
+    expect(result.current.checking).toBe(false);
+  });
+  it("does not serialize unchanged configurations on each result delivery", () => {
+    const data = servers();
+    const toJSON = vi.fn(() => ({ command: "example" }));
+    Object.defineProperty(data.example.server, "toJSON", { value: toJSON });
+    const { result } = renderHook(() => useMcpConnectivity(data));
+    expect(toJSON).toHaveBeenCalledTimes(1);
+    act(() => result.current.checkAll());
+    act(() => delivery()({ serverId: "example", status: "connected" }));
+    act(() => result.current.checkServer("example"));
+    act(() => delivery(1)({ serverId: "example", status: "failed" }));
+    expect(toJSON).toHaveBeenCalledTimes(1);
+    expect(result.current.states.example).toBe("disconnected");
+  });
+  it("cleans up a batch whose channel finishes before registration resolves", async () => {
+    vi.mocked(mcpApi.startConnectivityChecks).mockImplementationOnce(
+      async (_ids, onResult) => {
+        onResult({ serverId: "example", status: "connected" });
+        return "finished-batch";
+      },
+    );
+    const { result, unmount } = renderHook(() => useMcpConnectivity(servers()));
+    act(() => result.current.checkAll());
+    expect(result.current.states.example).toBe("connected");
+    unmount();
+    await Promise.resolve();
+    expect(mcpApi.cancelConnectivityChecks).not.toHaveBeenCalled();
+  });
   it("does not start a second check for a server already being checked", () => {
     const { result } = renderHook(() => useMcpConnectivity(servers()));
     act(() => result.current.checkAll());

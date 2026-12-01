@@ -110,7 +110,6 @@ impl ModeState {
 /// 内置模型 ID，留下的表会覆盖内置模型，把官方请求连同第三方 Key 发到第三方地址。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Written {
-    /// Grok Build `config.toml` 里 CC Switch 写的 `[model."<名称>"]` 表。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tables: Vec<String>,
     #[serde(flatten)]

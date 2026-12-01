@@ -8,7 +8,6 @@ pub(super) struct Theme {
     pub border: Color,
     pub surface: Color,
     pub accent: Color,
-    pub on_accent: Color,
     pub warn: Color,
     pub error: Color,
     pub no_color: bool,
@@ -30,40 +29,35 @@ impl Theme {
         };
         Self {
             bg: if light {
-                color(248, 249, 252)
+                color(248, 250, 252)
             } else {
-                color(40, 42, 54)
+                color(24, 29, 39)
             },
             fg: if light {
-                color(40, 42, 54)
+                color(24, 29, 39)
             } else {
-                color(248, 248, 242)
+                color(226, 232, 240)
             },
             muted: if light {
-                color(92, 102, 140)
+                color(100, 116, 139)
             } else {
-                color(154, 165, 202)
+                color(148, 163, 184)
             },
             border: if light {
-                color(164, 170, 190)
+                color(203, 213, 225)
             } else {
-                color(98, 114, 164)
+                color(60, 73, 94)
             },
             surface: if light {
-                color(222, 225, 236)
+                color(226, 232, 240)
             } else {
-                color(68, 71, 90)
+                color(35, 47, 64)
             },
             accent: match (app == &AppType::Codex, light) {
-                (true, false) => color(80, 250, 123),
-                (true, true) => color(24, 138, 66),
-                (false, false) => color(255, 121, 198),
-                (false, true) => color(186, 36, 120),
-            },
-            on_accent: if light {
-                color(255, 255, 255)
-            } else {
-                color(40, 42, 54)
+                (true, false) => color(94, 211, 170),
+                (true, true) => color(4, 120, 87),
+                (false, false) => color(180, 167, 250),
+                (false, true) => color(109, 40, 217),
             },
             warn: if light {
                 color(146, 124, 8)
@@ -86,7 +80,7 @@ impl Theme {
         let style = if self.no_color {
             Style::default().add_modifier(Modifier::REVERSED)
         } else if focused {
-            Style::default().fg(self.on_accent).bg(self.accent)
+            Style::default().fg(self.accent).bg(self.surface)
         } else {
             Style::default().fg(self.fg).bg(self.surface)
         };

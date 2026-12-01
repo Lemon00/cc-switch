@@ -1,6 +1,33 @@
 #[cfg(not(test))]
 use std::sync::{Mutex, MutexGuard};
 
+/// Run a test that touches process-wide state in its own process and home.
+#[cfg(test)]
+pub(crate) fn in_isolated_process(test_name: &str) -> bool {
+    const CHILD: &str = "CC_SWITCH_LOCK_TEST_CHILD";
+    if std::env::var(CHILD).as_deref() == Ok(test_name) {
+        return true;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join(".cc-switch");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("cc-switch.db"), []).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test_name, "--exact", "--nocapture", "--test-threads=1"])
+        .env(CHILD, test_name)
+        .env("CC_SWITCH_TEST_HOME", home.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "isolated test failed or did not run:\n{}\n{}",
+        stdout,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 /// Lock a std `Mutex`, taking the guard even if a panic poisoned it. The poison
 /// flag stays set; call `clear_poison` where the caller resets the value.
 #[cfg(not(test))]

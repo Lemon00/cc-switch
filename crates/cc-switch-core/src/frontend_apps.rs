@@ -40,8 +40,6 @@ pub fn default_apps(frontend: &str) -> Vec<AppType> {
     }
 }
 
-/// Parse one app name as used in the whitelist file. Accepts the serde names
-/// (`claude-desktop`, `grokbuild`, `opencode`, …) plus the CLI's agy aliases.
 pub fn parse_app_name(name: &str) -> Option<AppType> {
     match name {
         "agy" | "antigravity" | "antigravity-cli" => Some(AppType::Agy),

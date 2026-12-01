@@ -4,6 +4,7 @@ import en from "./locales/en.json";
 import zh from "./locales/zh.json";
 import {
   normalizeLanguage,
+  syncDocumentLanguage,
   supportedLanguage,
   type Language,
 } from "./language";
@@ -33,6 +34,9 @@ i18n.use(initReactI18next).init({
   interpolation: { escapeValue: false },
   debug: false,
 });
+
+syncDocumentLanguage(i18n.resolvedLanguage || i18n.language);
+i18n.on("languageChanged", syncDocumentLanguage);
 
 /** 后端设置是语言偏好的来源，localStorage 仅作为下次启动的缓存。 */
 export const syncLanguageFromSettings = (language?: string | null): void => {

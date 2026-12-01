@@ -1,5 +1,3 @@
-//! TOML 补丁器（Codex、Grok Build 的 `config.toml`），基于 `toml_edit`：注释、空行、
-//! 键的写法和表的位置都原样保留，只改补丁点名的键。
 
 use std::collections::HashSet;
 use std::path::Path;

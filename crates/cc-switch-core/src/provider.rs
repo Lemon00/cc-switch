@@ -86,6 +86,9 @@ impl Provider {
                     | "github-copilot"
                     | "githubcopilot"
                     | "copilot"
+                    | "kimi"
+                    | "kimi_oauth"
+                    | "kimi-code"
                     | "xai_oauth"
                     | "xai"
             )
@@ -101,6 +104,11 @@ impl Provider {
                     .as_ref()
                     .and_then(|script| script.template_type.as_deref())
                     .is_some_and(retired)
+                || meta
+                    .usage_script
+                    .as_ref()
+                    .and_then(|script| script.coding_plan_provider.as_deref())
+                    .is_some_and(retired)
         }) {
             return true;
         }
@@ -109,9 +117,17 @@ impl Provider {
                 .ok()
                 .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
                 .is_some_and(|host| {
-                    ["githubcopilot.com", "x.ai", "grok.com"]
-                        .iter()
-                        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+                    [
+                        "githubcopilot.com",
+                        "x.ai",
+                        "grok.com",
+                        "kimi.com",
+                        "kimi.ai",
+                        "moonshot.cn",
+                        "moonshot.ai",
+                    ]
+                    .iter()
+                    .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
                 })
         };
         let settings = &self.settings_config;
@@ -327,7 +343,7 @@ pub struct UsageScript {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "autoQueryInterval")]
     pub auto_query_interval: Option<u64>,
-    /// Coding Plan 供应商标识（如 "kimi", "zhipu", "minimax"）
+    /// Coding Plan 供应商标识（如 "zhipu", "minimax"）
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "codingPlanProvider")]
     pub coding_plan_provider: Option<String>,
@@ -669,8 +685,6 @@ pub struct UniversalProviderApps {
     pub claude: bool,
     #[serde(default)]
     pub codex: bool,
-    #[serde(default)]
-    pub gemini: bool,
 }
 
 /// Claude 模型配置
@@ -705,14 +719,6 @@ pub struct CodexModelConfig {
     pub reasoning_effort: Option<String>,
 }
 
-/// Gemini 模型配置
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct GeminiModelConfig {
-    /// 模型名称
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-}
-
 /// 各应用的模型配置
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct UniversalProviderModels {
@@ -720,8 +726,6 @@ pub struct UniversalProviderModels {
     pub claude: Option<ClaudeModelConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codex: Option<CodexModelConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gemini: Option<GeminiModelConfig>,
 }
 
 /// 统一供应商（跨应用共享配置）
@@ -1501,5 +1505,34 @@ mod tests {
             p.resolve_usage_credentials(&AppType::Claude),
             (String::new(), String::new())
         );
+    }
+}
+
+#[cfg(test)]
+mod retired_service_tests {
+    use super::*;
+    #[test]
+    fn retired_kimi_cards_are_not_reactivated_by_saved_endpoints() {
+        for url in [
+            "https://api.kimi.com/coding/v1",
+            "https://api.kimi.ai/coding/v1",
+            "https://api.moonshot.cn/v1",
+            "https://api.moonshot.ai/v1",
+        ] {
+            let card = Provider::with_id(
+                "old".into(),
+                "renamed".into(),
+                serde_json::json!({"options":{"baseURL":url}}),
+                None,
+            );
+            assert!(card.is_retired_service());
+        }
+        let card = Provider::with_id(
+            "supported".into(),
+            "Relay".into(),
+            serde_json::json!({"base_url":"https://relay.example.com/kimi"}),
+            None,
+        );
+        assert!(!card.is_retired_service());
     }
 }

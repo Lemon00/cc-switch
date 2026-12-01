@@ -29,11 +29,7 @@ pub const EVENT_PREVIEW_CHARS: usize = 400;
 pub enum ToolSource {
     Claude,
     Codex,
-    Gemini,
     OpenCode,
-    /// Pi 与 OpenClaw（同构）
-    Pi,
-    /// Hermes / Grok Build 等：按名称关键字推断
     Generic,
 }
 
@@ -103,22 +99,6 @@ pub fn normalize_tool(
             name if name.starts_with("web.") => Web,
             _ => Other,
         },
-        ToolSource::Gemini => match raw_name {
-            "run_shell_command" => Shell,
-            "read_file" | "read_many_files" => Read,
-            "grep_search" | "glob" | "list_directory" | "search_file_content" => Search,
-            "replace" | "edit" => Edit,
-            "write_file" => Write,
-            "web_fetch" | "google_web_search" => Web,
-            "ask_user" => Ask,
-            "write_todos" => Todo,
-            // 待核实：Gemini CLI 的 MCP 工具名形如 `server/tool`
-            name if name.contains('/') => {
-                let server = name.split('/').next().unwrap_or_default();
-                return NormalizedTool::mcp(server);
-            }
-            _ => Other,
-        },
         ToolSource::OpenCode => match raw_name {
             "bash" => Shell,
             "read" => Read,
@@ -137,21 +117,11 @@ pub fn normalize_tool(
             }
             _ => Other,
         },
-        ToolSource::Pi => match raw_name {
-            "bash" | "bashExecution" => Shell,
-            "read" => Read,
-            "grep" | "find" | "ls" => Search,
-            "edit" => Edit,
-            "write" => Write,
-            "fetch" => Web,
-            _ => Other,
-        },
         ToolSource::Generic => generic_kind(raw_name),
     };
     NormalizedTool::of(kind)
 }
 
-/// Hermes / Grok Build：没有固定工具表，按名称关键字推断。
 fn generic_kind(raw_name: &str) -> ToolKind {
     let name = raw_name.to_ascii_lowercase();
     let has = |keys: &[&str]| keys.iter().any(|k| name.contains(k));
@@ -342,8 +312,6 @@ pub fn first_string_field(input: &Value) -> Option<String> {
         .find_map(|v| v.as_str().filter(|s| !s.trim().is_empty()))
         .map(one_line_title)
 }
-
-// ─── 由 JSON 参数构造 block（Gemini / OpenCode / Pi / OpenClaw / Hermes / Grok 共用）────
 
 use crate::session_manager::model::{
     ContentRef, DiffFile, DiffOp, DiffSummary, EventKind, SessionBlock, SessionMessage, ToolStatus,
@@ -682,9 +650,6 @@ pub fn summary_event_block(
     }
 }
 
-/// 这条消息是否开启新一轮：非注入的 user 消息，且带真人输入——非空文本、图片或斜杠命令。
-/// 只有中断事件、用户自己跑的命令（Claude `!cmd`、Pi bashExecution）或工具结果的
-/// user 消息不开新轮，归入当前轮。旧格式消息（无 blocks）看 `content` 是否非空。
 pub fn starts_turn(message: &SessionMessage) -> bool {
     if message.role != "user" || message.injected {
         return false;
@@ -820,18 +785,8 @@ mod tests {
     }
 
     #[test]
-    fn normalize_tool_gemini_opencode_pi_generic() {
+    fn normalize_tool_opencode_generic() {
         use ToolKind::*;
-        assert_eq!(kind(ToolSource::Gemini, "run_shell_command"), Shell);
-        assert_eq!(kind(ToolSource::Gemini, "read_many_files"), Read);
-        assert_eq!(kind(ToolSource::Gemini, "list_directory"), Search);
-        assert_eq!(kind(ToolSource::Gemini, "replace"), Edit);
-        assert_eq!(kind(ToolSource::Gemini, "google_web_search"), Web);
-        assert_eq!(kind(ToolSource::Gemini, "write_todos"), Todo);
-        assert_eq!(
-            normalize_tool(ToolSource::Gemini, "github/search_issues", None),
-            NormalizedTool::mcp("github")
-        );
 
         assert_eq!(kind(ToolSource::OpenCode, "bash"), Shell);
         assert_eq!(kind(ToolSource::OpenCode, "ast_grep_search"), Search);
@@ -844,11 +799,6 @@ mod tests {
             normalize_tool(ToolSource::OpenCode, "context7_resolve-library-id", None),
             NormalizedTool::mcp("context7")
         );
-
-        assert_eq!(kind(ToolSource::Pi, "bashExecution"), Shell);
-        assert_eq!(kind(ToolSource::Pi, "ls"), Search);
-        assert_eq!(kind(ToolSource::Pi, "fetch"), Web);
-        assert_eq!(kind(ToolSource::Pi, "custom"), Other);
 
         assert_eq!(kind(ToolSource::Generic, "terminal"), Shell);
         assert_eq!(kind(ToolSource::Generic, "read_file"), Read);
@@ -1064,7 +1014,7 @@ mod tests {
             ..SessionMessage::default()
         };
         let q = || vec![SessionBlock::text("q")];
-        let by_user = tool_call_block(ToolSource::Pi, "u1", "bash", &json!({}), || None);
+        let by_user = tool_call_block(ToolSource::OpenCode, "u1", "bash", &json!({}), || None);
         let mut messages = vec![
             msg("system", false, q()),
             msg("user", false, q()),

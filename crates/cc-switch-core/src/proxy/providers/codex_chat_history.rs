@@ -8,6 +8,34 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 const MAX_CACHED_RESPONSES: usize = 512;
+const MAX_CACHED_HISTORY_BYTES: usize = 16 * 1024 * 1024;
+
+fn value_bytes(value: &Value) -> usize {
+    std::mem::size_of::<Value>()
+        + match value {
+            Value::String(text) => text.capacity(),
+            Value::Array(values) => {
+                (values.capacity() - values.len()) * std::mem::size_of::<Value>()
+                    + values.iter().map(value_bytes).sum::<usize>()
+            }
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(key, value)| {
+                    key.capacity() + std::mem::size_of::<String>() + value_bytes(value)
+                })
+                .sum(),
+            _ => 0,
+        }
+}
+
+fn call_bytes(scope: &str, response_id: &str, call_id: &str, item: &Value) -> usize {
+    // Include keys duplicated in the response map, ordered calls and reverse index.
+    value_bytes(item)
+        + scope.len()
+        + response_id.len()
+        + 3 * call_id.len()
+        + 5 * std::mem::size_of::<String>()
+}
 
 #[derive(Debug, Clone, Default)]
 struct CachedResponse {
@@ -15,6 +43,7 @@ struct CachedResponse {
     scope: String,
     calls_by_id: HashMap<String, Value>,
     call_order: Vec<String>,
+    bytes: usize,
 }
 
 /// `(scope, call_id)`: fallback lookups never cross sessions.
@@ -25,6 +54,7 @@ struct CodexChatHistoryInner {
     responses: HashMap<String, CachedResponse>,
     response_order: VecDeque<String>,
     call_index: HashMap<ScopedCallId, VecDeque<String>>,
+    bytes: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -262,6 +292,8 @@ impl CodexChatHistoryInner {
         let response_id = response_key.as_str();
         if !self.responses.contains_key(response_id) {
             self.response_order.push_back(response_id.to_string());
+            self.bytes +=
+                2 * response_id.len() + scope.len() + std::mem::size_of::<CachedResponse>();
         }
 
         let cached_response = self
@@ -269,14 +301,22 @@ impl CodexChatHistoryInner {
             .entry(response_id.to_string())
             .or_insert_with(|| CachedResponse {
                 scope: scope.to_string(),
+                bytes: 2 * response_id.len() + scope.len() + std::mem::size_of::<CachedResponse>(),
                 ..CachedResponse::default()
             });
         let mut inserted_or_updated = 0usize;
         let mut indexed_call_ids = Vec::new();
         for (call_id, item) in calls {
-            if !cached_response.calls_by_id.contains_key(&call_id) {
+            if let Some(previous) = cached_response.calls_by_id.get(&call_id) {
+                let previous_bytes = call_bytes(scope, response_id, &call_id, previous);
+                cached_response.bytes -= previous_bytes;
+                self.bytes -= previous_bytes;
+            } else {
                 cached_response.call_order.push(call_id.clone());
             }
+            let bytes = call_bytes(scope, response_id, &call_id, &item);
+            cached_response.bytes += bytes;
+            self.bytes += bytes;
             cached_response.calls_by_id.insert(call_id.clone(), item);
             indexed_call_ids.push(call_id);
             inserted_or_updated += 1;
@@ -285,17 +325,33 @@ impl CodexChatHistoryInner {
             self.index_call(scope, &call_id, response_id);
         }
 
+        // An individual over-budget response must not flush unrelated sessions.
+        if self.responses[response_id].bytes > MAX_CACHED_HISTORY_BYTES {
+            let response = self.responses.remove(response_id).unwrap();
+            self.bytes -= response.bytes;
+            self.response_order.retain(|id| id != response_id);
+            self.remove_response_from_call_index(response_id, response);
+            return 0;
+        }
         self.prune();
-        inserted_or_updated
+        if self.responses.contains_key(response_id) {
+            inserted_or_updated
+        } else {
+            0
+        }
     }
 
     fn prune(&mut self) {
-        while self.response_order.len() > MAX_CACHED_RESPONSES {
+        while self.response_order.len() > MAX_CACHED_RESPONSES
+            || self.bytes > MAX_CACHED_HISTORY_BYTES
+        {
             let Some(response_id) = self.response_order.pop_front() else {
                 break;
             };
-            self.responses.remove(&response_id);
-            self.remove_response_from_call_index(&response_id);
+            if let Some(response) = self.responses.remove(&response_id) {
+                self.bytes -= response.bytes;
+                self.remove_response_from_call_index(&response_id, response);
+            }
         }
     }
 
@@ -312,12 +368,20 @@ impl CodexChatHistoryInner {
         }
     }
 
-    fn remove_response_from_call_index(&mut self, response_id: &str) {
-        for response_ids in self.call_index.values_mut() {
-            response_ids.retain(|cached_id| cached_id != response_id);
+    fn remove_response_from_call_index(&mut self, response_id: &str, response: CachedResponse) {
+        // Only this response's scoped calls can point to it. Walking the whole
+        // index on every eviction makes steady-state writes grow with all sessions.
+        for call_id in response.call_order {
+            let key = (response.scope.clone(), call_id);
+            if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                self.call_index.entry(key)
+            {
+                entry.get_mut().retain(|cached_id| cached_id != response_id);
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
         }
-        self.call_index
-            .retain(|_, response_ids| !response_ids.is_empty());
     }
 
     fn unique_fallback_calls(
@@ -578,6 +642,93 @@ mod tests {
     use super::*;
     use futures::StreamExt;
     use serde_json::json;
+
+    #[test]
+    fn history_byte_budget_evicts_large_responses_and_their_reverse_indexes() {
+        let mut history = CodexChatHistoryInner::default();
+        let call = |id: &str, bytes: usize| {
+            (
+                id.to_string(),
+                json!({"type": "function_call", "call_id": id, "arguments": "x".repeat(bytes)}),
+            )
+        };
+        for index in 0..4 {
+            history.insert_calls(
+                "session",
+                &format!("response-{index}"),
+                vec![call(&format!("call-{index}"), 5 * 1024 * 1024)],
+            );
+            assert!(history.bytes <= MAX_CACHED_HISTORY_BYTES);
+        }
+        assert_eq!(history.responses.len(), 3);
+        assert!(history.response("response-0", "session").is_none());
+        assert!(history.unique_call("session", "call-0").is_none());
+        assert!(history.unique_call("session", "call-3").is_some());
+        let before = history.bytes;
+        history.insert_calls("session", "response-3", vec![call("call-3", 16)]);
+        assert!(history.bytes < before - 4 * 1024 * 1024);
+        assert_eq!(
+            history.bytes,
+            history
+                .responses
+                .values()
+                .map(|response| response.bytes)
+                .sum::<usize>()
+        );
+        assert_eq!(
+            history.insert_calls(
+                "session",
+                "oversized",
+                vec![call("huge", MAX_CACHED_HISTORY_BYTES)]
+            ),
+            0
+        );
+        assert!(history.bytes <= MAX_CACHED_HISTORY_BYTES);
+        assert_eq!(history.responses.len(), 3);
+        assert!(history.unique_call("session", "huge").is_none());
+        assert!(history.unique_call("session", "call-3").is_some());
+        assert_eq!(history.response_order.len(), 3);
+    }
+
+    #[test]
+    fn eviction_preserves_other_responses_and_session_indexes() {
+        let mut history = CodexChatHistoryInner::default();
+        let call = |id: &str| {
+            (
+                id.to_string(),
+                json!({"type": "function_call", "call_id": id}),
+            )
+        };
+        history.insert_calls("session-a", "old", vec![call("shared"), call("old-only")]);
+        history.insert_calls("session-a", "retained", vec![call("shared")]);
+        history.insert_calls("session-b", "old", vec![call("shared")]);
+        for i in 3..=MAX_CACHED_RESPONSES {
+            history.insert_calls(
+                "other",
+                &format!("filler-{i}"),
+                vec![call(&format!("call-{i}"))],
+            );
+        }
+        assert_eq!(history.responses.len(), MAX_CACHED_RESPONSES);
+        assert!(history.response("old", "session-a").is_none());
+        assert!(history.response("old", "session-b").is_some());
+        assert!(!history
+            .call_index
+            .contains_key(&("session-a".into(), "old-only".into())));
+        assert_eq!(
+            history.call_index[&("session-a".into(), "shared".into())],
+            VecDeque::from(["retained".to_string()])
+        );
+        assert_eq!(
+            history.call_index[&("session-b".into(), "shared".into())],
+            VecDeque::from([scoped_response_key("old", "session-b")])
+        );
+        assert!(history
+            .call_index
+            .values()
+            .flatten()
+            .all(|id| history.responses.contains_key(id)));
+    }
 
     #[tokio::test]
     async fn enriches_tool_output_with_cached_function_call_from_previous_response() {

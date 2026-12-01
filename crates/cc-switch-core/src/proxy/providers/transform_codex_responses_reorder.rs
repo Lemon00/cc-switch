@@ -241,7 +241,7 @@ mod tests {
             output(0), notice(0), output(2), next, call(3), output(3), done,
         ]});
         assert!(
-            super::super::transform_codex_responses_kimi_history::repair_tool_history(&mut body)
+            super::super::transform_codex_responses_tool_history::repair_tool_history(&mut body)
         );
         assert!(normalize_tool_output_grouping(&mut body));
         assert_eq!(

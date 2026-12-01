@@ -1,7 +1,17 @@
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import {
+  act,
+  render,
+  screen,
+  fireEvent,
+  waitFor,
+} from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import "@testing-library/jest-dom";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  QueryClient,
+  QueryClientProvider,
+  QueryObserver,
+} from "@tanstack/react-query";
 import { WebdavSyncSection } from "@/components/settings/WebdavSyncSection";
 import type { S3SyncSettings, WebDavSyncSettings } from "@/types";
 const toastSuccessMock = vi.fn();
@@ -189,6 +199,113 @@ describe("WebdavSyncSection", () => {
       status: "downloaded",
     });
   });
+  it.each([
+    ["webdav", "save"],
+    ["webdav", "clear"],
+    ["webdav", "upload"],
+    ["s3", "save"],
+    ["s3", "upload"],
+    ["webdav", "download"],
+    ["s3", "download"],
+  ] as const)(
+    "%s %s refreshes affected data and rejects stale settings reads",
+    async (backend, operation) => {
+      const { client } = renderSection(
+        backend === "webdav" ? baseConfig : undefined,
+        backend === "s3"
+          ? {
+              enabled: true,
+              autoSync: false,
+              region: "auto",
+              bucket: "test",
+              accessKeyId: "key",
+              secretAccessKey: "secret",
+              remoteRoot: "cc-switch-sync",
+              profile: "default",
+              status: {},
+            }
+          : undefined,
+      );
+      const remote = {
+        deviceName: "Test",
+        createdAt: "2026-12-01T00:00:00Z",
+        snapshotId: "snapshot",
+        version: 3,
+        compatible: true,
+        artifacts: ["db.sql", "skills.zip"],
+      };
+      settingsApiMock.s3SyncFetchRemoteInfo.mockResolvedValue(remote);
+      settingsApiMock.s3SyncUpload.mockResolvedValue({ status: "uploaded" });
+      settingsApiMock.s3SyncDownload.mockResolvedValue({
+        status: "downloaded",
+      });
+
+      let finishOld!: (value: string) => void;
+      const readSettings = vi
+        .fn()
+        .mockImplementationOnce(
+          () =>
+            new Promise<string>((resolve) => {
+              finishOld = resolve;
+            }),
+        )
+        .mockResolvedValue("saved");
+      const readProviders = vi.fn().mockResolvedValue("providers");
+      const settingsObserver = new QueryObserver(client, {
+        queryKey: ["settings"],
+        queryFn: readSettings,
+      });
+      const providerObserver = new QueryObserver(client, {
+        queryKey: ["providers", "claude"],
+        queryFn: readProviders,
+      });
+      const offSettings = settingsObserver.subscribe(() => {});
+      const offProviders = providerObserver.subscribe(() => {});
+      client.setQueryData(["skills", "installed"], "skills");
+      try {
+        await waitFor(() =>
+          expect(client.getQueryData(["providers", "claude"])).toBe(
+            "providers",
+          ),
+        );
+        const prefix = `settings.${backend}Sync`;
+        fireEvent.click(
+          screen.getByRole("button", { name: `${prefix}.${operation}` }),
+        );
+        if (operation !== "save") {
+          const confirm =
+            operation === "clear"
+              ? "clearConfirm"
+              : operation === "upload"
+                ? "confirmUpload"
+                : "confirmDownload";
+          fireEvent.click(
+            await screen.findByRole("button", {
+              name: `${prefix}.${confirm}.confirm`,
+            }),
+          );
+        }
+        await waitFor(() =>
+          expect(client.getQueryData(["settings"])).toBe("saved"),
+        );
+        await act(async () => {
+          finishOld("stale");
+        });
+        expect(client.getQueryData(["settings"])).toBe("saved");
+        expect(readSettings).toHaveBeenCalledTimes(2);
+        expect(readProviders).toHaveBeenCalledTimes(
+          operation === "download" ? 2 : 1,
+        );
+        expect(
+          client.getQueryState(["skills", "installed"])?.isInvalidated,
+        ).toBe(operation === "download");
+      } finally {
+        offSettings();
+        offProviders();
+        client.clear();
+      }
+    },
+  );
   it("shows auto sync error callout when last auto sync failed", () => {
     renderSection({
       ...baseConfig,

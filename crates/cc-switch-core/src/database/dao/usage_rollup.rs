@@ -271,8 +271,8 @@ impl Database {
              SELECT CASE WHEN COALESCE(data_source, 'proxy') = 'proxy' THEN 'session_log' ELSE data_source END,
                     request_id, request_id, 1 FROM proxy_request_logs
              WHERE created_at < ?1
-               AND (data_source IN ('session_log', 'gemini_session', 'opencode_session', 'codex_session')
-                    OR (COALESCE(data_source, 'proxy') = 'proxy' AND app_type IN ('claude', 'claude-desktop')
+               AND (data_source IN ('session_log', 'opencode_session', 'codex_session')
+                    OR (COALESCE(data_source, 'proxy') = 'proxy' AND app_type = 'claude'
                         AND request_id LIKE 'session:%'))",
             [cutoff],
         )?;
@@ -369,12 +369,7 @@ mod tests {
         }
         assert_eq!(db.rollup_and_prune(30)?, 4);
         let conn = lock_conn!(db.conn);
-        for source in [
-            "session_log",
-            "gemini_session",
-            "opencode_session",
-            "codex_session",
-        ] {
+        for source in ["session_log", "opencode_session", "codex_session"] {
             assert!(crate::database::usage::archived_session_request_exists(
                 &conn, source, source
             )?);
@@ -389,6 +384,13 @@ mod tests {
             "codex_session"
         )?);
         assert!(crate::database::usage::archived_session_request_exists(
+            &conn,
+            "opencode_session",
+            "opencode_session"
+        )?);
+        // Retired importers no longer produce receipts, even when old detail
+        // rows are pruned. Do not reintroduce their importer semantics here.
+        assert!(!crate::database::usage::archived_session_request_exists(
             &conn,
             "gemini_session",
             "gemini_session"

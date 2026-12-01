@@ -151,7 +151,6 @@
     "addFooterHint": "💡 选择预设后，请在下方填写 API Key 等字段",
     "addClaudeProvider": "添加 Claude Code 供应商",
     "addCodexProvider": "添加 Codex 供应商",
-    "addGeminiProvider": "添加 Gemini 供应商",
     "addOpenCodeProvider": "添加 OpenCode 供应商",
     "addToConfig": "添加",
     "removeFromConfig": "移除",
@@ -216,8 +215,6 @@
     "sortUpdated": "排序已更新",
     "usageSaved": "用量查询配置已保存",
     "usageSaveFailed": "用量查询配置保存失败",
-    "geminiConfig": "Gemini 配置",
-    "geminiConfigHint": "使用 .env 格式配置 Gemini",
     "form": {
       "agy": {
         "endpointHelp": "留空用 Google 默认 API。第三方地址须兼容 Gemini API，并支持 agy 内置的 Gemini 模型。",
@@ -230,9 +227,7 @@
         "account": "账号",
         "accountFollow": "跟随 agy 当前登录",
         "accountMissing": "不在这台电脑上的账号",
-        "accountHelp": "选了账号的话，「打开终端」前会先把 agy 的登录切到它（全局生效，之后新开的 agy 都用它）。账号在授权中心添加。"
-      },
-      "gemini": {
+        "accountHelp": "选了账号的话，「打开终端」前会先把 agy 的登录切到它（全局生效，之后新开的 agy 都用它）。账号在授权中心添加。",
         "model": "模型",
         "oauthTitle": "OAuth 认证模式",
         "oauthHint": "Google 官方使用 OAuth 个人认证，无需填写 API Key。首次使用时会自动打开浏览器进行登录。",
@@ -328,7 +323,6 @@
     "proxyReasonOpenAIResponses": "使用 OpenAI Responses 接口格式",
     "proxyReasonAnthropicMessages": "使用 Anthropic Messages 接口格式",
     "proxyReasonFullUrl": "开启了完整 URL 连接模式",
-    "proxyReasonDesktopMapping": "使用模型映射（Claude Desktop 只认 Claude 模型名）",
     "proxyReasonManagedOAuth": "使用托管 OAuth 登录（令牌由本地路由注入）",
     "proxyReasonRoutingRequired": "需要本地路由处理请求",
     "openAIFormatHint": "此供应商使用 OpenAI 兼容格式，需要开启路由服务才能正常使用",
@@ -349,7 +343,6 @@
     "deleteProviderMessage": "确定要删除供应商 \"{{name}}\" 吗？此操作无法撤销。",
     "removeProvider": "移除供应商",
     "removeProviderMessage": "确定要从配置中移除供应商 \"{{name}}\" 吗？\n\n移除后该供应商将不再生效，但配置数据会保留在 CC Switch 中，您可以随时重新添加。",
-    "piDefaultProviderWarning": "Pi 的全局默认项当前指向此供应商。继续后，Pi 会尝试其他可用模型；你可以在 Pi 中使用 /model 重新选择，或使用 /login 登录其他供应商。",
     "proxy": {
       "title": "启用本地路由服务",
       "message": "本地路由是一项高级功能，启用前请确保您已了解其工作原理。\n\n建议先查阅相关文档或咨询您的供应商，以获取正确的配置方式。",
@@ -417,7 +410,7 @@
     "advanced": {
       "configDir": {
         "title": "配置文件目录",
-        "description": "管理 Claude、Codex 和 Gemini 的配置存储路径"
+        "description": "管理五个受支持客户端的配置目录"
       },
       "proxy": {
         "title": "本地路由",
@@ -909,15 +902,10 @@
     "browsePlaceholderApp": "例如：C:\\Users\\Administrator\\.cc-switch",
     "claudeConfigDirDescription": "覆盖 Claude 配置目录 (settings.json)。真正自定义目录会在目录内存放 Claude MCP 的 .claude.json；默认 ~/.claude 目录仍使用 Claude 默认的 ~/.claude.json。",
     "codexConfigDirDescription": "覆盖 Codex 配置目录。",
-    "geminiConfigDirDescription": "覆盖 Gemini 配置目录 (.env)。",
     "opencodeConfigDirDescription": "覆盖 OpenCode 配置目录 (opencode.json / opencode.jsonc)。",
-    "piConfigDirDescription": "覆盖 Pi 配置目录（models.json、指令文件、提示词、Skills 与会话）。",
     "browsePlaceholderClaude": "例如：/home/<你的用户名>/.claude",
     "browsePlaceholderCodex": "例如：/home/<你的用户名>/.codex",
-    "browsePlaceholderGemini": "例如：/home/<你的用户名>/.gemini",
     "browsePlaceholderOpencode": "例如：/home/<你的用户名>/.config/opencode",
-    "browsePlaceholderPi": "例如：/home/<你的用户名>/.pi/agent",
-    "browsePlaceholderOmp": "例如：/home/<你的用户名>/.omp/agent",
     "browseDirectory": "浏览目录",
     "resetDefault": "恢复默认目录（需保存后生效）",
     "checkForUpdates": "检查更新",
@@ -946,7 +934,7 @@
     "manualUninstallMethod": "安装方式",
     "manualUninstallEnvironment": "运行环境",
     "manualUninstallEnvironmentHint": "请使用安装时的 Node 环境和包管理器，仅在确认全局 npm 安装前缀后添加 --prefix。WSL 应用请在对应发行版内执行。",
-    "manualUninstallOtherMethods": "仅列出已按官方安装说明核实的方式。以上命令保留配置和会话数据。脚本管理的安装、手动下载或其他方式请按原安装器说明卸载，不要套用全局 npm 命令。通过脚本安装的 Pi，请重新运行其安装器并选择“Uninstall Pi”。",
+    "manualUninstallOtherMethods": "仅列出已按官方安装说明核实的方式。以上命令保留配置和会话数据。脚本管理的安装、手动下载或其他方式请按原安装器说明卸载，不要套用全局 npm 命令。",
     "copyToolUninstallCommand": "复制 {{tool}} 的卸载命令",
     "uninstallCommandCopied": "卸载命令已复制",
     "uninstallCommandCopyFailed": "复制失败，请手动选择并复制命令。",
@@ -1078,8 +1066,6 @@
     "unknownDirectory": "未知目录",
     "batchDeleting": "删除中...",
     "loadingSessions": "加载会话中...",
-    "piRelativeSessionDir": "Pi 的 sessionDir 相对于启动 Pi 时的目录，全局浏览器无法安全枚举。请改用绝对 sessionDir，之后即可在此浏览全部 Pi 会话：",
-    "piDiscoveryUnavailable": "无法检查 Pi 会话：{{error}}",
     "copyResumeCommand": "复制恢复命令",
     "resumeCommandCopied": "已复制恢复命令",
     "copySourcePath": "复制源文件路径",
@@ -1104,7 +1090,7 @@
     "expandContent": "展开完整内容",
     "collapseContent": "收起",
     "helpTitle": "会话从哪里来",
-    "helpBody": "CC Switch 读取各个应用保存在本机的会话记录，位置见右上角 ⋯ 里的「会话记录在哪里」。Claude Desktop 没有单独的会话记录。",
+    "helpBody": "CC Switch 读取各个应用保存在本机的会话记录，位置见右上角 ⋯ 里的「会话记录在哪里」。",
     "moreActions": "会话的更多操作",
     "refreshList": "刷新列表",
     "listRefreshed": "已刷新会话列表",
@@ -1112,7 +1098,7 @@
     "preferredTerminal": "首选终端",
     "whereMenu": "会话记录在哪里",
     "whereTitle": "会话记录在哪里",
-    "whereLead": "CC Switch 从这些位置读取会话。Claude Desktop 没有单独的会话记录。",
+    "whereLead": "CC Switch 从这些位置读取会话。",
     "whereNote": "在设置里改过配置目录的应用，按改过的目录读取。",
     "appPrefix": "应用：",
     "chooseApp": "选择应用",
@@ -1123,7 +1109,6 @@
     "groupBy": "分组方式",
     "groupByTime": "按时间",
     "groupByProject": "按项目",
-    "desktopNote": "Claude Desktop 没有单独的会话记录，这里显示 Claude Code 的会话。",
     "dshMergedNote": "DeepSeek Harness 的 Web 和 Desktop 共用同一份会话记录，这里合并显示。",
     "matchCount": "匹配 {{count}} 个会话",
     "totalCount": "共 {{count}} 个会话",
@@ -1249,7 +1234,6 @@
       "thinking": {
         "claude": "思考中…",
         "codex": "推理",
-        "gemini": "想法",
         "opencode": "Thought",
         "generic": "思考"
       },
@@ -1393,9 +1377,8 @@
     "providerKeyStatusLoading": "正在加载供应商标识状态，请稍后再试",
     "getApiKey": "获取 API Key",
     "partnerPromotion": {
-      "kimi": "Kimi 新用户首次成功充值，即可获赠充值金额 10% 的 API 额度，最高赠送 ¥1000。",
       "a6api": "A6API 是一家 Token 聚合站，内置实时价格排行自动筛选全网最低价，丝滑稳定不卡顿，简易操作省去比价繁琐，注册获得体验金！",
-      "sudocode": "SudoCode 让 Claude Code 与 Claude Desktop 接入 Claude Opus 5，Codex 接入 GPT-5.6，一个 Key 统一使用。CC Switch 用户注册并加入 QQ 群 726213516，联系群主领取 ¥10 试用额度。",
+      "sudocode": "SudoCode 让 Claude Code 接入 Claude Opus 5，Codex 接入 GPT-5.6，一个 Key 统一使用。CC Switch 用户注册并加入 QQ 群 726213516，联系群主领取 ¥10 试用额度。",
       "packycode": "PackyCode 是 CC Switch 的官方合作伙伴，使用此链接注册并在充值时填写 \"cc-switch\" 优惠码，可以享受9折优惠",
       "apikeyfun": "APIKEY.FUN 为 CC Switch 的用户提供了特别优惠，通过专属链接注册，可享受最高充值永久 95 折优惠。",
       "apinebula": "APINEBULA 为 CC Switch 用户提供特别优惠：使用专属链接注册并在充值时填写 \"ccswitch\" 优惠码，可享九折优惠。",
@@ -1405,7 +1388,7 @@
       "opencode_go": "OpenCode Go 提供多款编程模型的订阅服务，可通过此链接查看套餐详情并订阅。",
       "dmxapi": "Claude Code 专属模型 3.4 折优惠进行中！",
       "cubence": "Cubence 是 CC Switch 的官方合作伙伴，使用此链接注册并在充值时填写 \"CCSWITCH\" 优惠码，每次充值均可享受9折优惠",
-      "aigocode": "订阅制 AI 编程平台，不只按 token 算钱。一个账号包月畅用 Claude Code、Codex、Gemini，国内直连、响应快。通过此链接订阅额外送 10% 额度！",
+      "aigocode": "订阅制 AI 编程平台，不只按 token 算钱。一个账号包月畅用 Claude Code、Codex，国内直连、响应快。通过此链接订阅额外送 10% 额度！",
       "rightcode": "RightCode 是 CC Switch 的官方合作伙伴，使用此链接注册每次充值均可赠送5%额外额度！",
       "aicodemirror": "AICodeMirror 是 CC Switch 的官方合作伙伴，使用此链接注册可享受8折优惠！",
       "aicoding": "AI Coding 为 CC Switch 的用户提供了特殊优惠，首次充值可以享受 9 折优惠！",
@@ -1773,15 +1756,6 @@
     "maxOutputTokensWarning": "不要超过模型或网关的真实输出上限，否则会返回 400。",
     "routeOnlySettingsHint": "以下两项只在路由、聚合模式下生效。"
   },
-  "geminiConfig": {
-    "envFile": "环境变量 (.env)",
-    "envFileHint": "使用 .env 格式配置 Gemini 环境变量",
-    "configJson": "配置文件 (settings.json)",
-    "configJsonHint": "客户端 的 settings.json（MCP 服务器在 MCP 面板里管理）",
-    "keyFieldsHint": "地址、Key、模型名和认证方式随供应商切换；其余环境变量和 settings.json 是 客户端 全局设置，保存后对所有供应商生效。",
-    "inactiveFieldsHint": "这些是旧版存进卡里的设置，现在切换不会写出去。点一下加入上方，保存后对所有供应商生效。",
-    "addToGlobalSettings": "加入全局设置"
-  },
   "opencode": {
     "npmPackage": "接口格式",
     "nativeConfigHint": "请在下方以 JSON 编辑 OpenCode V2 原生配置。保存时保留供应商和模型字段。",
@@ -1862,7 +1836,7 @@
     "hint": "选择预设后可继续调整下方字段。",
     "searchTooltip": "搜索预设",
     "searchAriaLabel": "搜索预设供应商",
-    "searchPlaceholder": "搜索名称或网址，例如 kimi、智谱、openrouter",
+    "searchPlaceholder": "搜索名称或网址，例如 deepseek、智谱、openrouter",
     "sortAriaLabel": "切换预设排序",
     "sortNameAscTooltip": "按名称 A-Z 排序",
     "sortOriginalTooltip": "恢复原始顺序",
@@ -1900,7 +1874,6 @@
     "manageUniversal": "管理已有的统一供应商 ›",
     "loginWith": {
       "deepseek": "用 DeepSeek 账号登录",
-      "kimi": "使用 Kimi 账号登录",
       "claude": "用 Claude 账号登录",
       "chatgpt": "用 ChatGPT 账号登录",
       "github": "用 GitHub 账号登录",
@@ -2000,7 +1973,6 @@
       "all": "全部",
       "claude": "Claude Code",
       "codex": "Codex",
-      "gemini": "Gemini",
       "opencode": "OpenCode",
       "label": "按应用筛选"
     },
@@ -2473,7 +2445,6 @@
     "addMcp": "添加MCP",
     "claudeTitle": "Claude Code MCP 管理",
     "codexTitle": "Codex MCP 管理",
-    "geminiTitle": "Gemini MCP 管理",
     "unifiedPanel": {
       "title": "MCP 服务器管理",
       "addServer": "添加服务器",
@@ -2490,7 +2461,6 @@
       "apps": {
         "claude": "Claude",
         "codex": "Codex",
-        "gemini": "Gemini",
         "opencode": "OpenCode"
       }
     },
@@ -2583,9 +2553,6 @@
       "tomlInvalid": "TOML 格式错误，请检查",
       "commandRequired": "请填写命令",
       "singleServerObjectRequired": "此处只需单个服务器对象，请不要粘贴包含 mcpServers 的整份配置",
-      "piSseUnsupported": "Pi 不支持 SSE 连接方式的 MCP 服务器，请改用 HTTP（streamable HTTP）",
-      "piInvalidName": "Pi 的 MCP 服务器名只能包含字母、数字、_ 和 -：{{id}}",
-      "piNameConflict": "Pi 把只差 - 和 _ 的服务器名视为同一个：{{id}} 与已有的 {{other}} 冲突",
       "saveFailed": "保存失败",
       "deleteFailed": "删除失败"
     },
@@ -2657,8 +2624,6 @@
     "appSelect": "选择应用",
     "helpTitle": "提示词怎么生效",
     "helpText": "每个应用同时只启用一条，它就是目标文件的内容。在别处改了文件，下次打开本页时会收进启用中的那条；文件里有本页没有的内容，启用前先存成「原始提示词」。",
-    "helpPiTitle": "Pi 的提示词怎么生效",
-    "helpPiText": "提示库同时只启用一条，它就是 AGENTS.md 的内容。系统提示文件存在就生效，模板在 Pi 里输入 /命令名 调用，这两类都不用启用。",
     "moreActions": "提示词的更多操作",
     "importCurrent": "导入当前的 {{file}}",
     "importReason": {
@@ -2673,7 +2638,6 @@
     "copiedPath": "已复制 {{path}}",
     "copyFailed": "没能复制到剪贴板",
     "appLabel": "应用：",
-    "appNoteDesktop": "Claude Desktop 用的是 Claude Code 的提示词。",
     "targetFile": "目标文件",
     "targetDir": "目录",
     "fileMissing": "文件不存在",
@@ -2742,7 +2706,6 @@
     "switcherAriaLabel": "项目：{{name}}",
     "switcherTooltip": {
       "claude": "项目：一键切换 Claude Code 的供应商 / MCP / Skills / 记忆文件",
-      "claude-desktop": "项目：一键切换 Claude Desktop 的供应商",
       "codex": "项目：一键切换 Codex 的供应商 / MCP / Skills / 记忆文件"
     },
     "none": "不使用项目",
@@ -2751,7 +2714,6 @@
     "createFromCurrent": "新建项目",
     "createDescription": {
       "claude": "把 Claude Code 当前的供应商、MCP、Skills、记忆文件保存为一个项目，之后可一键切换。",
-      "claude-desktop": "把 Claude Desktop 当前的供应商保存为一个项目，之后可一键切换。",
       "codex": "把 Codex 当前的供应商、MCP、Skills 和记忆文件配置保存为一个项目，之后可一键切换。"
     },
     "manage": "管理项目",
@@ -2770,6 +2732,9 @@
     "deleteSuccess": "项目已删除",
     "deleteFailed": "删除项目失败: {{detail}}",
     "applySuccess": "项目已应用",
+    "incomplete": "未完成",
+    "retryApply": "重试应用",
+    "retryHint": "上次应用未完成；重新选择目标项目可重试，原项目快照已保留。",
     "applyFailed": "应用项目失败: {{detail}}",
     "applyWarnings": "项目已应用，{{warningCount}} 条警告：\n{{details}}",
     "clearSuccess": "已切换为不使用项目"
@@ -2860,7 +2825,7 @@
   "skills": {
     "manage": "Skills",
     "title": "Skills 管理",
-    "description": "从流行的仓库发现并安装技能，扩展 Claude Code/Codex/Gemini 的能力",
+    "description": "从流行的仓库发现并安装技能，扩展 Claude Code/Codex 的能力",
     "refresh": "刷新",
     "refreshing": "刷新中...",
     "repoManager": "仓库管理",
@@ -2880,8 +2845,6 @@
     "installSuccess": "技能 {{name}} 已安装",
     "installFailed": "安装失败",
     "uninstallSuccess": "技能 {{name}} 已卸载",
-    "uninstallPiPreserved": "无法确认该 Pi 副本由 CC Switch 管理，已保留：{{path}}",
-    "uninstallPiCleanupIncomplete": "Pi 清理未能完成，请手动检查 Pi Skills 目录中是否有残留副本。",
     "uninstallFailed": "卸载失败",
     "update": "更新",
     "updating": "更新中...",
@@ -3018,7 +2981,6 @@
     "apps": {
       "claude": "Claude",
       "codex": "Codex",
-      "gemini": "Gemini",
       "opencode": "OpenCode"
     },
     "installFromZip": {
@@ -3102,7 +3064,6 @@
     "apiFormat": "接口格式",
     "switchAfterImport": "导入后立即切换到这个供应商",
     "addToAppAfterImport": "导入后立即添加到 {{app}} 配置",
-    "enableInPiAfterImport": "导入后立即在 Pi 中启用",
     "parseError": "深链接解析失败",
     "importSuccess": "导入成功",
     "importSuccessDescription": "供应商 \"{{name}}\" 已成功导入",
@@ -3477,7 +3438,7 @@
     "duplicatedAndSynced": "统一供应商已复制并同步",
     "duplicateError": "复制统一供应商失败",
     "title": "统一供应商",
-    "description": "统一供应商可以同时管理 Claude、Codex 和 Gemini 的配置。修改后会自动同步到所有启用的应用。",
+    "description": "统一供应商可以同时管理 Claude Code 和 Codex 的配置。修改后会自动同步到所有启用的应用。",
     "add": "添加统一供应商",
     "edit": "编辑统一供应商",
     "empty": "还没有统一供应商",
@@ -3504,7 +3465,7 @@
     "updated": "统一供应商已更新",
     "deleted": "统一供应商已删除",
     "addFailed": "统一供应商添加失败",
-    "hint": "跨应用统一配置，自动同步到 Claude/Codex/Gemini",
+    "hint": "跨应用统一配置，自动同步到 Claude Code/Codex",
     "manage": "管理",
     "loadError": "加载统一供应商失败",
     "saveError": "保存统一供应商失败",
@@ -3772,7 +3733,6 @@
     "columnVersion": "版本",
     "columnVisible": "显示",
     "visibleHelp": "关掉后，这个应用不再出现在侧栏、托盘菜单、MCP / Skills 的应用列，以及提示词和会话的应用下拉里。只是不显示：它的供应商、MCP 等配置都还在，它自己的配置文件也不会被改动。",
-    "desktopHelp": "Claude Desktop 是桌面应用，不能在这里安装或升级；CC Switch 通过它的配置文件接入。",
     "desktopUnsupported": "当前系统不支持",
     "desktopConnected": "已接入",
     "desktopNotConnected": "未接入",
@@ -3885,17 +3845,14 @@
       "routeNoteFile": "会改写 {{file}} 里的地址和密钥；真实密钥留在 CC Switch 里，其他设置不动。",
       "routeNoteSwitch": "之后在「路由」页签里换供应商，不再改写配置文件。",
       "routeNoteKeepRunning": "CC Switch 需要保持运行；退出时自动写回直连，下次启动再接上。",
-      "desktopRouteNoteModels": "Claude Desktop 的模型列表换成路由那家的模型；之后换路由那家会改写配置文件。",
       "desktopRouteNoteRestart": "{{app}} 只在启动时读配置，确认后要重启 {{app}} 才生效。",
       "desktopRouteNoteKeepRunning": "CC Switch 需要保持运行，{{app}} 的请求才能转出去。",
       "stackNoteMembers": "已添加 {{names}}。同名模型合并为 group/模型名，独有模型显示为 账号/模型名。",
-      "desktopStackNoteMembers": "另有 {{names}} 共 {{count}} 个模型，会加进 Claude Desktop 的模型列表，显示为「供应商 / 模型」。",
       "stackNoteEmpty": "还没有添加其他供应商，切换后只有默认供应商；可以之后在「聚合」页签里添加。",
       "stackNoteNoFailover": "公共模型以 group/模型名显示，不展示来源账号。每次请求轮换起始账号；失败后尝试同模型的下一账号，并遵循下方重试、超时和熔断设置。独有模型以 账号/模型名显示。",
       "stackNoteRestartCodex": "需要重启 {{app}} 才能看到聚合的模型；桌面版要彻底退出后重新打开。",
       "stackSubagentLead": "子代理默认跟随主模型，也可以选聚合里的一个模型（之后在「聚合设置」里随时能改）。",
       "leaveStackNote": "聚合模型会从 /model 撤下；聚合名单保留，切回聚合模式后恢复。正在使用聚合模型时，请改选普通模型。",
-      "desktopLeaveStackNote": "聚合的模型会从 Claude Desktop 的模型列表撤下，重启后生效；聚合名单不会删，切回聚合模式就回来。正在用其中某个的话，要换回普通模型。",
       "exitTitle": "把 {{app}} 从「{{from}}」切回直连？",
       "exitLead": "{{app}} 会直接连接 {{provider}}，请求不再经过 CC Switch。",
       "exitNoteFile": "会把 {{file}} 里的地址和密钥改回 {{provider}} 的，其他设置不动。",
@@ -3971,7 +3928,6 @@
       "stackDefault": "默认供应商",
       "stackDefaultAfterSwitch": "切换到聚合模式后的默认供应商",
       "stackDefaultHelp": "公共模型以 group/模型名显示，不展示来源账号。每次请求轮换起始账号；失败后尝试同模型的下一账号，并遵循下方重试、超时和熔断设置。独有模型以 账号/模型名显示。",
-      "stackDefaultHelpDesktop": "Claude Desktop 的默认模型和映射表里的模型都发给它；其他已添加的供应商以「供应商 / 模型」出现在模型列表里。",
       "stackEmpty": "还没有添加其他供应商。",
       "added": "已添加 · {{count}}",
       "addedHelpTitle": "已添加",
@@ -3983,7 +3939,7 @@
   },
   "routingSettings": {
     "lanToken": "局域网访问令牌",
-    "lanTokenHelp": "远程客户端必须通过 x-cc-switch-token 发送此令牌，也可将其作为 API Key（Authorization: Bearer、x-api-key 或 x-goog-api-key）。需要保留官方登录凭据的客户端请使用 x-cc-switch-token。仅 TCP 回环连接免验证；不信任 X-Forwarded-For。请只在可信网络或 TLS 隧道中使用。重置将立即撤销旧令牌，Claude Desktop 仍使用其专用令牌。",
+    "lanTokenHelp": "远程客户端必须通过 x-cc-switch-token 发送此令牌，也可将其作为 API Key（Authorization: Bearer、x-api-key 或 x-goog-api-key）。需要保留官方登录凭据的客户端请使用 x-cc-switch-token。仅 TCP 回环连接免验证；不信任 X-Forwarded-For。请只在可信网络或 TLS 隧道中使用。重置将立即撤销旧令牌。",
     "loadLanToken": "读取令牌",
     "rotateLanToken": "重置令牌",
     "service": "服务",
@@ -4007,7 +3963,7 @@
     "clientHost": "连接地址",
     "clientHostHint": "客户端连路由用的地址；留空按监听地址",
     "clientHostInvalid": "请输入客户端能访问到的 IP 地址或主机名",
-    "clientHostHelp": "CC Switch 写进客户端配置的代理主机（含 Claude Desktop 的网关地址）。留空时按监听地址推导。客户端无法通过本机回环访问时填写，例如 WSL2（NAT 模式）里的 Claude Desktop 会话：把监听地址设为 0.0.0.0，在这里填 WSL 能访问到的 Windows IP（如 vEthernet (WSL) 网卡的地址），并在防火墙中放行端口。",
+    "clientHostHelp": "CC Switch 写进客户端配置的代理主机。留空时按监听地址推导。客户端无法通过本机回环访问时填写，例如 WSL2（NAT 模式）里的客户端：把监听地址设为 0.0.0.0，在这里填 WSL 能访问到的 Windows IP（如 vEthernet (WSL) 网卡的地址），并在防火墙中放行端口。",
     "logging": "记录请求用量",
     "loggingHelp": "关闭后，用量统计里没有经路由的请求明细。",
     "usingApps": "正在使用路由的应用 · {{count}}",
@@ -4088,11 +4044,6 @@
       "on": "{{name}} · {{app}}：已启用",
       "off": "{{name}} · {{app}}：未启用",
       "fail": "{{name}} · {{app}}：写入失败，点按重试"
-    },
-    "ompDiscovery": {
-      "title": "Oh My Pi 的实际加载范围",
-      "help": "Oh My Pi 除了 ~/.omp/agent 自己的配置，还会从其他 Agent 的目录发现 MCP 服务器、技能、命令、钩子、规则和设置（如 Claude 的 ~/.claude、Codex 的 ~/.codex 等）。要让 Oh My Pi 的实际生效内容与 CC Switch 界面一致，请在 ~/.omp/agent/config.yml 用 disabledProviders 关闭不需要的发现来源（id 与文档一致，如 claude、codex、gemini、opencode、github、agents）。",
-      "docsLink": "怎样让 Oh My Pi 不读取其他 Agent 的配置"
     }
   },
   "mcpPage": {
@@ -4319,9 +4270,6 @@
       "disableAria": "在这个应用里停用选中的 {{count}} 个 Skill",
       "uninstall": "卸载"
     },
-    "piColumnTitle": "Pi 按 ~/.pi/agent/skills 里有没有这个目录来判断",
-    "piHelpTitle": "Pi 怎么算启用",
-    "piHelp": "看 ~/.pi/agent/skills 里有没有这个目录。",
     "pop": {
       "onlyApp": "只看在 {{app}} 启用的",
       "showAll": "显示全部 Skill"
@@ -4426,7 +4374,7 @@
       "foundCcSwitch": "CC Switch 目录",
       "appsTitle": "导入后在这些应用里启用",
       "appsHelpTitle": "默认勾选哪些应用",
-      "appsHelp": "默认勾选「发现于」里的应用，只在发现它的应用里启用；另外勾选的应用，所有导入的 Skill 都会启用。Pi 按目录判断，不在这里选。",
+      "appsHelp": "默认勾选「发现于」里的应用，只在发现它的应用里启用；另外勾选的应用，所有导入的 Skill 都会启用。",
       "submit": "导入 {{count}} 个"
     },
     "restore": {
@@ -4468,7 +4416,7 @@
     "helpTitle": "授权中心是什么",
     "group": {
       "helpTitle": "{{service}} 账号怎么用",
-      "chatgptHelp": "用于 Claude Code、Claude Desktop 的 ChatGPT 预设，以及 Codex 官方登录绑定。没指定账号的供应商用「默认」账号。",
+      "chatgptHelp": "用于 Claude Code 的 ChatGPT 预设，以及 Codex 官方登录绑定。没指定账号的供应商用「默认」账号。",
       "agyHelp": "Antigravity CLI（agy）的官方登录。agy 同时只能登录一个号，「切换」会把 agy 的登录换成选中的账号，之后新开的 agy 都用它。agy 里原来登着的号会自动收进这里，切走也不会丢。",
       "claudeHelpTerminal": "Claude Code 的官方订阅账号（Pro / Max / Team）。设置里覆盖了 Claude 配置目录，切卡不会切换 Claude Code 的登录；在官方卡上选一个账号，再从卡片「打开终端」使用。",
       "claudeHelpWsl": "Claude Code 的官方订阅账号（Pro / Max / Team）。Claude 配置目录在 WSL 里时暂不支持，后续会跟进。",
@@ -4585,5 +4533,9 @@
     "hint": "可能由更新版本的 CC Switch 写入。数据已原样保留，不能编辑或启用；升级后即可恢复，也可以删除。",
     "confirmTitle": "删除无法读取的条目",
     "confirmMessage": "删除「{{name}}」？只删除 CC Switch 里的这条记录，不改动各应用自己的配置文件。"
+  },
+  "agyConfig": {
+    "inactiveFieldsHint": "这些是旧版存进卡里的设置，现在切换不会写出去。点一下加入上方，保存后对所有供应商生效。",
+    "addToGlobalSettings": "加入全局设置"
   }
 }

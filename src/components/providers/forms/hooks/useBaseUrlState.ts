@@ -45,7 +45,6 @@ export function useBaseUrlState({
     () => getSettingsConfig?.() ?? settingsConfig,
     [getSettingsConfig, settingsConfig],
   );
-  // 从配置同步到 state（Claude / Claude Desktop）
   useEffect(() => {
     if (appType !== "claude") return;
     // 只有 official 类别不显示 Base URL 输入框，其他类别都需要回填

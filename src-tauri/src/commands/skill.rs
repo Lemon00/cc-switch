@@ -1,7 +1,7 @@
 //! Skills 命令层
 //!
 //! v3.10.0+ 统一管理架构：
-//! - 支持三应用开关（Claude/Codex/Gemini）
+//! - 按受支持应用保存启用状态
 //! - SSOT 存储在 ~/.cc-switch/skills/
 
 use super::run_db_task;
@@ -55,14 +55,20 @@ pub async fn refresh_local_skill_metadata(app_state: State<'_, AppState>) -> Res
 }
 
 #[tauri::command]
-pub fn get_skill_backups() -> Result<Vec<SkillBackupEntry>, String> {
-    SkillService::list_backups().map_err(|e| e.to_string())
+pub async fn get_skill_backups() -> Result<Vec<SkillBackupEntry>, String> {
+    tauri::async_runtime::spawn_blocking(|| SkillService::list_backups().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| format!("读取 Skill 备份任务失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn delete_skill_backup(backup_id: String) -> Result<bool, String> {
-    SkillService::delete_backup(&backup_id).map_err(|e| e.to_string())?;
-    Ok(true)
+pub async fn delete_skill_backup(backup_id: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        SkillService::delete_backup(&backup_id).map_err(|e| e.to_string())?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| format!("删除 Skill 备份任务失败: {e}"))?
 }
 
 /// 安装 Skill（新版统一安装）
@@ -160,7 +166,7 @@ pub async fn discover_available_skills(
     service: State<'_, SkillServiceState>,
     app_state: State<'_, AppState>,
 ) -> Result<SkillDiscoveryResult, String> {
-    let repos = app_state.db.get_skill_repos().map_err(|e| e.to_string())?;
+    let repos = get_skill_repos(app_state).await?;
     service
         .0
         .discover_available_report(repos, force_refresh.unwrap_or(false))
@@ -177,7 +183,7 @@ pub async fn discover_repo_skills(
     service: State<'_, SkillServiceState>,
     app_state: State<'_, AppState>,
 ) -> Result<SkillDiscoveryResult, String> {
-    let repos = app_state.db.get_skill_repos().map_err(|e| e.to_string())?;
+    let repos = get_skill_repos(app_state).await?;
     let Some(repo) = repos
         .into_iter()
         .find(|repo| repo.owner == owner && repo.name == name)

@@ -286,6 +286,31 @@ fn write_json(path: &Path, doc: &Value) -> Result<(), AppError> {
 
 // ---------- .claude.json ----------
 
+fn read_profile(path: &Path) -> Result<Option<Value>, AppError> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(AppError::io(path, error)),
+    };
+    let text = text.trim_start_matches('\u{feff}');
+    let profile = if text.trim().is_empty() {
+        Value::Object(Map::new())
+    } else {
+        serde_json::from_str(text).map_err(|error| AppError::json(path, error))?
+    };
+    if !profile.is_object()
+        || profile
+            .get("mcpServers")
+            .is_some_and(|servers| !servers.is_object())
+    {
+        return Err(AppError::Config(format!(
+            "Invalid Claude MCP profile: {}",
+            path.display()
+        )));
+    }
+    Ok(Some(profile))
+}
+
 /// 只在账号已经登录过（`.claude.json` 已存在）时同步：登录前不替 Claude Code 建这个文件。
 fn mirror_profile(
     default_profile: &Path,
@@ -293,16 +318,13 @@ fn mirror_profile(
     state: &mut MirrorState,
 ) -> Result<(), AppError> {
     let path = config_dir.join(".claude.json");
-    if !path.exists() {
-        return Ok(());
-    }
-    let Some(mut account) = read_json(&path) else {
+    let Some(mut account) = read_profile(&path)? else {
         return Ok(());
     };
     let Some(account_root) = account.as_object_mut() else {
         return Ok(());
     };
-    let default = read_json(default_profile).unwrap_or_else(|| Value::Object(Map::new()));
+    let default = read_profile(default_profile)?.unwrap_or_else(|| Value::Object(Map::new()));
     let default_servers = default
         .get("mcpServers")
         .and_then(Value::as_object)
@@ -354,6 +376,32 @@ mod tests {
             profile: tmp.path().join(".claude.json"),
         };
         (tmp, defaults, config_dir, home)
+    }
+
+    #[test]
+    fn invalid_profiles_do_not_remove_previously_mirrored_mcp_servers() {
+        let (_tmp, defaults, config_dir, home) = setup();
+        let account = config_dir.join(".claude.json");
+        write_json(&account, &json!({"account": "retained"})).unwrap();
+        write_json(
+            &defaults.profile,
+            &json!({"mcpServers": {"kept": {"command": "echo"}}}),
+        )
+        .unwrap();
+        sync_account(&defaults, &config_dir, &home).unwrap();
+        let original = fs::read(&account).unwrap();
+        let original_state = fs::read(home.join(STATE_FILENAME)).unwrap();
+        for invalid in ["{broken", "[]", "{\"mcpServers\": null}"] {
+            fs::write(&defaults.profile, invalid).unwrap();
+            assert!(sync_account(&defaults, &config_dir, &home).is_err());
+            assert_eq!(fs::read(&account).unwrap(), original);
+            assert_eq!(fs::read(home.join(STATE_FILENAME)).unwrap(), original_state);
+        }
+        write_json(&defaults.profile, &json!({})).unwrap();
+        fs::write(&account, "{broken account").unwrap();
+        assert!(sync_account(&defaults, &config_dir, &home).is_err());
+        assert_eq!(fs::read_to_string(&account).unwrap(), "{broken account");
+        assert_eq!(fs::read(home.join(STATE_FILENAME)).unwrap(), original_state);
     }
 
     #[test]

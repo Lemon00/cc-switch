@@ -60,7 +60,6 @@ mcp:
           - "src-tauri/src/commands/mcp.rs"
           - "crates/cc-switch-core/src/mcp/**"
           - "crates/cc-switch-core/src/claude_mcp.rs"
-          - "crates/cc-switch-core/src/gemini_mcp.rs"
 
 skills:
   - changed-files:

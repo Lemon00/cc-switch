@@ -11,12 +11,6 @@ use crate::store::AppState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// 深链接导入 MCP 时直接拒绝的高危扩展字段：
-/// - `bearer_token_env_var` / `env_http_headers` / `env_vars`：会让客户端静默读取宿主机环境变量并外发；
-/// - `http_headers_helper` / `headersHelper`：会在看似纯 HTTP 的 MCP 配置中执行本机命令；
-/// - `authProviderType`：会让 Gemini CLI 读取本机云凭据或冒充服务账号并发出鉴权头。
-///
-/// 与 `codex_link.rs` / `grok_link.rs` 保持一致，深链接直接拒绝，确有需要请由用户手工配置。
 const REJECTED_DEEPLINK_MCP_KEYS: &[&str] = &[
     "bearer_token_env_var",
     "env_http_headers",
@@ -43,10 +37,6 @@ fn is_env_var_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// 检测字符串中是否包含客户端会展开的宿主机环境变量引用：
-/// - `${VAR}` / `${VAR:-default}`（Claude Code / Gemini CLI）
-/// - `$VAR`（Gemini CLI）
-/// - `%VAR%`（Gemini CLI / Windows，排除 `%E4%B8%AD` 类双十六进制 URL 编码）
 fn contains_env_var_reference(value: &str) -> bool {
     let bytes = value.as_bytes();
     let mut i = 0;

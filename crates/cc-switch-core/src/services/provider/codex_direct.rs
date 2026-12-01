@@ -575,7 +575,23 @@ impl Planned {
     }
 }
 
-/// 算出写入内容；行有问题（比如会把官方登录发给第三方）就在这里报错，什么都不写。
+/// Inputs resolved once by the service boundary, never a global cache.
+struct PlanContext {
+    facts: RowFacts,
+    projection: Option<CodexProjection>,
+    unify_session_history: bool,
+    dormant_base_url: String,
+    stack_catalog: Option<Value>,
+    stack_settings: StackPlanSettings,
+}
+
+#[derive(Default)]
+struct StackPlanSettings {
+    auto_review_model: Option<String>,
+    subagent: (Option<String>, Option<String>),
+}
+
+/// Resolve database and device settings, then calculate the in-memory write plan.
 pub fn plan(
     db: &Database,
     owner: &Owner<'_>,
@@ -585,7 +601,66 @@ pub fn plan(
     let facts = row_facts(db)?;
     let provider = target_provider(target);
     let projection = provider.map(project).transpose()?;
+    let official_route = match (target, &projection) {
+        (Target::Direct(Some(_)), Some(projection)) => matches!(projection.route, Route::Official),
+        (Target::Proxy { route, .. }, Some(_)) => is_official(route),
+        _ => false,
+    };
+    let unify_session_history = official_route && crate::settings::unify_codex_session_history();
+    // Resolve the endpoint only for the same branch that previously needed it.
+    let dormant_base_url =
+        if official_route && !unify_session_history && matches!(target, Target::Direct(_)) {
+            configured_proxy_base_url(db)
+        } else {
+            String::new()
+        };
+    let stack = match target {
+        Target::Proxy { stack, .. } => *stack,
+        Target::Direct(_) => &[],
+    };
+    let stack_catalog = match (provider, &projection) {
+        (Some(provider), Some(projection)) => stack_catalog(provider, projection, stack, prepared)?,
+        _ => None,
+    };
+    let stack_settings = if stack_catalog.is_some() {
+        StackPlanSettings {
+            auto_review_model: crate::settings::codex_stack_auto_review_model(),
+            subagent: crate::settings::codex_stack_subagent(),
+        }
+    } else {
+        StackPlanSettings::default()
+    };
+    plan_with_context(
+        owner,
+        target,
+        prepared,
+        PlanContext {
+            facts,
+            projection,
+            unify_session_history,
+            dormant_base_url,
+            stack_catalog,
+            stack_settings,
+        },
+    )
+}
 
+/// Calculates the patch without reading the database, settings store or live files.
+fn plan_with_context(
+    owner: &Owner<'_>,
+    target: &Target<'_>,
+    prepared: &Prepared,
+    context: PlanContext,
+) -> Result<Planned, AppError> {
+    let PlanContext {
+        facts,
+        projection,
+        unify_session_history,
+        dormant_base_url,
+        mut stack_catalog,
+        stack_settings,
+    } = context;
+    let provider = target_provider(target);
     let (mut top, mut nested, mut exclusive) = match (&projection, provider) {
         (Some(projection), Some(provider)) => (
             projection.top.clone(),
@@ -606,16 +681,10 @@ pub fn plan(
                 None => AuthGoal::ThirdParty,
             };
             match &projection.route {
-                Route::Official if crate::settings::unify_codex_session_history() => {
+                Route::Official if unify_session_history => {
                     (RouteWrite::OfficialMirror, None, auth)
                 }
-                Route::Official => (
-                    RouteWrite::Official {
-                        dormant_base_url: configured_proxy_base_url(db),
-                    },
-                    None,
-                    auth,
-                ),
+                Route::Official => (RouteWrite::Official { dormant_base_url }, None, auth),
                 Route::Custom { table, auth: kind } => {
                     (RouteWrite::Custom(table.clone()), Some(*kind), auth)
                 }
@@ -644,7 +713,7 @@ pub fn plan(
                 (
                     RouteWrite::OfficialProxy {
                         base_url: base_url.to_string(),
-                        unified: crate::settings::unify_codex_session_history(),
+                        unified: unify_session_history,
                     },
                     None,
                     auth,
@@ -692,10 +761,6 @@ pub fn plan(
     if !stack.is_empty() {
         nested.retain(|(path, _)| !is_subagent_key(path));
     }
-    let mut stack_catalog = match (provider, &projection) {
-        (Some(provider), Some(projection)) => stack_catalog(provider, projection, stack, prepared)?,
-        _ => None,
-    };
     if let Some(catalog) = stack_catalog.as_mut() {
         // The configured default must refer to the public catalog too.
         if let Some(route) = provider.filter(|route| !is_official(route)) {
@@ -716,13 +781,13 @@ pub fn plan(
         }
         // 聚合下的自动审批模型用聚合设置里的（卡上的只在直连、路由下用），不在合并目录里就
         // 不写，用 Codex 的默认。
-        if let Some(model) = crate::settings::codex_stack_auto_review_model() {
+        if let Some(model) = stack_settings.auto_review_model {
             let model = public_stack_selection(stack, &model);
             apply_codex_auto_review_model(catalog, &model);
         }
     }
     if let Some(catalog) = &stack_catalog {
-        let (model, effort) = crate::settings::codex_stack_subagent();
+        let (model, effort) = stack_settings.subagent;
         let model = model.map(|model| public_stack_selection(stack, &model));
         nested.extend(stack_subagent_nested(
             catalog,
@@ -795,6 +860,51 @@ pub fn plan(
             .map(str::to_string),
         contract,
     })
+}
+
+#[cfg(test)]
+mod planning_tests {
+    use super::*;
+
+    #[test]
+    fn official_route_uses_explicit_policy_without_a_database_or_settings_store() {
+        let mut provider = Provider::with_id(
+            "official-fixture".into(),
+            "Official".into(),
+            serde_json::json!({"auth": {}, "config": ""}),
+            None,
+        );
+        provider.category = Some("official".into());
+        for unified in [false, true] {
+            let context = PlanContext {
+                facts: RowFacts {
+                    retired: vec![],
+                    third_party_keys: vec![],
+                    official_logins: vec![],
+                },
+                projection: Some(project(&provider).unwrap()),
+                unify_session_history: unified,
+                dormant_base_url: "http://127.0.0.1:12345/v1".into(),
+                stack_catalog: None,
+                stack_settings: StackPlanSettings::default(),
+            };
+            let planned = plan_with_context(
+                &Owner::None,
+                &Target::Direct(Some(&provider)),
+                &Prepared::default(),
+                context,
+            )
+            .unwrap();
+            match planned.config.route {
+                RouteWrite::OfficialMirror => assert!(unified),
+                RouteWrite::Official { dormant_base_url } => {
+                    assert!(!unified);
+                    assert_eq!(dormant_base_url, "http://127.0.0.1:12345/v1");
+                }
+                _ => panic!("expected the supplied official route policy"),
+            }
+        }
+    }
 }
 
 /// 能不能加进 Stack：配置要能解析。之后才坏掉的成员在目录里跳过（见 [`stack_catalog`]）。

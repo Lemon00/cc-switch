@@ -11,6 +11,8 @@ const apiMocks = vi.hoisted(() => ({
   authCancelLogin: vi.fn(),
   authRemoveAccount: vi.fn(),
   authLogout: vi.fn(),
+  authSetDefaultAccount: vi.fn(),
+  agyAccountIsRunning: vi.fn(),
 }));
 const toastMocks = vi.hoisted(() => ({
   success: vi.fn(),
@@ -27,6 +29,10 @@ vi.mock("@/lib/api", () => ({
     authLogout: (...args: unknown[]) => apiMocks.authLogout(...args),
     authRemoveAccount: (...args: unknown[]) =>
       apiMocks.authRemoveAccount(...args),
+    authSetDefaultAccount: (...args: unknown[]) =>
+      apiMocks.authSetDefaultAccount(...args),
+    agyAccountIsRunning: (...args: unknown[]) =>
+      apiMocks.agyAccountIsRunning(...args),
   },
   settingsApi: {
     openExternal: vi.fn().mockResolvedValue(undefined),
@@ -57,6 +63,25 @@ function createWrapper(
   };
 }
 describe("useManagedAuth", () => {
+  it("keeps the last Claude account list visible when the account index cannot be read", async () => {
+    apiMocks.authGetStatus.mockResolvedValueOnce({
+      provider: "claude_official",
+      authenticated: true,
+      accounts: [{ id: "claude-account", provider: "claude_official" }],
+    });
+    const { result } = renderHook(() => useManagedAuth("claude_official"), {
+      wrapper: createWrapper(),
+    });
+    await waitFor(() => expect(result.current.accounts).toHaveLength(1));
+    apiMocks.authGetStatus.mockRejectedValueOnce(
+      new Error("account index is corrupt"),
+    );
+    await act(async () => {
+      await result.current.refetchStatus();
+    });
+    await waitFor(() => expect(result.current.isStatusError).toBe(true));
+    expect(result.current.accounts[0].id).toBe("claude-account");
+  });
   it("opens browser login without copying a device code and keeps the reauth target", async () => {
     const { copyText } = await import("@/lib/clipboard");
     const { settingsApi } = await import("@/lib/api");
@@ -198,6 +223,8 @@ describe("useManagedAuth", () => {
     apiMocks.authCancelLogin.mockReset().mockResolvedValue(true);
     apiMocks.authRemoveAccount.mockReset().mockResolvedValue(undefined);
     apiMocks.authLogout.mockReset().mockResolvedValue(undefined);
+    apiMocks.authSetDefaultAccount.mockReset().mockResolvedValue(undefined);
+    apiMocks.agyAccountIsRunning.mockReset().mockResolvedValue(false);
   });
   describe.each(["codex_oauth", "agy_oauth"] as const)(
     "%s browser login",
@@ -585,5 +612,101 @@ describe("useManagedAuth", () => {
     await waitFor(() =>
       expect(toastMocks.success).toHaveBeenCalledWith("账号已移除"),
     );
+  });
+
+  it.each(["login", "remove", "logout", "default"] as const)(
+    "reads status only once after %s and resets the default quota",
+    async (operation) => {
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      client.setQueryData(["codex_oauth", "quota", "default"], {
+        success: true,
+      });
+      const { result } = renderHook(() => useManagedAuth("codex_oauth"), {
+        wrapper: createWrapper(client),
+      });
+      await waitFor(() => expect(result.current.isStatusSuccess).toBe(true));
+      apiMocks.authGetStatus.mockClear();
+      if (operation === "login") {
+        apiMocks.authStartLogin.mockResolvedValue({
+          provider: "codex_oauth",
+          device_code: "new-flow",
+          user_code: "",
+          verification_uri: "https://example.com/auth",
+          expires_in: 600,
+          interval: 1,
+        });
+        apiMocks.authPollForAccount.mockResolvedValue({ id: "acct-1" });
+        await act(async () => result.current.startAuth());
+        await waitFor(() => expect(result.current.isAddingAccount).toBe(false));
+      } else if (operation === "default") {
+        await act(async () => result.current.setDefaultAccount("acct-1"));
+        await waitFor(() =>
+          expect(result.current.isSettingDefaultAccount).toBe(false),
+        );
+      } else {
+        await act(async () => {
+          if (operation === "remove")
+            await result.current.removeAccount("acct-1");
+          else await result.current.logout();
+        });
+      }
+      await waitFor(() =>
+        expect(apiMocks.authGetStatus).toHaveBeenCalledTimes(1),
+      );
+      expect(
+        client.getQueryData(["codex_oauth", "quota", "default"]),
+      ).toBeUndefined();
+    },
+  );
+
+  it("keeps a completed logout visible when the status refresh fails", async () => {
+    const { result } = renderHook(() => useManagedAuth("codex_oauth"), {
+      wrapper: createWrapper(),
+    });
+    await waitFor(() => expect(result.current.isAuthenticated).toBe(true));
+    apiMocks.authGetStatus.mockRejectedValue(new Error("status unavailable"));
+    await act(async () => {
+      await result.current.logout();
+    });
+    await waitFor(() => expect(result.current.isStatusError).toBe(true));
+    expect(result.current.accounts).toEqual([]);
+    expect(result.current.isAuthenticated).toBe(false);
+  });
+
+  it("cancels the initial status read before reconciling a completed removal", async () => {
+    let resolveOld!: (value: unknown) => void;
+    apiMocks.authGetStatus
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveOld = resolve;
+          }),
+      )
+      .mockResolvedValue({
+        provider: "codex_oauth",
+        authenticated: false,
+        accounts: [],
+      });
+    const { result } = renderHook(() => useManagedAuth("codex_oauth"), {
+      wrapper: createWrapper(),
+    });
+    await waitFor(() =>
+      expect(apiMocks.authGetStatus).toHaveBeenCalledTimes(1),
+    );
+    await act(async () => {
+      await result.current.removeAccount("acct-1");
+    });
+    await waitFor(() => expect(result.current.isStatusSuccess).toBe(true));
+    await act(async () =>
+      resolveOld({
+        provider: "codex_oauth",
+        authenticated: true,
+        accounts: [{ id: "acct-1" }],
+      }),
+    );
+    expect(result.current.accounts).toEqual([]);
+    expect(result.current.isAuthenticated).toBe(false);
   });
 });

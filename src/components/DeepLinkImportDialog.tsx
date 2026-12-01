@@ -22,6 +22,7 @@ import {
   deeplinkApi,
 } from "@/lib/api/deeplink";
 import { promptKeys } from "@/lib/query/prompts";
+import { invalidateQueriesAfterChange } from "@/lib/query/invalidation";
 import { invalidateProviderCaches } from "@/lib/query/providerCache";
 import { cleanupTauriListener } from "@/lib/tauriEventCleanup";
 import { toast } from "@/lib/toast";
@@ -68,12 +69,6 @@ async function loadLinkIcon(url: string): Promise<string | undefined> {
     return undefined;
   }
 }
-/**
- * 「导入后立即生效」开关的初始值：链接里的 `enabled` 只是建议，导入时以开关为准。
- *
- * 累加式应用（OpenCode、OpenClaw、Hermes、Pi）的开关决定写不写进应用配置，旧链接没写时
- * 一直是写进去的，初始值保持打开；切换式应用和提示词默认关闭。
- */
 function initialActivation(request: DeepLinkImportRequest): boolean {
   // Antigravity 的卡没有「启用」，只导入（后端同样忽略 enabled）
   if (request.resource === "provider" && request.app === "agy") return false;
@@ -259,13 +254,9 @@ export function DeepLinkImportDialog() {
         }>;
       }) => {
         // 强制刷新 MCP 相关缓存，确保管理页重新从数据库加载
-        await queryClient.invalidateQueries({
+        await invalidateQueriesAfterChange(queryClient, {
           queryKey: ["mcp", "all"],
           refetchType: "all",
-        });
-        await queryClient.refetchQueries({
-          queryKey: ["mcp", "all"],
-          type: "all",
         });
         if (summary.failed.length > 0) {
           toast.warning(t("deeplink.mcpPartialSuccess"), {
@@ -324,16 +315,15 @@ export function DeepLinkImportDialog() {
         } else if (result.type === "mcp") {
           await refreshMcp(result);
         } else if (result.type === "skill") {
-          // 先 bump discover generation，再整体刷新，避免进行中的旧发现盖掉新仓
-          invalidateSkillsDiscoverCache(queryClient);
-          queryClient.invalidateQueries({
-            queryKey: ["skills"],
-            refetchType: "all",
-          });
-          await queryClient.refetchQueries({
-            queryKey: ["skills"],
-            type: "all",
-          });
+          // Discover owns its generation; the other skill queries refresh once.
+          await Promise.all([
+            invalidateSkillsDiscoverCache(queryClient),
+            invalidateQueriesAfterChange(queryClient, {
+              queryKey: ["skills"],
+              predicate: (query) => query.queryKey[1] !== "discoverable",
+              refetchType: "all",
+            }),
+          ]);
           toast.success(t("deeplink.skillImportSuccess"), {
             description: t("deeplink.skillImportSuccessDescription", {
               repo: request.repo,
@@ -505,8 +495,8 @@ export function DeepLinkImportDialog() {
                     <div className="font-medium text-sm text-fg-2">
                       {t("deeplink.app")}
                     </div>
-                    <div className="col-span-2 text-sm font-medium capitalize">
-                      {request.app}
+                    <div className="col-span-2 text-sm font-medium">
+                      {request.app ? getAppLabel(request.app) : null}
                     </div>
                   </div>
 

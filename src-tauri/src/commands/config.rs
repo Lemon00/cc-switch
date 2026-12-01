@@ -279,8 +279,6 @@ pub async fn set_common_config_snippet(
 
     let value = if is_cleared { None } else { Some(snippet) };
 
-    // Claude Code、Codex、Gemini CLI 的片段已冻结：只存库，留给旧版、Lite、CLI 读；新版
-    // 既不按它迁移存量行，也不再用它重写 live（共享设置直接在供应商编辑器底部改）。
     state
         .db
         .set_config_snippet(&app_type, value)

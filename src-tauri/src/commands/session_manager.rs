@@ -182,7 +182,10 @@ pub async fn launch_session_terminal(
         crate::commands::misc::open_agy_resume_terminal(&provider, &conversation, cwd)?;
         return Ok(true);
     }
-    let command = command.clone();
+    let command = with_resume_proxy(
+        &command,
+        crate::proxy::http_client::get_current_proxy_url().as_deref(),
+    );
     let cwd = cwd.clone();
     let custom_config = custom_config.clone();
 
@@ -208,6 +211,33 @@ pub async fn launch_session_terminal(
     .map_err(|e| format!("Failed to launch terminal: {e}"))??;
 
     Ok(true)
+}
+
+/// 把设置里的全局代理加在恢复命令前面（`NAME=值 命令`，用户 shell 的 alias / 函数照常生效）。
+///
+/// 这条命令会原样显示在终端里，所以带用户名、密码的代理不加，免得凭据露在屏幕和历史里；
+/// 规则同「打开终端」：agy（Go）也传 SOCKS5，其余只传 http(s) 并让本机地址直连。
+fn with_resume_proxy(command: &str, proxy_url: Option<&str>) -> String {
+    let Some(url) = proxy_url else {
+        return command.to_string();
+    };
+    if url::Url::parse(url.trim())
+        .is_ok_and(|parsed| !parsed.username().is_empty() || parsed.password().is_some())
+    {
+        log::info!("全局代理带凭据，恢复会话的命令里不加代理");
+        return command.to_string();
+    }
+    let go_client = command.trim_start().starts_with("agy ");
+    let vars =
+        crate::services::claude_account::login::global_proxy_env(url, go_client, |_| go_client);
+    if vars.is_empty() {
+        return command.to_string();
+    }
+    let assignments: Vec<String> = vars
+        .iter()
+        .map(|(name, value)| format!("{name}={}", session_manager::terminal::shell_escape(value)))
+        .collect();
+    format!("{} {command}", assignments.join(" "))
 }
 
 #[tauri::command]
@@ -262,4 +292,37 @@ pub async fn export_session_markdown<R: tauri::Runtime>(
         .map_err(|e| format!("无效的保存路径: {e}"))?;
     crate::config::write_text_file(&path, &content).map_err(|e| e.to_string())?;
     Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+
+    #[test]
+    fn resume_command_carries_the_global_proxy() {
+        let http = "http://127.0.0.1:7890";
+        assert_eq!(
+            with_resume_proxy("claude --resume abc", Some(http)),
+            "HTTPS_PROXY='http://127.0.0.1:7890' https_proxy='http://127.0.0.1:7890' \
+         HTTP_PROXY='http://127.0.0.1:7890' http_proxy='http://127.0.0.1:7890' \
+         NO_PROXY='localhost,127.0.0.1,::1' no_proxy='localhost,127.0.0.1,::1' claude --resume abc"
+        );
+        // agy (Go) takes SOCKS5 too and needs no NO_PROXY; Node clients skip a SOCKS-only proxy
+        assert_eq!(
+            with_resume_proxy("agy --conversation=x", Some("socks5h://127.0.0.1:1080")),
+            "HTTPS_PROXY='socks5://127.0.0.1:1080' https_proxy='socks5://127.0.0.1:1080' \
+         HTTP_PROXY='socks5://127.0.0.1:1080' http_proxy='socks5://127.0.0.1:1080' \
+         agy --conversation=x"
+        );
+        assert_eq!(
+            with_resume_proxy("codex resume x", Some("socks5://127.0.0.1:1080")),
+            "codex resume x"
+        );
+        // No proxy, or one carrying credentials that would show in the terminal: unchanged
+        assert_eq!(with_resume_proxy("codex resume x", None), "codex resume x");
+        assert_eq!(
+            with_resume_proxy("codex resume x", Some("http://user:secret@127.0.0.1:7890")),
+            "codex resume x"
+        );
+    }
 }

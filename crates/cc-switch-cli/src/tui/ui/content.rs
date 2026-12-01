@@ -3,6 +3,7 @@ use super::*;
 pub(super) fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     match app.page {
         Page::Home => home(frame, area, app, theme),
+        Page::Providers => super::providers::render(frame, area, app, theme),
         Page::Proxy => frame.render_widget(
             Paragraph::new(
                 app.data
@@ -184,78 +185,6 @@ fn settings(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 }
 
 fn listing(frame: &mut Frame, mut area: Rect, app: &App, theme: &Theme) {
-    if app.page == Page::Providers && area.height >= 17 {
-        if let Some(index) = app.selected_index() {
-            let provider = &app.providers[index];
-            let (endpoint, model) = if app.app() == cc_switch_core::AppType::Codex {
-                let config = provider
-                    .settings_config
-                    .get("config")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                // Only parse a bounded passive summary; full configuration stays in the editor.
-                let doc = (config.len() <= 65536)
-                    .then(|| config.parse::<toml_edit::DocumentMut>().ok())
-                    .flatten();
-                let route = doc
-                    .as_ref()
-                    .and_then(|d| d.get("model_provider"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("openai");
-                let endpoint = doc
-                    .as_ref()
-                    .and_then(|d| d.get("model_providers"))
-                    .and_then(|p| p.get(route))
-                    .and_then(|p| p.get("base_url"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("默认 / 托管地址")
-                    .to_owned();
-                let model = doc
-                    .as_ref()
-                    .and_then(|d| d.get("model"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("默认模型")
-                    .to_owned();
-                (endpoint, model)
-            } else {
-                (
-                    provider
-                        .settings_config
-                        .pointer("/env/GOOGLE_GEMINI_BASE_URL")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("官方登录")
-                        .to_owned(),
-                    provider
-                        .settings_config
-                        .pointer("/config/model/name")
-                        .or_else(|| provider.settings_config.pointer("/env/GEMINI_MODEL"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("默认模型")
-                        .to_owned(),
-                )
-            };
-            let chunks = Layout::vertical([Constraint::Min(7), Constraint::Length(6)]).split(area);
-            let lines = vec![
-                Line::from(vec![
-                    Span::styled("API 地址  ", Style::default().fg(theme.muted)),
-                    Span::raw(clean(&endpoint)),
-                ]),
-                Line::from(vec![
-                    Span::styled("模型      ", Style::default().fg(theme.muted)),
-                    Span::raw(clean(&model)),
-                ]),
-                Line::from(vec![
-                    Span::styled("备注      ", Style::default().fg(theme.muted)),
-                    Span::raw(clean(provider.notes.as_deref().unwrap_or("—"))),
-                ]),
-            ];
-            frame.render_widget(
-                Paragraph::new(lines).block(panel("所选供应商", theme, false)),
-                chunks[1],
-            );
-            area = chunks[0];
-        }
-    }
     if app.page == Page::Usage {
         let chunks = Layout::vertical([
             Constraint::Length(3),
@@ -328,21 +257,6 @@ fn listing(frame: &mut Frame, mut area: Rect, app: &App, theme: &Theme) {
     };
     let mut rows = vec![];
     let headers: &[&str] = match app.page {
-        Page::Providers => {
-            for i in visible {
-                let p = &app.providers[i];
-                rows.push(vec![
-                    if p.id == app.current {
-                        "● 当前".into()
-                    } else {
-                        "○".into()
-                    },
-                    p.name.clone(),
-                    p.id.clone(),
-                ]);
-            }
-            &["状态", "供应商", "ID"]
-        }
         Page::Mcp => {
             for i in visible {
                 let p = &app.data.mcp[i];

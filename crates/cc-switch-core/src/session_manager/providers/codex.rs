@@ -1905,6 +1905,12 @@ fn parse_session(path: &Path) -> Option<SessionMeta> {
     parse_session_with_titles(path, &HashMap::new())
 }
 
+pub(in crate::session_manager) fn project_dir(path: &Path) -> Result<Option<String>, String> {
+    scan_session_file(path)
+        .map(|meta| meta.and_then(|meta| meta.project_dir))
+        .map_err(|error| error.to_string())
+}
+
 /// 列表扫描用：读不了返回 `Err`，不进解析缓存、下轮重试；读到了但不是会话返回 `Ok(None)`。
 /// 线程标题由调用方在拿到结果后覆盖，这里不带。
 fn scan_session_file(path: &Path) -> std::io::Result<Option<SessionMeta>> {

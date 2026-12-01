@@ -30,6 +30,16 @@ pub const STARTUP_MCP_APPS: &[AppType] = &AppType::SUPPORTED;
 
 pub const STARTUP_PROMPT_APPS: &[AppType] = &AppType::SUPPORTED;
 
+/// A failed JSON migration rolls back its rows and completion marker together.
+/// Provider deletion after a successful migration must never replay an
+/// unarchived config.json over newer database contents.
+pub fn legacy_config_needs_migration(db: &Database) -> Result<bool, AppError> {
+    if db.is_legacy_json_migration_complete()? {
+        return Ok(false);
+    }
+    db.is_providers_empty()
+}
+
 /// Persist the work list before importing anything. A nonempty table may be a
 /// partially completed first launch, so only the initial decision uses it.
 /// An empty saved list means complete, including after deliberate user deletion.
@@ -227,6 +237,80 @@ pub fn open_database() -> Result<crate::database::Database, crate::error::AppErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_json_completion_survives_empty_provider_table_and_unarchived_source() {
+        let db = Database::memory().unwrap();
+        let config: crate::app_config::MultiAppConfig = serde_json::from_value(serde_json::json!({
+            "version": 2,
+            "prompts": {"claude": {"prompts": {"legacy": {
+                "id": "legacy", "name": "Legacy", "content": "Original", "enabled": false
+            }}}}
+        }))
+        .unwrap();
+        assert!(legacy_config_needs_migration(&db).unwrap());
+        db.migrate_from_json(&config).unwrap();
+        assert!(db.is_providers_empty().unwrap());
+
+        let mut edited = db.get_prompts(&AppType::Claude).unwrap()["legacy"].clone();
+        edited.content = "Edited after migration".into();
+        db.save_prompt(&AppType::Claude, &edited).unwrap();
+        // Simulate a subsequent startup while config.json is still on disk.
+        if legacy_config_needs_migration(&db).unwrap() {
+            db.migrate_from_json(&config).unwrap();
+        }
+        assert_eq!(
+            db.get_prompts(&AppType::Claude).unwrap()["legacy"].content,
+            edited.content
+        );
+    }
+
+    #[test]
+    fn legacy_json_completion_failure_rolls_back_import_and_remains_retryable() {
+        let db = Database::memory().unwrap();
+        let mut config = crate::app_config::MultiAppConfig::default();
+        config
+            .apps
+            .entry("claude".into())
+            .or_default()
+            .providers
+            .insert(
+                "legacy".into(),
+                crate::provider::Provider::with_id(
+                    "legacy".into(),
+                    "Legacy".into(),
+                    serde_json::json!({}),
+                    None,
+                ),
+            );
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_legacy_completion BEFORE INSERT ON settings
+             WHEN NEW.key = 'legacy_json_migration_complete_v1'
+             BEGIN SELECT RAISE(ABORT, 'completion unavailable'); END;",
+            )
+            .unwrap();
+        assert!(db.migrate_from_json(&config).is_err());
+        assert!(db.is_providers_empty().unwrap());
+        assert!(!db.is_legacy_json_migration_complete().unwrap());
+        assert!(legacy_config_needs_migration(&db).unwrap());
+
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER reject_legacy_completion;")
+            .unwrap();
+        db.migrate_from_json(&config).unwrap();
+        assert_eq!(db.get_all_providers(&AppType::Claude).unwrap().len(), 1);
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM providers", [])
+            .unwrap();
+        assert!(!legacy_config_needs_migration(&db).unwrap());
+    }
 
     #[test]
     #[serial_test::serial]

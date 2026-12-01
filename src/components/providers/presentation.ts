@@ -40,7 +40,6 @@ export interface CardMenuItem {
   /** 不能点的原因：照常列出来，原因写在名字下面 */
   disabledReason?: string;
   onSelect: () => void;
-  /** 展开成子菜单选一项（OpenClaw / OpenCode 的「设为默认」选默认模型） */
   submenu?: {
     title: string;
     options: CardMenuOption[];
@@ -54,7 +53,6 @@ export interface CardButton {
   disabledReason?: string;
 }
 export interface CardPresentation {
-  /** 当前那张：模式色边框 + 淡底；共存式应用的默认那家（OpenClaw / OpenCode / Kimi 默认、Hermes 当前）也用 direct */
   tone?: CardTone;
   /** 主操作位换成状态文字（使用中 / 路由中 / 当前默认 / 已添加…） */
   status?: {
@@ -62,10 +60,8 @@ export interface CardPresentation {
     dot: CardTone | "muted";
   };
   buttons: CardButton[];
-  /** 「更多」菜单最前面、跟当前模式有关的操作（聚合页、OpenClaw / OpenCode 的「设为默认」） */
   menuItems?: CardMenuItem[];
   chips: CardChip[];
-  /** 整卡淡一些（不能用于当前模式的官方订阅、Hermes 托管） */
   dim?: boolean;
   /** 故障转移队列里的上移 / 下移（键盘也能排序） */
   move?: {
@@ -74,7 +70,6 @@ export interface CardPresentation {
   };
   /** 在队列里且路由服务在跑时显示健康状态 */
   showHealth?: boolean;
-  /** 编辑 / 删除不可用的原因（当前那家不能删、Hermes 托管只能在 Web UI 改…） */
   editDisabledReason?: string;
   deleteDisabledReason?: string;
 }
@@ -100,7 +95,6 @@ export function blockedFromRouting(app: AppId, provider: Provider): boolean {
     !supportsOfficialProxyTakeover(app, provider)
   );
 }
-// ─── 切换式应用（Claude Code / Codex / Gemini CLI / Grok Build）──────────────
 /**
  * 故障转移队列里把一家上移 / 下移一格后，各家要写回的 sortIndex。队列顺序就是供应商的排序：
  * 按队列成员原来占着的位置重新分配。位置必须两两不同，否则换位后并列、顺序看起来没动——
@@ -671,7 +665,6 @@ export function buildLaunchSections(input: LaunchInput): ProviderSection[] {
     },
   ];
 }
-// ─── 共存式应用（OpenCode / OpenClaw / Hermes / Pi / MiniMax Code / Kimi）─────
 export interface AdditiveInput {
   app: AppId;
   t: TFunction;
@@ -680,7 +673,6 @@ export interface AdditiveInput {
   /** OpenCode：当前启用的 OMO / OMO Slim */
   currentOmoId?: string | null;
   currentOmoSlimId?: string | null;
-  /** OpenClaw / OpenCode：默认模型属于哪家、它的模型名 */
   defaultModel?: {
     providerId: string;
     model: string;

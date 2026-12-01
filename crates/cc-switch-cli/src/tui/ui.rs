@@ -1,4 +1,5 @@
 use super::{data::Page, keymap, provider::FIELDS, settings::LABELS, theme::Theme, App, Confirm};
+use crate::provider_display::{clean, fit};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -10,34 +11,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 mod content;
 mod editing;
-
-fn clean(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
-}
-
-fn fit(text: &str, width: usize) -> String {
-    let text = clean(text);
-    if text.width() <= width {
-        return text;
-    }
-    if width == 0 {
-        return String::new();
-    }
-    let mut used = 0;
-    let mut out = String::new();
-    for c in text.chars() {
-        let w = c.width().unwrap_or(0);
-        if used + w > width - 1 {
-            break;
-        }
-        out.push(c);
-        used += w;
-    }
-    out.push('…');
-    out
-}
+mod providers;
 
 fn panel(title: impl Into<String>, theme: &Theme, focus: bool) -> Block<'static> {
     Block::bordered()

@@ -85,6 +85,161 @@ async fn add(manager: &AgyAccountManager, sub: &str) {
     manager.persist(&store).unwrap();
 }
 
+fn refreshed(access: &str) -> TokenResponse {
+    TokenResponse {
+        access_token: access.into(),
+        token_type: Some("Bearer".into()),
+        expires_in: Some(3600),
+        refresh_token: None,
+        id_token: None,
+    }
+}
+
+#[tokio::test]
+async fn concurrent_refreshes_share_the_committed_token() {
+    let (_dir, _login, manager) = manager();
+    add(&manager, "alice").await;
+    let first = manager.refresh_account_with("alice", None, |_| async {
+        tokio::task::yield_now().await;
+        Ok(refreshed("renewed"))
+    });
+    let second = manager.refresh_account_with("alice", None, |_| async {
+        panic!("the queued reader should reuse the first refresh")
+    });
+    let (first, second) = tokio::join!(biased; first, second);
+    assert_eq!(first.unwrap(), "renewed");
+    assert_eq!(second.unwrap(), "renewed");
+}
+
+#[tokio::test]
+async fn rejected_token_refreshes_once_and_late_rejections_reuse_its_replacement() {
+    let (_dir, _login, manager) = manager();
+    add(&manager, "alice").await;
+    manager
+        .refresh_account_with("alice", None, |_| async { Ok(refreshed("old")) })
+        .await
+        .unwrap();
+    let first = manager.refresh_account_with("alice", Some("old"), |_| async {
+        tokio::task::yield_now().await;
+        Ok(refreshed("new"))
+    });
+    let second = manager.refresh_account_with("alice", Some("old"), |_| async {
+        panic!("a late 401 must not refresh the already replaced token")
+    });
+    let (first, second) = tokio::join!(biased; first, second);
+    assert_eq!(first.unwrap(), "new");
+    assert_eq!(second.unwrap(), "new");
+}
+
+#[tokio::test]
+async fn different_accounts_refresh_without_waiting_for_each_others_network() {
+    let (_dir, _login, manager) = manager();
+    add(&manager, "alice").await;
+    add(&manager, "bob").await;
+    let (send, receive) = oneshot::channel();
+    let alice = manager.refresh_account_with("alice", None, |_| async {
+        receive.await.unwrap();
+        Ok(refreshed("alice-new"))
+    });
+    let bob = manager.refresh_account_with("bob", None, |_| async {
+        send.send(()).unwrap();
+        Ok(refreshed("bob-new"))
+    });
+    let (alice, bob) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(biased; alice, bob)
+    })
+    .await
+    .expect("unrelated refreshes must not deadlock");
+    assert_eq!(alice.unwrap(), "alice-new");
+    assert_eq!(bob.unwrap(), "bob-new");
+}
+
+#[tokio::test]
+async fn late_refresh_cannot_replace_new_credentials_with_the_same_refresh_token() {
+    for invalid_grant in [false, true] {
+        let (_dir, _login, manager) = manager();
+        add(&manager, "alice").await;
+        let result = manager
+            .refresh_account_with("alice", None, |_| async {
+                let mut store = manager.store.lock().await;
+                let account = store.accounts.get_mut("alice").unwrap();
+                oauth::apply_refresh(&mut account.credential, &refreshed("new-login"));
+                if invalid_grant {
+                    Err(AgyOAuthError::InvalidGrant)
+                } else {
+                    Ok(refreshed("stale"))
+                }
+            })
+            .await;
+        assert_eq!(result.unwrap(), "new-login");
+        let store = manager.store.lock().await;
+        assert_eq!(
+            store.accounts["alice"].credential["token"]["access_token"],
+            "new-login"
+        );
+        assert!(!store.accounts["alice"].requires_reauth);
+    }
+}
+
+#[tokio::test]
+async fn removed_account_is_not_restored_by_refresh() {
+    let (dir, login, manager) = manager();
+    add(&manager, "alice").await;
+    let result = manager
+        .refresh_account_with("alice", None, |_| async {
+            manager.remove("alice").await.unwrap();
+            Ok(refreshed("late"))
+        })
+        .await;
+    assert!(matches!(result, Err(AccountQuotaError::NotFound)));
+    assert!(manager.list().await.is_empty());
+    let reloaded = AgyAccountManager::with_login_store(dir.path().to_path_buf(), login);
+    assert!(reloaded.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn failed_refresh_persistence_keeps_the_previous_credential() {
+    let (dir, _login, manager) = manager();
+    add(&manager, "alice").await;
+    let old = manager.store.lock().await.accounts["alice"]
+        .credential
+        .clone();
+    let path = dir.path().join(STORE_FILENAME);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let result = manager
+        .refresh_account_with("alice", None, |_| async { Ok(refreshed("new")) })
+        .await;
+    assert!(matches!(result, Err(AccountQuotaError::Failed(_))));
+    assert_eq!(manager.store.lock().await.accounts["alice"].credential, old);
+}
+
+#[tokio::test]
+async fn permanent_refresh_failure_is_reused_and_idle_locks_are_reclaimed() {
+    let (_dir, _login, manager) = manager();
+    add(&manager, "alice").await;
+    add(&manager, "bob").await;
+    let result = manager
+        .refresh_account_with("alice", None, |_| async {
+            Err(AgyOAuthError::InvalidGrant)
+        })
+        .await;
+    assert!(matches!(result, Err(AccountQuotaError::NeedsReauth)));
+    let result = manager
+        .refresh_account_with("alice", None, |_| async {
+            panic!("known invalid grant must not be retried")
+        })
+        .await;
+    assert!(matches!(result, Err(AccountQuotaError::NeedsReauth)));
+    manager
+        .refresh_account_with("bob", None, |_| async { Ok(refreshed("bob-new")) })
+        .await
+        .unwrap();
+    let locks = manager.refresh_locks.lock().await;
+    assert!(!locks.contains_key("alice"));
+    assert_eq!(locks["bob"].strong_count(), 0);
+}
+
 // 以下测试只在能切号的平台（macOS）上有意义：其他平台 status 不读钥匙串、切换直接报不支持。
 #[cfg(target_os = "macos")]
 mod switching {

@@ -27,7 +27,6 @@ fn require_proxy_app(app_type: &str) -> Result<crate::app_config::AppType, Strin
     Ok(app)
 }
 
-/// 有直连 / 路由模式的应用（含 Claude Desktop）：进出路由、换路由、看模式。
 fn require_mode_app(app_type: &str) -> Result<crate::app_config::AppType, String> {
     let app = crate::app_config::AppType::from_str(app_type)
         .map_err(|error| format!("无效的应用类型: {error}"))?;
@@ -259,12 +258,6 @@ pub async fn get_global_proxy_config(
         .map_err(|e| e.to_string())
 }
 
-/// 更新全局代理配置
-///
-/// 更新统一的全局配置字段，四行镜像写，各应用自己的重试和超时不碰。设置页的按钮写着
-/// 「保存并重启服务」：服务在跑时地址或端口变了就重启、再按新地址重写接上路由的客户端
-/// （含 Claude Desktop 的模型映射卡），日志开关实时生效；只写库的话服务还在旧端口上听、
-/// 客户端也还指着旧端口。
 #[tauri::command]
 pub async fn update_global_proxy_config(
     state: tauri::State<'_, AppState>,
@@ -300,7 +293,6 @@ pub(crate) async fn save_proxy_client_host(state: &AppState, host: &str) -> Resu
     crate::mode::controller::save_proxy_client_host(state, host).await
 }
 
-/// 按当前的代理地址重写接上路由的客户端（含 Claude Desktop 的路由模式）。
 async fn resync_proxy_clients(state: &AppState) -> Result<(), String> {
     crate::mode::controller::resync_routes(state).await
 }

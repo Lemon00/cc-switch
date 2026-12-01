@@ -668,15 +668,14 @@ pub fn run() {
             commands::resync_mcp_to_apps,
             // Prompt management
             commands::get_prompts,
+            commands::get_prompt_summaries,
+            commands::get_prompt_snapshot,
             commands::upsert_prompt,
             commands::delete_prompt,
             commands::enable_prompt,
             commands::import_prompt_from_file,
             commands::get_current_prompt_file_content,
             commands::get_prompt_file_location,
-            // Pi native provider and session views
-            // Oh My Pi native provider and session views
-            // Profile management (项目配置方案)
             commands::list_profiles,
             commands::create_profile,
             commands::update_profile,
@@ -900,9 +899,6 @@ pub fn run() {
             commands::get_opencode_live_provider_ids,
             commands::get_opencode_default_model,
             commands::set_opencode_default_model,
-            // OpenClaw specific
-            // Hermes specific
-            // Global upstream proxy
             commands::get_global_proxy_url,
             commands::set_global_proxy_url,
             commands::test_proxy_url,
@@ -937,9 +933,6 @@ pub fn run() {
             commands::read_omo_slim_local_file,
             commands::get_current_omo_slim_provider_id,
             commands::disable_current_omo_slim,
-            // Workspace files (OpenClaw)
-            // Daily memory files (OpenClaw workspace)
-            // lightweight mode (for testing or low-resource environments)
             commands::enter_lightweight_mode,
             commands::exit_lightweight_mode,
             commands::is_lightweight_mode,
@@ -1057,6 +1050,9 @@ static USER_EXIT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 /// 串行、一次性执行退出清理；中断的清理可由下一位调用者重试。
 pub async fn run_exit_cleanup_once(app_handle: &tauri::AppHandle) {
+    // Settings restarts and updater callbacks also enter here, without going
+    // through ExitRequested. Stop new startup/maintenance work on those paths.
+    startup::stop_background_jobs();
     // 包括更新/目录重启在内的每个入口都必须等初始化写入结束。
     crate::init_status::wait_for_startup().await;
     EXIT_CLEANUP_COORD
@@ -1071,14 +1067,20 @@ pub async fn run_exit_cleanup_once(app_handle: &tauri::AppHandle) {
 /// 客户端不能一直指着代理：开机自启默认关闭，CC Switch 一关客户端就连不上了。
 pub async fn cleanup_before_exit(app_handle: &tauri::AppHandle) {
     if let Some(state) = app_handle.try_state::<store::AppState>() {
-        crate::mode::controller::detach_all(state.inner()).await;
+        let detached = crate::mode::controller::detach_all_checked(state.inner()).await;
         // 切换后几秒内退出：给开着的 Claude Code 会话写的空值墓碑现在删掉（刚写的最多等 3 秒），
         // 不留到下次启动
-        let _ = tokio::task::spawn_blocking(
+        if let Err(error) = tokio::task::spawn_blocking(
             crate::services::provider::claude_direct::finish_tombstones_before_exit,
         )
-        .await;
-        log::info!("退出清理完成：客户端已指回直连，代理已停止");
+        .await
+        {
+            log::warn!("退出时清理 Claude 配置任务失败: {error}");
+        }
+        match detached {
+            Ok(()) => log::info!("退出清理完成：客户端已指回直连，代理已停止"),
+            Err(error) => log::warn!("退出清理未全部完成: {}", error_for_log(&error)),
+        }
     }
 }
 
@@ -1107,11 +1109,13 @@ fn cleanup_before_system_exit(app_handle: &tauri::AppHandle) {
     let finished = tauri::async_runtime::block_on(async move {
         tokio::time::timeout(SYSTEM_EXIT_CLEANUP_TIMEOUT, task).await
     });
-    if finished.is_err() {
-        log::warn!(
+    match finished {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => log::warn!("系统退出清理任务失败: {error}"),
+        Err(_) => log::warn!(
             "退出清理 {} 秒内没做完，直接退出",
             SYSTEM_EXIT_CLEANUP_TIMEOUT.as_secs()
-        );
+        ),
     }
 }
 
@@ -1155,7 +1159,8 @@ pub(crate) async fn wait_for_db_quiescent(app_handle: &tauri::AppHandle) {
     };
     let db = state.db.clone();
     match tauri::async_runtime::spawn_blocking(move || db.is_providers_empty()).await {
-        Ok(_) => log::debug!("退出前已等待数据库连接空闲"),
+        Ok(Ok(_)) => log::debug!("退出前已等待数据库连接空闲"),
+        Ok(Err(error)) => log::warn!("退出前检查数据库连接失败: {error}"),
         Err(e) => log::warn!("退出前等待数据库空闲失败: {e}"),
     }
 }

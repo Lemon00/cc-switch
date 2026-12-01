@@ -53,8 +53,6 @@ export function UniversalProviderFormModal({
   // 应用启用状态
   const [claudeEnabled, setClaudeEnabled] = useState(true);
   const [codexEnabled, setCodexEnabled] = useState(true);
-  // Preserve archived preferences when editing; they are never projected by this distribution.
-  const legacyGeminiEnabled = editingProvider?.apps.gemini ?? false;
   // 模型配置
   const [models, setModels] = useState<UniversalProviderModels>({});
   // 保存并同步确认弹窗
@@ -85,7 +83,10 @@ export function UniversalProviderFormModal({
       setNotes(editingProvider.notes || "");
       setClaudeEnabled(editingProvider.apps.claude);
       setCodexEnabled(editingProvider.apps.codex);
-      setModels(editingProvider.models || {});
+      setModels({
+        claude: editingProvider.models?.claude,
+        codex: editingProvider.models?.codex,
+      });
       // 尝试匹配预设
       const preset = universalProviderPresets.find(
         (p) => p.providerType === editingProvider.providerType,
@@ -211,7 +212,6 @@ export function UniversalProviderFormModal({
       provider.apps = {
         claude: claudeEnabled,
         codex: codexEnabled,
-        gemini: legacyGeminiEnabled,
       };
       provider.models = models;
       provider.websiteUrl = websiteUrl.trim() || undefined;
@@ -227,7 +227,6 @@ export function UniversalProviderFormModal({
     notes,
     claudeEnabled,
     codexEnabled,
-    legacyGeminiEnabled,
     models,
     selectedPreset,
   ]);

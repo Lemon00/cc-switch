@@ -18,7 +18,7 @@ export async function deleteProviderAndRefresh(
   try {
     const deleted = await providersApi.delete(id, app);
     if (deleted) {
-      await invalidateProviderCaches(client, app, "delete");
+      await invalidateProviderCaches(client, app, "delete", [id]);
       await refreshProviderTray();
     }
     return deleted;

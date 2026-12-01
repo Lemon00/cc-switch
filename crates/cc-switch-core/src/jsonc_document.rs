@@ -18,7 +18,9 @@ pub struct JsoncDocument {
 }
 
 impl JsoncDocument {
-    pub fn parse(source: &str) -> Result<Self, AppError> {
+    /// Read-only consumers need the semantic object, not an editable syntax tree
+    /// and copies of the original source/value. Keep root validation shared.
+    pub(crate) fn parse_value(source: &str) -> Result<Value, AppError> {
         let semantic: Value = json5::from_str(source)
             .map_err(|e| AppError::Config(format!("Failed to parse JSONC config: {e}")))?;
         if !semantic.is_object() {
@@ -26,6 +28,11 @@ impl JsoncDocument {
                 "JSONC config root must be a JSON object".into(),
             ));
         }
+        Ok(semantic)
+    }
+
+    pub fn parse(source: &str) -> Result<Self, AppError> {
+        let semantic = Self::parse_value(source)?;
         let text = parse_round_trip(source)?;
         Ok(Self {
             original_source: source.to_string(),
@@ -581,6 +588,25 @@ fn reindent_json5_block(source: &str, parent_indent: &str, line_ending: &str) ->
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn semantic_reads_match_editable_documents() {
+        for source in [
+            "{}",
+            "{/* 注释 */provider: {demo: {name: '示例',},},}\r\n",
+            r#"{"escaped\u006bey": [1, true, null], "duplicate": 1, "duplicate": 2}"#,
+            "{\"model\":\"demo\"} // 😀",
+        ] {
+            let value = JsoncDocument::parse_value(source).unwrap();
+            let editable = JsoncDocument::parse(source).unwrap();
+            assert_eq!(&value, editable.value());
+            assert_eq!(editable.validated_source().unwrap(), source);
+        }
+        for source in ["", "{broken", "[]", "null", "42", "\"text\""] {
+            assert!(JsoncDocument::parse_value(source).is_err());
+            assert!(JsoncDocument::parse(source).is_err());
+        }
+    }
 
     #[test]
     fn preserves_comments_and_unchanged_nodes_with_both_line_endings() {

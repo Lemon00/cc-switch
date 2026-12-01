@@ -749,6 +749,46 @@ describe("UnifiedSkillsPanel", () => {
       expect.anything(),
     );
   });
+  it("reports a failed update query instead of treating cached empty data as success", async () => {
+    m.installed = [makeSkill()];
+    m.checkUpdates.mockResolvedValueOnce({
+      data: { updates: [], failures: [] },
+      isError: true,
+      error: new Error("update query failed"),
+    });
+    renderPanel();
+    await userEvent.click(
+      screen.getByRole("button", { name: "skills.checkUpdates" }),
+    );
+    await waitFor(() =>
+      expect(m.toastError).toHaveBeenCalledWith("common.error", {
+        description: "Error: update query failed",
+      }),
+    );
+    expect(m.toastSuccess).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole("button", {
+        name: "skillsPage.confirm.updateAllButton",
+      }),
+    ).not.toBeInTheDocument();
+  });
+  it("reports a failed unmanaged scan instead of saying no Skills were found", async () => {
+    m.scanUnmanaged.mockResolvedValueOnce({
+      data: [],
+      isError: true,
+      error: new Error("scan failed"),
+    });
+    renderPanel();
+    await userEvent.click(
+      screen.getByRole("button", { name: "skillsPage.importCount" }),
+    );
+    await waitFor(() =>
+      expect(m.toastError).toHaveBeenCalledWith("common.error", {
+        description: "Error: scan failed",
+      }),
+    );
+    expect(m.toastSuccess).not.toHaveBeenCalled();
+  });
   it("shows which repositories the update check could not read", () => {
     m.installed = [makeSkill()];
     m.repoFailures = [

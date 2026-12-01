@@ -3,7 +3,12 @@ import { formatJSON } from "@/utils/formatters";
 import { javascript } from "@codemirror/lang-javascript";
 import { json } from "@codemirror/lang-json";
 import { Diagnostic, linter } from "@codemirror/lint";
-import { Annotation, EditorSelection, EditorState } from "@codemirror/state";
+import {
+  Annotation,
+  Compartment,
+  EditorSelection,
+  EditorState,
+} from "@codemirror/state";
 import { oneDark } from "@codemirror/theme-one-dark";
 import { placeholder } from "@codemirror/view";
 import { EditorView, basicSetup } from "codemirror";
@@ -90,6 +95,7 @@ const JsonEditor: React.FC<JsonEditorProps> = ({
   const { t } = useTranslation();
   const editorRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const configuration = useMemo(() => new Compartment(), []);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   const hasExplicitHeight = height !== undefined;
@@ -180,7 +186,6 @@ const JsonEditor: React.FC<JsonEditorProps> = ({
       },
     });
     const extensions = [
-      basicSetup,
       language === "javascript" ? javascript() : json(),
       placeholder(placeholderText || ""),
       baseTheme,
@@ -192,7 +197,7 @@ const JsonEditor: React.FC<JsonEditorProps> = ({
         ariaLabel ? { "aria-label": ariaLabel } : {},
       ),
       EditorView.updateListener.of((update) => {
-        if (!readOnly && update.docChanged) {
+        if (!update.state.readOnly && update.docChanged) {
           // CodeMirror 会把外部同步 dispatch 也标记为 docChanged。只有当
           // 本次 ViewUpdate 中的事务全部来自外部同步时才跳过；使用 every
           // 保证与用户输入合并的更新不会被误吞。
@@ -241,10 +246,17 @@ const JsonEditor: React.FC<JsonEditorProps> = ({
         }),
       );
     }
-    // 创建初始状态
+    if (viewRef.current) {
+      viewRef.current.dispatch({
+        effects: configuration.reconfigure(extensions),
+      });
+      return;
+    }
+    // Keep document, history, selection and focus for this mount. Configuration
+    // changes replace only the compartment, never the editor's state or DOM.
     const state = EditorState.create({
       doc: value,
-      extensions,
+      extensions: [basicSetup, configuration.of(extensions)],
     });
     // 创建编辑器视图
     const view = new EditorView({
@@ -252,12 +264,8 @@ const JsonEditor: React.FC<JsonEditorProps> = ({
       parent: editorRef.current,
     });
     viewRef.current = view;
-    // 清理函数
-    return () => {
-      view.destroy();
-      viewRef.current = null;
-    };
   }, [
+    configuration,
     ariaLabel,
     darkMode,
     hasExplicitHeight,
@@ -267,6 +275,13 @@ const JsonEditor: React.FC<JsonEditorProps> = ({
     readOnly,
     rows,
   ]);
+  useEffect(
+    () => () => {
+      viewRef.current?.destroy();
+      viewRef.current = null;
+    },
+    [],
+  );
   // 当 value 从外部改变时更新编辑器内容
   useEffect(() => {
     if (viewRef.current) {

@@ -7,7 +7,6 @@ export const metadataFilledAnything = (before: unknown, after: unknown) =>
   JSON.stringify(before) !== JSON.stringify(after);
 const isBlank = (value: unknown) =>
   value === undefined || value === null || String(value).trim() === "";
-/** 只认文字和图片两种输入（Codex / OpenClaw / Pi 的模态字段只有这两种）。 */
 function textImageModalities(
   modalities: string[] | undefined,
 ): string[] | undefined {

@@ -2,9 +2,9 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { usePromptActions } from "@/hooks/usePromptActions";
 import type { AppId, Prompt } from "@/lib/api";
+import type { PromptSnapshot } from "@/lib/api/prompts";
 const mocks = vi.hoisted(() => ({
-  getPrompts: vi.fn(),
-  getCurrentFileContent: vi.fn(),
+  getSnapshot: vi.fn(),
   enablePrompt: vi.fn(),
   upsertPrompt: vi.fn(),
   deletePrompt: vi.fn(),
@@ -13,8 +13,7 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("@/lib/api", () => ({
   promptsApi: {
-    getPrompts: mocks.getPrompts,
-    getCurrentFileContent: mocks.getCurrentFileContent,
+    getSnapshot: mocks.getSnapshot,
     enablePrompt: mocks.enablePrompt,
     upsertPrompt: mocks.upsertPrompt,
     deletePrompt: mocks.deletePrompt,
@@ -60,10 +59,16 @@ function renderPromptActions(initialAppId: AppId) {
     initialProps: { appId: initialAppId },
   });
 }
+function snapshot(
+  prompts: Record<string, Prompt>,
+  fileContent: string | null = null,
+): PromptSnapshot {
+  return { prompts, fileContent };
+}
 describe("usePromptActions reload concurrency", () => {
   it("keeps imported prototype-like IDs during an optimistic toggle", async () => {
     const initialPrompts = makePrompts("__proto__", "Imported Prompt");
-    mocks.getPrompts.mockResolvedValue(initialPrompts);
+    mocks.getSnapshot.mockResolvedValue(snapshot(initialPrompts));
     const enable = createDeferred<void>();
     mocks.enablePrompt.mockReturnValueOnce(enable.promise);
     const { result } = renderPromptActions("claude");
@@ -84,9 +89,7 @@ describe("usePromptActions reload concurrency", () => {
   beforeEach(() => {
     // 提示词列表有本地缓存（先显示上次的结果），用例之间不能互相带过去
     localStorage.clear();
-    mocks.getPrompts.mockReset();
-    mocks.getCurrentFileContent.mockReset();
-    mocks.getCurrentFileContent.mockResolvedValue(null);
+    mocks.getSnapshot.mockReset();
     mocks.enablePrompt.mockReset();
     mocks.enablePrompt.mockResolvedValue(undefined);
     mocks.upsertPrompt.mockReset();
@@ -97,13 +100,10 @@ describe("usePromptActions reload concurrency", () => {
     mocks.toastSuccess.mockReset();
   });
   it("does not let an older app request overwrite the current app", async () => {
-    const claudeRequest = createDeferred<Record<string, Prompt>>();
-    const codexRequest = createDeferred<Record<string, Prompt>>();
-    mocks.getPrompts.mockImplementation((appId: AppId) =>
+    const claudeRequest = createDeferred<PromptSnapshot>();
+    const codexRequest = createDeferred<PromptSnapshot>();
+    mocks.getSnapshot.mockImplementation((appId: AppId) =>
       appId === "claude" ? claudeRequest.promise : codexRequest.promise,
-    );
-    mocks.getCurrentFileContent.mockImplementation(
-      async (appId: AppId) => `${appId} live content`,
     );
     const { result, rerender } = renderPromptActions("claude");
     let claudeReload!: Promise<boolean>;
@@ -115,7 +115,12 @@ describe("usePromptActions reload concurrency", () => {
     act(() => {
       codexReload = result.current.reload();
     });
-    codexRequest.resolve(makePrompts("codex-prompt", "Codex Prompt"));
+    codexRequest.resolve(
+      snapshot(
+        makePrompts("codex-prompt", "Codex Prompt"),
+        "codex live content",
+      ),
+    );
     await act(async () => {
       await codexReload;
     });
@@ -123,7 +128,12 @@ describe("usePromptActions reload concurrency", () => {
       makePrompts("codex-prompt", "Codex Prompt"),
     );
     expect(result.current.currentFileContent).toBe("codex live content");
-    claudeRequest.resolve(makePrompts("claude-prompt", "Claude Prompt"));
+    claudeRequest.resolve(
+      snapshot(
+        makePrompts("claude-prompt", "Claude Prompt"),
+        "claude live content",
+      ),
+    );
     await act(async () => {
       await claudeReload;
     });
@@ -131,16 +141,15 @@ describe("usePromptActions reload concurrency", () => {
       makePrompts("codex-prompt", "Codex Prompt"),
     );
     expect(result.current.currentFileContent).toBe("codex live content");
-    expect(mocks.getCurrentFileContent).toHaveBeenCalledTimes(1);
-    expect(mocks.getCurrentFileContent).toHaveBeenCalledWith("codex");
+    expect(mocks.getSnapshot).toHaveBeenCalledTimes(2);
+    expect(mocks.getSnapshot).toHaveBeenLastCalledWith("codex");
   });
   it("keeps the newer result when same-app reloads finish out of order", async () => {
-    const olderRequest = createDeferred<Record<string, Prompt>>();
-    const newerRequest = createDeferred<Record<string, Prompt>>();
-    mocks.getPrompts
+    const olderRequest = createDeferred<PromptSnapshot>();
+    const newerRequest = createDeferred<PromptSnapshot>();
+    mocks.getSnapshot
       .mockReturnValueOnce(olderRequest.promise)
       .mockReturnValueOnce(newerRequest.promise);
-    mocks.getCurrentFileContent.mockResolvedValue("latest live content");
     const { result } = renderPromptActions("claude");
     let olderReload!: Promise<boolean>;
     let newerReload!: Promise<boolean>;
@@ -148,11 +157,21 @@ describe("usePromptActions reload concurrency", () => {
       olderReload = result.current.reload();
       newerReload = result.current.reload();
     });
-    newerRequest.resolve(makePrompts("newer-prompt", "Newer Prompt"));
+    newerRequest.resolve(
+      snapshot(
+        makePrompts("newer-prompt", "Newer Prompt"),
+        "latest live content",
+      ),
+    );
     await act(async () => {
       await newerReload;
     });
-    olderRequest.resolve(makePrompts("older-prompt", "Older Prompt"));
+    olderRequest.resolve(
+      snapshot(
+        makePrompts("older-prompt", "Older Prompt"),
+        "older live content",
+      ),
+    );
     await act(async () => {
       await olderReload;
     });
@@ -160,12 +179,12 @@ describe("usePromptActions reload concurrency", () => {
       makePrompts("newer-prompt", "Newer Prompt"),
     );
     expect(result.current.currentFileContent).toBe("latest live content");
-    expect(mocks.getCurrentFileContent).toHaveBeenCalledTimes(1);
+    expect(mocks.getSnapshot).toHaveBeenCalledTimes(2);
   });
   it("ignores an older request error while the current app is loading", async () => {
-    const claudeRequest = createDeferred<Record<string, Prompt>>();
-    const codexRequest = createDeferred<Record<string, Prompt>>();
-    mocks.getPrompts.mockImplementation((appId: AppId) =>
+    const claudeRequest = createDeferred<PromptSnapshot>();
+    const codexRequest = createDeferred<PromptSnapshot>();
+    mocks.getSnapshot.mockImplementation((appId: AppId) =>
       appId === "claude" ? claudeRequest.promise : codexRequest.promise,
     );
     const { result, rerender } = renderPromptActions("claude");
@@ -185,7 +204,7 @@ describe("usePromptActions reload concurrency", () => {
     });
     expect(result.current.loading).toBe(true);
     expect(mocks.toastError).not.toHaveBeenCalled();
-    codexRequest.resolve(makePrompts("codex-prompt", "Codex Prompt"));
+    codexRequest.resolve(snapshot(makePrompts("codex-prompt", "Codex Prompt")));
     await act(async () => {
       await codexReload;
     });
@@ -196,8 +215,8 @@ describe("usePromptActions reload concurrency", () => {
     expect(mocks.toastError).not.toHaveBeenCalled();
   });
   it("does not show an error when a pending reload fails after unmount", async () => {
-    const request = createDeferred<Record<string, Prompt>>();
-    mocks.getPrompts.mockReturnValue(request.promise);
+    const request = createDeferred<PromptSnapshot>();
+    mocks.getSnapshot.mockReturnValue(request.promise);
     const { result, unmount } = renderPromptActions("claude");
     let reload!: Promise<boolean>;
     act(() => {
@@ -212,10 +231,9 @@ describe("usePromptActions reload concurrency", () => {
   });
   it("hides the previous app prompts when the new app reload fails", async () => {
     const claudePrompts = makePrompts("claude-prompt", "Claude Prompt");
-    mocks.getPrompts
-      .mockResolvedValueOnce(claudePrompts)
+    mocks.getSnapshot
+      .mockResolvedValueOnce(snapshot(claudePrompts, "claude live content"))
       .mockRejectedValueOnce(new Error("Codex load failed"));
-    mocks.getCurrentFileContent.mockResolvedValueOnce("claude live content");
     const { result, rerender } = renderPromptActions("claude");
     await act(async () => {
       expect(await result.current.reload()).toBe(true);
@@ -237,8 +255,8 @@ describe("usePromptActions reload concurrency", () => {
     const claudePrompts = makePrompts("claude-prompt", "Claude Prompt");
     const codexPrompts = makePrompts("codex-prompt", "Codex Prompt");
     const enableRequest = createDeferred<void>();
-    mocks.getPrompts.mockImplementation(async (appId: AppId) =>
-      appId === "claude" ? claudePrompts : codexPrompts,
+    mocks.getSnapshot.mockImplementation(async (appId: AppId) =>
+      snapshot(appId === "claude" ? claudePrompts : codexPrompts),
     );
     mocks.enablePrompt.mockReturnValueOnce(enableRequest.promise);
     const { result, rerender } = renderPromptActions("claude");
@@ -275,8 +293,8 @@ describe("usePromptActions reload concurrency", () => {
       content: "Saved content",
       enabled: false,
     };
-    mocks.getPrompts
-      .mockResolvedValueOnce(initialPrompts)
+    mocks.getSnapshot
+      .mockResolvedValueOnce(snapshot(initialPrompts))
       .mockRejectedValueOnce(new Error("refresh failed"));
     const { result } = renderPromptActions("claude");
     await act(async () => {
@@ -297,13 +315,74 @@ describe("usePromptActions reload concurrency", () => {
       closeButton: true,
     });
   });
+  it("retains the complete last snapshot when a native read fails", async () => {
+    const prompts = makePrompts("active", "Active Prompt");
+    prompts.active.enabled = true;
+    mocks.getSnapshot
+      .mockResolvedValueOnce(snapshot(prompts, prompts.active.content))
+      .mockRejectedValueOnce(new Error("native file unreadable"));
+    const { result } = renderPromptActions("claude");
+    await act(async () => {
+      expect(await result.current.reload()).toBe(true);
+    });
+    await act(async () => {
+      expect(await result.current.reload()).toBe(false);
+    });
+    expect(result.current.prompts).toEqual(prompts);
+    expect(result.current.currentFileContent).toBe(prompts.active.content);
+    expect(result.current.getLatestPrompts()).toEqual(prompts);
+    expect(mocks.toastError).toHaveBeenCalledWith("prompts.loadFailed");
+  });
+  it("uses the visible list instead of reparsing local storage on every refresh", async () => {
+    const storageRead = vi.spyOn(Storage.prototype, "getItem");
+    try {
+      mocks.getSnapshot.mockResolvedValue(
+        snapshot(makePrompts("active", "Prompt")),
+      );
+      const { result, rerender } = renderPromptActions("claude");
+      await act(async () => {
+        await result.current.reload();
+      });
+      await act(async () => {
+        await result.current.reload();
+      });
+      expect(storageRead).toHaveBeenCalledTimes(1);
+      rerender({ appId: "codex" });
+      await act(async () => {
+        await result.current.reload();
+      });
+      expect(storageRead).toHaveBeenCalledTimes(2);
+      expect(storageRead).toHaveBeenLastCalledWith(
+        "cc-switch-cache:prompts.codex.v1",
+      );
+    } finally {
+      storageRead.mockRestore();
+    }
+  });
+  it("saves with the native bytes belonging to the displayed snapshot", async () => {
+    const prompts = makePrompts("active", "Active Prompt");
+    prompts.active.enabled = true;
+    mocks.getSnapshot.mockResolvedValue(snapshot(prompts, "  中文\r\n"));
+    const { result } = renderPromptActions("codex");
+    await act(async () => {
+      await result.current.reload();
+    });
+    const edited = { ...prompts.active, content: "draft" };
+    await act(async () => {
+      await result.current.savePrompt("active", edited);
+    });
+    expect(mocks.upsertPrompt).toHaveBeenCalledWith("codex", "active", edited, {
+      prompt: prompts.active,
+      fileContent: "  中文\r\n",
+    });
+  });
   it("keeps a deleted prompt removed when the follow-up reload fails", async () => {
     const initialPrompts = {
       ...makePrompts("keep", "Keep Prompt"),
       ...makePrompts("remove", "Remove Prompt"),
     };
-    mocks.getPrompts
-      .mockResolvedValueOnce(initialPrompts)
+    mocks.getSnapshot
+      .mockResolvedValueOnce(snapshot(initialPrompts))
       .mockRejectedValueOnce(new Error("refresh failed"));
     const { result } = renderPromptActions("claude");
     await act(async () => {
@@ -318,8 +397,8 @@ describe("usePromptActions reload concurrency", () => {
   });
   it("keeps an optimistic toggle when the follow-up reload fails", async () => {
     const initialPrompts = makePrompts("toggle", "Toggle Prompt");
-    mocks.getPrompts
-      .mockResolvedValueOnce(initialPrompts)
+    mocks.getSnapshot
+      .mockResolvedValueOnce(snapshot(initialPrompts))
       .mockRejectedValueOnce(new Error("refresh failed"));
     const { result } = renderPromptActions("claude");
     await act(async () => {

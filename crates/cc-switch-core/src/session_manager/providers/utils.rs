@@ -68,6 +68,7 @@ pub struct FileParseCache {
 
 struct CachedParse {
     modified: Option<SystemTime>,
+    created: Option<SystemTime>,
     len: u64,
     meta: Option<SessionMeta>,
 }
@@ -84,27 +85,33 @@ impl FileParseCache {
     where
         F: Fn(&Path) -> io::Result<Option<SessionMeta>>,
     {
-        // 锁中毒（上次扫描 panic）时丢掉旧缓存重来，不影响本次结果
-        let mut previous = match self.entries.lock() {
-            Ok(mut guard) => std::mem::take(&mut *guard),
-            Err(poisoned) => {
-                let mut guard = poisoned.into_inner();
-                guard.clear();
-                HashMap::new()
-            }
-        };
+        // Serialize scans of this provider. Otherwise a concurrent scan takes an
+        // empty cache while the first parses, repeats all I/O and can publish an
+        // older snapshot last. Other providers use independent cache instances.
+        let mut guard = self.entries.lock().unwrap_or_else(|poisoned| {
+            let mut guard = poisoned.into_inner();
+            guard.clear();
+            guard
+        });
+        let mut previous = std::mem::take(&mut *guard);
 
         let mut next = HashMap::with_capacity(files.len());
         let mut sessions = Vec::new();
         for path in files {
-            let (modified, len) = match std::fs::metadata(&path) {
-                Ok(meta) => (meta.modified().ok(), meta.len()),
+            let (modified, created, len) = match std::fs::metadata(&path) {
+                Ok(meta) => (meta.modified().ok(), meta.created().ok(), meta.len()),
                 Err(_) => continue,
             };
-            let meta = match previous.remove(&path) {
-                Some(entry) if entry.modified == modified && entry.len == len => entry.meta,
+            let (meta, parsed) = match previous.remove(&path) {
+                Some(entry)
+                    if entry.modified == modified
+                        && entry.created == created
+                        && entry.len == len =>
+                {
+                    (entry.meta, false)
+                }
                 _ => match parse(&path) {
-                    Ok(meta) => meta,
+                    Ok(meta) => (meta, true),
                     // 读不了（权限、被占用等）不缓存：否则恢复读取后文件没变，
                     // 会一直命中「没有会话」，直到文件改动或重启
                     Err(err) => {
@@ -116,19 +123,29 @@ impl FileParseCache {
             if let Some(meta) = &meta {
                 sessions.push(meta.clone());
             }
+            // A native writer can append or replace a file while it is parsed.
+            // Return this read, but do not retain it under an earlier stamp.
+            if parsed
+                && !std::fs::metadata(&path).is_ok_and(|after| {
+                    after.modified().ok() == modified
+                        && after.created().ok() == created
+                        && after.len() == len
+                })
+            {
+                continue;
+            }
             next.insert(
                 path,
                 CachedParse {
                     modified,
+                    created,
                     len,
                     meta,
                 },
             );
         }
 
-        if let Ok(mut guard) = self.entries.lock() {
-            *guard = next;
-        }
+        *guard = next;
         sessions
     }
 }
@@ -259,7 +276,6 @@ pub fn extract_text(content: &Value) -> String {
 fn extract_text_from_item(item: &Value) -> Option<String> {
     let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
 
-    // Anthropic uses tool_use; Pi's assistant messages use toolCall.
     if matches!(item_type, "tool_use" | "toolCall") {
         let name = item
             .get("name")
@@ -628,6 +644,58 @@ mod tests {
         std::fs::write(&a, "alpha").unwrap();
         assert_eq!(ids(cache.scan(files, parse)), ["alpha", "beta-2"]);
         assert_eq!(calls.get(), 5);
+    }
+
+    #[test]
+    fn file_parse_cache_does_not_retain_a_file_changed_during_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(&path, "before").unwrap();
+        let cache = FileParseCache::new();
+        let first = cache.scan(vec![path.clone()], |path| {
+            let meta = meta_from_file(path);
+            std::fs::write(path, "after append").unwrap();
+            Ok(meta)
+        });
+        assert_eq!(first[0].session_id, "before");
+        assert!(cache.entries.lock().unwrap().is_empty());
+        let next = cache.scan(vec![path], |path| Ok(meta_from_file(path)));
+        assert_eq!(next[0].session_id, "after append");
+    }
+
+    #[test]
+    fn concurrent_file_scans_share_the_completed_parse() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(&path, "session").unwrap();
+        let cache = Arc::new(FileParseCache::new());
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (repeated_tx, repeated_rx) = mpsc::channel();
+        let first_cache = Arc::clone(&cache);
+        let first_path = path.clone();
+        let first = std::thread::spawn(move || {
+            first_cache.scan(vec![first_path], |path| {
+                started_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(meta_from_file(path))
+            })
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let second = std::thread::spawn(move || {
+            cache.scan(vec![path], |path| {
+                repeated_tx.send(()).unwrap();
+                Ok(meta_from_file(path))
+            })
+        });
+        let repeated_before_release = repeated_rx.recv_timeout(Duration::from_millis(100)).is_ok();
+        release_tx.send(()).unwrap();
+        assert_eq!(first.join().unwrap()[0].session_id, "session");
+        assert_eq!(second.join().unwrap()[0].session_id, "session");
+        assert!(!repeated_before_release);
+        assert!(repeated_rx.try_recv().is_err());
     }
 
     #[test]

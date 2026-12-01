@@ -1,3 +1,4 @@
+import type { PresetIdentity } from "./presetIdentity";
 /**
  * 预设供应商配置模板
  */
@@ -65,8 +66,9 @@ export interface ProviderPreset extends PresetFamilyFields {
   // 缺省时后端基于 baseURL 自动尝试 /v1/models、/models 以及剥离已知兼容子路径后的变体。
   modelsUrl?: string;
 }
-export const providerPresets: ProviderPreset[] = [
+export const providerPresets: (ProviderPreset & PresetIdentity)[] = [
   {
+    id: "claude-claude-official",
     name: "Claude Official",
     websiteUrl: "https://www.anthropic.com/claude-code",
     settingsConfig: {
@@ -82,107 +84,8 @@ export const providerPresets: ProviderPreset[] = [
     icon: "anthropic",
     iconColor: "#D4915D",
   },
-  // ===== 赞助商预设：文件顺序与 README 赞助商表对齐（仅维护约定；应用内一律按显示名排序，不置顶）=====
   {
-    name: "Kimi",
-    family: "kimi",
-    planKey: "payg",
-    regionKey: "cn",
-    primePartner: true,
-    websiteUrl:
-      "https://platform.kimi.com?track_id=track-7cf2b91dcde043eda6ef9a95951a042c&aff=cc-switch",
-    settingsConfig: {
-      env: {
-        ANTHROPIC_BASE_URL: "https://api.moonshot.cn/anthropic",
-        ANTHROPIC_AUTH_TOKEN: "",
-        // 2026-11-03 盘点：K2 系列 2026-10-31 起对新用户停售、2026-12 月底
-        // 退役；默认改 K 系旗舰 kimi-k3.1-pro（1M 上下文，thinking 强制开启）
-        ANTHROPIC_MODEL: "kimi-k3.1-pro",
-        ANTHROPIC_DEFAULT_HAIKU_MODEL: "kimi-k3.1-pro",
-        ANTHROPIC_DEFAULT_SONNET_MODEL: "kimi-k3.1-pro",
-        ANTHROPIC_DEFAULT_OPUS_MODEL: "kimi-k3.1-pro",
-      },
-    },
-    category: "cn_official",
-    partnerPromotionKey: "kimi",
-    icon: "kimi",
-    iconColor: "#6366F1",
-  },
-  // API 开放平台海外/Global 变体：platform.kimi.ai + api.moonshot.ai 端点
-  {
-    name: "Kimi Global",
-    family: "kimi",
-    planKey: "payg",
-    regionKey: "intl",
-    websiteUrl:
-      "https://platform.kimi.ai?track_id=track-674ed6e2af924a5682a87421f7cf753a&aff=cc-switch",
-    settingsConfig: {
-      env: {
-        ANTHROPIC_BASE_URL: "https://api.moonshot.ai/anthropic",
-        ANTHROPIC_AUTH_TOKEN: "",
-        // 2026-11-03 盘点：K2 系列 2026-10-31 起对新用户停售、2026-12 月底
-        // 退役；默认改 K 系旗舰 kimi-k3.1-pro（1M 上下文，thinking 强制开启）
-        ANTHROPIC_MODEL: "kimi-k3.1-pro",
-        ANTHROPIC_DEFAULT_HAIKU_MODEL: "kimi-k3.1-pro",
-        ANTHROPIC_DEFAULT_SONNET_MODEL: "kimi-k3.1-pro",
-        ANTHROPIC_DEFAULT_OPUS_MODEL: "kimi-k3.1-pro",
-      },
-    },
-    category: "cn_official",
-    partnerPromotionKey: "kimi",
-    icon: "kimi",
-    iconColor: "#6366F1",
-  },
-  {
-    name: "Kimi For Coding",
-    family: "kimi",
-    planKey: "coding",
-    regionKey: "cn",
-    primePartner: true,
-    websiteUrl: "https://www.kimi.com/code/?aff=cc-switch",
-    settingsConfig: {
-      env: {
-        ANTHROPIC_BASE_URL: "https://api.kimi.com/coding/",
-        ANTHROPIC_AUTH_TOKEN: "",
-        // CLAUDE_CODE_MAX_CONTEXT_TOKENS 只对非 claude- 前缀模型 id 生效，
-        // 必须显式路由端点别名 kimi-for-coding（与 codex/hermes/opencode 预设一致）
-        ANTHROPIC_MODEL: "kimi-for-coding",
-        ANTHROPIC_DEFAULT_HAIKU_MODEL: "kimi-for-coding",
-        ANTHROPIC_DEFAULT_SONNET_MODEL: "kimi-for-coding",
-        ANTHROPIC_DEFAULT_OPUS_MODEL: "kimi-for-coding",
-        // 双键钉 256K：压缩窗口=min(模型窗口,值)，与窗口同值时行为等价于不设，
-        // 但显式钉住可屏蔽远程实验下发的更小压缩点；调整直接改 JSON，不出表单字段
-        CLAUDE_CODE_MAX_CONTEXT_TOKENS: "262144",
-        CLAUDE_CODE_AUTO_COMPACT_WINDOW: "262144",
-      },
-    },
-    category: "cn_official",
-    icon: "kimi",
-    iconColor: "#6366F1",
-  },
-  {
-    name: "Kimi For Coding Global",
-    family: "kimi",
-    planKey: "coding",
-    regionKey: "intl",
-    websiteUrl: "https://www.kimi.ai/code?aff=cc-switch",
-    settingsConfig: {
-      env: {
-        ANTHROPIC_BASE_URL: "https://api.kimi.ai/coding/",
-        ANTHROPIC_AUTH_TOKEN: "",
-        ANTHROPIC_MODEL: "kimi-for-coding",
-        ANTHROPIC_DEFAULT_HAIKU_MODEL: "kimi-for-coding",
-        ANTHROPIC_DEFAULT_SONNET_MODEL: "kimi-for-coding",
-        ANTHROPIC_DEFAULT_OPUS_MODEL: "kimi-for-coding",
-        CLAUDE_CODE_MAX_CONTEXT_TOKENS: "262144",
-        CLAUDE_CODE_AUTO_COMPACT_WINDOW: "262144",
-      },
-    },
-    category: "cn_official",
-    icon: "kimi",
-    iconColor: "#6366F1",
-  },
-  {
+    id: "claude-packycode",
     name: "PackyCode",
     websiteUrl: "https://www.packyapi.ai",
     apiKeyUrl: "https://www.packyapi.ai/register?aff=cc-switch",
@@ -205,6 +108,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "packycode",
   },
   {
+    id: "claude-apinebula",
     name: "APINebula",
     websiteUrl: "https://apinebula.ai",
     apiKeyUrl: "https://apinebula.ai/VjM74M",
@@ -221,6 +125,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "apinebula",
   },
   {
+    id: "claude-aicodemirror",
     name: "AICodeMirror",
     websiteUrl: "https://www.aicodemirror.ai",
     apiKeyUrl: "https://www.aicodemirror.ai/register?invitecode=9915W3",
@@ -238,6 +143,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "claude-patewayai",
     name: "PatewayAI",
     websiteUrl: "https://pateway.ai",
     apiKeyUrl: "https://pateway.ai/?ch=etzpm8&aff=WB6M6F67#/",
@@ -254,6 +160,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "pateway",
   },
   {
+    id: "claude-hao-ai",
     name: "hao.ai",
     websiteUrl: "https://hao.ai",
     apiKeyUrl: "https://hao.ai/invite/DTBZS3OR",
@@ -273,6 +180,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "haoai",
   },
   {
+    id: "claude-fennoai",
     name: "FennoAI",
     websiteUrl: "https://api.fenno.ai",
     apiKeyUrl:
@@ -289,6 +197,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "fenno",
   },
   {
+    id: "claude-runapi",
     name: "RunAPI",
     websiteUrl: "https://runapi.host",
     apiKeyUrl: "https://runapi.host/register?aff=iOKB",
@@ -305,6 +214,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "runapi",
   },
   {
+    id: "claude-openmodel",
     name: "OpenModel",
     websiteUrl: "https://www.openmodel.ai",
     apiKeyUrl: "https://www.openmodel.ai?ref=cc-switch",
@@ -320,6 +230,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "openmodel",
   },
   {
+    id: "claude-grooroute-pro",
     name: "GrooRoute Pro",
     websiteUrl: "https://grooroute.pro",
     apiKeyUrl: "https://grooroute.pro/sign-up?aff=qqm9",
@@ -337,6 +248,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "grooroute",
   },
   {
+    id: "claude-buytoken",
     name: "BuyToken",
     websiteUrl: "https://buytoken.work",
     apiKeyUrl: "https://buytoken.work/sign-up?aff=cc-switch",
@@ -356,6 +268,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "buytoken",
   },
   {
+    id: "claude-v-api",
     name: "V-API",
     websiteUrl: "https://gpt.ge",
     apiKeyUrl: "https://gpt.ge/signup?aff=URNP",
@@ -383,6 +296,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "vapi",
   },
   {
+    id: "claude-tokenfactory",
     name: "TokenFactory",
     nameKey: "providerForm.presets.tokenfactory",
     websiteUrl: "https://tokenfactory.cn",
@@ -409,6 +323,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "tokenfactory",
   },
   {
+    id: "claude-fluxa-token-plan",
     // FluxA AgentMarket 以合作价转售的百度智能云 TokenPlan：产品页写明
     // "purchase it through AgentMarket, then use Baidu AI Cloud's endpoint and
     // API key directly"，端点取其所链的百度国际站 Token Plan Enterprise 文档
@@ -441,6 +356,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "fluxa",
   },
   {
+    id: "claude-aigocode",
     name: "AIGoCode",
     websiteUrl: "https://aigocode.net",
     apiKeyUrl: "https://aigocode.net/invite/CC-SWITCH",
@@ -462,6 +378,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#5B7FFF",
   },
   {
+    id: "claude-qiniu",
     name: "Qiniu",
     nameKey: "providerForm.presets.qiniu",
     websiteUrl: "https://s.qiniu.com/nMvAvy",
@@ -479,6 +396,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "qiniu",
   },
   {
+    id: "claude-aicoding",
     name: "AICoding",
     websiteUrl: "https://aicoding.inc",
     apiKeyUrl: "https://aicoding.inc/i/CCSWITCH",
@@ -496,6 +414,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "claude-subrouter",
     name: "SubRouter",
     websiteUrl: "https://subrouter.ai",
     apiKeyUrl: "https://subrouter.ai/register?aff=l3ri",
@@ -511,6 +430,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "subrouter",
   },
   {
+    id: "claude-ospreyai",
     name: "OspreyAI",
     websiteUrl: "https://open.ospreyai.cn",
     apiKeyUrl: "https://open.ospreyai.cn",
@@ -529,6 +449,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "ospreyai",
   },
   {
+    id: "claude-shengsuanyun",
     name: "Shengsuanyun",
     nameKey: "providerForm.presets.shengsuanyun",
     websiteUrl: "https://www.shengsuanyun.com/?from=CH_4HHXMRYF",
@@ -549,6 +470,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "shengsuanyun",
   },
   {
+    id: "claude-88api",
     name: "88API",
     websiteUrl: "https://88api.ai",
     apiKeyUrl: "https://88api.ai/sign-up?aff=HSGY",
@@ -565,6 +487,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "88api",
   },
   {
+    id: "claude-apikey-fun",
     name: "APIKEY.FUN",
     websiteUrl: "https://apikey.fan",
     apiKeyUrl: "https://apikey.fan/register?aff=CCSwitch",
@@ -585,6 +508,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "apikeyfun",
   },
   {
+    id: "claude-9527code",
     name: "9527CODE",
     websiteUrl: "https://9527.codes",
     apiKeyUrl: "https://9527.codes/register?aff=e5zI",
@@ -605,6 +529,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "9527code",
   },
   {
+    id: "claude-claudeapi",
     name: "ClaudeAPI",
     websiteUrl: "https://www.apito.ai",
     apiKeyUrl: "https://console.apito.ai/agent/register/pQBql2buaqiX3dDS",
@@ -618,6 +543,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "claudeapi",
   },
   {
+    id: "claude-code0",
     name: "Code0",
     websiteUrl: "https://code0.ai",
     apiKeyUrl: "https://code0.ai/agent/register/B2XHxGjGmRvqgznY",
@@ -631,6 +557,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "code0",
   },
   {
+    id: "claude-teamorouter",
     name: "TeamoRouter",
     websiteUrl: "https://teamorouter.com",
     apiKeyUrl:
@@ -648,6 +575,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "teamorouter",
   },
   {
+    id: "claude-ppio",
     name: "PPIO",
     websiteUrl: "https://ppio.com",
     apiKeyUrl: "https://ppio.com/activity/ccswitch",
@@ -670,6 +598,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#2874FF",
   },
   {
+    id: "claude-claudecn",
     name: "ClaudeCN",
     websiteUrl: "https://claudecn.top",
     apiKeyUrl: "https://claudecn.ai/register?aff=HEL9",
@@ -685,6 +614,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "claudecn",
   },
   {
+    id: "claude-火山-agent-plan",
     name: "火山 Agent Plan",
     family: "volcengine",
     planKey: "agentPlan",
@@ -709,6 +639,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#3370FF",
   },
   {
+    id: "claude-火山-coding-plan",
     name: "火山 Coding Plan",
     family: "volcengine",
     planKey: "codingPlan",
@@ -733,6 +664,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#3370FF",
   },
   {
+    id: "claude-byteplus",
     name: "BytePlus",
     websiteUrl:
       "https://www.byteplus.com/en/product/modelark?utm_campaign=hw&utm_content=ccswitch&utm_medium=devrel_tool_web&utm_source=OWO&utm_term=ccswitch",
@@ -756,6 +688,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#3370FF",
   },
   {
+    id: "claude-volcengine-doubao",
     name: "Volcengine Doubao",
     family: "volcengine",
     planKey: "payg",
@@ -781,6 +714,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#3370FF",
   },
   {
+    id: "claude-siliconflow",
     name: "SiliconFlow",
     family: "siliconflow",
     regionKey: "cn",
@@ -804,6 +738,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#6E29F6",
   },
   {
+    id: "claude-siliconflow-en",
     name: "SiliconFlow en",
     family: "siliconflow",
     regionKey: "intl",
@@ -826,6 +761,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "claude-a6api",
     name: "A6API",
     websiteUrl: "https://www.a6api.vip",
     apiKeyUrl: "https://a6api.vip/register?aff=AqNr",
@@ -841,6 +777,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "a6api",
   },
   {
+    id: "claude-compshare",
     name: "Compshare",
     family: "compshare",
     planKey: "payg",
@@ -862,6 +799,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "claude-compshare-coding-plan",
     name: "Compshare Coding Plan",
     family: "compshare",
     planKey: "codingPlan",
@@ -883,6 +821,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "claude-ccsub",
     name: "CCSub",
     websiteUrl: "https://www.ccsub.net",
     apiKeyUrl: "https://www.ccsub.net/register?ref=Y6Z8DXEA",
@@ -898,6 +837,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "ccsub",
   },
   {
+    id: "claude-sssaicode",
     name: "SSSAiCode",
     websiteUrl: "https://sssaicodeapi.com",
     apiKeyUrl: "https://sssaicodeapi.com/register?ref=DCP0SM",
@@ -919,6 +859,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "claude-soleapi",
     name: "SoleAPI",
     websiteUrl: "https://soleapi.com",
     apiKeyUrl: "https://soleapi.com/r/ccswitch",
@@ -935,6 +876,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "soleapi",
   },
   {
+    id: "claude-micu",
     name: "Micu",
     websiteUrl: "https://www.micuapi.ai",
     apiKeyUrl: "https://www.micuapi.ai/register?aff=aOYQ",
@@ -952,6 +894,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "claude-rightcode",
     name: "RightCode",
     websiteUrl: "https://www.rightapi.ai",
     apiKeyUrl: "https://www.rightapi.ai/register?aff=CCSWITCH",
@@ -968,6 +911,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#E96B2C",
   },
   {
+    id: "claude-cubence",
     name: "Cubence",
     websiteUrl: "https://cubence.com",
     apiKeyUrl: "https://cubence.com/signup?code=CCSWITCH&source=ccs",
@@ -990,6 +934,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "claude-crazyrouter",
     name: "CrazyRouter",
     websiteUrl: "https://www.crazyrouter.com",
     apiKeyUrl: "https://www.crazyrouter.com/register?aff=OZcm&ref=cc-switch",
@@ -1007,6 +952,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "claude-dmxapi",
     name: "DMXAPI",
     websiteUrl: "https://www.dmxapi.cn",
     apiKeyUrl: "https://www.dmxapi.cn",
@@ -1024,6 +970,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "dmxapi",
   },
   {
+    id: "claude-sudocode-chat",
     name: "SudoCode.chat",
     family: "sudocode",
     websiteUrl: "https://sudocode.chat",
@@ -1045,6 +992,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "sudocode",
   },
   {
+    id: "claude-sudocode-us",
     name: "SudoCode.us",
     family: "sudocode",
     websiteUrl: "https://sudocode.us",
@@ -1061,6 +1009,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "sudocode-us",
   },
   {
+    id: "claude-xycai",
     name: "XycAi",
     websiteUrl: "https://xycai.us",
     apiKeyUrl: "https://xycai.us/register?aff=Uhu9",
@@ -1079,6 +1028,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "xycai",
   },
   {
+    id: "claude-modelflare",
     name: "Modelflare",
     websiteUrl: "https://modelflare.dev",
     apiKeyUrl:
@@ -1106,6 +1056,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "modelflare",
   },
   {
+    id: "claude-alltokens",
     name: "AllTokens",
     websiteUrl: "https://alltokens.cc",
     apiKeyUrl: "https://alltokens.cc/register",
@@ -1123,6 +1074,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "alltokens",
   },
   {
+    id: "claude-alltokens-si",
     name: "AllTokens SI",
     websiteUrl: "https://alltokens.si",
     // 站点关闭了个人注册（/api/status 的 register_enabled=false），只能企业注册
@@ -1147,6 +1099,7 @@ export const providerPresets: ProviderPreset[] = [
   },
   // ===== 非赞助商预设：应用内展示按显示名排序，此处文件顺序不影响展示 =====
   {
+    id: "claude-tu-zi",
     name: "Tu-zi",
     nameKey: "providerForm.presets.tuzi",
     websiteUrl: "https://api.tu-zi.com",
@@ -1169,6 +1122,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "tuzi",
   },
   {
+    id: "claude-amux",
     name: "Amux",
     websiteUrl: "https://amux.ai",
     apiKeyUrl: "https://amux.ai",
@@ -1182,6 +1136,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "amux",
   },
   {
+    id: "claude-atlascloud",
     name: "AtlasCloud",
     websiteUrl: "https://www.atlascloud.ai/console/coding-plan",
     apiKeyUrl: "https://www.atlascloud.ai/console/coding-plan",
@@ -1201,6 +1156,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "atlascloud",
   },
   {
+    id: "claude-soshow",
     // 平台「模型 API 文档」写明 Claude 协议须禁用所有 beta 参数，Claude Code
     // 要设 CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS。模型市场只有 sonnet-5 /
     // opus-5 两款 Claude、没有 Haiku，后台 Haiku 档改指 sonnet-5。
@@ -1220,6 +1176,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "soshow",
   },
   {
+    id: "claude-gemini-native",
     name: "Gemini Native",
     websiteUrl: "https://ai.google.dev/gemini-api",
     apiKeyUrl: "https://aistudio.google.com/app/apikey",
@@ -1241,6 +1198,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#4285F4",
   },
   {
+    id: "claude-deepseek",
     name: "DeepSeek",
     websiteUrl: "https://platform.deepseek.com",
     settingsConfig: {
@@ -1260,6 +1218,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#1E88E5",
   },
   {
+    id: "claude-opencode-go",
     name: "OpenCode Go",
     family: "opencode",
     planKey: "coding",
@@ -1287,6 +1246,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#211E1E",
   },
   {
+    id: "claude-opencode-zen",
     // Zen 按量网关：Claude 模型原生走 /v1/messages，直连不需要路由。
     // 和 Go 一样只认 x-api-key（Bearer 报 Missing API key）。
     // 免费模型只能在 OpenCode 里用（外部调用 403 FreeTierError），默认不用。
@@ -1312,6 +1272,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#211E1E",
   },
   {
+    id: "claude-tencent-token-plan",
     // 腾讯云 Token Plan 个人版（1823/130060，2026-08-21 版）：通用 + Hy 两
     // 系列共用同一端点与 API Key；Auto 智能路由的调用 ID 是 tc-code-latest。
     // 注意与 TokenHub 按量 API 市场（1823 线，如 Hunyuan 预设的 /v1 端点）
@@ -1342,6 +1303,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#0052D9",
   },
   {
+    id: "claude-tencent-token-plan-intl",
     // 国际站（新加坡地域）个人版（intl 1300/81315，2026-08-20 版）：
     // Auto 的调用 ID 是 auto（与国内个人版 tc-code-latest 不同），模型阵容
     // 也与国内不同（无 GLM-5/5.1/Hy3，多 GLM-5.2/MiniMax-M3）。端点用国际站
@@ -1373,6 +1335,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#0052D9",
   },
   {
+    id: "claude-tencent-token-plan-enterprise-pro",
     // Token Plan 企业版专业套餐（1823/130659，2026-08-25 版）：广州地域端点
     // 为国内站文档钦定的 tencentmaas.com；新加坡地域模型阵容不同且 Key 不
     // 跨站，见 (Intl) 预设
@@ -1404,6 +1367,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#0052D9",
   },
   {
+    id: "claude-tencent-token-plan-enterprise-pro-intl",
     // 国际站企业版专业套餐（intl 1300/81489，2026-08-26 版）：新加坡地域，
     // 模型阵容为广州地域的子集（无 GLM-5/5.1/5-Turbo、Kimi-K2.6、
     // MiniMax-M2.7）
@@ -1436,6 +1400,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#0052D9",
   },
   {
+    id: "claude-tencent-token-plan-enterprise-lite",
     // Token Plan 企业版轻享套餐（1823/131173，2026-08-28 版）：仅 Auto 模型
     name: "Tencent Token Plan Enterprise Lite",
     family: "tencent",
@@ -1465,6 +1430,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#0052D9",
   },
   {
+    id: "claude-tencent-token-plan-enterprise-lite-intl",
     // 国际站企业版轻享套餐（intl 1300/81490）：新加坡地域（资源调度范围为
     // Global），仅 Auto 模型
     name: "Tencent Token Plan Enterprise Lite (Intl)",
@@ -1496,6 +1462,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#0052D9",
   },
   {
+    id: "claude-zhipu-glm",
     name: "Zhipu GLM",
     family: "zhipu",
     regionKey: "cn",
@@ -1516,6 +1483,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#0F62FE",
   },
   {
+    id: "claude-zhipu-glm-en",
     name: "Zhipu GLM en",
     family: "zhipu",
     regionKey: "intl",
@@ -1536,6 +1504,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#0F62FE",
   },
   {
+    id: "claude-baidu-qianfan-coding-plan",
     name: "Baidu Qianfan Coding Plan",
     family: "baidu-qianfan",
     planKey: "codingPlan",
@@ -1558,6 +1527,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#2932E1",
   },
   {
+    id: "claude-baidu-qianfan-token-plan",
     // Token Plan 个人版：2026-07-13 起替代 Coding Plan 发售（存量 Coding
     // Plan 可用至到期，旧预设保留）。模型=官方 Claude Code 接入页
     // （2026-07-30 版）全角色 deepseek-v4-pro，2026-10-25 起因 Pro 贵且效果
@@ -1586,6 +1556,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#2932E1",
   },
   {
+    id: "claude-astron-maas",
     // 讯飞星辰 MaaS 按量计费（活动送的 Token 也走这里），Key 与 Coding Plan
     // 不通用：拿这边的 Key 调 maas-coding-api 会报 429 authorization failed
     // （#9036）。地址与模型见 maas.xfyun.cn 文档「3.1.3 Anthropic」。
@@ -1613,6 +1584,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "astron",
   },
   {
+    id: "claude-astron-coding-plan",
     // 讯飞官方 Claude Code 配置：www.xfyun.cn/doc/spark/CodingPlan.html。
     // 请求一律用别名 astron-code-latest，底层模型（Spark X2 等）在控制台套餐
     // 页切换；/anthropic 之外的 /v1、/v2 是 Responses / Chat，不能混用。
@@ -1642,6 +1614,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "astron",
   },
   {
+    id: "claude-千问ai平台",
     name: "千问AI平台",
     family: "qianwen",
     planKey: "payg",
@@ -1671,6 +1644,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#624AFF",
   },
   {
+    id: "claude-千问ai平台-coding-plan",
     name: "千问AI平台 Coding Plan",
     family: "qianwen",
     planKey: "codingPlan",
@@ -1687,6 +1661,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#624AFF",
   },
   {
+    id: "claude-千问ai平台-token-plan",
     name: "千问AI平台 Token Plan",
     family: "qianwen",
     planKey: "tokenPlan",
@@ -1721,6 +1696,7 @@ export const providerPresets: ProviderPreset[] = [
   // 三条线各有专属 base_url 与专属 API Key，官方文档明示密钥类型与
   // base_url 不匹配会 401，因此拆成三个预设而非共用一条加候选地址。
   {
+    id: "claude-qwencloud",
     name: "QwenCloud",
     family: "qwencloud",
     planKey: "payg",
@@ -1746,6 +1722,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#6336E7",
   },
   {
+    id: "claude-qwencloud-for-coding",
     name: "QwenCloud For Coding",
     family: "qwencloud",
     planKey: "coding",
@@ -1767,6 +1744,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#6336E7",
   },
   {
+    id: "claude-qwencloud-token-plan",
     name: "QwenCloud Token Plan",
     family: "qwencloud",
     planKey: "tokenPlan",
@@ -1796,6 +1774,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#6336E7",
   },
   {
+    id: "claude-stepfun",
     name: "StepFun",
     family: "stepfun",
     regionKey: "cn",
@@ -1817,6 +1796,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#16D6D2",
   },
   {
+    id: "claude-stepfun-en",
     name: "StepFun en",
     family: "stepfun",
     regionKey: "intl",
@@ -1838,6 +1818,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#16D6D2",
   },
   {
+    id: "claude-modelscope",
     name: "ModelScope",
     websiteUrl: "https://modelscope.cn",
     settingsConfig: {
@@ -1855,6 +1836,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#624AFF",
   },
   {
+    id: "claude-streamlake",
     name: "StreamLake",
     family: "streamlake",
     regionKey: "cn",
@@ -1876,6 +1858,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "streamlake",
   },
   {
+    id: "claude-streamlake-en",
     name: "StreamLake en",
     family: "streamlake",
     regionKey: "intl",
@@ -1896,6 +1879,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "streamlake",
   },
   {
+    id: "claude-longcat",
     name: "Longcat",
     websiteUrl: "https://longcat.chat/platform",
     apiKeyUrl: "https://longcat.chat/platform/api_keys",
@@ -1916,6 +1900,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#29E154",
   },
   {
+    id: "claude-minimax",
     name: "MiniMax",
     family: "minimax",
     regionKey: "cn",
@@ -1942,6 +1927,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#FF6B6B",
   },
   {
+    id: "claude-minimax-en",
     name: "MiniMax en",
     family: "minimax",
     regionKey: "intl",
@@ -1968,6 +1954,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#FF6B6B",
   },
   {
+    id: "claude-bailing",
     name: "BaiLing",
     websiteUrl: "https://developer.ant-ling.com/zh-CN/docs/",
     apiKeyUrl: "https://chat.ant-ling.com/open",
@@ -1985,6 +1972,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "bailing",
   },
   {
+    id: "claude-aihubmix",
     name: "AiHubMix",
     websiteUrl: "https://aihubmix.com",
     apiKeyUrl: "https://aihubmix.com",
@@ -2003,6 +1991,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#006FFB",
   },
   {
+    id: "claude-cherryin",
     name: "CherryIN",
     websiteUrl: "https://open.cherryin.ai",
     apiKeyUrl: "https://open.cherryin.ai/console/token",
@@ -2021,6 +2010,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "cherryin",
   },
   {
+    id: "claude-relaxycode",
     name: "RelaxyCode",
     websiteUrl: "https://www.relaxycode.com",
     apiKeyUrl: "https://www.relaxycode.com/register",
@@ -2034,6 +2024,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "relaxcode",
   },
   {
+    id: "claude-e-flowcode",
     name: "E-FlowCode",
     websiteUrl: "https://e-flowcode.cc",
     apiKeyUrl: "https://e-flowcode.cc",
@@ -2050,6 +2041,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "claude-openrouter",
     name: "OpenRouter",
     websiteUrl: "https://openrouter.ai",
     apiKeyUrl: "https://openrouter.ai/keys",
@@ -2068,6 +2060,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#6566F1",
   },
   {
+    id: "claude-therouter",
     name: "TheRouter",
     websiteUrl: "https://therouter.ai",
     apiKeyUrl: "https://dashboard.therouter.ai",
@@ -2087,6 +2080,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "therouter",
   },
   {
+    id: "claude-baseten",
     name: "Baseten",
     websiteUrl: "https://www.baseten.co",
     apiKeyUrl: "https://app.baseten.co/settings/api_keys",
@@ -2112,6 +2106,7 @@ export const providerPresets: ProviderPreset[] = [
     endpointCandidates: ["https://inference.baseten.co"],
   },
   {
+    id: "claude-novita-ai",
     name: "Novita AI",
     websiteUrl: "https://novita.ai",
     apiKeyUrl: "https://novita.ai",
@@ -2134,6 +2129,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "claude-ollama-cloud",
     name: "Ollama Cloud",
     websiteUrl: "https://ollama.com",
     apiKeyUrl: "https://ollama.com/settings/keys",
@@ -2160,6 +2156,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "ollama",
   },
   {
+    id: "claude-ollama",
     name: "Ollama",
     websiteUrl: "https://ollama.com",
     // 本机 Ollama（docs.ollama.com/integrations/claude-code，2026-10-14 核对）：
@@ -2187,6 +2184,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "ollama",
   },
   {
+    id: "claude-lm-studio",
     name: "LM Studio",
     websiteUrl: "https://lmstudio.ai",
     // 本机 LM Studio（lmstudio.ai/docs/integrations/claude-code，2026-10-14
@@ -2220,6 +2218,7 @@ export const providerPresets: ProviderPreset[] = [
     endpointCandidates: ["http://localhost:1234", "http://127.0.0.1:1234"],
   },
   {
+    id: "claude-llama-cpp",
     name: "llama.cpp",
     websiteUrl: "https://github.com/ggml-org/llama.cpp",
     // 本机 llama-server（github.com/ggml-org/llama.cpp/blob/master/tools/server/
@@ -2256,6 +2255,7 @@ export const providerPresets: ProviderPreset[] = [
     endpointCandidates: ["http://127.0.0.1:9931", "http://127.0.0.1:8080"],
   },
   {
+    id: "claude-vllm",
     name: "vLLM",
     websiteUrl: "https://vllm.ai",
     // 本机 vllm serve（docs.vllm.ai/en/stable/serving/integrations/claude_code，
@@ -2291,6 +2291,7 @@ export const providerPresets: ProviderPreset[] = [
     endpointCandidates: ["http://localhost:8000", "http://127.0.0.1:8000"],
   },
   {
+    id: "claude-meta-model-api",
     name: "Meta Model API",
     websiteUrl: "https://dev.meta.ai",
     // Key 在 dev.meta.ai 登录后的「API keys」标签页（dev.meta.ai/docs/
@@ -2324,6 +2325,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "meta",
   },
   {
+    id: "claude-deepinfra",
     name: "DeepInfra",
     websiteUrl: "https://deepinfra.com",
     apiKeyUrl: "https://deepinfra.com/dash/api_keys",
@@ -2352,6 +2354,7 @@ export const providerPresets: ProviderPreset[] = [
     endpointCandidates: ["https://api.deepinfra.com/anthropic"],
   },
   {
+    id: "claude-vercel-ai-gateway",
     name: "Vercel AI Gateway",
     websiteUrl: "https://vercel.com/ai-gateway",
     apiKeyUrl:
@@ -2381,6 +2384,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "vercel",
   },
   {
+    id: "claude-nebius-token-factory",
     name: "Nebius Token Factory",
     websiteUrl: "https://nebius.com/token-factory",
     apiKeyUrl: "https://tokenfactory.nebius.com/project/api-keys",
@@ -2408,6 +2412,7 @@ export const providerPresets: ProviderPreset[] = [
     endpointCandidates: ["https://api.tokenfactory.nebius.com"],
   },
   {
+    id: "claude-clinepass",
     name: "ClinePass",
     websiteUrl: "https://docs.cline.bot/getting-started/clinepass",
     apiKeyUrl: "https://app.cline.bot",
@@ -2436,6 +2441,7 @@ export const providerPresets: ProviderPreset[] = [
     endpointCandidates: ["https://api.cline.bot/api/v1"],
   },
   {
+    id: "claude-groq",
     name: "Groq",
     websiteUrl: "https://groq.com",
     apiKeyUrl: "https://console.groq.com/keys",
@@ -2467,6 +2473,7 @@ export const providerPresets: ProviderPreset[] = [
     endpointCandidates: ["https://api.groq.com/openai/v1"],
   },
   {
+    id: "claude-sambanova",
     name: "SambaNova",
     websiteUrl: "https://sambanova.ai",
     apiKeyUrl: "https://cloud.sambanova.ai/apis",
@@ -2498,6 +2505,7 @@ export const providerPresets: ProviderPreset[] = [
     endpointCandidates: ["https://api.sambanova.ai"],
   },
   {
+    id: "claude-digitalocean",
     name: "DigitalOcean",
     websiteUrl: "https://www.digitalocean.com/products/ai-platform",
     apiKeyUrl: "https://cloud.digitalocean.com/model-studio/manage-keys",
@@ -2527,6 +2535,7 @@ export const providerPresets: ProviderPreset[] = [
     endpointCandidates: ["https://inference.do-ai.run"],
   },
   {
+    id: "claude-hugging-face",
     name: "Hugging Face",
     websiteUrl: "https://huggingface.co/inference/models",
     apiKeyUrl:
@@ -2559,6 +2568,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "huggingface",
   },
   {
+    id: "claude-microsoft-foundry",
     name: "Microsoft Foundry",
     websiteUrl: "https://azure.microsoft.com/en-us/products/ai-foundry",
     // Key 和 Target URI 都在 Foundry 门户 Build → Models → 部署的 Details 标签页
@@ -2604,6 +2614,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#0078D4",
   },
   {
+    id: "claude-fireworks-ai",
     name: "Fireworks AI",
     websiteUrl: "https://fireworks.ai",
     apiKeyUrl: "https://app.fireworks.ai/settings/users/api-keys",
@@ -2638,6 +2649,7 @@ export const providerPresets: ProviderPreset[] = [
     endpointCandidates: ["https://api.fireworks.ai/inference"],
   },
   {
+    id: "claude-mistral-ai",
     name: "Mistral AI",
     websiteUrl: "https://mistral.ai",
     apiKeyUrl: "https://console.mistral.ai/api-keys",
@@ -2677,6 +2689,7 @@ export const providerPresets: ProviderPreset[] = [
     hidden: true,
   },
   {
+    id: "claude-cloudflare-ai-gateway",
     name: "Cloudflare AI Gateway",
     websiteUrl: "https://developers.cloudflare.com/ai-gateway/",
     // 网关设置页 dash.cloudflare.com/?to=/:account/ai/ai-gateway 也能建 token
@@ -2728,6 +2741,7 @@ export const providerPresets: ProviderPreset[] = [
   },
 
   {
+    id: "claude-codex",
     name: "Codex",
     websiteUrl: "https://openai.com/chatgpt/pricing",
     settingsConfig: {
@@ -2761,6 +2775,7 @@ export const providerPresets: ProviderPreset[] = [
   },
 
   {
+    id: "claude-openai-api",
     // OpenAI 平台 API Key（按量计费，和上面 ChatGPT 登录的「Codex」卡是两套额度），
     // 经路由转成 Responses 发往 /v1/responses。
     name: "OpenAI API",
@@ -2787,6 +2802,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#00A67E",
   },
   {
+    id: "claude-nvidia",
     name: "Nvidia",
     websiteUrl: "https://build.nvidia.com",
     apiKeyUrl: "https://build.nvidia.com/settings/api-keys",
@@ -2806,6 +2822,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "claude-pipellm",
     name: "PIPELLM",
     websiteUrl: "https://code.pipellm.ai",
     apiKeyUrl: "https://code.pipellm.ai/login?ref=uvw650za",
@@ -2823,6 +2840,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "pipellm",
   },
   {
+    id: "claude-xiaomi-mimo",
     name: "Xiaomi MiMo",
     family: "xiaomi-mimo",
     planKey: "payg",
@@ -2843,6 +2861,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "claude-xiaomi-mimo-token-plan-china",
     name: "Xiaomi MiMo Token Plan (China)",
     family: "xiaomi-mimo",
     planKey: "tokenPlan",
@@ -2863,6 +2882,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "claude-aws-bedrock-aksk",
     name: "AWS Bedrock (AKSK)",
     family: "aws-bedrock",
     planKey: "aksk",
@@ -2904,6 +2924,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#FF9900",
   },
   {
+    id: "claude-aws-bedrock-api-key",
     name: "AWS Bedrock (API Key)",
     family: "aws-bedrock",
     planKey: "apiKey",
@@ -2935,6 +2956,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#FF9900",
   },
   {
+    id: "claude-jiekou-ai",
     name: "JieKou AI",
     websiteUrl: "https://jiekou.ai/#model-library",
     apiKeyUrl: "https://jiekou.ai/settings/key-management",
@@ -2957,6 +2979,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "claude-aicodewith",
     name: "AICodeWith",
     websiteUrl: "https://aicodewith.ai",
     apiKeyUrl: "https://aicodewith.ai/login?tab=register",
@@ -2972,6 +2995,7 @@ export const providerPresets: ProviderPreset[] = [
     iconColor: "#3A3B40",
   },
   {
+    id: "claude-command-code",
     name: "Command Code",
     websiteUrl: "https://commandcode.ai",
     apiKeyUrl: "https://commandcode.ai/settings/keys",
@@ -2992,6 +3016,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "commandcode",
   },
   {
+    id: "claude-模力方舟",
     name: "模力方舟",
     websiteUrl: "https://moark.com",
     apiKeyUrl: "https://moark.com/dashboard/tokens",
@@ -3011,6 +3036,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "moark",
   },
   {
+    id: "claude-soruxgpt",
     name: "SoruxGPT",
     family: "soruxgpt",
     planKey: "payg",
@@ -3033,6 +3059,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "soruxgpt",
   },
   {
+    id: "claude-soruxgpt-coding-plan",
     name: "SoruxGPT Coding Plan",
     family: "soruxgpt",
     planKey: "codingPlan",
@@ -3052,6 +3079,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "soruxgpt",
   },
   {
+    id: "claude-ikuncode",
     name: "IKunCode",
     websiteUrl: "https://api.ikuncode.ai",
     apiKeyUrl: "https://api.ikuncode.ai/console/token",
@@ -3066,6 +3094,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "ikuncode",
   },
   {
+    id: "claude-runtoken",
     name: "RunToken",
     websiteUrl: "https://www.runtoken.ai",
     apiKeyUrl: "https://www.runtoken.ai/console/token",
@@ -3080,6 +3109,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "runtoken",
   },
   {
+    id: "claude-botcf",
     name: "BotCF",
     websiteUrl: "https://botcf.com",
     apiKeyUrl: "https://botcf.com/console/token",
@@ -3093,6 +3123,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "botcf",
   },
   {
+    id: "claude-yylx",
     name: "YYLX",
     nameKey: "providerForm.presets.yylx",
     websiteUrl: "https://yylx.io",
@@ -3112,6 +3143,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "yylx",
   },
   {
+    id: "claude-tokenflux",
     name: "TokenFlux",
     websiteUrl: "https://tokenflux.com",
     apiKeyUrl: "https://tokenflux.com/keys",
@@ -3126,6 +3158,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "tokenflux",
   },
   {
+    id: "claude-nekocode",
     name: "NekoCode",
     websiteUrl: "https://nekoapi.ai",
     apiKeyUrl: "https://nekoapi.ai/token",
@@ -3139,6 +3172,7 @@ export const providerPresets: ProviderPreset[] = [
     icon: "nekocode",
   },
   {
+    id: "claude-aicoming",
     name: "AIComing",
     websiteUrl: "https://aicoming.top",
     apiKeyUrl: "https://aicoming.top/console#keys",

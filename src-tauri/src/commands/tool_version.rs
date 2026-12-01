@@ -255,15 +255,7 @@ pub(super) async fn fetch_npm_dist_tags(
     client: &reqwest::Client,
     package: &str,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
-    let resp = client
-        .get(npm_dist_tags_url(package))
-        .timeout(LATEST_PROBE_TIMEOUT)
-        .send()
-        .await
-        .ok()?;
-    resp.json::<serde_json::Map<String, serde_json::Value>>()
-        .await
-        .ok()
+    fetch_version_json(client, &npm_dist_tags_url(package)).await
 }
 
 /// 查询某 npm 工具要展示的"最新版本":取 `latest`,并在本地版本领先时按工具的
@@ -299,6 +291,85 @@ fn pick_opencode_latest(
 }
 
 pub(super) const LATEST_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const MAX_VERSION_METADATA_BYTES: usize = 2 * 1024 * 1024;
+
+/// Dist-tags, single-version metadata and release manifests share one bounded reader.
+/// Failure remains "unknown"; an HTTP error body must never become an update target.
+pub(super) async fn fetch_version_json<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    url: &str,
+) -> Option<T> {
+    let response = client
+        .get(url)
+        .timeout(LATEST_PROBE_TIMEOUT)
+        .send()
+        .await
+        .ok()?;
+    read_version_json(response).await
+}
+
+async fn read_version_json<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+) -> Option<T> {
+    let response = response.error_for_status().ok()?;
+    let bytes =
+        crate::proxy::http_client::read_body_with_limit(response, MAX_VERSION_METADATA_BYTES)
+            .await
+            .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn metadata_accepts_exact_byte_limit_and_rejects_excess() {
+        let json = r#"{"latest":"2.0.0","name":"工具"}"#;
+        for extra in [0, 1] {
+            let body = format!(
+                "{json}{}",
+                " ".repeat(MAX_VERSION_METADATA_BYTES - json.len() + extra)
+            );
+            let response: reqwest::Response = http::Response::builder().body(body).unwrap().into();
+            let result = read_version_json::<serde_json::Value>(response).await;
+            assert_eq!(result.is_some(), extra == 0);
+            if let Some(result) = result {
+                assert_eq!(result["name"], "工具");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_rejects_failed_status_and_invalid_json() {
+        for (status, body) in [(503, r#"{"latest":"99.0.0"}"#), (200, "{broken")] {
+            let response: reqwest::Response = http::Response::builder()
+                .status(status)
+                .body(body.to_owned())
+                .unwrap()
+                .into();
+            assert!(read_version_json::<serde_json::Value>(response)
+                .await
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_bounds_chunked_bodies_without_content_length() {
+        let chunks = futures::stream::iter([
+            Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b' '; MAX_VERSION_METADATA_BYTES])),
+            Ok(bytes::Bytes::from_static(b"{}")),
+        ]);
+        let response: reqwest::Response = http::Response::builder()
+            .body(reqwest::Body::wrap_stream(chunks))
+            .unwrap()
+            .into();
+        assert_eq!(response.content_length(), None);
+        assert!(read_version_json::<serde_json::Value>(response)
+            .await
+            .is_none());
+    }
+}
 
 /// Antigravity CLI 的 installer 和自升级共用的发布清单：`manifests/<平台>.json` 的 `version`。
 async fn fetch_agy_latest_version(client: &reqwest::Client) -> Option<String> {
@@ -316,15 +387,7 @@ async fn fetch_agy_latest_version(client: &reqwest::Client) -> Option<String> {
     let url = format!(
         "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/{os}_{arch}.json"
     );
-    let resp = client
-        .get(&url)
-        .timeout(LATEST_PROBE_TIMEOUT)
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?;
-    let json = resp.json::<serde_json::Value>().await.ok()?;
+    let json: serde_json::Value = fetch_version_json(client, &url).await?;
     json.get("version")
         .and_then(|v| v.as_str())
         .and_then(release_display_version)

@@ -1,14 +1,13 @@
 //! 托盘菜单（v7）
 //!
 //! 结构：问题区（出问题才有）→ 反馈行（托盘里刚做完要重启才生效的操作）→ 打开 CC Switch →
-//! 切换式应用的子菜单（Claude Code、Claude Desktop、Codex、Gemini CLI、Grok Build；在「应用」页
-//! 隐藏的不列）→ 轻量模式 → 打开官方网站 / 退出 CC Switch。累加式应用（OpenCode / OpenClaw /
-//! Hermes / Pi / MiniMax Code）不进托盘；托盘里不切模式、不启停路由服务。
+//! 切换式应用的子菜单（Claude Code、Codex；在「应用」页隐藏的不列）→ 轻量模式 →
+//! 打开官方网站 / 退出 CC Switch。托盘里不切模式、不启停路由服务。
 //!
 //! 分三层：`collect_*` 从数据库和设备状态读出快照，`build_menu_model` 把快照变成纯数据的菜单
 //! 模型（单测覆盖这一层），`attach_*` 把模型挂到 Tauri 原生菜单上。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
@@ -34,7 +33,15 @@ pub const TRAY_ID: &str = "cc-switch";
 /// 进托盘的应用，顺序和侧栏一致。累加式应用没有「当前供应商」，不进托盘。
 pub const TRAY_APPS: [AppType; 2] = [AppType::Claude, AppType::Codex];
 
-/// 应用全称（产品名，不翻译）。用全称是为了把 Claude Code 和 Claude Desktop 分开。
+fn shown_tray_apps(settings: &crate::settings::AppSettings) -> Vec<AppType> {
+    let visible = settings.visible_apps.clone().unwrap_or_default();
+    AppType::ordered(settings.app_order.as_deref())
+        .into_iter()
+        .filter(|app| TRAY_APPS.contains(app) && visible.is_visible(app))
+        .collect()
+}
+
+/// 应用全称（产品名，不翻译）。
 fn app_display_name(app: &AppType) -> &'static str {
     match app {
         AppType::Claude => "Claude Code",
@@ -99,7 +106,6 @@ pub struct TrayTexts {
     pub problem_more: &'static str,
     /// 出问题时托盘图标的悬停提示：`{problem}` 是问题区第一条
     pub tooltip_problem: &'static str,
-    /// 反馈行（灰字）：直连切换 / Claude Desktop 切换，`{app}` `{name}`
     pub feedback_switched: &'static str,
     /// 反馈行：聚合换默认
     pub feedback_stack_default: &'static str,
@@ -992,7 +998,6 @@ fn blocked_from_routing(app: &AppType, provider: &Provider) -> bool {
         && !crate::services::provider::official_provider_supports_proxy_takeover(app, provider)
 }
 
-/// Codex / Grok Build 配置里当前供应商的 `wire_api`；TOML 读不懂时退回唯一的一条赋值。
 fn codex_wire_api(config_text: &str) -> Option<String> {
     if let Ok(doc) = config_text.parse::<toml::Value>() {
         return crate::codex_config::active_provider_str(&doc, "wire_api").map(str::to_string);
@@ -1433,12 +1438,20 @@ const FEEDBACK_TTL: std::time::Duration = std::time::Duration::from_secs(2 * 60)
 /// 存结构不存文字：语言改了照样按新语言写。
 #[derive(Debug, Clone, PartialEq)]
 enum TrayFeedback {
-    /// Codex / Gemini CLI / Grok Build 直连切换，或 Claude Desktop 切换。
-    Switched { app: AppType, name: String },
+    Switched {
+        app: AppType,
+        name: String,
+    },
     /// 聚合换默认：发布给客户端的模型列表跟着变。
-    StackDefault { app: AppType, name: String },
+    StackDefault {
+        app: AppType,
+        name: String,
+    },
     /// 应用项目：同时改了供应商、MCP、Skills、提示词。
-    ProfileApplied { app: AppType, name: String },
+    ProfileApplied {
+        app: AppType,
+        name: String,
+    },
 }
 
 struct FeedbackRecord {
@@ -1450,9 +1463,6 @@ struct FeedbackRecord {
 
 static FEEDBACK: Mutex<Option<FeedbackRecord>> = Mutex::new(None);
 
-/// 切换成功后要不要说一句：客户端只在启动时读配置的才说；Claude Code 直连、路由 / 故障转移
-/// 换一家立即生效，不说。Claude Desktop 换一家都要重启 Desktop（路由那家的模型列表写在配置
-/// 里，聚合换默认也一样）。
 fn switch_feedback(app: &AppType, mode: TrayMode, name: String) -> Option<TrayFeedback> {
     match mode {
         TrayMode::Direct if matches!(app, AppType::Codex) => Some(TrayFeedback::Switched {
@@ -1653,26 +1663,22 @@ fn app_row_title(texts: &TrayTexts, snapshot: &AppSnapshot) -> String {
 
 /// 列出来的几家的显示名：截断，同名的补备注 / 网址，再不行补序号。
 fn display_names(providers: &[&ProviderEntry]) -> Vec<String> {
+    let mut counts: HashMap<&str, (usize, usize)> = HashMap::new();
+    for provider in providers {
+        counts.entry(provider.name.trim()).or_default().0 += 1;
+    }
     providers
         .iter()
-        .enumerate()
-        .map(|(index, provider)| {
+        .map(|provider| {
             let name = truncate_chars(&provider.name, MAX_NAME_CHARS);
-            let same: Vec<usize> = providers
-                .iter()
-                .enumerate()
-                .filter(|(_, other)| other.name.trim() == provider.name.trim())
-                .map(|(i, _)| i)
-                .collect();
-            if same.len() < 2 {
+            let (count, ordinal) = counts.entry(provider.name.trim()).or_default();
+            *ordinal += 1;
+            if *count < 2 {
                 return name;
             }
             match provider.hint.as_deref() {
                 Some(hint) => format!("{name} · {hint}"),
-                None => {
-                    let ordinal = same.iter().position(|i| *i == index).unwrap_or(0) + 1;
-                    format!("{name} #{ordinal}")
-                }
+                None => format!("{name} #{ordinal}"),
             }
         })
         .collect()
@@ -1722,10 +1728,11 @@ fn provider_rows(texts: &TrayTexts, snapshot: &AppSnapshot) -> Vec<TrayEntry> {
         }
         TrayMode::Failover => {
             // 只读：只列队列，勾 = 现在路由到的那家；托盘不再悄悄关掉故障转移（#6022）。
+            let by_id: HashMap<_, _> = snapshot.providers.iter().map(|p| (&p.id, p)).collect();
             let listed: Vec<&ProviderEntry> = snapshot
                 .queue
                 .iter()
-                .filter_map(|id| snapshot.providers.iter().find(|p| p.id == *id))
+                .filter_map(|id| by_id.get(id).copied())
                 .collect();
             let names = display_names(&listed);
             let mut rows = vec![TrayEntry::label(
@@ -1750,13 +1757,13 @@ fn provider_rows(texts: &TrayTexts, snapshot: &AppSnapshot) -> Vec<TrayEntry> {
         }
         TrayMode::Stack => {
             // 只列名单里的成员和能做默认的官方卡（Codex 官方卡不能加入聚合，但能做默认）；点一家 = 设为默认。
+            let members: HashSet<_> = snapshot.stack_members.iter().collect();
             let listed: Vec<&ProviderEntry> = snapshot
                 .providers
                 .iter()
                 .filter(|p| {
                     is_current(p)
-                        || (!p.blocked_from_routing
-                            && (snapshot.stack_members.contains(&p.id) || p.official))
+                        || (!p.blocked_from_routing && (members.contains(&p.id) || p.official))
                 })
                 .collect();
             let names = display_names(&listed);
@@ -1942,7 +1949,6 @@ fn collect_snapshots(
     texts: &TrayTexts,
 ) -> Result<(Vec<AppSnapshot>, Vec<TrayProblem>), AppError> {
     let settings = crate::settings::get_settings();
-    let visible_apps = settings.visible_apps.clone().unwrap_or_default();
     let running = service_running(app_state);
     let profiles = if settings.show_profile_switcher {
         app_state.db.get_all_profiles()?
@@ -1951,7 +1957,7 @@ fn collect_snapshots(
     };
 
     let mut snapshots = Vec::new();
-    for app in TRAY_APPS.iter().filter(|app| visible_apps.is_visible(app)) {
+    for app in &shown_tray_apps(&settings) {
         snapshots.push(collect_app_snapshot(
             app_state, texts, &settings, app, running, &profiles,
         )?);
@@ -1995,8 +2001,6 @@ fn collect_model(app_state: &AppState, texts: &TrayTexts) -> Result<TrayModel, A
     Ok(TrayModel { entries, status })
 }
 
-/// 退出会让它们断开的情况：路由服务在跑，且有应用在路由 / 聚合模式（含 Claude Desktop；和
-/// `controller::stop_server_if_unused` 的「在用」同一口径，隐藏的应用也算）。
 fn routing_in_use(app_state: &AppState) -> bool {
     app_state.proxy_service.running_now() == Some(true)
         && crate::mode::current::proxy_flags(crate::mode::controller::PROXY_APPS).contains(&true)
@@ -2159,6 +2163,11 @@ fn panel_rows(
     let app = snapshot.app.as_str();
     let header_id = format!("info:{app}:header");
     let children = app_children(texts, snapshot, now);
+    let hints: HashMap<_, _> = snapshot
+        .providers
+        .iter()
+        .map(|entry| (entry.id.as_str(), &entry.hint))
+        .collect();
     let mut header = None;
     let rows = children
         .into_iter()
@@ -2192,11 +2201,7 @@ fn panel_rows(
                 let source = tray_usage_source(&snapshot.app, provider);
                 Some(PanelProvider {
                     name: provider.name.clone(),
-                    hint: snapshot
-                        .providers
-                        .iter()
-                        .find(|entry| entry.id == provider_id)
-                        .and_then(|entry| entry.hint.clone()),
+                    hint: hints.get(provider_id).and_then(|hint| (*hint).clone()),
                     icon: provider.icon.clone(),
                     icon_color: provider.icon_color.clone(),
                     quota: cached_usage_view(
@@ -3140,242 +3145,25 @@ pub fn handle_tray_menu_event(app: &tauri::AppHandle, event_id: &str) {
 
 // ─── 额度刷新 ─────────────────────────────────────────────────────────────────
 
-static LAST_TRAY_USAGE_REFRESH: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-const MIN_TRAY_USAGE_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// 合并多次快速触发的"usage 标题软更新"：批量刷新期间多个 usage 命令
-/// 同时成功时，只会产生一次就地 `set_text` 批量调用。走软更新而不是
-/// `refresh_tray_menu` 整建，避免用户打开中的菜单被 macOS 系统关闭。
-static TRAY_REBUILD_SCHEDULED: AtomicBool = AtomicBool::new(false);
-
-pub fn schedule_tray_refresh(app: &tauri::AppHandle) {
-    if TRAY_REBUILD_SCHEDULED.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        // 50ms 合窗：让同一轮 React Query / 托盘批量刷新触发的多个写入
-        // 共享一次标题更新。
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        TRAY_REBUILD_SCHEDULED.store(false, Ordering::Release);
-        update_tray_usage_labels(&app);
-    });
-}
-
-/// 并行刷新每个可见应用"在用的那家"的用量；成功 / 失败结果都通过各
-/// command 的 write-through 逻辑写入 `UsageCache`，单次标题更新由
-/// `schedule_tray_refresh` 做合并。内部 10 秒节流防止鼠标悬停反复进出时
-/// 雪崩请求；互斥锁被毒化时以上次状态为准继续推进，不会永久阻塞。
-///
-/// 刷新面与 `usage_view` 的展示面严格对齐 —— 每次悬停最多发
-/// `TRAY_APPS.len()` 个用量查询；按供应商用量开关查询，Codex 托管账号
-/// 未保存开关时与卡片一致默认启用。
-pub(crate) async fn refresh_all_usage_in_tray(app: &tauri::AppHandle) {
-    use futures::future::join_all;
-
-    {
-        let mut guard = lock(&LAST_TRAY_USAGE_REFRESH);
-        let now = std::time::Instant::now();
-        if let Some(last) = *guard {
-            if now.duration_since(last) < MIN_TRAY_USAGE_REFRESH_INTERVAL {
-                return;
-            }
-        }
-        *guard = Some(now);
-    }
-
-    let Some(app_state) = app.try_state::<AppState>() else {
-        return;
-    };
-
-    // 与 `create_tray_menu` 保持一致：用户隐藏的 app 不参与外部 API 查询，
-    // 避免在未使用的 app 上浪费请求、撞 rate limit 或反复触发鉴权失败日志。
-    let visible_apps = crate::settings::get_settings()
-        .visible_apps
-        .unwrap_or_default();
-
-    let mut usage_futures = Vec::new();
-
-    for app_type in TRAY_APPS.iter() {
-        if !visible_apps.is_visible(app_type) {
-            continue;
-        }
-
-        let app_type_str = app_type.as_str();
-        let log_name = app_display_name(app_type);
-
-        // 解析在用的那家；未设置 / 出错都静默跳过，与 create_tray_menu 的行为保持一致。
-        let current_id = match crate::mode::current::provider_for(
-            &app_state.db,
-            app_type,
-            crate::mode::current::Purpose::InUse,
-        ) {
-            Ok(Some(id)) => id,
-            Ok(None) => continue,
-            Err(e) => {
-                log::warn!("[Tray] 读取{log_name}当前供应商失败: {e}");
-                continue;
-            }
-        };
-        // 只需当前 provider —— by-id 查询避免把整个 app 的 provider 列表加载
-        // 进内存（每次悬停的热路径）。
-        let current = match app_state.db.get_provider_by_id(&current_id, app_type) {
-            Ok(Some(p)) => p,
-            Ok(None) => continue,
-            Err(e) => {
-                log::warn!("[Tray] 读取{log_name}当前供应商失败: {e}");
-                continue;
-            }
-        };
-
-        if let Some(source) = tray_usage_source(app_type, &current) {
-            let app_clone = app.clone();
-            let state = app.state::<AppState>();
-
-            let provider_id = current_id.clone();
-            let app_str = app_type_str.to_string();
-            usage_futures.push(async move {
-                let result = match source {
-                    TrayUsageSource::ManagedCodex(account_id) => {
-                        let codex_state = app.state::<crate::commands::CodexOAuthState>();
-                        crate::commands::get_codex_oauth_quota(
-                            app_clone,
-                            state,
-                            Some(account_id),
-                            codex_state,
-                        )
-                        .await
-                        .map(|_| ())
-                    }
-                    TrayUsageSource::ClaudeAccount(account_id) => {
-                        crate::commands::get_claude_account_quota(app_clone, state, account_id)
-                            .await
-                            .map(|_| ())
-                    }
-                    TrayUsageSource::Subscription => {
-                        crate::commands::get_subscription_quota(app_clone, state, app_str)
-                            .await
-                            .map(|_| ())
-                    }
-                    TrayUsageSource::Script => crate::commands::queryProviderUsage(
-                        app_clone,
-                        state,
-                        provider_id.clone(),
-                        app_str,
-                    )
-                    .await
-                    .map(|_| ()),
-                };
-                if let Err(e) = result {
-                    log::debug!("[Tray] 刷新{log_name}供应商 {provider_id} 用量失败: {e}");
-                }
-            });
-        }
-    }
-
-    join_all(usage_futures).await;
-}
-
-/// 托盘面板发起过的脚本额度查询：(应用, 供应商 id) → 上次查询时间。
-static PANEL_SCRIPT_QUERIES: LazyLock<Mutex<HashMap<(AppType, String), std::time::Instant>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn script_query_interval(minutes: u64) -> std::time::Duration {
-    std::time::Duration::from_secs(minutes.saturating_mul(60))
-}
-
-/// 托盘面板弹出时：子面板里每一家都写额度，不在用的那几家也要有数据。开了自动查询的脚本
-/// 供应商（余额、套餐），缓存里还没有、或距面板上次替它查已超过它自己的自动查询间隔，就在
-/// 后台补查一次——和主界面供应商卡片是同一个查询，结果写进 `UsageCache` 后面板跟着刷新。
-/// 自动查询间隔为 0（关掉了）的不查；在用的那家由 `refresh_all_usage_in_tray` 负责。
-pub(crate) async fn refresh_panel_provider_usage(app: &tauri::AppHandle) {
-    use futures::{stream, StreamExt};
-
-    let Some(app_state) = app.try_state::<AppState>() else {
-        return;
-    };
-    let visible_apps = crate::settings::get_settings()
-        .visible_apps
-        .unwrap_or_default();
-    let mut due = Vec::new();
-    for app_type in TRAY_APPS.iter().filter(|app| visible_apps.is_visible(app)) {
-        let rows = match app_state
-            .db
-            .get_provider_rows(&app_type)
-            .map(|rows| rows.into_readable("托盘用量自动查询"))
-        {
-            Ok(rows) => rows,
-            Err(e) => {
-                log::warn!("[Tray] 读取{}供应商失败: {e}", app_display_name(app_type));
-                continue;
-            }
-        };
-        for (id, provider) in &rows {
-            if tray_usage_source(app_type, provider) != Some(TrayUsageSource::Script) {
-                continue;
-            }
-            let interval_minutes = provider
-                .meta
-                .as_ref()
-                .and_then(|meta| meta.usage_script.as_ref())
-                .and_then(|script| script.auto_query_interval)
-                .unwrap_or(0);
-            if interval_minutes == 0 {
-                continue;
-            }
-            let interval = script_query_interval(interval_minutes);
-            let cached = app_state
-                .usage_cache
-                .with_script(app_type, id, |_| ())
-                .is_some();
-            let key = (app_type.clone(), id.clone());
-            let mut queried = lock(&PANEL_SCRIPT_QUERIES);
-            let is_due = match queried.get(&key) {
-                Some(at) => at.elapsed() >= interval,
-                // 主界面已经查过（缓存里有）：从现在起算间隔
-                None => !cached,
-            };
-            if is_due || !queried.contains_key(&key) {
-                queried.insert(key, std::time::Instant::now());
-            }
-            if is_due {
-                due.push((app_type.clone(), id.clone()));
-            }
-        }
-    }
-
-    let queries = due.into_iter().map(|(app_type, provider_id)| {
-        let app = app.clone();
-        async move {
-            let result = crate::commands::queryProviderUsage(
-                app.clone(),
-                app.state::<AppState>(),
-                provider_id.clone(),
-                app_type.as_str().to_string(),
-            )
-            .await;
-            if let Err(e) = result {
-                log::debug!(
-                    "[Tray] 刷新{}供应商 {provider_id} 用量失败: {e}",
-                    app_display_name(&app_type)
-                );
-            }
-        }
-    });
-    // Large provider catalogs must not launch all HTTP/script requests at once.
-    stream::iter(queries)
-        .buffer_unordered(4)
-        .for_each(|_| async {})
-        .await;
-}
+mod usage_refresh;
+pub use usage_refresh::schedule_tray_refresh;
+pub(crate) use usage_refresh::{refresh_all_usage_in_tray, refresh_panel_provider_usage};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn script_query_intervals_do_not_wrap_or_panic_on_imported_values() {
-        assert_eq!(script_query_interval(5).as_secs(), 300);
-        assert_eq!(script_query_interval(u64::MAX).as_secs(), u64::MAX);
+    fn tray_respects_saved_order_and_only_lists_supported_switch_apps() {
+        let mut settings = crate::settings::AppSettings::default();
+        settings.app_order = Some(
+            ["agy", "codex", "kimi", "claude", "codex"]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+        assert_eq!(
+            shown_tray_apps(&settings),
+            vec![AppType::Codex, AppType::Claude]
+        );
     }
     use crate::provider::{UsageData, UsageResult};
     use crate::services::subscription::{
@@ -4407,6 +4195,59 @@ mod tests {
         assert_eq!(names[1], "OpenAI Official #2");
         assert_eq!(names[2].chars().count(), MAX_NAME_CHARS);
         assert!(names[2].ends_with('…'));
+    }
+
+    #[test]
+    fn duplicate_ordinals_include_hinted_rows_and_ignore_unrelated_names() {
+        let mut hinted = entry("hinted", "Same");
+        hinted.hint = Some("first.example".into());
+        let second = entry("second", " Same ");
+        let unrelated = entry("unrelated", "Other");
+        let third = entry("third", "Same");
+        assert_eq!(
+            display_names(&[&hinted, &unrelated, &second, &third]),
+            vec!["Same · first.example", "Other", "Same #2", "Same #3"]
+        );
+    }
+
+    #[test]
+    fn panel_provider_details_follow_ids_and_failover_order() {
+        let mut first = entry("first", "Duplicate");
+        first.hint = Some("first.example".into());
+        let mut second = entry("second", "Duplicate");
+        second.hint = Some("second.example".into());
+        let mut app = snapshot(AppType::Claude, TrayMode::Failover, vec![first, second]);
+        app.current_id = Some("second".into());
+        app.queue = vec!["second".into(), "missing".into(), "first".into()];
+        let providers = ["first", "second"]
+            .into_iter()
+            .map(|id| {
+                let provider = serde_json::from_value(serde_json::json!({
+                    "id": id, "name": "Duplicate", "settingsConfig": {}, "icon": id
+                }))
+                .unwrap();
+                (id.to_string(), provider)
+            })
+            .collect();
+        let (_, rows) = panel_rows(&UsageCache::new(), &en(), &app, &providers, now());
+        let providers: Vec<_> = rows.iter().filter(|row| row.provider.is_some()).collect();
+        assert_eq!(providers.len(), 2);
+        assert_eq!(providers[0].id, "prov:claude:second");
+        assert_eq!(
+            providers[0].provider.as_ref().unwrap().hint.as_deref(),
+            Some("second.example")
+        );
+        assert_eq!(
+            providers[0].provider.as_ref().unwrap().icon.as_deref(),
+            Some("second")
+        );
+        assert!(providers[0].checked);
+        assert!(!providers[0].enabled);
+        assert_eq!(providers[1].id, "prov:claude:first");
+        assert_eq!(
+            providers[1].provider.as_ref().unwrap().hint.as_deref(),
+            Some("first.example")
+        );
     }
 
     #[test]

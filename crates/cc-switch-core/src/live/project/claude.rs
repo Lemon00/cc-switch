@@ -579,16 +579,6 @@ pub fn terminal_model_picker(env: &Map<String, Value>, provider_name: &str) -> V
     json!({ "replaceBuiltInOptions": !rows.is_empty(), "options": rows })
 }
 
-/// 按角色写的模型别名和显示名。
-///
-/// 回落顺序：haiku 用自己的、再用 `ANTHROPIC_SMALL_FAST_MODEL`、再用 `ANTHROPIC_MODEL`；
-/// sonnet、opus 用自己的、再用 `ANTHROPIC_MODEL`、再用 `ANTHROPIC_SMALL_FAST_MODEL`；
-/// fable 没配就不写（映射侧会 fable→opus 降级，和官方一致）。上游模型带 1M 标记时，
-/// 别名也带上，Claude Code 才按 1M 计算窗口。
-///
-/// 说明（`_MODEL_DESCRIPTION`）写 `<供应商名> · <上游模型名> · <窗口>`：不写的话 `/model`
-/// 只显示「Custom Sonnet model」，看不出是哪家的哪个模型。Claude Desktop 内嵌的 Claude Code
-/// 在进程环境里把地址设成官方，会忽略这些变量，菜单照旧是 Anthropic 的，和实际一致。
 fn proxy_model_fields(env: &Map<String, Value>, route_name: &str) -> Vec<(&'static str, String)> {
     let mut fields = Vec::with_capacity(13);
     for role in route_roles(env) {

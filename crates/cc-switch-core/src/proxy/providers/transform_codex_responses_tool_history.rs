@@ -15,11 +15,9 @@ const OUTPUT_TYPES: &[&str] = &["function_call_output", "custom_tool_call_output
 
 const DEEPSEEK_HOST_SUFFIXES: &[&str] = &["deepseek.com"];
 
-/// 上游是否拒收调用与结果之间的助手消息：Kimi / Moonshot（与 Chat 转换的 `$ref` 改写共用
-/// 同一份域名名单）和 DeepSeek。
+/// DeepSeek 拒收调用与结果之间的助手消息。
 pub fn upstream_rejects_messages_inside_tool_calls(base_url: &str) -> bool {
-    super::transform_codex_chat_moonshot_schema::upstream_requires_ref_sibling_all_of(base_url)
-        || super::url_host_is_or_under(base_url, DEEPSEEK_HOST_SUFFIXES)
+    super::url_host_is_or_under(base_url, DEEPSEEK_HOST_SUFFIXES)
 }
 
 /// 理顺 `input` 里这些上游拒收的助手消息排列。返回是否改动过请求体。
@@ -87,7 +85,7 @@ fn is_assistant_message(item: &Value) -> bool {
             .is_none_or(|item_type| item_type == "message")
 }
 
-/// 内容非空、且每一段都是空文字的助手消息。内容是空数组时 Kimi 照收，不动。
+/// 内容非空、且每一段都是空文字的助手消息。内容是空数组时保持不动。
 fn is_empty_text_message(item: &Value) -> bool {
     match item.get("content") {
         Some(Value::String(text)) => text.is_empty(),
@@ -215,10 +213,10 @@ mod tests {
     }
 
     #[test]
-    fn kimi_moonshot_and_deepseek_hosts_are_gated_in() {
+    fn only_deepseek_hosts_are_gated_in() {
         let gated = upstream_rejects_messages_inside_tool_calls;
-        assert!(gated("https://api.kimi.com/coding/v1"));
-        assert!(gated("https://api.moonshot.cn/v1"));
+        assert!(!gated("https://api.kimi.com/coding/v1"));
+        assert!(!gated("https://api.moonshot.cn/v1"));
         assert!(gated("https://api.deepseek.com/v1"));
         assert!(gated("https://api.deepseek.com"));
         assert!(!gated("https://api.kimi.com.evil.net/v1"));

@@ -53,6 +53,7 @@ export const useSessionMessagesQuery = (
     queryFn: async () => sessionsApi.getMessages(providerId!, sourcePath!),
     enabled: Boolean(providerId && sourcePath),
     staleTime: 30 * 1000,
+    gcTime: 0,
   });
 };
 // ─── 分块流式读取 ─────────────────────────────────────────────────────────
@@ -247,6 +248,10 @@ export const loadTranscript = async (
     clearTimeout(timer);
     clearTimeout(invokeTimer);
     signal?.removeEventListener("abort", abort);
+    // Native IPC may outlive cancellation. Its callback must not retain the
+    // transcript or the query observer after this request has settled.
+    state = EMPTY_TRANSCRIPT;
+    onProgress = undefined;
   }
 };
 export interface SessionTranscriptResult {
@@ -298,6 +303,7 @@ export const useSessionTranscript = (
     },
     enabled: Boolean(providerId && sourcePath),
     staleTime: 30 * 1000,
+    gcTime: 0,
   });
   const data = query.data ?? EMPTY_TRANSCRIPT;
   return {
@@ -363,6 +369,9 @@ export const useBlockContent = (
     enabled:
       Boolean(providerId && sourcePath && ref) && options.enabled !== false,
     staleTime: Infinity,
+    // A single expanded block can hold megabytes. Release it when its last
+    // reader unmounts instead of retaining every visited block for five minutes.
+    gcTime: 0,
   });
   const pages = query.data?.pages ?? [];
   const text = useMemo(() => pages.map((page) => page.text).join(""), [pages]);
@@ -383,11 +392,15 @@ export const useBlockContent = (
 // ─── 图片 ─────────────────────────────────────────────────────────────────
 /** Blob URL 缓存上限（§6.3：LRU 32 张） */
 export const SESSION_IMAGE_CACHE_SIZE = 32;
+/** Bound retained bytes as well as image count; visible images remain pinned. */
+export const SESSION_IMAGE_CACHE_BYTES = 16 * 1024 * 1024;
 interface CachedImage {
   url: string;
   refs: number;
+  bytes: number;
 }
 const imageCache = new Map<string, CachedImage>();
+let imageCacheBytes = 0;
 const imageLoads = new Map<string, Promise<string>>();
 /** 每张图还在等加载结果、尚未占用的等待方个数；有等待方的图不淘汰 */
 const imageWaiters = new Map<string, number>();
@@ -406,9 +419,13 @@ const stopWaiting = (key: string) => {
  */
 const evictImages = () => {
   for (const [key, entry] of imageCache) {
-    if (imageCache.size <= SESSION_IMAGE_CACHE_SIZE) return;
+    if (
+      imageCache.size <= SESSION_IMAGE_CACHE_SIZE &&
+      imageCacheBytes <= SESSION_IMAGE_CACHE_BYTES
+    ) return;
     if (entry.refs > 0 || imageWaiters.has(key)) continue;
     URL.revokeObjectURL(entry.url);
+    imageCacheBytes -= entry.bytes;
     imageCache.delete(key);
   }
 };
@@ -427,10 +444,12 @@ const loadImageUrl = (
         if (gen !== imageCacheGeneration) return "";
         const existing = imageCache.get(key);
         if (existing) return existing.url;
+        if (!imageWaiters.has(key)) return "";
         const url = URL.createObjectURL(
           new Blob([bytes], { type: image.mediaType }),
         );
-        imageCache.set(key, { url, refs: 0 });
+        imageCache.set(key, { url, refs: 0, bytes: bytes.byteLength });
+        imageCacheBytes += bytes.byteLength;
         evictImages();
         return url;
       })
@@ -462,6 +481,7 @@ export const clearSessionImageCache = () => {
   imageCacheGeneration += 1;
   imageCache.forEach((entry) => URL.revokeObjectURL(entry.url));
   imageCache.clear();
+  imageCacheBytes = 0;
   imageLoads.clear();
   imageWaiters.clear();
 };
@@ -504,6 +524,12 @@ export const useSessionImage = (
     const generation = imageCacheGeneration;
     let cancelled = false;
     let acquired = false;
+    let waiting = false;
+    const stop = () => {
+      if (!waiting || generation !== imageCacheGeneration) return;
+      waiting = false;
+      stopWaiting(key);
+    };
     const take = () => {
       const url = acquireImage(key);
       acquired = Boolean(url);
@@ -513,24 +539,26 @@ export const useSessionImage = (
       take();
     } else {
       publish({ url: null, isLoading: true, error: null });
+      waiting = true;
       startWaiting(key);
       loadImageUrl(key, providerId!, sourcePath!, image!).then(
         () => {
           if (generation !== imageCacheGeneration) return;
-          stopWaiting(key);
+          stop();
           // 已卸载就不占用；不再等它了，补一次淘汰以免超出上限
           if (cancelled) evictImages();
           else take();
         },
         (error: unknown) => {
           if (generation !== imageCacheGeneration) return;
-          stopWaiting(key);
+          stop();
           if (!cancelled) publish({ url: null, isLoading: false, error });
         },
       );
     }
     return () => {
       cancelled = true;
+      stop();
       if (acquired && generation === imageCacheGeneration) releaseImage(key);
     };
     // image 内容已体现在 key 里

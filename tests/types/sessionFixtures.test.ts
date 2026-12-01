@@ -21,10 +21,10 @@ import type {
 } from "@/types";
 import claude from "../fixtures/sessions/claude.messages.json";
 import codex from "../fixtures/sessions/codex.messages.json";
-import gemini from "../fixtures/sessions/gemini.messages.json";
+import failures from "../fixtures/sessions/failures.messages.json";
 import generic from "../fixtures/sessions/generic.messages.json";
 import opencode from "../fixtures/sessions/opencode.messages.json";
-import pi from "../fixtures/sessions/pi.messages.json";
+import events from "../fixtures/sessions/events.messages.json";
 /**
  * tests/fixtures/sessions/*.messages.json 是后端解析结果的契约样例（Rust 侧在
  * session_manager/model.rs 里做往返校验）。JSON import 会把字面量放宽成 string，
@@ -361,9 +361,9 @@ const lineCount = (s: string) =>
 const fixtures: Record<string, unknown> = {
   claude,
   codex,
-  gemini,
+  failures,
   opencode,
-  pi,
+  events,
   generic,
 };
 const asMessages = (raw: unknown) => raw as SessionMessage[];

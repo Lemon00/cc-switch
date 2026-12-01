@@ -20,7 +20,6 @@ describe("coding plan URL boundaries", () => {
     expect(detectCodingPlanProvider(baseUrl)).toBeNull();
   });
   it.each([
-    ["api.kimi.com/coding/v1", "kimi"],
     ["https://open.bigmodel.cn:8443/api/paas/v4", "zhipu"],
     ["https://zenmux.ai/api/v1", "zenmux"],
     ["https://ark.cn-beijing.volces.com/api/plan/v3", "volcengine"],
@@ -104,12 +103,12 @@ describe("extractBaseUrlForUsageDetection", () => {
     ).toBe("https://opencode.ai/zen/go/v1");
   });
   it("reads Antigravity's Google base URL field", () => {
-    const kimi = "https://api.kimi.com/coding/v1";
+    const relay = "https://relay.example.com/v1";
     expect(
       extractBaseUrlForUsageDetection("agy", {
-        env: { GOOGLE_GEMINI_BASE_URL: kimi },
+        env: { GOOGLE_GEMINI_BASE_URL: relay },
       }),
-    ).toBe(kimi);
+    ).toBe(relay);
   });
   it("returns null for unknown apps", () => {
     expect(
@@ -130,10 +129,10 @@ describe("extractBaseUrlForUsageDetection", () => {
     expect(
       extractBaseUrlForUsageDetection(app, {
         env: {
-          ANTHROPIC_BASE_URL: "https://api.kimi.com/coding/v1",
-          GOOGLE_GEMINI_BASE_URL: "https://api.kimi.com/coding/v1",
+          ANTHROPIC_BASE_URL: "https://open.bigmodel.cn/api/anthropic",
+          GOOGLE_GEMINI_BASE_URL: "https://open.bigmodel.cn/api/anthropic",
         },
-        options: { baseURL: "https://api.kimi.com/coding/v1" },
+        options: { baseURL: "https://open.bigmodel.cn/api/anthropic" },
         config: OPENCODE_GO_CODEX_TOML,
       }),
     ).toBeNull();
@@ -205,10 +204,10 @@ describe("injectCodingPlanUsageScript", () => {
   it("keeps the existing claude behavior for other coding plans", () => {
     const injected = inject("claude", {
       settingsConfig: {
-        env: { ANTHROPIC_BASE_URL: "https://api.kimi.com/coding/v1" },
+        env: { ANTHROPIC_BASE_URL: "https://open.bigmodel.cn/api/anthropic" },
       },
     });
-    expect(injected.meta?.usage_script?.codingPlanProvider).toBe("kimi");
+    expect(injected.meta?.usage_script?.codingPlanProvider).toBe("zhipu");
   });
   it("injects every coding plan for non-claude apps", () => {
     expect(
@@ -221,10 +220,10 @@ describe("injectCodingPlanUsageScript", () => {
     expect(
       inject("dsh", {
         settingsConfig: {
-          options: { baseURL: "https://api.kimi.com/coding/v1" },
+          options: { baseURL: "https://open.bigmodel.cn/api/anthropic" },
         },
       }).meta?.usage_script,
-    ).toMatchObject({ enabled: true, codingPlanProvider: "kimi" });
+    ).toMatchObject({ enabled: true, codingPlanProvider: "zhipu" });
   });
   it("keeps ZenMux claude-only", () => {
     const settingsConfig = { options: { baseURL: "https://zenmux.ai/api/v1" } };

@@ -152,15 +152,9 @@ impl Database {
             id TEXT PRIMARY KEY, name TEXT NOT NULL, server_config TEXT NOT NULL,
             description TEXT, homepage TEXT, docs TEXT, tags TEXT NOT NULL DEFAULT '[]',
             enabled_claude BOOLEAN NOT NULL DEFAULT 0, enabled_codex BOOLEAN NOT NULL DEFAULT 0,
-            enabled_gemini BOOLEAN NOT NULL DEFAULT 0, enabled_grokbuild BOOLEAN NOT NULL DEFAULT 0,
             enabled_opencode BOOLEAN NOT NULL DEFAULT 0,
-            enabled_mcode BOOLEAN NOT NULL DEFAULT 0,
             enabled_agy BOOLEAN NOT NULL DEFAULT 0,
-            enabled_kimi BOOLEAN NOT NULL DEFAULT 0,
-            enabled_dsh BOOLEAN NOT NULL DEFAULT 0,
-            enabled_hermes BOOLEAN NOT NULL DEFAULT 0,
-            enabled_pi BOOLEAN NOT NULL DEFAULT 0,
-            enabled_omp BOOLEAN NOT NULL DEFAULT 0
+            enabled_dsh BOOLEAN NOT NULL DEFAULT 0
         )",
             [],
         )
@@ -186,14 +180,9 @@ impl Database {
             readme_url TEXT,
             enabled_claude BOOLEAN NOT NULL DEFAULT 0,
             enabled_codex BOOLEAN NOT NULL DEFAULT 0,
-            enabled_gemini BOOLEAN NOT NULL DEFAULT 0,
-            enabled_grokbuild BOOLEAN NOT NULL DEFAULT 0,
             enabled_opencode BOOLEAN NOT NULL DEFAULT 0,
-            enabled_mcode BOOLEAN NOT NULL DEFAULT 0,
             enabled_agy BOOLEAN NOT NULL DEFAULT 0,
-            enabled_kimi BOOLEAN NOT NULL DEFAULT 0,
             enabled_dsh BOOLEAN NOT NULL DEFAULT 0,
-            enabled_hermes BOOLEAN NOT NULL DEFAULT 0,
             installed_at INTEGER NOT NULL DEFAULT 0,
             content_hash TEXT,
             updated_at INTEGER NOT NULL DEFAULT 0
@@ -219,9 +208,8 @@ impl Database {
         )
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        // 8. Proxy Config 表（三行结构，app_type 主键）
         conn.execute("CREATE TABLE IF NOT EXISTS proxy_config (
-            app_type TEXT PRIMARY KEY CHECK (app_type IN ('claude','codex','gemini','grokbuild')),
+            app_type TEXT PRIMARY KEY,
             proxy_enabled INTEGER NOT NULL DEFAULT 0, listen_address TEXT NOT NULL DEFAULT '127.0.0.1',
             listen_port INTEGER NOT NULL DEFAULT 15721, enable_logging INTEGER NOT NULL DEFAULT 1,
             enabled INTEGER NOT NULL DEFAULT 0, auto_failover_enabled INTEGER NOT NULL DEFAULT 0,
@@ -239,7 +227,6 @@ impl Database {
         //
         // 兼容旧数据库：
         // - 老版本 proxy_config 是单例表（没有 app_type 列），此时不能执行三行 seed insert；
-        // - 旧表会在 apply_schema_migrations() 中迁移为三行结构后再插入。
         if Self::has_column(conn, "proxy_config", "app_type")? {
             conn.execute(
                 "INSERT OR IGNORE INTO proxy_config (app_type, max_retries,
@@ -467,7 +454,6 @@ impl Database {
             Self::add_column_if_missing(conn, "proxy_config", column, definition)?;
         }
 
-        // 兼容：若旧版 proxy_config 仍为单例结构（无 app_type），则在启动时直接转换为三行结构
         // 说明：user_version=2 时不会再触发 v1->v2 迁移，但新代码查询依赖 app_type 列。
         if Self::table_exists(conn, "proxy_config")?
             && !Self::has_column(conn, "proxy_config", "app_type")?
@@ -557,8 +543,6 @@ impl Database {
                         Self::set_user_version(conn, 9)?;
                     }
                     9 => {
-                        log::info!("迁移数据库从 v9 到 v10（添加 Hermes Agent 支持）");
-                        Self::migrate_v9_to_v10(conn)?;
                         Self::set_user_version(conn, 10)?;
                     }
                     10 => {
@@ -577,13 +561,9 @@ impl Database {
                         Self::set_user_version(conn, 13)?;
                     }
                     13 => {
-                        log::info!("迁移数据库从 v13 到 v14（添加 Grok Build 代理配置）");
-                        Self::migrate_v13_to_v14(conn)?;
                         Self::set_user_version(conn, 14)?;
                     }
                     14 => {
-                        log::info!("迁移数据库从 v14 到 v15（Skills/MCP 添加 Grok Build 支持）");
-                        Self::migrate_v14_to_v15(conn)?;
                         Self::set_user_version(conn, 15)?;
                     }
                     15 => {
@@ -602,28 +582,9 @@ impl Database {
                         Self::set_user_version(conn, 18)?;
                     }
                     18 => {
-                        for table in ["mcp_servers", "skills"] {
-                            if Self::table_exists(conn, table)? {
-                                Self::add_column_if_missing(
-                                    conn,
-                                    table,
-                                    "enabled_mcode",
-                                    "BOOLEAN NOT NULL DEFAULT 0",
-                                )?;
-                            }
-                        }
                         Self::set_user_version(conn, 19)?;
                     }
                     19 => {
-                        log::info!("迁移数据库从 v19 到 v20（MCP 添加 Pi 支持）");
-                        if Self::table_exists(conn, "mcp_servers")? {
-                            Self::add_column_if_missing(
-                                conn,
-                                "mcp_servers",
-                                "enabled_pi",
-                                "BOOLEAN NOT NULL DEFAULT 0",
-                            )?;
-                        }
                         Self::set_user_version(conn, 20)?;
                     }
                     20 => {
@@ -640,28 +601,9 @@ impl Database {
                         Self::set_user_version(conn, 21)?;
                     }
                     21 => {
-                        for table in ["mcp_servers", "skills"] {
-                            if Self::table_exists(conn, table)? {
-                                Self::add_column_if_missing(
-                                    conn,
-                                    table,
-                                    "enabled_kimi",
-                                    "BOOLEAN NOT NULL DEFAULT 0",
-                                )?;
-                            }
-                        }
                         Self::set_user_version(conn, 22)?;
                     }
                     22 => {
-                        // Oh My Pi：只有 MCP 存开关；Skills 的启用状态按原生目录现算（同 Pi）。
-                        if Self::table_exists(conn, "mcp_servers")? {
-                            Self::add_column_if_missing(
-                                conn,
-                                "mcp_servers",
-                                "enabled_omp",
-                                "BOOLEAN NOT NULL DEFAULT 0",
-                            )?;
-                        }
                         Self::set_user_version(conn, 23)?;
                     }
                     23 => {
@@ -760,12 +702,6 @@ impl Database {
             conn,
             "mcp_servers",
             "enabled_codex",
-            "BOOLEAN NOT NULL DEFAULT 0",
-        )?;
-        Self::add_column_if_missing(
-            conn,
-            "mcp_servers",
-            "enabled_gemini",
             "BOOLEAN NOT NULL DEFAULT 0",
         )?;
 
@@ -923,13 +859,11 @@ impl Database {
         // 重构 skills 表（添加 app_type 字段）
         Self::migrate_skills_table(conn)?;
 
-        // 重构 proxy_config 为三行结构（每应用独立配置）
         Self::migrate_proxy_config_to_per_app(conn)?;
 
         Ok(())
     }
 
-    /// 将 proxy_config 迁移为三行结构（每应用独立配置）
     fn migrate_proxy_config_to_per_app(conn: &Connection) -> Result<(), AppError> {
         // 检查是否已经是新表结构（幂等性）
         if !Self::table_exists(conn, "proxy_config")? {
@@ -938,8 +872,7 @@ impl Database {
         }
 
         if Self::has_column(conn, "proxy_config", "app_type")? {
-            // 已经是三行结构，跳过迁移
-            log::info!("proxy_config 已经是三行结构，跳过迁移");
+            log::info!("proxy_config 已经按应用分行，跳过迁移");
             return Ok(());
         }
 
@@ -1013,38 +946,12 @@ impl Database {
                 old_cb.3,
                 old_cb.4,
             ),
-            (
-                "gemini",
-                get_bool("proxy_takeover_gemini")?,
-                get_bool("auto_failover_enabled_gemini")?,
-                5,
-                old_config.4,
-                old_config.5,
-                old_cb.0,
-                old_cb.1,
-                old_cb.2,
-                old_cb.3,
-                old_cb.4,
-            ),
-            (
-                "grokbuild",
-                false,
-                false,
-                3,
-                old_config.4,
-                old_config.5,
-                old_cb.0,
-                old_cb.1,
-                old_cb.2,
-                old_cb.3,
-                old_cb.4,
-            ),
         ];
 
         // 创建新表
         conn.execute("DROP TABLE IF EXISTS proxy_config_new", [])?;
         conn.execute("CREATE TABLE proxy_config_new (
-            app_type TEXT PRIMARY KEY CHECK (app_type IN ('claude','codex','gemini','grokbuild')),
+            app_type TEXT PRIMARY KEY,
             proxy_enabled INTEGER NOT NULL DEFAULT 0, listen_address TEXT NOT NULL DEFAULT '127.0.0.1',
             listen_port INTEGER NOT NULL DEFAULT 15721, enable_logging INTEGER NOT NULL DEFAULT 1,
             enabled INTEGER NOT NULL DEFAULT 0, auto_failover_enabled INTEGER NOT NULL DEFAULT 0,
@@ -1083,7 +990,7 @@ impl Database {
             [],
         )?;
 
-        log::info!("proxy_config 已迁移为三行结构");
+        log::info!("proxy_config 已迁移为按应用分行结构");
         Ok(())
     }
 
@@ -1091,7 +998,6 @@ impl Database {
     fn migrate_skills_table(conn: &Connection) -> Result<(), AppError> {
         // v3 结构（统一管理架构）已经是更高版本的 skills 表：
         // - 主键为 id
-        // - 包含 enabled_claude / enabled_codex / enabled_gemini 等列
         // 在这种情况下，不应再执行 v1 -> v2 的迁移逻辑，否则会因列不匹配而失败。
         if Self::has_column(conn, "skills", "enabled_claude")?
             || Self::has_column(conn, "skills", "id")?
@@ -1174,7 +1080,6 @@ impl Database {
     /// v2 -> v3 迁移：Skills 统一管理架构
     ///
     /// 将 skills 表从 (directory, app_type) 复合主键结构迁移到统一的 id 主键结构，
-    /// 支持三应用启用标志（enabled_claude, enabled_codex, enabled_gemini）。
     ///
     /// 迁移策略：
     /// 1. 旧数据库只存储安装记录，真正的 skill 文件在文件系统
@@ -1242,7 +1147,6 @@ impl Database {
                 readme_url TEXT,
                 enabled_claude BOOLEAN NOT NULL DEFAULT 0,
                 enabled_codex BOOLEAN NOT NULL DEFAULT 0,
-                enabled_gemini BOOLEAN NOT NULL DEFAULT 0,
                 installed_at INTEGER NOT NULL DEFAULT 0
             )",
             [],
@@ -1426,29 +1330,6 @@ impl Database {
         Ok(())
     }
 
-    /// v9 -> v10 迁移：添加 Hermes Agent 支持
-    fn migrate_v9_to_v10(conn: &Connection) -> Result<(), AppError> {
-        Self::add_column_if_missing(
-            conn,
-            "mcp_servers",
-            "enabled_hermes",
-            "BOOLEAN NOT NULL DEFAULT 0",
-        )?;
-
-        // skills table may not exist in databases migrated from very old versions
-        if Self::table_exists(conn, "skills")? {
-            Self::add_column_if_missing(
-                conn,
-                "skills",
-                "enabled_hermes",
-                "BOOLEAN NOT NULL DEFAULT 0",
-            )?;
-        }
-
-        log::info!("v9 -> v10 迁移完成：已添加 Hermes Agent 支持");
-        Ok(())
-    }
-
     /// v10 -> v11：usage_daily_rollups 增加 request_model 维度（进入主键），
     /// proxy_request_logs 增加 pricing_model 列（写入时的计价基准，回填依据）。
     ///
@@ -1543,124 +1424,6 @@ impl Database {
                 "usage_daily_rollups",
                 "input_token_semantics",
                 "INTEGER NOT NULL DEFAULT 0",
-            )?;
-        }
-        Ok(())
-    }
-
-    /// v13 -> v14: allow Grok Build to own an independent proxy configuration row.
-    fn migrate_v13_to_v14(conn: &Connection) -> Result<(), AppError> {
-        if !Self::table_exists(conn, "proxy_config")? {
-            return Ok(());
-        }
-
-        conn.execute("DROP TABLE IF EXISTS proxy_config_v14", [])
-            .map_err(|e| AppError::Database(e.to_string()))?;
-        conn.execute(
-            "CREATE TABLE proxy_config_v14 (
-                app_type TEXT PRIMARY KEY CHECK (app_type IN ('claude','codex','gemini','grokbuild')),
-                proxy_enabled INTEGER NOT NULL DEFAULT 0,
-                listen_address TEXT NOT NULL DEFAULT '127.0.0.1',
-                listen_port INTEGER NOT NULL DEFAULT 15721,
-                enable_logging INTEGER NOT NULL DEFAULT 1,
-                enabled INTEGER NOT NULL DEFAULT 0,
-                auto_failover_enabled INTEGER NOT NULL DEFAULT 0,
-                max_retries INTEGER NOT NULL DEFAULT 3,
-                streaming_first_byte_timeout INTEGER NOT NULL DEFAULT 60,
-                streaming_idle_timeout INTEGER NOT NULL DEFAULT 120,
-                non_streaming_timeout INTEGER NOT NULL DEFAULT 600,
-                circuit_failure_threshold INTEGER NOT NULL DEFAULT 4,
-                circuit_success_threshold INTEGER NOT NULL DEFAULT 2,
-                circuit_timeout_seconds INTEGER NOT NULL DEFAULT 60,
-                circuit_error_rate_threshold REAL NOT NULL DEFAULT 0.6,
-                circuit_min_requests INTEGER NOT NULL DEFAULT 10,
-                default_cost_multiplier TEXT NOT NULL DEFAULT '1',
-                pricing_model_source TEXT NOT NULL DEFAULT 'response',
-                live_takeover_active INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL DEFAULT (datetime('now')),
-                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-            )",
-            [],
-        )
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
-        let copied_columns = [
-            ("app_type", "'claude'"),
-            ("proxy_enabled", "0"),
-            ("listen_address", "'127.0.0.1'"),
-            ("listen_port", "15721"),
-            ("enable_logging", "1"),
-            ("enabled", "0"),
-            ("auto_failover_enabled", "0"),
-            ("max_retries", "3"),
-            ("streaming_first_byte_timeout", "60"),
-            ("streaming_idle_timeout", "120"),
-            ("non_streaming_timeout", "600"),
-            ("circuit_failure_threshold", "4"),
-            ("circuit_success_threshold", "2"),
-            ("circuit_timeout_seconds", "60"),
-            ("circuit_error_rate_threshold", "0.6"),
-            ("circuit_min_requests", "10"),
-            ("default_cost_multiplier", "'1'"),
-            ("pricing_model_source", "'response'"),
-            ("live_takeover_active", "0"),
-            ("created_at", "datetime('now')"),
-            ("updated_at", "datetime('now')"),
-        ]
-        .into_iter()
-        .map(|(column, fallback)| {
-            Self::has_column(conn, "proxy_config", column).map(|exists| {
-                if exists {
-                    format!("\"{column}\"")
-                } else {
-                    fallback.into()
-                }
-            })
-        })
-        .collect::<Result<Vec<_>, AppError>>()?
-        .join(", ");
-
-        let copy_sql = format!(
-            "INSERT INTO proxy_config_v14 (
-                app_type, proxy_enabled, listen_address, listen_port, enable_logging,
-                enabled, auto_failover_enabled, max_retries,
-                streaming_first_byte_timeout, streaming_idle_timeout, non_streaming_timeout,
-                circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
-                circuit_error_rate_threshold, circuit_min_requests,
-                default_cost_multiplier, pricing_model_source, live_takeover_active,
-                created_at, updated_at
-            )
-            SELECT {copied_columns} FROM proxy_config"
-        );
-        conn.execute(&copy_sql, [])
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
-        conn.execute("DROP TABLE proxy_config", [])
-            .map_err(|e| AppError::Database(e.to_string()))?;
-        conn.execute("ALTER TABLE proxy_config_v14 RENAME TO proxy_config", [])
-            .map_err(|e| AppError::Database(e.to_string()))?;
-        // Existing rows were copied above. Do not create defaults for retired
-        // clients when this migration also runs during fresh database setup.
-
-        Ok(())
-    }
-
-    /// v14 -> v15: persist Grok Build enablement for unified Skills and MCP.
-    fn migrate_v14_to_v15(conn: &Connection) -> Result<(), AppError> {
-        if Self::table_exists(conn, "mcp_servers")? {
-            Self::add_column_if_missing(
-                conn,
-                "mcp_servers",
-                "enabled_grokbuild",
-                "BOOLEAN NOT NULL DEFAULT 0",
-            )?;
-        }
-        if Self::table_exists(conn, "skills")? {
-            Self::add_column_if_missing(
-                conn,
-                "skills",
-                "enabled_grokbuild",
-                "BOOLEAN NOT NULL DEFAULT 0",
             )?;
         }
         Ok(())
@@ -2478,9 +2241,6 @@ impl Database {
                 "0.006",
                 "0",
             ),
-            // 第三方上游（OpenCode Go、OpenRouter 的 deepseek/ 命名空间、Hermes 预设等）用带版本号的
-            // deepseek-v4.1-flash。点号版本既剥不成 deepseek-flash，前缀兜底也只命中更长的行，
-            // 不单列会显示「未定价」并按 0 计费
             (
                 "deepseek-v4.1-flash",
                 "DeepSeek V4.1 Flash",
@@ -2844,7 +2604,6 @@ impl Database {
             // 必须单独 seed，否则会话导入只能用 CLI 自报 total、分项成本为 0
             ("grok-4.6-build", "Grok 4.6 Build", "2", "6", "0.50", "0"),
             ("grok-4.7-build", "Grok 4.7 Build", "2", "6", "0.50", "0"),
-            // docs.x.ai：Grok 4.7 Fast（仅 Cursor / Grok Build）<200k 档 $4 / $12，cached $1
             (
                 "grok-4.7-build-fast",
                 "Grok 4.7 Build Fast",

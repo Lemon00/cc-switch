@@ -74,8 +74,6 @@ pub fn model_description(model: &str, window: u64) -> String {
     }
 }
 
-/// Claude Code、Claude Desktop 里模型的说明：`<供应商名> · <上游模型名> · <窗口>`。路由那家的
-/// 档位、聚合模式的模型、「打开终端」的菜单都用它。供应商名为空时同 [`model_description`]。
 pub fn provider_model_description(provider_name: &str, model: &str, window: u64) -> String {
     let description = model_description(model, window);
     match provider_name.trim() {

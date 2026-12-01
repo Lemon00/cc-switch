@@ -1,8 +1,77 @@
 import { act, render } from "@testing-library/react";
-import { EditorView } from "@codemirror/view";
+import { EditorState } from "@codemirror/state";
+import { EditorView, keymap } from "@codemirror/view";
 import { describe, expect, it, vi } from "vitest";
 import JsonEditor from "@/components/JsonEditor";
 describe("JsonEditor", () => {
+  it("preserves the view, selection, focus and undo across configuration changes", () => {
+    const onChange = vi.fn();
+    const { container, rerender, unmount } = render(
+      <JsonEditor value="{}" onChange={onChange} />,
+    );
+    const view = EditorView.findFromDOM(
+      container.querySelector(".cm-content") as HTMLElement,
+    )!;
+    act(() => {
+      view.focus();
+      view.dispatch({
+        changes: { from: 1, insert: '"draft":1' },
+        selection: { anchor: 3, head: 7 },
+      });
+    });
+    const value = view.state.doc.toString();
+    const selection = view.state.selection;
+    onChange.mockClear();
+    rerender(
+      <JsonEditor
+        value={value}
+        onChange={onChange}
+        darkMode
+        language="javascript"
+        showValidation={false}
+        rows={8}
+        height={140}
+        ariaLabel="Script draft"
+        placeholder="Enter script"
+      />,
+    );
+    const content = container.querySelector(".cm-content") as HTMLElement;
+    expect(EditorView.findFromDOM(content) === view).toBe(true);
+    expect(content).toHaveAttribute("aria-label", "Script draft");
+    expect(view.state.selection.eq(selection)).toBe(true);
+    expect(view.hasFocus).toBe(true);
+    expect(view.state.facet(EditorView.darkTheme)).toBe(true);
+    expect(onChange).not.toHaveBeenCalled();
+    const undo = view.state.facet(keymap).flat().find((key) => key.key === "Mod-z")?.run;
+    expect(undo).toBeDefined();
+    act(() => { expect(undo!(view)).toBe(true); });
+    expect(view.state.doc.toString()).toBe("{}");
+    expect(onChange).toHaveBeenLastCalledWith("{}");
+    const destroy = vi.spyOn(view, "destroy");
+    unmount();
+    expect(destroy).toHaveBeenCalledOnce();
+  });
+
+  it("reconfigures read-only state without replacing the view or echoing external values", () => {
+    const onChange = vi.fn();
+    const { container, rerender } = render(
+      <JsonEditor value="{}" onChange={onChange} />,
+    );
+    const view = EditorView.findFromDOM(
+      container.querySelector(".cm-content") as HTMLElement,
+    )!;
+    rerender(<JsonEditor value={'{"external":true}'} onChange={onChange} readOnly />);
+    expect(EditorView.findFromDOM(container.querySelector(".cm-content") as HTMLElement) === view).toBe(true);
+    expect(view.state.facet(EditorState.readOnly)).toBe(true);
+    expect(view.contentDOM).toHaveAttribute("contenteditable", "false");
+    expect(view.state.doc.toString()).toBe('{"external":true}');
+    expect(onChange).not.toHaveBeenCalled();
+    rerender(<JsonEditor value={'{"external":true}'} onChange={onChange} />);
+    expect(view.state.facet(EditorState.readOnly)).toBe(false);
+    act(() => { view.dispatch({ changes: { from: 0, insert: " " } }); });
+    expect(onChange).toHaveBeenLastCalledWith(' {"external":true}');
+  });
+
   it("updates height and callbacks without recreating the editor view", () => {
     const firstOnChange = vi.fn();
     const secondOnChange = vi.fn();

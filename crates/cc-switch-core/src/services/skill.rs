@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::time::timeout;
 
 use crate::app_config::{AppType, InstalledSkill, SkillApps, UnmanagedSkill};
@@ -20,8 +20,10 @@ use crate::config::get_app_config_dir;
 use crate::database::Database;
 use crate::error::format_skill_error;
 
+mod discovery;
 mod import;
 mod storage;
+mod updates;
 
 // ========== Skills state coordination ==========
 
@@ -325,6 +327,7 @@ const MAX_ARCHIVE_DOWNLOAD_BYTES: u64 = MAX_ARCHIVE_TOTAL_BYTES;
 const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
 const SKILL_DOWNLOAD_USER_AGENT: &str = concat!("CC-Switch/", env!("CARGO_PKG_VERSION"));
+const MAX_SKILLS_SH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// 技能元数据 (从 SKILL.md 解析)
 #[derive(Debug, Clone, Deserialize)]
@@ -513,14 +516,9 @@ pub struct SkillService {
     /// 发现结果按仓库缓存（键是 owner/name/branch），只存读成功的仓库。
     /// 发现要把每个仓库的归档整包下下来，添加、启用仓库或导入后的重拉不该把
     /// 没变的仓库再下一遍；手动刷新会绕过它（`force_refresh`）。
-    discovery_cache: Mutex<HashMap<RepoCacheKey, (Instant, Vec<DiscoverableSkill>)>>,
+    discovery_cache: Mutex<discovery::DiscoveryCache>,
+    discovery_slots: tokio::sync::Semaphore,
 }
-
-/// owner / name / branch（branch 是配置值，不是解析后的分支）
-type RepoCacheKey = (String, String, String);
-
-/// 发现缓存的有效期：GitHub 归档本身也有几分钟的 CDN 缓存，再短意义不大
-const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 
 impl Default for SkillService {
     fn default() -> Self {
@@ -579,7 +577,8 @@ impl SkillService {
         Self {
             #[cfg(test)]
             repo_fixture: None,
-            discovery_cache: Mutex::new(HashMap::new()),
+            discovery_cache: Mutex::new(discovery::DiscoveryCache::default()),
+            discovery_slots: tokio::sync::Semaphore::new(discovery::DISCOVERY_CONCURRENCY),
         }
     }
 
@@ -834,8 +833,6 @@ impl SkillService {
         skill: &DiscoverableSkill,
         current_app: &AppType,
     ) -> Result<InstalledSkill> {
-        let ssot_dir = Self::get_ssot_dir()?;
-
         // 允许多级目录（如 a/b/c），但必须是安全的相对路径。
         let source_rel = Self::sanitize_skill_source_path(&skill.directory).ok_or_else(|| {
             anyhow!(format_skill_error(
@@ -858,35 +855,43 @@ impl SkillService {
 
         // Fast path for an existing installation. The write guard makes the DB
         // row and app projection indivisible from a concurrent cloud snapshot.
-        {
-            let _state_guard = skill_state_write_guard();
-            if let Some(existing) =
-                Self::reuse_existing_install(db, skill, &install_name, current_app)?
-            {
-                return Ok(existing);
+        let database = Arc::clone(db);
+        let candidate = skill.clone();
+        let directory = install_name.clone();
+        let app = current_app.clone();
+        if let Some(existing) = tokio::task::spawn_blocking(move || {
+            let _guard = skill_state_write_guard();
+            let existing = Self::reuse_existing_install(&database, &candidate, &directory, &app)?;
+            if existing.is_none() {
+                let dest = Self::get_ssot_dir()?.join(&directory);
+                if dest.exists() || Self::is_symlink(&dest) {
+                    anyhow::bail!("Skill directory '{directory}' already exists on disk but is not installed; remove it and retry");
+                }
             }
+            Ok::<_, anyhow::Error>(existing)
+        })
+        .await??
+        {
+            return Ok(existing);
         }
 
-        let dest = ssot_dir.join(&install_name);
+        let repo = SkillRepo {
+            owner: skill.repo_owner.clone(),
+            name: skill.repo_name.clone(),
+            branch: skill.repo_branch.clone(),
+            enabled: true,
+        };
 
-        let mut repo_branch = skill.repo_branch.clone();
-        // 真实解析出的源目录推导的文档路径（仅本次真正下载解析时可得）
-        let mut resolved_doc_path: Option<String> = None;
-        let mut downloaded_source: Option<(tempfile::TempDir, PathBuf)> = None;
-
-        // 如果已存在则跳过下载
-        if !dest.exists() {
-            let repo = SkillRepo {
-                owner: skill.repo_owner.clone(),
-                name: skill.repo_name.clone(),
-                branch: skill.repo_branch.clone(),
-                enabled: true,
-            };
-
-            // 下载仓库
-            let (temp_guard, used_branch) = self.download_repo_bounded(&repo).await?;
+        // 下载仓库
+        let (temp_guard, repo_branch) = self.download_repo_bounded(&repo).await?;
+        let database = Arc::clone(db);
+        let candidate = skill.clone();
+        let app = current_app.clone();
+        tokio::task::spawn_blocking(move || {
+            let db = &database;
+            let skill = &candidate;
+            let current_app = &app;
             let temp_dir = temp_guard.path();
-            repo_branch = used_branch;
 
             // 复制到 SSOT
             let source =
@@ -919,9 +924,9 @@ impl SkillService {
 
             // 用真实解析出的源目录推导文档路径——skills.sh 的 directory 只是
             // skillId（末级目录名），嵌套目录场景直接拼接会丢路径、链接 404（#6111）
-            resolved_doc_path = Self::doc_path_for_source(&canonical_temp, &canonical_source);
+            let resolved_doc_path = Self::doc_path_for_source(&canonical_temp, &canonical_source);
 
-            downloaded_source = Some((temp_guard, canonical_source));
+            let downloaded_source = Some((temp_guard, canonical_source));
 
             // 使用实际下载成功的分支，避免 readme_url / repo_branch 与真实分支不一致。
             if repo_branch != skill.repo_branch {
@@ -933,68 +938,69 @@ impl SkillService {
                     repo_branch
                 );
             }
-        }
 
-        let doc_path = Self::choose_doc_path(
-            resolved_doc_path,
-            skill.readme_url.as_deref(),
-            &skill.directory,
-        );
+            let doc_path = Self::choose_doc_path(
+                resolved_doc_path,
+                skill.readme_url.as_deref(),
+                &skill.directory,
+            );
 
-        let readme_url =
-            Self::build_skill_doc_url(&skill.repo_owner, &skill.repo_name, &repo_branch, &doc_path);
+            let readme_url =
+                Self::build_skill_doc_url(&skill.repo_owner, &skill.repo_name, &repo_branch, &doc_path);
 
-        // Re-check after the network download: another install/uninstall may have
-        // completed while the lock was intentionally released around `.await`.
-        let _state_guard = skill_state_write_guard();
-        if let Some(existing) = Self::reuse_existing_install(db, skill, &install_name, current_app)?
-        {
-            return Ok(existing);
-        }
+            // Re-check after the network download: another install/uninstall may have
+            // completed while the lock was intentionally released around `.await`.
+            let _state_guard = skill_state_write_guard();
+            if let Some(existing) = Self::reuse_existing_install(db, skill, &install_name, current_app)?
+            {
+                return Ok(existing);
+            }
 
-        let dest = Self::get_ssot_dir()?.join(&install_name);
-        if dest.exists() || Self::is_symlink(&dest) {
-            // 无 DB 行（上面 reuse_existing_install 已查过）却有目录 = 上次失败留下的孤儿，
-            // 禁止认领旧内容当新安装。
-            return Err(anyhow!(
-                "Skill directory '{install_name}' already exists on disk but is not installed; remove it and retry"
-            ));
-        }
-        let source = downloaded_source
-            .as_ref()
-            .map(|(_, source)| source)
-            .ok_or_else(|| anyhow!("Skill directory changed during install; please retry"))?;
-        Self::preflight_install_destination(source, &install_name, current_app)?;
-        let content_hash = Some(Self::compute_dir_hash(source)?);
+            let dest = Self::get_ssot_dir()?.join(&install_name);
+            if dest.exists() || Self::is_symlink(&dest) {
+                // 无 DB 行（上面 reuse_existing_install 已查过）却有目录 = 上次失败留下的孤儿，
+                // 禁止认领旧内容当新安装。
+                return Err(anyhow!(
+                    "Skill directory '{install_name}' already exists on disk but is not installed; remove it and retry"
+                ));
+            }
+            let source = downloaded_source
+                .as_ref()
+                .map(|(_, source)| source)
+                .ok_or_else(|| anyhow!("Skill directory changed during install; please retry"))?;
+            Self::preflight_install_destination(source, &install_name, current_app)?;
+            let content_hash = Some(Self::compute_dir_hash(source)?);
 
-        let installed_skill = InstalledSkill {
-            id: skill.key.clone(),
-            name: skill.name.clone(),
-            description: if skill.description.is_empty() {
-                None
-            } else {
-                Some(skill.description.clone())
-            },
-            directory: install_name.clone(),
-            repo_owner: Some(skill.repo_owner.clone()),
-            repo_name: Some(skill.repo_name.clone()),
-            repo_branch: Some(repo_branch),
-            readme_url,
-            apps: SkillApps::only(current_app),
-            installed_at: chrono::Utc::now().timestamp(),
-            content_hash,
-            updated_at: 0,
-        };
+            let installed_skill = InstalledSkill {
+                id: skill.key.clone(),
+                name: skill.name.clone(),
+                description: if skill.description.is_empty() {
+                    None
+                } else {
+                    Some(skill.description.clone())
+                },
+                directory: install_name.clone(),
+                repo_owner: Some(skill.repo_owner.clone()),
+                repo_name: Some(skill.repo_name.clone()),
+                repo_branch: Some(repo_branch),
+                readme_url,
+                apps: SkillApps::only(current_app),
+                installed_at: chrono::Utc::now().timestamp(),
+                content_hash,
+                updated_at: 0,
+            };
 
-        Self::install_prepared_skill(db, &installed_skill, source, current_app)?;
+            Self::install_prepared_skill(db, &installed_skill, source, current_app)?;
 
-        log::info!(
-            "Skill {} 安装成功，已启用 {:?}",
-            installed_skill.name,
-            current_app
-        );
+            log::info!(
+                "Skill {} 安装成功，已启用 {:?}",
+                installed_skill.name,
+                current_app
+            );
 
-        Ok(installed_skill)
+            Ok(installed_skill)
+        })
+        .await?
     }
 
     /// 卸载 Skill
@@ -1093,8 +1099,6 @@ impl SkillService {
                         removals.push(destination);
                     }
 
-                    // Pi、Omp 目录可能包含用户自己维护的同名 Skill。删除 SSOT 前仅移除
-                    // 能验证为 CC Switch 部署的副本；其余路径保留并返回警告。
                     for (app, destination) in removal_paths {
                         if let Err(err) =
                             Self::inspect_skill_destination(&source, &destination, &directory)
@@ -1388,134 +1392,6 @@ impl SkillService {
         Ok(self.check_updates_report(db).await?.updates)
     }
 
-    /// 检查更新，并逐仓库报告没读到的仓库（下载失败 / 超时 / 扫描失败）。
-    pub async fn check_updates_report(&self, db: &Arc<Database>) -> Result<SkillUpdateCheckResult> {
-        let skills = db.get_all_installed_skills()?;
-        let mut updates = Vec::new();
-        let mut failures = Vec::new();
-
-        // 按 (owner, name, branch) 分组
-        let mut repo_groups: HashMap<(String, String, String), Vec<InstalledSkill>> =
-            HashMap::new();
-
-        for skill in skills.into_values() {
-            let (owner, name, branch) =
-                match (&skill.repo_owner, &skill.repo_name, &skill.repo_branch) {
-                    (Some(o), Some(n), Some(b)) => (o.clone(), n.clone(), b.clone()),
-                    (Some(o), Some(n), None) => (o.clone(), n.clone(), "main".to_string()),
-                    _ => continue,
-                };
-            repo_groups
-                .entry((owner, name, branch))
-                .or_default()
-                .push(skill);
-        }
-
-        for ((owner, name, branch), group_skills) in &repo_groups {
-            let repo = SkillRepo {
-                owner: owner.clone(),
-                name: name.clone(),
-                branch: branch.clone(),
-                enabled: true,
-            };
-
-            // 下载仓库 ZIP
-            let (temp_guard, _used_branch) = match self.download_repo_bounded(&repo).await {
-                Ok(result) => result,
-                Err(e) => {
-                    log::warn!("检查更新时下载 {}/{} 失败: {e}", owner, name);
-                    failures.push(Self::repo_failure(&repo, e.to_string()));
-                    continue;
-                }
-            };
-            let temp_dir = temp_guard.path();
-
-            // 扫描仓库中的所有 Skill 目录
-            let mut remote_skills: Vec<DiscoverableSkill> = Vec::new();
-            if let Err(e) = self.scan_dir_recursive(temp_dir, temp_dir, &repo, &mut remote_skills) {
-                // 扫到一半失败：已扫到的照常比对，但如实报告这个仓库可能不完整
-                log::warn!("检查更新时扫描 {}/{} 失败: {e}", owner, name);
-                failures.push(Self::repo_failure(&repo, e.to_string()));
-            }
-
-            // Remote I/O is complete. Stabilize the local DB + SSOT while hashes
-            // are read and any missing hash metadata is backfilled.
-            let _state_guard = skill_state_write_guard();
-            let ssot_dir = Self::get_ssot_dir()?;
-
-            for skill in group_skills {
-                let Some(current) = db.get_installed_skill(&skill.id)? else {
-                    continue;
-                };
-                if current.installed_at != skill.installed_at
-                    || current.directory != skill.directory
-                    || current.repo_owner != skill.repo_owner
-                    || current.repo_name != skill.repo_name
-                    || current.repo_branch != skill.repo_branch
-                    || current.content_hash != skill.content_hash
-                    || current.updated_at != skill.updated_at
-                {
-                    continue;
-                }
-                let remote_match = Self::find_remote_skill_for_install(
-                    &remote_skills,
-                    &skill.directory,
-                    skill.readme_url.as_deref(),
-                );
-                let remote_skill_dir = match remote_match {
-                    Some(rs) => match Self::resolve_skill_source_dir(temp_dir, &rs.directory) {
-                        Some(path) => path,
-                        None => continue,
-                    },
-                    None => continue,
-                };
-
-                let remote_hash = match Self::compute_dir_hash(&remote_skill_dir) {
-                    Ok(h) => h,
-                    Err(e) => {
-                        log::warn!("计算远程哈希失败 {}: {e}", skill.id);
-                        continue;
-                    }
-                };
-
-                let local_hash = match Self::local_hash_for_update_check(
-                    &ssot_dir,
-                    &skill.directory,
-                    skill.content_hash.as_deref(),
-                ) {
-                    Some((h, freshly_computed)) => {
-                        if freshly_computed {
-                            db.update_skill_hash(&skill.id, &h, skill.updated_at)?;
-                            Some(h)
-                        } else if h != remote_hash && Self::is_legacy_hash_of(&h, &remote_skill_dir)
-                        {
-                            // 旧版缓存（字节码计入）与上游一致：迁移成新算法的
-                            // 值，不报「有更新」；更新时间保持原值。
-                            db.update_skill_hash(&skill.id, &remote_hash, skill.updated_at)?;
-                            Some(remote_hash.clone())
-                        } else {
-                            Some(h)
-                        }
-                    }
-                    None => None,
-                };
-
-                if local_hash.as_deref() != Some(&remote_hash) {
-                    updates.push(SkillUpdateInfo {
-                        id: skill.id.clone(),
-                        name: skill.name.clone(),
-                        current_hash: local_hash,
-                        remote_hash,
-                    });
-                }
-            }
-        }
-
-        // 分组用的是 HashMap，排一下让结果稳定
-        failures.sort_by(|a: &SkillRepoFailure, b| (&a.owner, &a.name).cmp(&(&b.owner, &b.name)));
-        Ok(SkillUpdateCheckResult { updates, failures })
-    }
-
     fn repo_failure(repo: &SkillRepo, error: String) -> SkillRepoFailure {
         SkillRepoFailure {
             owner: repo.owner.clone(),
@@ -1587,8 +1463,10 @@ impl SkillService {
 
     /// 更新单个 Skill（重新下载并替换本地文件）
     pub async fn update_skill(&self, db: &Arc<Database>, skill_id: &str) -> Result<InstalledSkill> {
-        let skill = db
-            .get_installed_skill(skill_id)?
+        let database = Arc::clone(db);
+        let id = skill_id.to_string();
+        let skill = tokio::task::spawn_blocking(move || database.get_installed_skill(&id))
+            .await??
             .ok_or_else(|| anyhow!("Skill not found: {skill_id}"))?;
 
         // 本函数后续三种危险操作都用 directory 拼路径：备份源（把任意目录复制进
@@ -1617,127 +1495,130 @@ impl SkillService {
 
         // 下载仓库
         let (temp_guard, used_branch) = self.download_repo_bounded(&repo).await?;
-        let temp_dir = temp_guard.path();
+        let database = Arc::clone(db);
+        tokio::task::spawn_blocking(move || {
+            let db = &database;
+            let temp_dir = temp_guard.path();
 
-        // 在解压的仓库中查找 Skill 源目录
-        let mut remote_skills: Vec<DiscoverableSkill> = Vec::new();
-        let _ = self.scan_dir_recursive(temp_dir, temp_dir, &repo, &mut remote_skills);
+            // 在解压的仓库中查找 Skill 源目录
+            let mut remote_skills: Vec<DiscoverableSkill> = Vec::new();
+            let _ = Self::scan_dir_recursive(temp_dir, temp_dir, &repo, &mut remote_skills);
 
-        let remote_match = Self::find_remote_skill_for_install(
-            &remote_skills,
-            &skill.directory,
-            skill.readme_url.as_deref(),
-        )
-        .ok_or_else(|| {
-            anyhow!(format_skill_error(
-                "SKILL_DIR_NOT_FOUND",
-                &[("path", &skill.directory)],
-                Some("checkRepoUrl"),
-            ))
-        })?;
-
-        let source =
-            Self::resolve_skill_source_dir(temp_dir, &remote_match.directory).ok_or_else(|| {
-                let missing = temp_dir.join(&remote_match.directory).display().to_string();
+            let remote_match = Self::find_remote_skill_for_install(
+                &remote_skills,
+                &skill.directory,
+                skill.readme_url.as_deref(),
+            )
+            .ok_or_else(|| {
                 anyhow!(format_skill_error(
                     "SKILL_DIR_NOT_FOUND",
-                    &[("path", &missing)],
+                    &[("path", &skill.directory)],
                     Some("checkRepoUrl"),
                 ))
             })?;
 
-        let canonical_temp = temp_dir
-            .canonicalize()
-            .unwrap_or_else(|_| temp_dir.to_path_buf());
-        let resolved_doc_path = source
-            .canonicalize()
-            .ok()
-            .and_then(|source| Self::doc_path_for_source(&canonical_temp, &source));
+            let source = Self::resolve_skill_source_dir(temp_dir, &remote_match.directory)
+                .ok_or_else(|| {
+                    let missing = temp_dir.join(&remote_match.directory).display().to_string();
+                    anyhow!(format_skill_error(
+                        "SKILL_DIR_NOT_FOUND",
+                        &[("path", &missing)],
+                        Some("checkRepoUrl"),
+                    ))
+                })?;
 
-        // Downloads do not mutate local state, so acquire only now and hold the
-        // guard through the SSOT replacement, DB metadata update, and app sync.
-        let _state_guard = skill_state_write_guard();
+            let canonical_temp = temp_dir
+                .canonicalize()
+                .unwrap_or_else(|_| temp_dir.to_path_buf());
+            let resolved_doc_path = source
+                .canonicalize()
+                .ok()
+                .and_then(|source| Self::doc_path_for_source(&canonical_temp, &source));
 
-        // 下载和扫描期间用户可能已经卸载了该 Skill。必须在任何备份、删除或
-        // 复制之前重新确认记录仍存在；否则即使最终的 metadata UPDATE 能发现
-        // 缺行，这里也会先把已卸载的 SSOT 目录重新创建出来。
-        let current_skill = db
-            .get_installed_skill(&skill.id)?
-            .ok_or_else(|| anyhow!("Skill no longer installed: {}", skill.id))?;
-        if current_skill.directory != skill.directory
-            || current_skill.repo_owner != skill.repo_owner
-            || current_skill.repo_name != skill.repo_name
-            || current_skill.repo_branch != skill.repo_branch
-            || current_skill.installed_at != skill.installed_at
-            || current_skill.content_hash != skill.content_hash
-            || current_skill.updated_at != skill.updated_at
-        {
-            return Err(anyhow!("Skill changed during update: {}", skill.id));
-        }
-        Self::require_valid_directory(&current_skill.directory)?;
+            let new_hash = Some(Self::compute_dir_hash(&source)?);
+            let (new_name, new_description) =
+                Self::read_skill_name_desc(&source.join("SKILL.md"), &skill.directory);
 
-        let skill = current_skill;
+            // Downloads do not mutate local state, so acquire only now and hold the
+            // guard through the SSOT replacement, DB metadata update, and app sync.
+            let _state_guard = skill_state_write_guard();
 
-        let ssot_dir = Self::get_ssot_dir()?;
-        let dest = ssot_dir.join(&skill.directory);
-        let mut deployments = Vec::new();
-        let mut native_targets = Vec::new();
-        for app in skill.apps.enabled_apps() {
-            let destination =
-                Self::get_distinct_app_skills_dir(&ssot_dir, &app)?.join(&skill.directory);
-            if let Some(deployment) =
-                Self::inspect_skill_destination(&dest, &destination, &skill.directory)?
+            // 下载和扫描期间用户可能已经卸载了该 Skill。必须在任何备份、删除或
+            // 复制之前重新确认记录仍存在；否则即使最终的 metadata UPDATE 能发现
+            // 缺行，这里也会先把已卸载的 SSOT 目录重新创建出来。
+            let current_skill = db
+                .get_installed_skill(&skill.id)?
+                .ok_or_else(|| anyhow!("Skill no longer installed: {}", skill.id))?;
+            if current_skill.directory != skill.directory
+                || current_skill.repo_owner != skill.repo_owner
+                || current_skill.repo_name != skill.repo_name
+                || current_skill.repo_branch != skill.repo_branch
+                || current_skill.installed_at != skill.installed_at
+                || current_skill.content_hash != skill.content_hash
+                || current_skill.updated_at != skill.updated_at
             {
-                deployments.push((destination.clone(), deployment));
+                return Err(anyhow!("Skill changed during update: {}", skill.id));
             }
-            native_targets.push(destination);
-        }
+            Self::require_valid_directory(&current_skill.directory)?;
 
-        // An update must preserve the recoverable old contents before replacing them.
-        Self::create_uninstall_backup(&skill)?;
-        let new_hash = Some(Self::compute_dir_hash(&source)?);
-        let (new_name, new_description) =
-            Self::read_skill_name_desc(&source.join("SKILL.md"), &skill.directory);
+            let skill = current_skill;
 
-        // 更新 readme_url
-        let doc_path = Self::choose_doc_path(
-            resolved_doc_path,
-            skill.readme_url.as_deref(),
-            &skill.directory,
-        );
-        let readme_url = Self::build_skill_doc_url(&owner, &name, &used_branch, &doc_path);
+            let ssot_dir = Self::get_ssot_dir()?;
+            let dest = ssot_dir.join(&skill.directory);
+            let mut deployments = Vec::new();
+            let mut native_targets = Vec::new();
+            for app in skill.apps.enabled_apps() {
+                let destination =
+                    Self::get_distinct_app_skills_dir(&ssot_dir, &app)?.join(&skill.directory);
+                if let Some(deployment) =
+                    Self::inspect_skill_destination(&dest, &destination, &skill.directory)?
+                {
+                    deployments.push((destination.clone(), deployment));
+                }
+                native_targets.push(destination);
+            }
 
-        let updated_metadata = InstalledSkill {
-            id: skill.id.clone(),
-            name: new_name,
-            description: new_description,
-            directory: skill.directory.clone(),
-            repo_owner: skill.repo_owner.clone(),
-            repo_name: skill.repo_name.clone(),
-            repo_branch: Some(used_branch),
-            readme_url,
-            apps: skill.apps.clone(),
-            installed_at: skill.installed_at,
-            content_hash: new_hash,
-            updated_at: chrono::Utc::now().timestamp(),
-        };
+            // An update must preserve the recoverable old contents before replacing them.
+            Self::create_uninstall_backup(&skill)?;
 
-        let updated_skill = Self::update_managed_skill_files(
-            &source,
-            &dest,
-            &skill.directory,
-            &deployments,
-            &native_targets,
-            || Self::persist_updated_skill_metadata(db, &updated_metadata),
-        )?;
+            // 更新 readme_url
+            let doc_path = Self::choose_doc_path(
+                resolved_doc_path,
+                skill.readme_url.as_deref(),
+                &skill.directory,
+            );
+            let readme_url = Self::build_skill_doc_url(&owner, &name, &used_branch, &doc_path);
 
-        log::info!("Skill {} 更新成功", updated_skill.name);
-        Ok(updated_skill)
+            let updated_metadata = InstalledSkill {
+                id: skill.id.clone(),
+                name: new_name,
+                description: new_description,
+                directory: skill.directory.clone(),
+                repo_owner: skill.repo_owner.clone(),
+                repo_name: skill.repo_name.clone(),
+                repo_branch: Some(used_branch),
+                readme_url,
+                apps: skill.apps.clone(),
+                installed_at: skill.installed_at,
+                content_hash: new_hash,
+                updated_at: chrono::Utc::now().timestamp(),
+            };
+
+            let updated_skill = Self::update_managed_skill_files(
+                &source,
+                &dest,
+                &skill.directory,
+                &deployments,
+                &native_targets,
+                || Self::persist_updated_skill_metadata(db, &updated_metadata),
+            )?;
+
+            log::info!("Skill {} 更新成功", updated_skill.name);
+            Ok(updated_skill)
+        })
+        .await?
     }
 
-    /// Copy `source` into a sibling staging directory first and only then swap it
-    /// in for `dest`, so a copy that fails part-way (I/O error, permissions, path
-    /// length) leaves the installed skill untouched instead of deleting it (#9521).
     fn replace_dir_staged(source: &Path, dest: &Path) -> Result<()> {
         let parent = dest.parent().context("Skill destination has no parent")?;
         fs::create_dir_all(parent)?;
@@ -2304,7 +2185,10 @@ impl SkillService {
     /// 创建符号链接（跨平台）
     ///
     /// - Unix: 使用 std::os::unix::fs::symlink
-    /// - Windows: 使用 std::os::windows::fs::symlink_dir
+    /// - Windows: 先用 std::os::windows::fs::symlink_dir；没开开发者模式、也不是管理员时
+    ///   它报缺权限，这时退回目录联接（junction），普通用户也能建。std 把 junction 也当
+    ///   符号链接（`is_symlink` 为真、`read_link` 读得出目标、`remove_dir` 只删链接），
+    ///   所以检测、校验和删除不用另写分支。
     ///
     /// 命令层用 `to_string()` 把错误交给前端，只显示最外层 context，所以系统错误
     /// （如 Windows 的 `os error 5`）必须写进消息本身，否则用户只看到「失败」。
@@ -2312,7 +2196,26 @@ impl SkillService {
         #[cfg(unix)]
         let result = std::os::unix::fs::symlink(src, dest);
         #[cfg(windows)]
-        let result = std::os::windows::fs::symlink_dir(src, dest);
+        let result = match std::os::windows::fs::symlink_dir(src, dest) {
+            Ok(()) => Ok(()),
+            // 1314 = ERROR_PRIVILEGE_NOT_HELD：缺建符号链接的权限。其他错误（目标已存在、
+            // WSL 共享拒绝等）junction 一样建不成，原样报出。
+            Err(error) if error.raw_os_error() != Some(1314) => Err(error),
+            Err(error) => match Self::create_junction(src, dest) {
+                Ok(()) => {
+                    log::info!(
+                        "目录符号链接创建失败（{error}），已改用目录联接: {} -> {}",
+                        src.display(),
+                        dest.display()
+                    );
+                    Ok(())
+                }
+                Err(junction_error) => {
+                    log::warn!("目录联接也创建失败: {junction_error}");
+                    Err(error)
+                }
+            },
+        };
         result.map_err(|error| {
             anyhow!(
                 "创建符号链接失败: {} -> {}: {error}",
@@ -2320,6 +2223,49 @@ impl SkillService {
                 dest.display()
             )
         })
+    }
+
+    /// 用 `mklink /J` 建目录联接。junction 只认绝对路径，目标先转成绝对路径。
+    ///
+    /// 路径里有来自技能仓库的目录名，而 `cmd` 会解释 `&`、`|` 等元字符，`Command::arg`
+    /// 的转义防不住它，所以两个路径都自己加双引号、经 `raw_arg` 原样交给 cmd：引号里的
+    /// 元字符按字面处理；`/V:OFF` 关掉 `!` 延迟展开，`/D` 不跑注册表里的 AutoRun。引号里
+    /// 仍会展开的 `%` 直接拒绝（Windows 路径本来就不能含 `"`）。
+    #[cfg(windows)]
+    fn create_junction(src: &Path, dest: &Path) -> std::io::Result<()> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        fn quoted(path: &Path) -> std::io::Result<String> {
+            match path.to_str() {
+                Some(text) if !text.contains(['"', '%']) => Ok(format!("\"{text}\"")),
+                _ => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("路径不能交给 mklink: {}", path.display()),
+                )),
+            }
+        }
+
+        let link = std::path::absolute(dest)?;
+        let target = std::path::absolute(src)?;
+        let output = std::process::Command::new("cmd")
+            .raw_arg(format!(
+                "/D /V:OFF /C mklink /J {} {}",
+                quoted(&link)?,
+                quoted(&target)?
+            ))
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!(
+                "mklink /J 失败（{}）: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )))
+        }
     }
 
     /// 检查路径是否为符号链接
@@ -2388,7 +2334,6 @@ impl SkillService {
         ) || (!source.exists() && resolved == source)
     }
 
-    /// Claude 系与 Pi 系共用：目标已存在且不是本 SSOT 的托管副本时拒绝覆盖/删除。
     fn ensure_managed_skill_destination(
         source: &Path,
         destination: &Path,
@@ -2592,7 +2537,6 @@ impl SkillService {
 
         if skill_path.exists() || Self::is_symlink(&skill_path) {
             let source = ssot_dir.join(&directory);
-            // Claude 系与 Pi 系：只删托管副本，拒绝覆盖用户同名目录
             Self::ensure_managed_skill_destination(&source, &skill_path, &directory)?;
             Self::remove_path(&skill_path)?;
             log::debug!("Skill {directory} 已从 {app:?} 删除");
@@ -2624,9 +2568,14 @@ impl SkillService {
     /// 逐应用报告结果。
     pub fn resync_all_apps(db: &Arc<Database>) -> Vec<SkillAppSyncOutcome> {
         let _state_guard = skill_state_write_guard();
+        let snapshot = db.get_all_installed_skills();
         AppType::all()
             .map(|app| {
-                let (error, failed_skills) = match Self::sync_to_app_unlocked(db, &app) {
+                let result = match &snapshot {
+                    Ok(skills) => Self::sync_snapshot_to_app(skills, &app),
+                    Err(error) => Err(anyhow!(error.to_string())),
+                };
+                let (error, failed_skills) = match result {
                     Ok(failed) => (None, failed),
                     Err(err) => {
                         log::warn!("重新同步 Skill 到 {app:?} 失败: {err:#}");
@@ -2646,8 +2595,15 @@ impl SkillService {
     /// Caller must hold the Skills state write guard.
     /// 返回同步失败、被跳过的 Skill（整个应用失败时返回 Err）。
     fn sync_to_app_unlocked(db: &Arc<Database>, app: &AppType) -> Result<Vec<SkillSyncFailure>> {
-        let mut failed = Vec::new();
         let skills = db.get_all_installed_skills()?;
+        Self::sync_snapshot_to_app(&skills, app)
+    }
+
+    fn sync_snapshot_to_app(
+        skills: &indexmap::IndexMap<String, InstalledSkill>,
+        app: &AppType,
+    ) -> Result<Vec<SkillSyncFailure>> {
+        let mut failed = Vec::new();
         let ssot_dir = Self::get_ssot_dir()?;
         let app_dir = Self::get_distinct_app_skills_dir(&ssot_dir, app)?;
 
@@ -2711,275 +2667,7 @@ impl SkillService {
         Ok(failed)
     }
 
-    // ========== 发现功能（保留原有逻辑）==========
-
-    /// 列出所有可发现的技能（从仓库获取）
-    pub async fn discover_available(
-        &self,
-        repos: Vec<SkillRepo>,
-    ) -> Result<Vec<DiscoverableSkill>> {
-        Ok(self.discover_available_report(repos, false).await?.skills)
-    }
-
-    /// 发现可安装的 Skill，并逐仓库报告没读到的仓库（停用的仓库不读也不报）。
-    ///
-    /// `force_refresh` 为 false 时，有效期内的仓库直接用缓存，不重新下载。
-    pub async fn discover_available_report(
-        &self,
-        repos: Vec<SkillRepo>,
-        force_refresh: bool,
-    ) -> Result<SkillDiscoveryResult> {
-        let mut skills = Vec::new();
-        let mut failures = Vec::new();
-
-        // 仅使用启用的仓库
-        let enabled_repos: Vec<SkillRepo> = repos.into_iter().filter(|repo| repo.enabled).collect();
-
-        let fetch_tasks = enabled_repos
-            .iter()
-            .map(|repo| self.fetch_repo_skills_cached(repo, force_refresh));
-
-        let results: Vec<Result<Vec<DiscoverableSkill>>> =
-            futures::future::join_all(fetch_tasks).await;
-
-        for (repo, result) in enabled_repos.into_iter().zip(results) {
-            match result {
-                Ok(repo_skills) => skills.extend(repo_skills),
-                Err(e) => {
-                    log::warn!("获取仓库 {}/{} 技能失败: {}", repo.owner, repo.name, e);
-                    failures.push(Self::repo_failure(&repo, e.to_string()));
-                }
-            }
-        }
-
-        // 去重并排序
-        Self::deduplicate_discoverable_skills(&mut skills);
-        skills.sort_by_key(|skill| skill.name.to_lowercase());
-
-        Ok(SkillDiscoveryResult { skills, failures })
-    }
-
-    /// 列出所有技能（兼容旧 API）
-    pub async fn list_skills(
-        &self,
-        repos: Vec<SkillRepo>,
-        db: &Arc<Database>,
-    ) -> Result<Vec<Skill>> {
-        // 获取可发现的技能
-        let discoverable = self.discover_available(repos).await?;
-
-        // 获取已安装的技能
-        let installed = db.get_all_installed_skills()?;
-        let installed_dirs: HashSet<String> =
-            installed.values().map(|s| s.directory.clone()).collect();
-
-        // 转换为 Skill 格式
-        let mut skills: Vec<Skill> = discoverable
-            .into_iter()
-            .map(|d| {
-                let install_name = Path::new(&d.directory)
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| d.directory.clone());
-
-                Skill {
-                    key: d.key,
-                    name: d.name,
-                    description: d.description,
-                    directory: d.directory,
-                    readme_url: d.readme_url,
-                    installed: installed_dirs.contains(&install_name),
-                    repo_owner: Some(d.repo_owner),
-                    repo_name: Some(d.repo_name),
-                    repo_branch: Some(d.repo_branch),
-                }
-            })
-            .collect();
-
-        // 添加本地已安装但不在仓库中的技能
-        for skill in installed.values() {
-            let already_in_list = skills.iter().any(|s| {
-                let s_install_name = Path::new(&s.directory)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| s.directory.clone());
-                s_install_name == skill.directory
-            });
-
-            if !already_in_list {
-                skills.push(Skill {
-                    key: skill.id.clone(),
-                    name: skill.name.clone(),
-                    description: skill.description.clone().unwrap_or_default(),
-                    directory: skill.directory.clone(),
-                    readme_url: skill.readme_url.clone(),
-                    installed: true,
-                    repo_owner: skill.repo_owner.clone(),
-                    repo_name: skill.repo_name.clone(),
-                    repo_branch: skill.repo_branch.clone(),
-                });
-            }
-        }
-
-        skills.sort_by_key(|skill| skill.name.to_lowercase());
-
-        Ok(skills)
-    }
-
-    /// 只发现一个仓库（添加、重新启用仓库时用），不碰其它仓库。
-    pub async fn discover_repo(&self, repo: &SkillRepo) -> SkillDiscoveryResult {
-        if !repo.enabled {
-            return SkillDiscoveryResult::default();
-        }
-        match self.fetch_repo_skills_cached(repo, false).await {
-            Ok(mut skills) => {
-                Self::deduplicate_discoverable_skills(&mut skills);
-                skills.sort_by_key(|skill| skill.name.to_lowercase());
-                SkillDiscoveryResult {
-                    skills,
-                    failures: Vec::new(),
-                }
-            }
-            Err(e) => {
-                log::warn!("获取仓库 {}/{} 技能失败: {}", repo.owner, repo.name, e);
-                SkillDiscoveryResult {
-                    skills: Vec::new(),
-                    failures: vec![Self::repo_failure(repo, e.to_string())],
-                }
-            }
-        }
-    }
-
-    fn discovery_cache_key(repo: &SkillRepo) -> RepoCacheKey {
-        (repo.owner.clone(), repo.name.clone(), repo.branch.clone())
-    }
-
-    /// 先查缓存，过期或 `force_refresh` 时再下载；下载成功才写回缓存。
-    ///
-    /// 缓存时间记的是开始下载的时刻：前端取消请求停不掉这里的下载，较早开始、
-    /// 较晚结束的旧下载不能覆盖之后（比如强制刷新）写入的结果。
-    async fn fetch_repo_skills_cached(
-        &self,
-        repo: &SkillRepo,
-        force_refresh: bool,
-    ) -> Result<Vec<DiscoverableSkill>> {
-        let key = Self::discovery_cache_key(repo);
-        if !force_refresh {
-            let cache = self
-                .discovery_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some((fetched_at, skills)) = cache.get(&key) {
-                if fetched_at.elapsed() < DISCOVERY_CACHE_TTL {
-                    return Ok(skills.clone());
-                }
-            }
-        }
-
-        let started_at = Instant::now();
-        let skills = self.fetch_repo_skills(repo).await?;
-        let mut cache = self
-            .discovery_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if cache
-            .get(&key)
-            .is_none_or(|(fetched_at, _)| *fetched_at <= started_at)
-        {
-            cache.insert(key, (started_at, skills.clone()));
-        }
-        Ok(skills)
-    }
-
-    /// 从仓库获取技能列表
-    async fn fetch_repo_skills(&self, repo: &SkillRepo) -> Result<Vec<DiscoverableSkill>> {
-        let (temp_guard, resolved_branch) = self.download_repo_bounded(repo).await?;
-
-        let mut skills = Vec::new();
-        let scan_dir = temp_guard.path();
-        let mut resolved_repo = repo.clone();
-        resolved_repo.branch = resolved_branch;
-        self.scan_dir_recursive(scan_dir, scan_dir, &resolved_repo, &mut skills)?;
-        Self::keep_one_per_install_name(&mut skills);
-
-        Ok(skills)
-    }
-
-    /// 递归扫描目录查找 SKILL.md
-    fn scan_dir_recursive(
-        &self,
-        current_dir: &Path,
-        base_dir: &Path,
-        repo: &SkillRepo,
-        skills: &mut Vec<DiscoverableSkill>,
-    ) -> Result<()> {
-        let skill_md = current_dir.join("SKILL.md");
-
-        if skill_md.exists() {
-            let directory = if current_dir == base_dir {
-                repo.name.clone()
-            } else {
-                current_dir
-                    .strip_prefix(base_dir)
-                    .unwrap_or(current_dir)
-                    .to_string_lossy()
-                    .replace('\\', "/")
-            };
-
-            let doc_path = skill_md
-                .strip_prefix(base_dir)
-                .unwrap_or(skill_md.as_path())
-                .to_string_lossy()
-                .replace('\\', "/");
-
-            if let Ok(skill) =
-                self.build_skill_from_metadata(&skill_md, &directory, &doc_path, repo)
-            {
-                skills.push(skill);
-            }
-
-            return Ok(());
-        }
-
-        for entry in fs::read_dir(current_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-
-            if path.is_dir() {
-                self.scan_dir_recursive(&path, base_dir, repo, skills)?;
-            }
-        }
-
-        Ok(())
-    }
-
-    /// 从 SKILL.md 构建技能对象
-    fn build_skill_from_metadata(
-        &self,
-        skill_md: &Path,
-        directory: &str,
-        doc_path: &str,
-        repo: &SkillRepo,
-    ) -> Result<DiscoverableSkill> {
-        let meta = self.parse_skill_metadata(skill_md)?;
-
-        Ok(DiscoverableSkill {
-            key: format!("{}/{}:{}", repo.owner, repo.name, directory),
-            name: meta.name.unwrap_or_else(|| directory.to_string()),
-            description: meta.description.unwrap_or_default(),
-            directory: directory.to_string(),
-            readme_url: Self::build_skill_doc_url(&repo.owner, &repo.name, &repo.branch, doc_path),
-            repo_owner: repo.owner.clone(),
-            repo_name: repo.name.clone(),
-            repo_branch: repo.branch.clone(),
-        })
-    }
-
     /// 解析技能元数据
-    fn parse_skill_metadata(&self, path: &Path) -> Result<SkillMetadata> {
-        Self::parse_skill_metadata_static(path)
-    }
-
     /// 静态方法：解析技能元数据
     fn parse_skill_metadata_static(path: &Path) -> Result<SkillMetadata> {
         use std::io::{BufRead, Read};
@@ -3247,8 +2935,12 @@ impl SkillService {
     ///
     /// 用于 skills.sh 安装回退：API 只返回 skillId（如 "find-skills"），
     /// 但实际文件可能在仓库子目录中（如 "skills/find-skills"）。
+    ///
+    /// 先只走非隐藏目录（保持既有选择顺序）；找不到再放开点开头目录，
+    /// 因为不少仓库只把技能放在 `.claude/skills/<name>`、`.agents/skills/<name>`
+    /// 这类客户端目录里（#10040）。`.git` 始终跳过。
     fn find_skill_dir_by_name(root: &Path, target_name: &str) -> Option<PathBuf> {
-        fn walk(dir: &Path, target: &str, depth: usize) -> Option<PathBuf> {
+        fn walk(dir: &Path, target: &str, depth: usize, include_hidden: bool) -> Option<PathBuf> {
             if depth > 3 {
                 return None;
             }
@@ -3260,19 +2952,19 @@ impl SkillService {
                 }
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
-                if name_str.starts_with('.') {
+                if name_str.starts_with('.') && (!include_hidden || name_str == ".git") {
                     continue;
                 }
                 if name_str.eq_ignore_ascii_case(target) && path.join("SKILL.md").exists() {
                     return Some(path);
                 }
-                if let Some(found) = walk(&path, target, depth + 1) {
+                if let Some(found) = walk(&path, target, depth + 1, include_hidden) {
                     return Some(found);
                 }
             }
             None
         }
-        walk(root, target_name, 0)
+        walk(root, target_name, 0, false).or_else(|| walk(root, target_name, 0, true))
     }
 
     /// 在仓库扫描结果中定位已安装的技能：已保存的源路径优先，其次目录名，
@@ -3463,7 +3155,7 @@ impl SkillService {
         // 守卫全程持有，成功后连同目录一起交给调用方（见 `extract_local_zip` 的说明）。
         // 原来这里立刻 keep()，任何一步失败——下载超时、ARCHIVE_TOO_LARGE、解压出错
         // ——都会把半个解压目录永久留在磁盘上，反复触发即可持续填盘。
-        let temp_dir = tempfile::tempdir()?;
+        let temp_dir = Arc::new(tempfile::tempdir()?);
         let temp_path = temp_dir.path();
 
         // Exercise the real install/update flow without network access in unit tests.
@@ -3472,14 +3164,21 @@ impl SkillService {
             // Preserve the production download's yield point in concurrency tests.
             tokio::task::yield_now().await;
             Self::copy_dir_recursive(fixture, temp_path)?;
-            return Ok((temp_dir, repo.branch.clone()));
+            return Ok((
+                Arc::try_unwrap(temp_dir).expect("fixture owns directory"),
+                repo.branch.clone(),
+            ));
         }
 
-        let branch = Self::try_repo_branches(repo, temp_path, |url| async move {
-            self.download_and_extract(&url, temp_path).await
+        let branch = Self::try_repo_branches(repo, temp_path, |url| {
+            let directory = Arc::clone(&temp_dir);
+            async move { self.download_and_extract(&url, directory).await }
         })
         .await?;
-        Ok((temp_dir, branch))
+        Ok((
+            Arc::try_unwrap(temp_dir).map_err(|_| anyhow!("Archive directory is still in use"))?,
+            branch,
+        ))
     }
 
     /// 依次尝试「配置分支 → main → master」，返回第一个下载成功的分支。
@@ -3563,7 +3262,13 @@ impl SkillService {
     }
 
     /// 下载并解压 ZIP
-    async fn download_and_extract(&self, url: &str, dest: &Path) -> Result<()> {
+    async fn download_and_extract(&self, url: &str, dest: Arc<tempfile::TempDir>) -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        // Shared across discovery, install and update, including workers that
+        // outlive a cancelled waiter. Admission includes extraction, not only HTTP.
+        static SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+            std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(3)));
+        let permit = SLOTS.clone().acquire_owned().await?;
         let client = crate::proxy::http_client::get();
         // 共享客户端不带默认 User-Agent；GitHub 归档下载对无 UA 请求更容易被限流成 429（#8813）
         let response = timeout(
@@ -3594,7 +3299,8 @@ impl SkillService {
         // 不能只信 Content-Length（可以撒谎或缺失），必须按实际收到的字节数算。
         // 归档写进匿名临时文件（关闭即删，失败路径也不留残留），内存只占一个块。
         let mut response = response;
-        let mut body = std::io::BufWriter::new(tempfile::tempfile()?);
+        let file = tokio::task::spawn_blocking(tempfile::tempfile).await??;
+        let mut body = tokio::io::BufWriter::new(tokio::fs::File::from_std(file));
         let mut received: u64 = 0;
         while let Some(chunk) = timeout(DOWNLOAD_STALL_TIMEOUT, response.chunk())
             .await
@@ -3609,12 +3315,28 @@ impl SkillService {
                     None,
                 )));
             }
-            std::io::Write::write_all(&mut body, &chunk)?;
+            body.write_all(&chunk).await?;
         }
 
-        let file = body.into_inner().map_err(|e| e.into_error())?;
-        let archive = Self::open_downloaded_archive(file)?;
-        Self::extract_repo_archive(archive, dest)
+        body.flush().await?;
+        let file = body.into_inner().into_std().await;
+        Self::extract_downloaded_archive(file, dest, permit).await
+    }
+
+    /// Transfer all extraction resources to the actual worker, whose lifetime
+    /// may exceed the request that is waiting for it.
+    async fn extract_downloaded_archive<R: std::io::Read + std::io::Seek + Send + 'static>(
+        reader: R,
+        dest: Arc<tempfile::TempDir>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<()> {
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            // Own the TempDir until extraction really ends, even after timeout.
+            let archive = Self::open_downloaded_archive(reader)?;
+            Self::extract_repo_archive(archive, dest.path())
+        })
+        .await?
     }
 
     /// 按预算把单个归档条目写出，累计超限即中止。
@@ -4469,14 +4191,17 @@ impl SkillService {
             ],
         )?;
 
-        let resp = client
+        let response = client
             .get(url)
             .timeout(std::time::Duration::from_secs(10))
             .send()
             .await?
-            .error_for_status()?
-            .json::<SkillsShApiResponse>()
-            .await?;
+            .error_for_status()?;
+        let body =
+            crate::proxy::http_client::read_body_with_limit(response, MAX_SKILLS_SH_RESPONSE_BYTES)
+                .await
+                .map_err(|error| anyhow!(error))?;
+        let resp: SkillsShApiResponse = serde_json::from_slice(&body)?;
 
         let skills = resp
             .skills
@@ -4757,6 +4482,54 @@ pub fn migrate_skills_to_ssot(db: &Arc<Database>) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
+
+    /// 没开开发者模式时 `create_symlink` 退回目录联接；检测、校验和删除都按 std 把 junction
+    /// 当符号链接的语义写，这里直接建一个 junction 锁住这些前提。
+    #[cfg(windows)]
+    #[test]
+    fn junction_fallback_is_treated_as_a_managed_link() {
+        let temp = tempdir().expect("tempdir");
+        let ssot_dir = temp.path().join("ssot");
+        let source = ssot_dir.join("demo");
+        write_skill(&source, "demo");
+        let app_dir = temp.path().join("app-skills");
+        fs::create_dir_all(&app_dir).unwrap();
+        let native = app_dir.join("demo");
+
+        SkillService::create_junction(&source, &native).expect("create junction");
+
+        assert!(SkillService::is_symlink(&native));
+        assert!(native.join("SKILL.md").is_file());
+        assert!(SkillService::is_symlink_to_ssot(&native, &ssot_dir));
+        assert!(matches!(
+            SkillService::inspect_skill_destination(&source, &native, "demo"),
+            Ok(Some(SkillDeployment::Symlink))
+        ));
+
+        SkillService::remove_path(&native).expect("remove junction");
+        assert!(!native.exists() && !SkillService::is_symlink(&native));
+        assert!(
+            source.join("SKILL.md").is_file(),
+            "removing the junction must not touch the managed copy"
+        );
+
+        // 目录名来自技能仓库：cmd 元字符必须按字面落成路径，不能拆出第二条命令；`%` 直接拒绝。
+        let probe = "ccswitch-junction-injection-probe";
+        let odd_name = format!("a&md {probe}&(1)^");
+        let odd_source = ssot_dir.join(&odd_name);
+        write_skill(&odd_source, "odd");
+        let odd_native = app_dir.join(&odd_name);
+        SkillService::create_junction(&odd_source, &odd_native)
+            .expect("metacharacters stay literal");
+        assert!(SkillService::is_symlink(&odd_native));
+        assert!(odd_native.join("SKILL.md").is_file());
+        assert!(!std::env::current_dir().unwrap().join(probe).exists());
+
+        let percent_source = ssot_dir.join("%PATH%");
+        write_skill(&percent_source, "percent");
+        assert!(SkillService::create_junction(&percent_source, &app_dir.join("%PATH%")).is_err());
+    }
+
     mod review {
         use super::*;
         include!("skill/review_tests.rs");
@@ -5942,51 +5715,25 @@ mod tests {
     struct TestHomeGuard {
         home: PathBuf,
         previous: Option<std::ffi::OsString>,
-        previous_kimi_home: Option<std::ffi::OsString>,
         previous_dsh_home: Option<std::ffi::OsString>,
-        native_overrides: Vec<(&'static str, Option<std::ffi::OsString>)>,
     }
     impl TestHomeGuard {
         fn set(home: &Path) -> Self {
             let guard = Self {
                 home: home.to_path_buf(),
                 previous: std::env::var_os("CC_SWITCH_TEST_HOME"),
-                previous_kimi_home: std::env::var_os("KIMI_CODE_HOME"),
                 previous_dsh_home: std::env::var_os("DSH_HOME"),
-                native_overrides: [
-                    ("MINIMAX_DATA_DIR", ".minimax"),
-                    ("MAVIS_DATA_DIR", ".minimax"),
-                    ("HERMES_HOME", ".hermes"),
-                ]
-                .into_iter()
-                .map(|(key, directory)| {
-                    let previous = std::env::var_os(key);
-                    std::env::set_var(key, home.join(directory));
-                    (key, previous)
-                })
-                .collect(),
             };
             std::env::set_var("DSH_HOME", home.join(".dsh"));
             std::env::set_var("CC_SWITCH_TEST_HOME", home);
-            std::env::set_var("KIMI_CODE_HOME", home.join(".kimi-code"));
             guard
         }
     }
     impl Drop for TestHomeGuard {
         fn drop(&mut self) {
-            for (key, previous) in &self.native_overrides {
-                match previous {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
             match self.previous_dsh_home.take() {
                 Some(value) => std::env::set_var("DSH_HOME", value),
                 None => std::env::remove_var("DSH_HOME"),
-            }
-            match self.previous_kimi_home.take() {
-                Some(value) => std::env::set_var("KIMI_CODE_HOME", value),
-                None => std::env::remove_var("KIMI_CODE_HOME"),
             }
             match self.previous.take() {
                 Some(value) => std::env::set_var("CC_SWITCH_TEST_HOME", value),
@@ -6554,8 +6301,7 @@ mod tests {
         };
         let scan = || {
             let mut skills = Vec::new();
-            SkillService::new()
-                .scan_dir_recursive(temp.path(), temp.path(), &repo, &mut skills)
+            SkillService::scan_dir_recursive(temp.path(), temp.path(), &repo, &mut skills)
                 .expect("scan skills");
             skills
         };
@@ -6584,9 +6330,13 @@ mod tests {
         let root_only = tempdir().expect("root tempdir");
         write_skill(root_only.path(), "Root Skill");
         let mut root_skills = Vec::new();
-        SkillService::new()
-            .scan_dir_recursive(root_only.path(), root_only.path(), &repo, &mut root_skills)
-            .expect("scan root skill");
+        SkillService::scan_dir_recursive(
+            root_only.path(),
+            root_only.path(),
+            &repo,
+            &mut root_skills,
+        )
+        .expect("scan root skill");
         assert!(
             SkillService::find_remote_skill_for_install(&root_skills, "removed-child", None)
                 .is_none(),
@@ -6606,8 +6356,7 @@ mod tests {
             enabled: true,
         };
         let mut skills = Vec::new();
-        SkillService::new()
-            .scan_dir_recursive(temp.path(), temp.path(), &repo, &mut skills)
+        SkillService::scan_dir_recursive(temp.path(), temp.path(), &repo, &mut skills)
             .expect("scan skills");
 
         let stored_url = "https://github.com/owner/repo/blob/main/skills/SKILL.md";
@@ -6678,6 +6427,57 @@ mod tests {
             .expect("should resolve the two-level catalog skill by name");
 
         assert_eq!(resolved, catalog_skill);
+    }
+
+    #[test]
+    fn resolve_skill_source_dir_finds_skill_under_hidden_client_dir() {
+        // #10040：nextlevelbuilder/ui-ux-pro-max-skill 只把技能放在
+        // .claude/skills/ui-ux-pro-max，skills.sh 只给 skillId。
+        let temp = tempdir().expect("tempdir");
+        let hidden_skill = temp
+            .path()
+            .join(".claude")
+            .join("skills")
+            .join("ui-ux-pro-max");
+        write_skill(&hidden_skill, "ui-ux-pro-max");
+        write_skill(
+            &temp
+                .path()
+                .join("cli")
+                .join("assets")
+                .join("skills")
+                .join("brand"),
+            "brand",
+        );
+
+        let resolved = SkillService::resolve_skill_source_dir(temp.path(), "ui-ux-pro-max")
+            .expect("skill stored only under .claude/skills should resolve");
+
+        assert_eq!(resolved, hidden_skill);
+    }
+
+    #[test]
+    fn resolve_skill_source_dir_prefers_visible_copy_over_hidden_dir() {
+        let temp = tempdir().expect("tempdir");
+        write_skill(
+            &temp.path().join(".agents").join("skills").join("foo"),
+            "foo",
+        );
+        let visible = temp.path().join("skills").join("foo");
+        write_skill(&visible, "foo");
+
+        let resolved =
+            SkillService::resolve_skill_source_dir(temp.path(), "foo").expect("should resolve foo");
+
+        assert_eq!(resolved, visible);
+    }
+
+    #[test]
+    fn find_skill_dir_by_name_never_enters_git_dir() {
+        let temp = tempdir().expect("tempdir");
+        write_skill(&temp.path().join(".git").join("foo"), "foo");
+
+        assert!(SkillService::find_skill_dir_by_name(temp.path(), "foo").is_none());
     }
 
     #[test]
@@ -7027,9 +6827,6 @@ mod tests {
         }
         assert!(outcomes.iter().filter(|o| o.app != "claude").all(|o| o.ok));
     }
-
-    // OpenClaw 不支持 Skills，`~/.openclaw/skills` 归它自己：里面和受管 Skill 同名的
-    // 真实目录不能被当成「已关掉的投影」删掉。
 
     #[test]
     fn downloaded_html_page_is_reported_as_invalid_archive() {

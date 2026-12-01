@@ -39,7 +39,6 @@ export interface ToolStep extends StepBase {
   kind: "tool";
   /** 调用所在消息；孤儿结果为结果所在消息 */
   messageIndex: number;
-  /** 缺省表示无配对的结果（Grok Build 之类），显示为通用「工具输出」 */
   call?: ToolCallBlock;
   result?: ToolResultBlock;
   resultMessageIndex?: number;

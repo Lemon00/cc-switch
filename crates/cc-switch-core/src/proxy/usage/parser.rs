@@ -54,14 +54,11 @@ pub fn claude_cache_creation_1h_tokens(usage: &Value) -> u32 {
 /// Session 日志 request_id 前缀，与 `session_usage.rs` 中的格式保持一致
 pub const SESSION_REQUEST_ID_PREFIX: &str = "session:";
 
-/// Claude Code and Claude Desktop share Claude message ids with the session
-/// importer, so both use the bare `session:{message_id}` namespace. Other
-/// apps retain app/provider scoping to avoid collisions between upstreams.
 pub fn dedup_scope_for_app<'a>(
     app_type: &'a str,
     provider_id: &'a str,
 ) -> Option<(&'a str, &'a str)> {
-    (!matches!(app_type, "claude" | "claude-desktop")).then_some((app_type, provider_id))
+    (app_type != "claude").then_some((app_type, provider_id))
 }
 
 fn response_id(body: &Value, field: &str) -> Option<String> {
@@ -392,7 +389,9 @@ impl TokenUsage {
                 if matches!(event_type, "response.completed" | "response.incomplete") {
                     if let Some(response) = event.get("response") {
                         log::debug!("[Codex] 找到 {event_type} 事件");
-                        return Self::from_codex_response_auto(response);
+                        if let Some(usage) = Self::from_codex_response_auto(response) {
+                            return Some(usage);
+                        }
                     }
                 }
             }
@@ -457,7 +456,9 @@ impl TokenUsage {
             if let Some(usage) = event.get("usage") {
                 if !usage.is_null() {
                     log::debug!("[Codex] 找到 usage: {usage:?}");
-                    let mut parsed = Self::from_openai_response(event)?;
+                    let Some(mut parsed) = Self::from_openai_response(event) else {
+                        continue;
+                    };
                     if parsed.message_id.is_none() {
                         parsed.message_id =
                             events.iter().find_map(|chunk| response_id(chunk, "id"));
@@ -560,6 +561,38 @@ impl TokenUsage {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn malformed_late_usage_does_not_hide_an_earlier_valid_snapshot() {
+        let valid = serde_json::json!({
+            "id": "valid", "model": "fixture", "usage": {"prompt_tokens": 12, "completion_tokens": 4}
+        });
+        for invalid in [
+            serde_json::json!({}),
+            serde_json::json!({"prompt_tokens": "invalid"}),
+        ] {
+            let events = vec![valid.clone(), serde_json::json!({"usage": invalid})];
+            let usage = super::TokenUsage::from_openai_stream_events(&events).unwrap();
+            assert_eq!((usage.input_tokens, usage.output_tokens), (12, 4));
+            assert_eq!(usage.message_id.as_deref(), Some("valid"));
+        }
+        let events = vec![
+            serde_json::json!({"type": "response.incomplete", "response": {"usage": null}}),
+            serde_json::json!({"type": "response.completed", "response": {
+                "id": "final", "usage": {"input_tokens": 15, "output_tokens": 6}
+            }}),
+        ];
+        let usage = super::TokenUsage::from_codex_stream_events_auto(&events).unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (15, 6));
+        assert_eq!(usage.message_id.as_deref(), Some("final"));
+        let fallback = vec![events[0].clone(), valid];
+        assert_eq!(
+            super::TokenUsage::from_codex_stream_events_auto(&fallback)
+                .unwrap()
+                .input_tokens,
+            12
+        );
+    }
+
+    #[test]
     fn oversized_response_counters_saturate_instead_of_wrapping() {
         let count = u64::from(u32::MAX) + 1;
         let claude = serde_json::json!({"usage": {
@@ -620,7 +653,7 @@ mod tests {
             ..Default::default()
         };
 
-        for app_type in ["claude", "claude-desktop"] {
+        for app_type in ["claude"] {
             assert_eq!(
                 usage.dedup_request_id(dedup_scope_for_app(app_type, "provider-a")),
                 "session:msg_123"

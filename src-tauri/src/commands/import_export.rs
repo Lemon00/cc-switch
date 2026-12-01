@@ -6,24 +6,15 @@ use tauri::State;
 use tauri_plugin_dialog::DialogExt;
 
 use crate::commands::sync_support::{
-    post_sync_warning_from_result, run_post_import_sync, success_payload_with_warning,
+    post_sync_warning_from_result, run_blocking_with_sync_lock, run_post_import_sync,
+    success_payload_with_warning,
 };
 use crate::database::backup::BackupEntry;
 use crate::database::Database;
 use crate::error::AppError;
 use crate::services::provider::ProviderService;
 use crate::services::skill::skill_state_write_guard;
-use crate::services::sync_protocol::sync_mutex;
 use crate::store::AppState;
-
-async fn run_with_database_restore_lock<T, Start, Fut>(start_operation: Start) -> T
-where
-    Start: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = T>,
-{
-    let _sync_guard = sync_mutex().lock().await;
-    start_operation().await
-}
 
 // ─── File import/export ──────────────────────────────────────
 
@@ -56,22 +47,19 @@ pub async fn import_config_from_file(
 ) -> Result<Value, String> {
     let app_state_for_sync = state.inner().clone();
     let db = app_state_for_sync.db.clone();
-    run_with_database_restore_lock(move || {
-        tauri::async_runtime::spawn_blocking(move || {
-            let path_buf = PathBuf::from(&filePath);
-            let backup_id = {
-                // SQL restore replaces the `skills` table. Exclude local Skill
-                // mutations while the database image is being swapped.
-                let _skill_state_guard = skill_state_write_guard();
-                db.import_sql(&path_buf)?
-            };
-            let warning =
-                post_sync_warning_from_result(Ok(run_post_import_sync(&app_state_for_sync)));
-            if let Some(msg) = warning.as_ref() {
-                log::warn!("[Import] post-import sync warning: {msg}");
-            }
-            Ok::<_, AppError>(success_payload_with_warning(backup_id, warning))
-        })
+    run_blocking_with_sync_lock(move || {
+        let path_buf = PathBuf::from(&filePath);
+        let backup_id = {
+            // SQL restore replaces the `skills` table. Exclude local Skill
+            // mutations while the database image is being swapped.
+            let _skill_state_guard = skill_state_write_guard();
+            db.import_sql(&path_buf)?
+        };
+        let warning = post_sync_warning_from_result(Ok(run_post_import_sync(&app_state_for_sync)));
+        if let Some(msg) = warning.as_ref() {
+            log::warn!("[Import] post-import sync warning: {msg}");
+        }
+        Ok::<_, AppError>(success_payload_with_warning(backup_id, warning))
     })
     .await
     .map_err(|e| format!("导入配置失败: {e}"))?
@@ -186,19 +174,16 @@ pub async fn restore_db_backup(
 ) -> Result<Value, String> {
     let app_state_for_sync = state.inner().clone();
     let db = app_state_for_sync.db.clone();
-    run_with_database_restore_lock(move || {
-        tauri::async_runtime::spawn_blocking(move || {
-            let restored = {
-                let _skill_state_guard = skill_state_write_guard();
-                db.restore_from_backup(&filename)?
-            };
-            let warning =
-                post_sync_warning_from_result(Ok(run_post_import_sync(&app_state_for_sync)));
-            if let Some(message) = warning.as_ref() {
-                log::warn!("[Restore] post-import sync warning: {message}");
-            }
-            Ok::<_, AppError>(success_payload_with_warning(restored, warning))
-        })
+    run_blocking_with_sync_lock(move || {
+        let restored = {
+            let _skill_state_guard = skill_state_write_guard();
+            db.restore_from_backup(&filename)?
+        };
+        let warning = post_sync_warning_from_result(Ok(run_post_import_sync(&app_state_for_sync)));
+        if let Some(message) = warning.as_ref() {
+            log::warn!("[Restore] post-import sync warning: {message}");
+        }
+        Ok::<_, AppError>(success_payload_with_warning(restored, warning))
     })
     .await
     .map_err(|e| format!("Restore failed: {e}"))?
@@ -259,7 +244,7 @@ pub async fn reveal_backup_location(id: String) -> Result<bool, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::run_with_database_restore_lock;
+    use super::run_blocking_with_sync_lock;
     use crate::services::sync_protocol::sync_mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -270,10 +255,8 @@ mod tests {
         let guard = sync_mutex().lock().await;
         let entered = Arc::new(AtomicBool::new(false));
         let entered_in_task = Arc::clone(&entered);
-        let restore = run_with_database_restore_lock(move || {
-            tokio::task::spawn_blocking(move || {
-                entered_in_task.store(true, Ordering::SeqCst);
-            })
+        let restore = run_blocking_with_sync_lock(move || {
+            entered_in_task.store(true, Ordering::SeqCst);
         });
         tokio::pin!(restore);
 

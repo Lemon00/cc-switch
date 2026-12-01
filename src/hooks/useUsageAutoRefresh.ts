@@ -1,5 +1,5 @@
 import { usageApi } from "@/lib/api/usage";
-import { localUsageQueryFilters, usageKeys } from "@/lib/query/usage";
+import { usageLogQueryFilters, usageKeys } from "@/lib/query/usageKeys";
 import type { SessionSyncResult } from "@/types/usage";
 import { focusManager, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef } from "react";
@@ -80,7 +80,7 @@ export function useUsageAutoRefresh({
     if (!rollingRange || paused) return;
     const timer = window.setInterval(() => {
       if (focusManager.isFocused()) {
-        void queryClient.invalidateQueries(localUsageQueryFilters);
+        void queryClient.invalidateQueries(usageLogQueryFilters);
       }
     }, ROLLING_RANGE_REFRESH_MS);
     return () => window.clearInterval(timer);

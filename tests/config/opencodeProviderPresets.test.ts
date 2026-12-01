@@ -55,18 +55,8 @@ describe("AWS Bedrock OpenCode Provider Presets", () => {
     const modelIds = Object.keys(models!);
     expect(modelIds.some((id) => id.includes("anthropic.claude"))).toBe(true);
   });
-  it("Kimi For Coding preset should use Anthropic with the coding endpoint", () => {
-    const kimiForCodingPreset = opencodeProviderPresets.find(
-      (p) => p.name === "Kimi For Coding",
-    );
-    expect(kimiForCodingPreset).toBeDefined();
-    expect(kimiForCodingPreset!.settingsConfig.npm).toBe("@ai-sdk/anthropic");
-    expect(kimiForCodingPreset!.settingsConfig.options?.baseURL).toBe(
-      "https://api.kimi.com/coding/v1",
-    );
-    expect(kimiForCodingPreset!.templateValues?.baseURL.defaultValue).toBe(
-      "https://api.kimi.com/coding/v1",
-    );
+  it("does not offer retired Kimi presets", () => {
+    expect(opencodeProviderPresets.some(p => /^Kimi(?: |$)/.test(p.name))).toBe(false);
   });
   it("Xiaomi MiMo presets should include official OpenCode model metadata", () => {
     const presets = ["Xiaomi MiMo", "Xiaomi MiMo Token Plan (China)"].map(

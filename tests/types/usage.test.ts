@@ -14,10 +14,7 @@ describe("getCacheWriteAvailability", () => {
   });
   it("distinguishes cache-write support across fixed protocols", () => {
     expect(getCacheWriteAvailability(["claude"])).toBe("ok");
-    // Retired clients can still occur in historical usage records.
-    expect(getCacheWriteAvailability(["pi", "omp", "mcode", "kimi"])).toBe(
-      "partial",
-    );
+    expect(getCacheWriteAvailability(["opencode", "dsh", "agy"])).toBe("ok");
     expect(getCacheWriteAvailability(["codex"])).toBe("na");
     expect(getCacheWriteAvailability(["claude", "codex"])).toBe("partial");
     expect(getCacheWriteAvailability([])).toBe("ok");

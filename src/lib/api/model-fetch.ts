@@ -10,13 +10,6 @@ export interface ModelFetchOptions {
   apiFormat?: string;
   requestHeaders?: Record<string, string>;
 }
-/**
- * Claude / Claude Desktop 卡片的 `meta.apiFormat` 换成取模型列表要用的格式名。
- *
- * 只有 Gemini Native 需要换：Google 原生接口只认 `x-goog-api-key` 头里的
- * AI Studio Key，按默认的 `Authorization: Bearer` 发会被回 401。其余格式
- * 沿用默认（Bearer + `/v1/models`），不改变既有行为。
- */
 export function claudeModelFetchApiFormat(
   apiFormat: string | undefined,
 ): string | undefined {

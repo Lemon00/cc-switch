@@ -307,6 +307,22 @@ pub async fn delete_model_pricing(
     .await
 }
 
+/// 互斥保护实际磁盘工作：取消命令等待不会释放仍在运行的 worker 的锁。
+#[cfg(feature = "session-monitor")]
+async fn run_session_usage_work<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, AppError> {
+    let guard = crate::services::session_usage::session_sync_mutex()
+        .lock()
+        .await;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        work()
+    })
+    .await
+    .map_err(|error| AppError::Message(format!("会话用量任务失败: {error}")))
+}
+
 /// 手动触发会话日志同步
 #[cfg(feature = "session-monitor")]
 #[tauri::command]
@@ -314,14 +330,7 @@ pub async fn sync_session_usage(
     state: State<'_, AppState>,
 ) -> Result<crate::services::session_usage::SessionSyncResult, AppError> {
     let db = state.db.clone();
-    let _guard = crate::services::session_usage::session_sync_mutex()
-        .lock()
-        .await;
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::services::session_usage::sync_all_unlocked(&db)
-    })
-    .await
-    .map_err(|error| AppError::Message(format!("会话用量同步任务失败: {error}")))
+    run_session_usage_work(move || crate::services::session_usage::sync_all_unlocked(&db)).await
 }
 
 /// 会话日志扫描（后台定时或手动同步）最近一次完成的时间，毫秒时间戳；
@@ -350,17 +359,13 @@ pub async fn rebuild_codex_usage(
     state: State<'_, AppState>,
 ) -> Result<crate::services::session_usage::SessionSyncResult, AppError> {
     let db = state.db.clone();
-    let _guard = crate::services::session_usage::session_sync_mutex()
-        .lock()
-        .await;
-    tauri::async_runtime::spawn_blocking(move || {
+    run_session_usage_work(move || {
         db.backup_database_file()?;
         db.reset_codex_usage()?;
         let result = crate::services::session_usage_codex::sync_codex_usage(&db);
         finish_codex_rebuild(result)
     })
-    .await
-    .map_err(|error| AppError::Message(format!("Codex 用量重建任务失败: {error}")))?
+    .await?
 }
 
 #[cfg(feature = "session-monitor")]
@@ -386,6 +391,34 @@ pub async fn fetch_exchange_rates(
 #[cfg(all(test, feature = "session-monitor"))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_session_waiter_keeps_lock_until_worker_finishes() {
+        use std::time::Duration;
+
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let caller = tokio::spawn(run_session_usage_work(move || {
+            let _ = started.send(());
+            released.recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        tokio::time::timeout(Duration::from_secs(5), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert!(crate::services::session_usage::session_sync_mutex()
+            .try_lock()
+            .is_err());
+
+        release.send(()).unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(5), run_session_usage_work(|| 42))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next, 42);
+    }
 
     #[test]
     fn codex_rebuild_notifies_when_reimport_is_empty() {

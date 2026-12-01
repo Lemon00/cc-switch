@@ -13,7 +13,10 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use tempfile::{Builder, NamedTempFile};
+use tempfile::{Builder, NamedTempFile, TempPath};
+
+#[path = "backup/schema_validation.rs"]
+mod schema_validation;
 
 const CC_SWITCH_SQL_EXPORT_HEADER: &str = "-- CC Switch SQLite 导出";
 
@@ -71,6 +74,15 @@ fn configure_import_budget(connection: &Connection, callbacks: usize) -> Result<
 /// directory. Always acquire this guard before `Database.conn`.
 static BACKUP_FILE_OPERATION_LOCK: Mutex<()> = Mutex::new(());
 type BackupFileOperationGuard = MutexGuard<'static, ()>;
+
+/// A complete SQLite image that is still invisible to backup discovery.
+/// Drop the connection before removing its temporary file, including on errors.
+struct PendingDatabaseBackup {
+    connection: Connection,
+    temp_path: TempPath,
+    backup_dir: PathBuf,
+    base_id: String,
+}
 
 fn lock_backup_file_operations() -> Result<BackupFileOperationGuard, AppError> {
     BACKUP_FILE_OPERATION_LOCK
@@ -560,8 +572,25 @@ impl Database {
         &self,
         backup_file_guard: &BackupFileOperationGuard,
     ) -> Result<Option<PathBuf>, AppError> {
-        let conn = lock_conn!(self.conn);
-        Self::backup_database_file_from_conn(backup_file_guard, &conn, &[])
+        self.backup_database_file_locked_with_hook(backup_file_guard, |_, _| Ok(()))
+    }
+
+    fn backup_database_file_locked_with_hook<F>(
+        &self,
+        backup_file_guard: &BackupFileOperationGuard,
+        before_publish: F,
+    ) -> Result<Option<PathBuf>, AppError>
+    where
+        F: FnOnce(&Path, &Path) -> Result<(), AppError>,
+    {
+        let pending = {
+            let conn = lock_conn!(self.conn);
+            Self::prepare_database_backup(&conn)?
+        };
+        // The image is independent of the main connection once Backup finishes.
+        // Ordinary backups must not block DAO work during quick_check, publish,
+        // or retention cleanup. Restore/import keep their caller-owned guard.
+        Self::publish_database_backup(backup_file_guard, pending, &[], before_publish)
     }
 
     /// Create a safety backup from a connection whose caller already owns both
@@ -580,7 +609,7 @@ impl Database {
     }
 
     fn backup_database_file_from_conn_with_hook<F>(
-        _backup_file_guard: &BackupFileOperationGuard,
+        backup_file_guard: &BackupFileOperationGuard,
         source_conn: &Connection,
         protected_paths: &[&Path],
         before_publish: F,
@@ -588,6 +617,13 @@ impl Database {
     where
         F: FnOnce(&Path, &Path) -> Result<(), AppError>,
     {
+        let pending = Self::prepare_database_backup(source_conn)?;
+        Self::publish_database_backup(backup_file_guard, pending, protected_paths, before_publish)
+    }
+
+    fn prepare_database_backup(
+        source_conn: &Connection,
+    ) -> Result<Option<PendingDatabaseBackup>, AppError> {
         let db_path = get_app_config_dir().join("cc-switch.db");
         if !db_path.exists() {
             return Ok(None);
@@ -601,14 +637,11 @@ impl Database {
         fs::create_dir_all(&backup_dir).map_err(|e| AppError::io(&backup_dir, e))?;
 
         let base_id = format!("db_backup_{}", Local::now().format("%Y%m%d_%H%M%S"));
-        let mut next_suffix = 0;
-        let mut backup_path =
-            Self::next_available_backup_path(&backup_dir, &base_id, &mut next_suffix);
 
         // Build and validate the backup under a non-.db temporary name. Backup
         // discovery and retention only see the final path after the complete
         // SQLite image has been atomically published.
-        let mut temp_path = Builder::new()
+        let temp_path = Builder::new()
             .prefix(".cc-switch-backup-")
             .suffix(".tmp")
             .tempfile_in(&backup_dir)
@@ -621,11 +654,40 @@ impl Database {
             .map_err(|e| AppError::Database(e.to_string()))?;
         Self::complete_backup(&backup, "创建数据库安全备份")?;
         drop(backup);
-        Self::validate_sqlite_integrity(&dest_conn)?;
-        dest_conn
+        Ok(Some(PendingDatabaseBackup {
+            connection: dest_conn,
+            temp_path,
+            backup_dir,
+            base_id,
+        }))
+    }
+
+    fn publish_database_backup<F>(
+        _backup_file_guard: &BackupFileOperationGuard,
+        pending: Option<PendingDatabaseBackup>,
+        protected_paths: &[&Path],
+        before_publish: F,
+    ) -> Result<Option<PathBuf>, AppError>
+    where
+        F: FnOnce(&Path, &Path) -> Result<(), AppError>,
+    {
+        let Some(pending) = pending else {
+            return Ok(None);
+        };
+        Self::validate_sqlite_integrity(&pending.connection)?;
+        let PendingDatabaseBackup {
+            connection,
+            mut temp_path,
+            backup_dir,
+            base_id,
+        } = pending;
+        connection
             .close()
             .map_err(|(_, e)| AppError::Database(format!("关闭数据库安全备份失败: {e}")))?;
-        before_publish(temp_db_path, &backup_path)?;
+        let mut next_suffix = 0;
+        let mut backup_path =
+            Self::next_available_backup_path(&backup_dir, &base_id, &mut next_suffix);
+        before_publish(temp_path.as_ref(), &backup_path)?;
 
         loop {
             match temp_path.persist_noclobber(&backup_path) {
@@ -807,28 +869,9 @@ impl Database {
         Ok(())
     }
 
-    /// A database may have the right table names but be missing required
-    /// columns even at the latest version. Compare with the canonical DDL;
-    /// extra tables/columns are retained for forward-compatible data.
+    /// Validate the DAO contract after migrations, before replacing live data.
     fn validate_current_schema(conn: &Connection) -> Result<(), AppError> {
-        let expected = Connection::open_in_memory()?;
-        Self::create_tables_on_conn(&expected)?;
-        let mut stmt = expected.prepare(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-        )?;
-        let tables = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        for table in tables {
-            let table = table?;
-            let actual = Self::get_table_columns(conn, &table)?;
-            for column in Self::get_table_columns(&expected, &table)? {
-                if !actual.iter().any(|name| name.eq_ignore_ascii_case(&column)) {
-                    return Err(AppError::Database(format!(
-                        "Database backup is missing required column {table}.{column}"
-                    )));
-                }
-            }
-        }
-        Ok(())
+        schema_validation::validate_current_schema(conn)
     }
 
     /// 导出数据库为 SQL 文本
@@ -1291,7 +1334,7 @@ mod tests {
             .unwrap();
         assert_eq!(pages, 131072);
     }
-    use super::{lock_backup_file_operations, Database};
+    use super::{lock_backup_file_operations, Database, BACKUP_FILE_OPERATION_LOCK};
     use crate::error::AppError;
     use crate::settings::{get_settings, update_settings, AppSettings};
     use rusqlite::Connection;
@@ -1339,6 +1382,113 @@ mod tests {
                 None => std::env::remove_var("CC_SWITCH_TEST_HOME"),
             }
         }
+    }
+
+    #[test]
+    #[serial]
+    fn sql_import_rejects_incompatible_constraints_before_touching_live_data(
+    ) -> Result<(), AppError> {
+        let _test_home = TestHomeGuard::new();
+        let target = Database::init()?;
+        target.set_setting("sentinel", "keep")?;
+        let backups_before = Database::list_backups()?.len();
+        let revision = target.route_revision(&crate::app::AppType::Claude);
+        for &(damage, expected_error) in INCOMPATIBLE_SCHEMA_FIXTURES {
+            let source = Database::memory()?;
+            source.conn.lock().unwrap().execute_batch(damage)?;
+            let sql = source.export_sql_string()?;
+            let error = target.import_sql_string(&sql).unwrap_err().to_string();
+            assert!(error.contains(expected_error), "{error}");
+            assert_eq!(target.get_setting("sentinel")?.as_deref(), Some("keep"));
+            assert_eq!(Database::list_backups()?.len(), backups_before);
+            assert_eq!(
+                target.route_revision(&crate::app::AppType::Claude),
+                revision
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn binary_restore_rejects_incompatible_constraints_before_touching_live_data(
+    ) -> Result<(), AppError> {
+        let _test_home = TestHomeGuard::new();
+        let db = Database::init()?;
+        db.set_setting("sentinel", "keep")?;
+        let revision = db.route_revision(&crate::app::AppType::Claude);
+        for &(damage, expected_error) in INCOMPATIBLE_SCHEMA_FIXTURES {
+            let path = db.backup_database_file()?.unwrap();
+            let edit = Connection::open(&path)?;
+            edit.execute_batch(damage)?;
+            drop(edit);
+            let backups_before = Database::list_backups()?.len();
+            let error = db
+                .restore_from_backup(path.file_name().unwrap().to_str().unwrap())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected_error), "{error}");
+            assert_eq!(db.get_setting("sentinel")?.as_deref(), Some("keep"));
+            assert_eq!(Database::list_backups()?.len(), backups_before);
+            assert_eq!(db.route_revision(&crate::app::AppType::Claude), revision);
+        }
+        Ok(())
+    }
+
+    const INCOMPATIBLE_SCHEMA_FIXTURES: &[(&str, &str)] = &[
+        (
+            "CREATE TABLE prompts_unconstrained AS SELECT * FROM prompts;
+             DROP TABLE prompts;
+             ALTER TABLE prompts_unconstrained RENAME TO prompts;",
+            "primary key on prompts",
+        ),
+        (
+            "DROP TABLE provider_endpoints;
+             CREATE TABLE provider_endpoints (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, provider_id TEXT NOT NULL,
+               app_type TEXT NOT NULL, url TEXT NOT NULL, added_at INTEGER);
+             CREATE UNIQUE INDEX idx_provider_endpoints_unique ON provider_endpoints(provider_id, app_type, url);",
+            "foreign key on provider_endpoints",
+        ),
+        (
+            "DROP INDEX idx_provider_endpoints_unique;
+             CREATE INDEX idx_provider_endpoints_unique ON provider_endpoints(provider_id, app_type, url);",
+            "unique constraint on provider_endpoints",
+        ),
+    ];
+
+    #[test]
+    #[serial]
+    fn binary_restore_and_sql_import_keep_compatible_extra_data() -> Result<(), AppError> {
+        let _test_home = TestHomeGuard::new();
+        let db = Database::init()?;
+        db.set_setting("extended", "value")?;
+        db.conn.lock().unwrap().execute_batch(
+            "ALTER TABLE settings ADD COLUMN future_metadata TEXT;
+             UPDATE settings SET future_metadata = 'keep' WHERE key = 'extended';
+             CREATE TABLE future_table (id TEXT PRIMARY KEY);
+             INSERT INTO future_table VALUES ('future-row');",
+        )?;
+        let sql = db.export_sql_string()?;
+        let path = db.backup_database_file()?.unwrap();
+        db.restore_from_backup(path.file_name().unwrap().to_str().unwrap())?;
+        db.import_sql_string(&sql)?;
+        db.set_setting("extended", "changed")?;
+        let conn = db.conn.lock().unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT future_metadata FROM settings WHERE key = 'extended'",
+                [],
+                |row| row.get::<_, String>(0),
+            )?,
+            "keep"
+        );
+        assert_eq!(
+            conn.query_row("SELECT id FROM future_table", [], |row| row
+                .get::<_, String>(0))?,
+            "future-row"
+        );
+        Ok(())
     }
 
     #[test]
@@ -2659,6 +2809,54 @@ mod tests {
 
     #[test]
     #[serial]
+    fn ordinary_backup_publishes_an_immutable_image_without_holding_main_lock(
+    ) -> Result<(), AppError> {
+        let _test_home = TestHomeGuard::new();
+        let db = Database::init()?;
+        db.set_setting("snapshot-value", "before")?;
+        let path = {
+            let guard = lock_backup_file_operations()?;
+            db.backup_database_file_locked_with_hook(&guard, |_, _| {
+                let conn = db
+                    .conn
+                    .try_lock()
+                    .expect("ordinary backup must release main lock");
+                conn.execute(
+                    "UPDATE settings SET value = 'after' WHERE key = 'snapshot-value'",
+                    [],
+                )?;
+                assert!(BACKUP_FILE_OPERATION_LOCK.try_lock().is_err());
+                Ok(())
+            })?
+            .unwrap()
+        };
+        let saved = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let value: String = saved.query_row(
+            "SELECT value FROM settings WHERE key = 'snapshot-value'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(value, "before");
+        assert_eq!(db.get_setting("snapshot-value")?.as_deref(), Some("after"));
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn safety_backup_keeps_main_lock_until_replacement() -> Result<(), AppError> {
+        let _test_home = TestHomeGuard::new();
+        let db = Database::init()?;
+        let path = db.backup_database_file()?.unwrap();
+        db.restore_from_backup_with_hook(path.file_name().unwrap().to_str().unwrap(), |_| {
+            assert!(db.conn.try_lock().is_err());
+            assert!(BACKUP_FILE_OPERATION_LOCK.try_lock().is_err());
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
     fn failed_backup_publish_leaves_no_visible_or_temporary_file() -> Result<(), AppError> {
         let _test_home = TestHomeGuard::new();
         let db = Database::init()?;
@@ -2678,11 +2876,8 @@ mod tests {
 
         let error = {
             let backup_file_guard = lock_backup_file_operations()?;
-            let conn = crate::database::lock_conn!(db.conn);
-            Database::backup_database_file_from_conn_with_hook(
+            db.backup_database_file_locked_with_hook(
                 &backup_file_guard,
-                &conn,
-                &[],
                 |temp_path, target_path| {
                     assert!(
                         temp_path.exists(),

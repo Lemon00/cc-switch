@@ -187,8 +187,8 @@ describe("SessionReader", () => {
       fireEvent.click(explored);
       expect(stepButton(/Read a\.ts/)).toBeInTheDocument();
     });
-    it("历史 Gemini 会话仍可用通用风格阅读失败与中断步骤", () => {
-      const { container } = renderReader("gemini", fixtures.gemini);
+    it("通用风格可阅读失败与中断步骤", () => {
+      const { container } = renderReader("agy", fixtures.failures);
       expect(
         container.querySelector('[data-reader-style="generic"]'),
       ).not.toBeNull();
@@ -213,13 +213,13 @@ describe("SessionReader", () => {
       expect(summaries[0].textContent).toMatch(/tok/);
       expect(summaries[0].textContent).toMatch(/\$0\.0\d+/);
     });
-    it("历史 Pi 会话使用通用动词与状态符", () => {
-      renderReader("pi", fixtures.pi);
+    it("状态事件使用通用动词与状态符", () => {
+      renderReader("dsh", fixtures.events);
       const failed = stepButton(/运行 pnpm test -- LoginButton（失败）/);
       expect(within(failed).getByText("•")).toBeInTheDocument();
     });
     it("其余来源用通用动词（i18n）", () => {
-      renderReader("hermes", fixtures.generic);
+      renderReader("dsh", fixtures.generic);
       fireEvent.click(
         screen.getAllByRole("button", { name: /^展开执行过程/ })[0],
       );

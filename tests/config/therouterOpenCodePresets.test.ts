@@ -3,7 +3,7 @@ import {
   OPENCODE_PRESET_MODEL_VARIANTS,
   opencodeProviderPresets,
 } from "@/config/opencodeProviderPresets";
-describe("TheRouter OpenCode and OpenClaw presets", () => {
+describe("TheRouter OpenCode presets", () => {
   it("uses OpenAI-compatible config for OpenCode", () => {
     const preset = opencodeProviderPresets.find(
       (item) => item.name === "TheRouter",

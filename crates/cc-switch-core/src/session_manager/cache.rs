@@ -4,13 +4,13 @@
 //! 命中条件与 `FileParseCache` 一致：源的 `(mtime, len)` 没变；容量按 LRU 控制在
 //! 8 个会话、合计约 96MB（以序列化长度估算）以内。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::SystemTime;
 
 use super::content::{SourceLocation, ValidatedSource};
@@ -134,12 +134,6 @@ pub fn fingerprint(location: &SourceLocation) -> io::Result<Fingerprint> {
     }
 }
 
-/// 会话源的指纹：在 [`fingerprint`] 的基础上补上「正文不在 sourcePath 里」的情况。
-///
-/// - Grok Build 的 sourcePath 是 `summary.json`，正文在同目录的 `chat_history.jsonl`，
-///   而 `summary.json` 只在一轮结束时改写——只看它的话，一轮进行中刷新会命中旧缓存。
-/// - OpenCode 旧版 storage 的 sourcePath 是 `storage/message/{sessionID}/`，正文在
-///   `storage/part/{messageID}/` 下，流式输出时只改写 part 文件，消息文件不动。
 pub fn source_fingerprint(source: &ValidatedSource) -> io::Result<Fingerprint> {
     let mut fp = fingerprint(&source.location)?;
     let SourceLocation::Path { path, .. } = &source.location else {
@@ -198,6 +192,21 @@ fn sqlite_wal_path(db: &Path) -> Option<std::path::PathBuf> {
 /// 缓存键：(provider_id, sourcePath)。sourcePath 用前端传来的原值，与删除时一致。
 pub type CacheKey = (String, String);
 
+/// Coordinate expensive reads of one source without retaining historical keys.
+/// Call only on blocking workers; never hold an entries lock while waiting here.
+pub(super) fn source_lock(key: &CacheKey) -> Arc<Mutex<()>> {
+    static LOCKS: LazyLock<Mutex<HashMap<CacheKey, Weak<Mutex<()>>>>> =
+        LazyLock::new(Default::default);
+    let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key.clone(), Arc::downgrade(&lock));
+    lock
+}
+
 struct Entry {
     key: CacheKey,
     fingerprint: Fingerprint,
@@ -208,6 +217,7 @@ struct Entry {
 pub struct TranscriptCache {
     entries: Mutex<VecDeque<Entry>>,
     enabled: AtomicBool,
+    generation: AtomicU64,
     max_entries: usize,
     max_bytes: usize,
 }
@@ -217,6 +227,7 @@ impl TranscriptCache {
         Self {
             entries: Mutex::new(VecDeque::new()),
             enabled: AtomicBool::new(true),
+            generation: AtomicU64::new(0),
             max_entries,
             max_bytes,
         }
@@ -247,8 +258,20 @@ impl TranscriptCache {
     /// 写入（覆盖同键旧值），再按条数与字节上限从队头淘汰。
     /// 单个会话本身就超过字节上限时不缓存。
     pub fn insert(&self, key: CacheKey, fingerprint: Fingerprint, transcript: Arc<Transcript>) {
+        self.insert_at_generation(key, fingerprint, transcript, None);
+    }
+
+    fn insert_at_generation(
+        &self,
+        key: CacheKey,
+        fingerprint: Fingerprint,
+        transcript: Arc<Transcript>,
+        generation: Option<u64>,
+    ) {
         let mut entries = self.lock();
-        if !self.enabled.load(Ordering::Relaxed) {
+        if !self.enabled.load(Ordering::Relaxed)
+            || generation.is_some_and(|value| value != self.generation.load(Ordering::Relaxed))
+        {
             return;
         }
         entries.retain(|entry| entry.key != key);
@@ -270,27 +293,37 @@ impl TranscriptCache {
     }
 
     /// 命中返回 `(缓存, true)`；否则调用 `load` 解析并写入，返回 `(新值, false)`。
-    /// 解析在锁外进行，同一会话并发打开时可能重复解析一次，但不会互相阻塞。
-    pub fn get_or_load<F>(
+    /// 同源读取合并；不同源仍可并行。等锁后取指纹，解析后再次验证。
+    pub fn get_or_load<F, V>(
         &self,
         key: CacheKey,
-        fingerprint: Fingerprint,
+        version: V,
         load: F,
     ) -> Result<(Arc<Transcript>, bool), String>
     where
         F: FnOnce() -> Result<Transcript, String>,
+        V: Fn() -> Result<Fingerprint, String>,
     {
+        let lock = source_lock(&key);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let fingerprint = version()?;
         if let Some(hit) = self.get(&key, fingerprint) {
             return Ok((hit, true));
         }
+        let generation = self.generation.load(Ordering::Relaxed);
         let transcript = Arc::new(load()?);
-        self.insert(key, fingerprint, Arc::clone(&transcript));
+        // A live session may grow while parsing. Return this read to its caller,
+        // but never publish a mixed-version transcript as a reusable snapshot.
+        if version().ok() == Some(fingerprint) {
+            self.insert_at_generation(key, fingerprint, Arc::clone(&transcript), Some(generation));
+        }
         Ok((transcript, false))
     }
 
     pub fn remove(&self, provider_id: &str, source_path: &str) {
-        self.lock()
-            .retain(|entry| !(entry.key.0 == provider_id && entry.key.1 == source_path));
+        let mut entries = self.lock();
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        entries.retain(|entry| !(entry.key.0 == provider_id && entry.key.1 == source_path));
     }
 
     /// Release retained bodies in lightweight mode. Check the flag under the
@@ -300,6 +333,7 @@ impl TranscriptCache {
         let mut entries = self.lock();
         self.enabled.store(enabled, Ordering::Relaxed);
         if !enabled {
+            self.generation.fetch_add(1, Ordering::Relaxed);
             entries.clear();
         }
     }
@@ -496,8 +530,8 @@ mod tests {
         for fixture in [
             include_str!("../../../../tests/fixtures/sessions/claude.messages.json"),
             include_str!("../../../../tests/fixtures/sessions/codex.messages.json"),
-            include_str!("../../../../tests/fixtures/sessions/gemini.messages.json"),
-            include_str!("../../../../tests/fixtures/sessions/pi.messages.json"),
+            include_str!("../../../../tests/fixtures/sessions/failures.messages.json"),
+            include_str!("../../../../tests/fixtures/sessions/events.messages.json"),
             include_str!("../../../../tests/fixtures/sessions/opencode.messages.json"),
         ] {
             let messages: Vec<SessionMessage> = serde_json::from_str(fixture).unwrap();
@@ -620,6 +654,75 @@ mod tests {
         ("claude".to_string(), name.to_string())
     }
 
+    #[test]
+    fn concurrent_reads_parse_one_snapshot_and_share_its_arc() {
+        let cache = Arc::new(TranscriptCache::new(8, 1024));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let (cache, barrier, calls) = (cache.clone(), barrier.clone(), calls.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    cache
+                        .get_or_load(
+                            key("concurrent"),
+                            || Ok(fp(1)),
+                            || {
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                                Ok(transcript_of_bytes(100))
+                            },
+                        )
+                        .unwrap()
+                        .0
+                })
+            })
+            .collect();
+        let values: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(values.iter().all(|value| Arc::ptr_eq(value, &values[0])));
+    }
+
+    #[test]
+    fn changing_sources_and_invalidated_loads_are_not_retained() {
+        let cache = TranscriptCache::new(8, 1024);
+        let version = AtomicU64::new(1);
+        let (_, cached) = cache
+            .get_or_load(
+                key("changing"),
+                || Ok(fp(version.load(Ordering::SeqCst))),
+                || {
+                    version.store(2, Ordering::SeqCst);
+                    Ok(transcript_of_bytes(100))
+                },
+            )
+            .unwrap();
+        assert!(!cached);
+        assert!(cache.keys().is_empty());
+        for lightweight in [false, true] {
+            cache
+                .get_or_load(
+                    key("invalidated"),
+                    || Ok(fp(1)),
+                    || {
+                        if lightweight {
+                            cache.set_enabled(false);
+                            cache.set_enabled(true);
+                        } else {
+                            cache.remove("claude", "invalidated");
+                        }
+                        Ok(transcript_of_bytes(100))
+                    },
+                )
+                .unwrap();
+            assert!(cache.keys().is_empty());
+        }
+    }
+
     fn fp(len: u64) -> Fingerprint {
         Fingerprint {
             modified: Some(SystemTime::UNIX_EPOCH),
@@ -695,18 +798,26 @@ mod tests {
 
         let first = fingerprint(&location).unwrap();
         let (_, cached) = cache
-            .get_or_load(key("s"), first, || {
-                loads += 1;
-                Ok(Transcript::default())
-            })
+            .get_or_load(
+                key("s"),
+                || Ok(first),
+                || {
+                    loads += 1;
+                    Ok(Transcript::default())
+                },
+            )
             .unwrap();
         assert!(!cached);
 
         let (_, cached) = cache
-            .get_or_load(key("s"), fingerprint(&location).unwrap(), || {
-                loads += 1;
-                Ok(Transcript::default())
-            })
+            .get_or_load(
+                key("s"),
+                || Ok(fingerprint(&location).unwrap()),
+                || {
+                    loads += 1;
+                    Ok(Transcript::default())
+                },
+            )
             .unwrap();
         assert!(cached, "未变化的文件应命中缓存");
 
@@ -718,10 +829,14 @@ mod tests {
         let changed = fingerprint(&location).unwrap();
         assert_ne!(changed, first);
         let (_, cached) = cache
-            .get_or_load(key("s"), changed, || {
-                loads += 1;
-                Ok(Transcript::default())
-            })
+            .get_or_load(
+                key("s"),
+                || Ok(changed),
+                || {
+                    loads += 1;
+                    Ok(Transcript::default())
+                },
+            )
             .unwrap();
         assert!(!cached);
         assert_eq!(loads, 2);
@@ -731,7 +846,7 @@ mod tests {
     fn load_error_is_not_cached() {
         let cache = TranscriptCache::new(MAX_ENTRIES, MAX_TOTAL_BYTES);
         let err = cache
-            .get_or_load(key("bad"), fp(1), || Err("boom".to_string()))
+            .get_or_load(key("bad"), || Ok(fp(1)), || Err("boom".to_string()))
             .unwrap_err();
         assert_eq!(err, "boom");
         assert!(cache.keys().is_empty());

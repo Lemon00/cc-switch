@@ -1,3 +1,4 @@
+import type { PresetIdentity } from "./presetIdentity";
 import type { ProviderCategory } from "@/types";
 import type { PresetFamilyFields } from "./presetFamilies";
 /**
@@ -30,8 +31,9 @@ export interface AgyProviderPreset extends PresetFamilyFields {
   icon?: string; // 图标名称
   iconColor?: string; // 图标颜色
 }
-export const agyProviderPresets: AgyProviderPreset[] = [
+export const agyProviderPresets: (AgyProviderPreset & PresetIdentity)[] = [
   {
+    id: "agy-google-official",
     name: "Google Official",
     websiteUrl: "https://ai.google.dev/",
     apiKeyUrl: "https://aistudio.google.com/apikey",
@@ -51,6 +53,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
   },
   // ===== 赞助商预设：文件顺序与 README 赞助商表对齐（仅维护约定；应用内一律按显示名排序，不置顶）=====
   {
+    id: "agy-packycode",
     name: "PackyCode",
     websiteUrl: "https://www.packyapi.ai",
     apiKeyUrl: "https://www.packyapi.ai/register?aff=cc-switch",
@@ -75,6 +78,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "packycode",
   },
   {
+    id: "agy-apinebula",
     name: "APINebula",
     websiteUrl: "https://apinebula.ai",
     apiKeyUrl: "https://apinebula.ai/VjM74M",
@@ -95,6 +99,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "apinebula",
   },
   {
+    id: "agy-aicodemirror",
     name: "AICodeMirror",
     websiteUrl: "https://www.aicodemirror.ai",
     apiKeyUrl: "https://www.aicodemirror.ai/register?invitecode=9915W3",
@@ -115,6 +120,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "agy-patewayai",
     name: "PatewayAI",
     websiteUrl: "https://pateway.ai",
     apiKeyUrl: "https://pateway.ai/?ch=etzpm8&aff=WB6M6F67#/",
@@ -135,6 +141,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "pateway",
   },
   {
+    id: "agy-hao-ai",
     name: "hao.ai",
     websiteUrl: "https://hao.ai",
     apiKeyUrl: "https://hao.ai/invite/DTBZS3OR",
@@ -156,6 +163,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "haoai",
   },
   {
+    id: "agy-fennoai",
     name: "FennoAI",
     websiteUrl: "https://api.fenno.ai",
     apiKeyUrl:
@@ -178,6 +186,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "fenno",
   },
   {
+    id: "agy-runapi",
     name: "RunAPI",
     websiteUrl: "https://runapi.host",
     apiKeyUrl: "https://runapi.host/register?aff=iOKB",
@@ -199,6 +208,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "runapi",
   },
   {
+    id: "agy-openmodel",
     name: "OpenModel",
     websiteUrl: "https://www.openmodel.ai",
     apiKeyUrl: "https://www.openmodel.ai?ref=cc-switch",
@@ -217,6 +227,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "openmodel",
   },
   {
+    id: "agy-grooroute-pro",
     name: "GrooRoute Pro",
     websiteUrl: "https://grooroute.pro",
     apiKeyUrl: "https://grooroute.pro/sign-up?aff=qqm9",
@@ -238,6 +249,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "grooroute",
   },
   {
+    id: "agy-buytoken",
     name: "BuyToken",
     websiteUrl: "https://buytoken.work",
     apiKeyUrl: "https://buytoken.work/sign-up?aff=cc-switch",
@@ -259,6 +271,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "buytoken",
   },
   {
+    id: "agy-v-api",
     name: "V-API",
     websiteUrl: "https://gpt.ge",
     apiKeyUrl: "https://gpt.ge/signup?aff=URNP",
@@ -288,6 +301,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "vapi",
   },
   {
+    id: "agy-shengsuanyun",
     name: "Shengsuanyun",
     nameKey: "providerForm.presets.shengsuanyun",
     websiteUrl: "https://www.shengsuanyun.com/?from=CH_4HHXMRYF",
@@ -307,6 +321,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "shengsuanyun",
   },
   {
+    id: "agy-aigocode",
     name: "AIGoCode",
     websiteUrl: "https://aigocode.net",
     apiKeyUrl: "https://aigocode.net/invite/CC-SWITCH",
@@ -330,6 +345,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     iconColor: "#5B7FFF",
   },
   {
+    id: "agy-qiniu",
     name: "Qiniu",
     nameKey: "providerForm.presets.qiniu",
     websiteUrl: "https://s.qiniu.com/nMvAvy",
@@ -353,6 +369,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "qiniu",
   },
   {
+    id: "agy-aicoding",
     name: "AICoding",
     websiteUrl: "https://aicoding.inc",
     apiKeyUrl: "https://aicoding.inc/i/CCSWITCH",
@@ -373,6 +390,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "agy-subrouter",
     name: "SubRouter",
     websiteUrl: "https://subrouter.ai",
     apiKeyUrl: "https://subrouter.ai/register?aff=l3ri",
@@ -392,6 +410,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "subrouter",
   },
   {
+    id: "agy-ospreyai",
     name: "OspreyAI",
     websiteUrl: "https://open.ospreyai.cn",
     apiKeyUrl: "https://open.ospreyai.cn",
@@ -413,6 +432,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "ospreyai",
   },
   {
+    id: "agy-88api",
     name: "88API",
     websiteUrl: "https://88api.ai",
     apiKeyUrl: "https://88api.ai/sign-up?aff=HSGY",
@@ -433,6 +453,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "88api",
   },
   {
+    id: "agy-apikey-fun",
     name: "APIKEY.FUN",
     websiteUrl: "https://apikey.fan",
     apiKeyUrl: "https://apikey.fan/register?aff=CCSwitch",
@@ -457,6 +478,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "apikeyfun",
   },
   {
+    id: "agy-9527code",
     name: "9527CODE",
     websiteUrl: "https://9527.codes",
     apiKeyUrl: "https://9527.codes/register?aff=e5zI",
@@ -481,6 +503,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "9527code",
   },
   {
+    id: "agy-teamorouter",
     name: "TeamoRouter",
     websiteUrl: "https://teamorouter.com",
     apiKeyUrl:
@@ -504,6 +527,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "teamorouter",
   },
   {
+    id: "agy-code0",
     name: "Code0",
     websiteUrl: "https://code0.ai",
     apiKeyUrl: "https://code0.ai/agent/register/B2XHxGjGmRvqgznY",
@@ -520,6 +544,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "code0",
   },
   {
+    id: "agy-a6api",
     name: "A6API",
     websiteUrl: "https://www.a6api.vip",
     apiKeyUrl: "https://a6api.vip/register?aff=AqNr",
@@ -538,6 +563,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "a6api",
   },
   {
+    id: "agy-compshare",
     name: "Compshare",
     nameKey: "providerForm.presets.ucloud",
     websiteUrl: "https://www.compshare.cn",
@@ -563,6 +589,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "agy-ccsub",
     name: "CCSub",
     websiteUrl: "https://www.ccsub.net",
     apiKeyUrl: "https://www.ccsub.net/register?ref=Y6Z8DXEA",
@@ -583,6 +610,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "ccsub",
   },
   {
+    id: "agy-sssaicode",
     name: "SSSAiCode",
     websiteUrl: "https://sssaicodeapi.com",
     apiKeyUrl: "https://sssaicodeapi.com/register?ref=DCP0SM",
@@ -607,6 +635,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "agy-soleapi",
     name: "SoleAPI",
     websiteUrl: "https://soleapi.com",
     apiKeyUrl: "https://soleapi.com/r/ccswitch",
@@ -627,6 +656,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "soleapi",
   },
   {
+    id: "agy-micu",
     name: "Micu",
     websiteUrl: "https://www.micuapi.ai",
     apiKeyUrl: "https://www.micuapi.ai/register?aff=aOYQ",
@@ -649,6 +679,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "agy-cubence",
     name: "Cubence",
     websiteUrl: "https://cubence.com",
     apiKeyUrl: "https://cubence.com/signup?code=CCSWITCH&source=ccs",
@@ -674,6 +705,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "agy-crazyrouter",
     name: "CrazyRouter",
     websiteUrl: "https://www.crazyrouter.com",
     apiKeyUrl: "https://www.crazyrouter.com/register?aff=OZcm&ref=cc-switch",
@@ -694,6 +726,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "agy-dmxapi",
     name: "DMXAPI",
     websiteUrl: "https://www.dmxapi.cn",
     apiKeyUrl: "https://www.dmxapi.cn",
@@ -715,6 +748,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "dmxapi",
   },
   {
+    id: "agy-sudocode-chat",
     name: "SudoCode.chat",
     websiteUrl: "https://sudocode.chat",
     apiKeyUrl:
@@ -740,6 +774,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "sudocode",
   },
   {
+    id: "agy-sudocode-us",
     name: "SudoCode.us",
     websiteUrl: "https://sudocode.us",
     apiKeyUrl: "https://sudocode.us",
@@ -759,6 +794,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "sudocode-us",
   },
   {
+    id: "agy-xycai",
     name: "XycAi",
     websiteUrl: "https://xycai.us",
     apiKeyUrl: "https://xycai.us/register?aff=Uhu9",
@@ -779,6 +815,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "xycai",
   },
   {
+    id: "agy-modelflare",
     name: "Modelflare",
     websiteUrl: "https://modelflare.dev",
     apiKeyUrl:
@@ -802,6 +839,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "modelflare",
   },
   {
+    id: "agy-alltokens",
     name: "AllTokens",
     websiteUrl: "https://alltokens.cc",
     apiKeyUrl: "https://alltokens.cc/register",
@@ -823,6 +861,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "alltokens",
   },
   {
+    id: "agy-alltokens-si",
     name: "AllTokens SI",
     websiteUrl: "https://alltokens.si",
     // 站点关闭了个人注册（/api/status 的 register_enabled=false），只能企业注册
@@ -847,6 +886,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
   },
   // ===== 非赞助商预设：应用内展示按显示名排序，此处文件顺序不影响展示 =====
   {
+    id: "agy-tu-zi",
     name: "Tu-zi",
     nameKey: "providerForm.presets.tuzi",
     websiteUrl: "https://api.tu-zi.com",
@@ -871,6 +911,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "tuzi",
   },
   {
+    id: "agy-e-flowcode",
     name: "E-FlowCode",
     websiteUrl: "https://e-flowcode.cc",
     apiKeyUrl: "https://e-flowcode.cc",
@@ -906,6 +947,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "agy-cherryin",
     name: "CherryIN",
     websiteUrl: "https://open.cherryin.ai",
     apiKeyUrl: "https://open.cherryin.ai/console/token",
@@ -924,6 +966,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "cherryin",
   },
   {
+    id: "agy-openrouter",
     name: "OpenRouter",
     websiteUrl: "https://openrouter.ai",
     apiKeyUrl: "https://openrouter.ai/keys",
@@ -941,6 +984,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     iconColor: "#6566F1",
   },
   {
+    id: "agy-therouter",
     name: "TheRouter",
     websiteUrl: "https://therouter.ai",
     apiKeyUrl: "https://dashboard.therouter.ai",
@@ -958,6 +1002,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "therouter",
   },
   {
+    id: "agy-aicodewith",
     name: "AICodeWith",
     websiteUrl: "https://aicodewith.ai",
     apiKeyUrl: "https://aicodewith.ai/login?tab=register",
@@ -976,6 +1021,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     iconColor: "#3A3B40",
   },
   {
+    id: "agy-soruxgpt",
     name: "SoruxGPT",
     websiteUrl: "https://ai.soruxgpt.com",
     apiKeyUrl: "https://ai.soruxgpt.com/console/token",
@@ -999,6 +1045,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "soruxgpt",
   },
   {
+    id: "agy-ikuncode",
     name: "IKunCode",
     websiteUrl: "https://api.ikuncode.ai",
     apiKeyUrl: "https://api.ikuncode.ai/console/token",
@@ -1016,6 +1063,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "ikuncode",
   },
   {
+    id: "agy-runtoken",
     name: "RunToken",
     websiteUrl: "https://www.runtoken.ai",
     apiKeyUrl: "https://www.runtoken.ai/console/token",
@@ -1033,6 +1081,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "runtoken",
   },
   {
+    id: "agy-yylx",
     name: "YYLX",
     nameKey: "providerForm.presets.yylx",
     websiteUrl: "https://yylx.io",
@@ -1055,6 +1104,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "yylx",
   },
   {
+    id: "agy-tokenflux",
     name: "TokenFlux",
     websiteUrl: "https://tokenflux.com",
     apiKeyUrl: "https://tokenflux.com/keys",
@@ -1072,6 +1122,7 @@ export const agyProviderPresets: AgyProviderPreset[] = [
     icon: "tokenflux",
   },
   {
+    id: "agy-aicoming",
     name: "AIComing",
     websiteUrl: "https://aicoming.top",
     apiKeyUrl: "https://aicoming.top/console#keys",

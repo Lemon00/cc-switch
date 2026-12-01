@@ -1,3 +1,4 @@
+import { findPreset } from "@/config/presetIdentity";
 import { FullScreenPanel } from "@/components/common/FullScreenPanel";
 import { AuthSettingsPanel } from "@/components/providers/AuthSettingsPanel";
 import { toastEditorViewFailed } from "@/components/providers/forms/hooks/useDraftEditorProjection";
@@ -71,7 +72,6 @@ function AddProviderSession({
       mounted.current = false;
     };
   }, []);
-  // OpenCode and OpenClaw don't support universal providers
   const showUniversalTab = appId !== "opencode" && appId !== "dsh";
   // 两步：先选预设，再填写（每次打开都从第 1 步开始）
   const [step, setStep] = useState<"pick" | "form">("pick");
@@ -116,9 +116,6 @@ function AddProviderSession({
     unknown
   > | null>(null);
   const [claudeBaseLoaded, setClaudeBaseLoaded] = useState(false);
-  // Codex、Gemini CLI、Grok Build：表单把预设投影到当前配置文件上显示，投影结果就是保存时
-  // 三方比较的底（投影进行中或失败时为 null，保存只存供应商）。投影成它的草稿一起留着，
-  // 后端按草稿分开预设带的字段和从 live 带进来的字段。
   const [draftEditorBase, setDraftEditorBase] = useState<{
     base: Record<string, unknown>;
     draft?: Record<string, unknown>;
@@ -280,50 +277,15 @@ function AddProviderSession({
           }
         };
         if (values.presetId) {
-          if (appId === "claude") {
-            const presets = providerPresets;
-            const presetIndex = parseInt(
-              values.presetId.replace("claude-", ""),
-            );
-            if (
-              !isNaN(presetIndex) &&
-              presetIndex >= 0 &&
-              presetIndex < presets.length
-            ) {
-              const preset = presets[presetIndex];
-              if (preset?.endpointCandidates) {
-                preset.endpointCandidates.forEach(addUrl);
-              }
-            }
-          } else if (appId === "codex") {
-            const presets = codexProviderPresets;
-            const presetIndex = parseInt(values.presetId.replace("codex-", ""));
-            if (
-              !isNaN(presetIndex) &&
-              presetIndex >= 0 &&
-              presetIndex < presets.length
-            ) {
-              const preset = presets[presetIndex];
-              if (Array.isArray(preset.endpointCandidates)) {
-                preset.endpointCandidates.forEach(addUrl);
-              }
-            }
-          } else if (appId === "agy") {
-            const presets = agyProviderPresets;
-            const presetIndex = parseInt(
-              values.presetId.replace("gemini-", ""),
-            );
-            if (
-              !isNaN(presetIndex) &&
-              presetIndex >= 0 &&
-              presetIndex < presets.length
-            ) {
-              const preset = presets[presetIndex];
-              if (Array.isArray(preset.endpointCandidates)) {
-                preset.endpointCandidates.forEach(addUrl);
-              }
-            }
-          } else;
+          const preset =
+            appId === "claude"
+              ? findPreset(providerPresets, values.presetId)
+              : appId === "codex"
+                ? findPreset(codexProviderPresets, values.presetId)
+                : appId === "agy"
+                  ? findPreset(agyProviderPresets, values.presetId)
+                  : undefined;
+          preset?.endpointCandidates?.forEach(addUrl);
         }
         if (appId === "claude") {
           const env = parsedConfig.env as Record<string, any> | undefined;

@@ -151,7 +151,6 @@
     "addFooterHint": "💡 After choosing a preset, fill in the fields below (e.g. API Key)",
     "addClaudeProvider": "Add Claude Code Provider",
     "addCodexProvider": "Add Codex Provider",
-    "addGeminiProvider": "Add Gemini Provider",
     "addOpenCodeProvider": "Add OpenCode Provider",
     "addToConfig": "Add",
     "removeFromConfig": "Remove",
@@ -216,8 +215,6 @@
     "sortUpdated": "Sort order updated",
     "usageSaved": "Usage query configuration saved",
     "usageSaveFailed": "Failed to save usage query configuration",
-    "geminiConfig": "Gemini Configuration",
-    "geminiConfigHint": "Use .env format to configure Gemini",
     "form": {
       "agy": {
         "endpointHelp": "Leave empty for Google's default API. Third-party endpoints must support the Gemini API and agy's built-in Gemini models.",
@@ -230,9 +227,7 @@
         "account": "Account",
         "accountFollow": "Follow agy's current sign-in",
         "accountMissing": "An account not on this computer",
-        "accountHelp": "With an account selected, Open Terminal first switches agy's sign-in to it (this applies globally: agy sessions started afterwards use it). Add accounts in the Auth Center."
-      },
-      "gemini": {
+        "accountHelp": "With an account selected, Open Terminal first switches agy's sign-in to it (this applies globally: agy sessions started afterwards use it). Add accounts in the Auth Center.",
         "model": "Model",
         "oauthTitle": "OAuth Authentication Mode",
         "oauthHint": "Google official uses OAuth personal authentication, no need to fill in API Key. The browser will automatically open for login on first use.",
@@ -328,7 +323,6 @@
     "proxyReasonOpenAIResponses": "uses OpenAI Responses API format",
     "proxyReasonAnthropicMessages": "uses Anthropic Messages API format",
     "proxyReasonFullUrl": "has full URL connection mode enabled",
-    "proxyReasonDesktopMapping": "uses model mapping (Claude Desktop only accepts Claude model names)",
     "proxyReasonManagedOAuth": "uses managed OAuth login (token injected by local routing)",
     "proxyReasonRoutingRequired": "requires local routing to process requests",
     "openAIFormatHint": "This provider uses OpenAI-compatible format and requires the routing service to be enabled",
@@ -349,7 +343,6 @@
     "deleteProviderMessage": "Are you sure you want to delete provider \"{{name}}\"? This action cannot be undone.",
     "removeProvider": "Remove Provider",
     "removeProviderMessage": "Are you sure you want to remove provider \"{{name}}\" from the configuration?\n\nAfter removal, this provider will no longer be active, but the configuration data will be retained in CC Switch. You can re-add it at any time.",
-    "piDefaultProviderWarning": "Pi's global default currently points to this provider. If you continue, Pi will try another available model; use /model to choose one or /login to sign in to another provider.",
     "proxy": {
       "title": "Enable Local Routing",
       "message": "Local routing is an advanced feature. Please make sure you understand how it works before enabling.\n\nWe recommend consulting the relevant documentation or your provider for proper configuration.",
@@ -417,7 +410,7 @@
     "advanced": {
       "configDir": {
         "title": "Configuration Directory",
-        "description": "Manage storage paths for Claude, Codex and Gemini configurations"
+        "description": "Manage configuration directories for the five supported clients"
       },
       "proxy": {
         "title": "Local Routing",
@@ -909,15 +902,10 @@
     "browsePlaceholderApp": "e.g., C:\\Users\\Administrator\\.cc-switch",
     "claudeConfigDirDescription": "Override Claude configuration directory (settings.json). Custom directories store .claude.json (MCP) inside the directory; the default ~/.claude directory keeps Claude Code's split ~/.claude.json path.",
     "codexConfigDirDescription": "Override Codex configuration directory.",
-    "geminiConfigDirDescription": "Override Gemini configuration directory (.env).",
     "opencodeConfigDirDescription": "Override OpenCode configuration directory (opencode.json / opencode.jsonc).",
-    "piConfigDirDescription": "Override the Pi configuration directory (models.json, instruction files, prompts, skills, and sessions).",
     "browsePlaceholderClaude": "e.g., /home/<your-username>/.claude",
     "browsePlaceholderCodex": "e.g., /home/<your-username>/.codex",
-    "browsePlaceholderGemini": "e.g., /home/<your-username>/.gemini",
     "browsePlaceholderOpencode": "e.g., /home/<your-username>/.config/opencode",
-    "browsePlaceholderPi": "e.g., /home/<your-username>/.pi/agent",
-    "browsePlaceholderOmp": "e.g., /home/<your-username>/.omp/agent",
     "browseDirectory": "Browse Directory",
     "resetDefault": "Reset to default directory (takes effect after saving)",
     "checkForUpdates": "Check for Updates",
@@ -946,7 +934,7 @@
     "manualUninstallMethod": "Installation method",
     "manualUninstallEnvironment": "Environment",
     "manualUninstallEnvironmentHint": "Use the same Node environment and package manager as the original installation. Only add --prefix for a verified global npm prefix. Run commands for WSL apps inside the corresponding distribution.",
-    "manualUninstallOtherMethods": "Only methods verified against official installation instructions are listed. Commands retain configuration and session data. For script-managed installations, downloads or other methods, use the original installer’s instructions; do not substitute a global npm command. For Pi installed by script, rerun its installer and select “Uninstall Pi”.",
+    "manualUninstallOtherMethods": "Only methods verified against official installation instructions are listed. Commands retain configuration and session data. For script-managed installations, downloads or other methods, use the original installer’s instructions; do not substitute a global npm command.",
     "copyToolUninstallCommand": "Copy the uninstall command for {{tool}}",
     "uninstallCommandCopied": "Uninstall command copied",
     "uninstallCommandCopyFailed": "Copy failed. Please select and copy the command manually.",
@@ -1078,8 +1066,6 @@
     "unknownDirectory": "Unknown directory",
     "batchDeleting": "Deleting...",
     "loadingSessions": "Loading sessions...",
-    "piRelativeSessionDir": "Pi sessionDir is relative to the directory where Pi is launched, so a global browser cannot enumerate it safely. Set an absolute sessionDir to browse all Pi sessions here:",
-    "piDiscoveryUnavailable": "Pi sessions could not be inspected: {{error}}",
     "copyResumeCommand": "Copy resume command",
     "resumeCommandCopied": "Resume command copied",
     "copySourcePath": "Copy source file path",
@@ -1104,7 +1090,7 @@
     "expandContent": "Expand full content",
     "collapseContent": "Collapse",
     "helpTitle": "Where sessions come from",
-    "helpBody": "CC Switch reads the session records each app keeps on this computer. See “Where sessions are stored” in the ⋯ menu. Claude Desktop has no session records of its own.",
+    "helpBody": "CC Switch reads the session records each app keeps on this computer. See “Where sessions are stored” in the ⋯ menu.",
     "moreActions": "More session actions",
     "refreshList": "Refresh list",
     "listRefreshed": "Session list refreshed",
@@ -1112,7 +1098,7 @@
     "preferredTerminal": "Preferred terminal",
     "whereMenu": "Where sessions are stored",
     "whereTitle": "Where sessions are stored",
-    "whereLead": "CC Switch reads sessions from these locations. Claude Desktop has no session records of its own.",
+    "whereLead": "CC Switch reads sessions from these locations.",
     "whereNote": "Apps with a custom config directory in Settings are read from that directory.",
     "appPrefix": "App:",
     "chooseApp": "Choose app",
@@ -1123,7 +1109,6 @@
     "groupBy": "Group by",
     "groupByTime": "By time",
     "groupByProject": "By project",
-    "desktopNote": "Claude Desktop has no session records of its own. Showing Claude Code sessions.",
     "dshMergedNote": "DeepSeek Harness Web and Desktop share one set of session records, shown together here.",
     "matchCount": "{{count}} matching sessions",
     "totalCount": "{{count}} sessions",
@@ -1249,7 +1234,6 @@
       "thinking": {
         "claude": "Thinking…",
         "codex": "Reasoning",
-        "gemini": "Thoughts",
         "opencode": "Thought",
         "generic": "Thinking"
       },
@@ -1393,9 +1377,8 @@
     "providerKeyStatusLoading": "Provider identifier status is still loading. Please try again shortly.",
     "getApiKey": "Get API Key",
     "partnerPromotion": {
-      "kimi": "New Kimi users get 10% of their first successful top-up back as bonus API credit, up to CNY ¥1,000.",
       "a6api": "A6API is a token aggregation platform with a built-in real-time price leaderboard that automatically picks the lowest price on the market. Smooth and stable, simple to operate, and no more tedious price comparisons. Register now to claim free trial credits!",
-      "sudocode": "With one SudoCode key, Claude Code and Claude Desktop use Claude Opus 5, while Codex uses GPT-5.6. Sign up, join QQ group 726213516, and contact the group owner to claim CNY ¥10 in trial credit.",
+      "sudocode": "With one SudoCode key, Claude Code use Claude Opus 5, while Codex uses GPT-5.6. Sign up, join QQ group 726213516, and contact the group owner to claim CNY ¥10 in trial credit.",
       "packycode": "PackyCode is an official partner of CC Switch. Register using this link and enter \"cc-switch\" promo code during recharge to get 10% off",
       "apikeyfun": "APIKEY.FUN offers a special deal for CC Switch users. Register through the exclusive link to enjoy up to permanent 5% off top-ups.",
       "apinebula": "APINEBULA offers CC Switch users a special discount: register using the link and enter the \"ccswitch\" promo code during your first top-up to get 10% off.",
@@ -1405,7 +1388,7 @@
       "opencode_go": "OpenCode Go offers subscription access to a range of coding models. View plan details and subscribe via this link.",
       "dmxapi": "Claude Code exclusive model 66% OFF now!",
       "cubence": "Cubence is an official partner of CC Switch. Register using this link and enter \"CCSWITCH\" promo code during recharge to get 10% off every top-up",
-      "aigocode": "A subscription-based AI coding platform, not just pay-per-token. One account, one monthly plan for Claude Code, Codex and Gemini, with direct connection on the mainland and fast responses. Subscribe via this link to get an extra 10% credits!",
+      "aigocode": "A subscription-based AI coding platform, not just pay-per-token. One account, one monthly plan for Claude Code and Codex, with direct connection on the mainland and fast responses. Subscribe via this link to get an extra 10% credits!",
       "rightcode": "RightCode is an official partner of CC Switch. Register using this link and get 5% bonus credit on every top-up!",
       "aicodemirror": "AICodeMirror is an official partner of CC Switch. Register using this link to get 20% off!",
       "aicoding": "AI Coding offers an exclusive discount for CC Switch users — 10% off your first top-up!",
@@ -1773,15 +1756,6 @@
     "maxOutputTokensWarning": "Don't exceed the real output limit of the model or gateway, or requests return 400.",
     "routeOnlySettingsHint": "The two settings below only apply in routing and Aggregation modes."
   },
-  "geminiConfig": {
-    "envFile": "Environment Variables (.env)",
-    "envFileHint": "Configure Gemini environment variables in .env format",
-    "configJson": "Settings file (settings.json)",
-    "configJsonHint": "the client's settings.json (MCP servers are managed in the MCP panel)",
-    "keyFieldsHint": "The endpoint, key, model name and auth type follow the provider; the other environment variables and settings.json are the client global settings and apply to every provider after saving.",
-    "inactiveFieldsHint": "Saved in this provider by an older version; switching no longer applies them. Click one to add it above; after saving it applies to every provider.",
-    "addToGlobalSettings": "Add to global settings"
-  },
   "opencode": {
     "npmPackage": "API Format",
     "nativeConfigHint": "Edit native OpenCode V2 configuration as JSON below. Provider and model fields are preserved when saving.",
@@ -1862,7 +1836,7 @@
     "hint": "You can continue to adjust the fields below after selecting a preset.",
     "searchTooltip": "Search presets",
     "searchAriaLabel": "Search provider presets",
-    "searchPlaceholder": "Search name or URL, e.g. kimi, zhipu, openrouter",
+    "searchPlaceholder": "Search name or URL, e.g. deepseek, zhipu, openrouter",
     "sortAriaLabel": "Toggle preset sorting",
     "sortNameAscTooltip": "Sort by name A-Z",
     "sortOriginalTooltip": "Restore original order",
@@ -1900,7 +1874,6 @@
     "manageUniversal": "Manage existing universal providers ›",
     "loginWith": {
       "deepseek": "Sign in with a DeepSeek account",
-      "kimi": "Sign in with a Kimi account",
       "claude": "Sign in with a Claude account",
       "chatgpt": "Sign in with a ChatGPT account",
       "github": "Sign in with a GitHub account",
@@ -2000,7 +1973,6 @@
       "all": "All",
       "claude": "Claude Code",
       "codex": "Codex",
-      "gemini": "Gemini",
       "opencode": "OpenCode",
       "label": "Filter by app"
     },
@@ -2473,7 +2445,6 @@
     "addMcp": "Add MCP",
     "claudeTitle": "Claude Code MCP Management",
     "codexTitle": "Codex MCP Management",
-    "geminiTitle": "Gemini MCP Management",
     "unifiedPanel": {
       "title": "MCP Server Management",
       "addServer": "Add Server",
@@ -2490,7 +2461,6 @@
       "apps": {
         "claude": "Claude",
         "codex": "Codex",
-        "gemini": "Gemini",
         "opencode": "OpenCode"
       }
     },
@@ -2583,9 +2553,6 @@
       "tomlInvalid": "Invalid TOML format",
       "commandRequired": "Please enter command",
       "singleServerObjectRequired": "Please paste a single MCP server object (do not include top-level mcpServers)",
-      "piSseUnsupported": "Pi does not support SSE MCP servers. Use HTTP (streamable HTTP) instead",
-      "piInvalidName": "Pi MCP server names may only contain letters, digits, _ and -: {{id}}",
-      "piNameConflict": "Pi treats server names that differ only by - and _ as the same server: {{id}} conflicts with existing {{other}}",
       "saveFailed": "Save failed",
       "deleteFailed": "Delete failed"
     },
@@ -2657,8 +2624,6 @@
     "appSelect": "Choose app",
     "helpTitle": "How prompts take effect",
     "helpText": "Each app has one enabled prompt at a time, and it becomes the target file. Edits made elsewhere are pulled into the enabled prompt the next time you open this page; file content that isn't here yet is saved as an \"Original prompt\" before another one is enabled.",
-    "helpPiTitle": "How Pi prompts take effect",
-    "helpPiText": "One library prompt is enabled at a time and becomes AGENTS.md. System prompt files take effect whenever they exist, and templates are run in Pi by typing /command — neither needs enabling.",
     "moreActions": "More prompt actions",
     "importCurrent": "Import current {{file}}",
     "importReason": {
@@ -2673,7 +2638,6 @@
     "copiedPath": "Copied {{path}}",
     "copyFailed": "Couldn't copy to the clipboard",
     "appLabel": "App:",
-    "appNoteDesktop": "Claude Desktop uses Claude Code's prompts.",
     "targetFile": "Target file",
     "targetDir": "Folder",
     "fileMissing": "file doesn't exist",
@@ -2742,7 +2706,6 @@
     "switcherAriaLabel": "Project: {{name}}",
     "switcherTooltip": {
       "claude": "Projects: switch the Claude Code provider / MCP / Skills / memory files in one click",
-      "claude-desktop": "Projects: switch the Claude Desktop provider in one click",
       "codex": "Projects: switch the Codex provider / MCP / Skills / memory files in one click"
     },
     "none": "No project",
@@ -2751,7 +2714,6 @@
     "createFromCurrent": "New project",
     "createDescription": {
       "claude": "Save the current Claude Code provider, MCP, Skills and memory file as a project you can switch to later.",
-      "claude-desktop": "Save the current Claude Desktop provider as a project you can switch to later.",
       "codex": "Save the current Codex provider, MCP, Skills and memory file configuration as a project you can switch to later."
     },
     "manage": "Manage projects",
@@ -2770,6 +2732,9 @@
     "deleteSuccess": "Project deleted",
     "deleteFailed": "Failed to delete project: {{detail}}",
     "applySuccess": "Project applied",
+    "incomplete": "Incomplete",
+    "retryApply": "Retry apply",
+    "retryHint": "The last apply did not complete. Select the target project again to retry. Existing snapshots have been preserved.",
     "applyFailed": "Failed to apply project: {{detail}}",
     "applyWarnings": "Project applied with {{warningCount}} warning(s):\n{{details}}",
     "clearSuccess": "Switched to no project"
@@ -2860,7 +2825,7 @@
   "skills": {
     "manage": "Skills",
     "title": "Skills Management",
-    "description": "Discover and install skills from popular repositories to extend Claude Code/Codex/Gemini capabilities",
+    "description": "Discover and install skills from popular repositories to extend Claude Code/Codex capabilities",
     "refresh": "Refresh",
     "refreshing": "Refreshing...",
     "repoManager": "Repository Management",
@@ -2880,8 +2845,6 @@
     "installSuccess": "Skill {{name}} installed",
     "installFailed": "Failed to install",
     "uninstallSuccess": "Skill {{name}} uninstalled",
-    "uninstallPiPreserved": "Pi's copy could not be verified as CC Switch-managed and was left in place: {{path}}",
-    "uninstallPiCleanupIncomplete": "Pi cleanup could not be completed. Check the Pi Skills directory manually for a leftover copy.",
     "uninstallFailed": "Failed to uninstall",
     "update": "Update",
     "updating": "Updating...",
@@ -3018,7 +2981,6 @@
     "apps": {
       "claude": "Claude",
       "codex": "Codex",
-      "gemini": "Gemini",
       "opencode": "OpenCode"
     },
     "installFromZip": {
@@ -3102,7 +3064,6 @@
     "apiFormat": "API format",
     "switchAfterImport": "Switch to this provider after import",
     "addToAppAfterImport": "Add to the {{app}} config after import",
-    "enableInPiAfterImport": "Enable in Pi after import",
     "parseError": "Failed to parse deep link",
     "importSuccess": "Import successful",
     "importSuccessDescription": "Provider \"{{name}}\" has been successfully imported",
@@ -3477,7 +3438,7 @@
     "duplicatedAndSynced": "Universal provider duplicated and synced",
     "duplicateError": "Failed to duplicate universal provider",
     "title": "Universal Provider",
-    "description": "Universal providers manage Claude, Codex, and Gemini configurations simultaneously. Changes are automatically synced to all enabled apps.",
+    "description": "Universal providers manage Claude Code and Codex configurations simultaneously. Changes are automatically synced to all enabled apps.",
     "add": "Add Universal Provider",
     "edit": "Edit Universal Provider",
     "empty": "No universal providers yet",
@@ -3504,7 +3465,7 @@
     "updated": "Universal provider updated",
     "deleted": "Universal provider deleted",
     "addFailed": "Failed to add universal provider",
-    "hint": "Cross-app unified config, auto-sync to Claude/Codex/Gemini",
+    "hint": "Cross-app unified config, auto-sync to Claude Code/Codex",
     "manage": "Manage",
     "loadError": "Failed to load universal providers",
     "saveError": "Failed to save universal provider",
@@ -3772,7 +3733,6 @@
     "columnVersion": "Version",
     "columnVisible": "Show",
     "visibleHelp": "When off, the app no longer appears in the sidebar, the tray menu, the MCP / Skills app columns, or the app pickers on Prompts and Sessions. It is only hidden: its providers, MCP servers and other settings stay, and its own config files are left untouched.",
-    "desktopHelp": "Claude Desktop is a desktop app and can't be installed or upgraded here; CC Switch connects to it through its config file.",
     "desktopUnsupported": "Not supported on this system",
     "desktopConnected": "Connected",
     "desktopNotConnected": "Not connected",
@@ -3885,17 +3845,14 @@
       "routeNoteFile": "Rewrites the address and key in {{file}}. The real key stays in CC Switch; other settings are untouched.",
       "routeNoteSwitch": "Changing providers later on the Routing tab won't rewrite the config file.",
       "routeNoteKeepRunning": "Keep CC Switch running. Quitting writes the direct config back; it reconnects on the next start.",
-      "desktopRouteNoteModels": "Claude Desktop's model list becomes the routed provider's models; switching the routed provider later rewrites the config file.",
       "desktopRouteNoteRestart": "{{app}} only reads its config at launch: restart {{app}} after confirming.",
       "desktopRouteNoteKeepRunning": "Keep CC Switch running so {{app}}'s requests can go out.",
       "stackNoteMembers": "Accounts added: {{names}}. Shared models appear once as group/model; unique models appear as account/model.",
-      "desktopStackNoteMembers": "{{names}} add {{count}} models to the Claude Desktop model list, shown as \"Provider / model\".",
       "stackNoteEmpty": "No other providers added yet, so only the default is available. You can add more on the Aggregation tab later.",
       "stackNoteNoFailover": "Shared models appear as group/model without source accounts. Each request starts on the next account; failures try another account serving the same model, using the retry, timeout and circuit breaker settings below. Unique models appear as account/model.",
       "stackNoteRestartCodex": "Restart {{app}} to see the aggregated models; quit the desktop app completely and reopen it.",
       "stackSubagentLead": "Sub-agents follow the main model by default; you can also pick an aggregated model (change it any time later in Aggregation settings).",
       "leaveStackNote": "Aggregated models disappear from /model. The member list is kept and returns when aggregation is enabled again. Pick a regular model if an aggregated model is selected.",
-      "desktopLeaveStackNote": "Aggregated models are withdrawn from the Claude Desktop model list after a restart. The aggregation list is kept and they come back when you switch to aggregation again. If you're using one of them, pick a regular model.",
       "exitTitle": "Switch {{app}} from “{{from}}” back to direct?",
       "exitLead": "{{app}} will connect to {{provider}} directly; requests no longer go through CC Switch.",
       "exitNoteFile": "Rewrites the address and key in {{file}} back to {{provider}}'s; other settings are untouched.",
@@ -3971,7 +3928,6 @@
       "stackDefault": "Default provider",
       "stackDefaultAfterSwitch": "Default provider after switching to Aggregation",
       "stackDefaultHelp": "Shared models appear as group/model without source accounts. Each request starts on the next account; failures try another account serving the same model, using the retry, timeout and circuit breaker settings below. Unique models appear as account/model.",
-      "stackDefaultHelpDesktop": "Requests for the default model and the mapped models go to it; other added providers appear in the model list as \"Provider / model\".",
       "stackEmpty": "No other providers added yet.",
       "added": "Added · {{count}}",
       "addedHelpTitle": "Added",
@@ -3983,7 +3939,7 @@
   },
   "routingSettings": {
     "lanToken": "LAN access token",
-    "lanTokenHelp": "Remote clients must send this token in x-cc-switch-token or as an API key (Authorization: Bearer, x-api-key, or x-goog-api-key). Use x-cc-switch-token when the client also needs its official login credentials. Only TCP loopback peers are exempt; X-Forwarded-For is not trusted. Use a trusted network or TLS tunnel. Resetting immediately revokes the old token. Claude Desktop still uses its separate gateway token.",
+    "lanTokenHelp": "Remote clients must send this token in x-cc-switch-token or as an API key (Authorization: Bearer, x-api-key, or x-goog-api-key). Use x-cc-switch-token when the client also needs its official login credentials. Only TCP loopback peers are exempt; X-Forwarded-For is not trusted. Use a trusted network or TLS tunnel. Resetting immediately revokes the old token.",
     "loadLanToken": "Load token",
     "rotateLanToken": "Reset token",
     "service": "Service",
@@ -4007,7 +3963,7 @@
     "clientHost": "Connection address",
     "clientHostHint": "Where clients connect. Empty: the listen address",
     "clientHostInvalid": "Enter an IP address or hostname that clients can reach",
-    "clientHostHelp": "The host CC Switch writes into client configs (including Claude Desktop's gateway URL). Leave it empty to derive it from the listen address. Set it when clients can't reach this machine through loopback, e.g. Claude Desktop sessions inside WSL2 (NAT mode): set the listen address to 0.0.0.0 and enter a Windows IP that WSL can reach (such as the vEthernet (WSL) adapter address), and allow the port through the firewall.",
+    "clientHostHelp": "The host CC Switch writes into client configs. Leave it empty to derive it from the listen address. Set it when clients can't reach this machine through loopback, e.g. clients inside WSL2 (NAT mode): set the listen address to 0.0.0.0 and enter a Windows IP that WSL can reach (such as the vEthernet (WSL) adapter address), and allow the port through the firewall.",
     "logging": "Record request usage",
     "loggingHelp": "When off, Usage has no per-request details for routed requests.",
     "usingApps": "Apps using routing · {{count}}",
@@ -4088,11 +4044,6 @@
       "on": "{{name}} · {{app}}: enabled",
       "off": "{{name}} · {{app}}: off",
       "fail": "{{name}} · {{app}}: write failed, click to retry"
-    },
-    "ompDiscovery": {
-      "title": "What Oh My Pi actually loads",
-      "help": "Beyond its own ~/.omp/agent config, Oh My Pi discovers MCP servers, skills, commands, hooks, rules, and settings from other agents' directories (e.g. Claude's ~/.claude, Codex's ~/.codex). To keep what Oh My Pi actually loads in sync with the CC Switch UI, disable unneeded discovery sources via disabledProviders in ~/.omp/agent/config.yml (ids match the docs, e.g. claude, codex, gemini, opencode, github, agents).",
-      "docsLink": "How to stop Oh My Pi from loading other agents' config"
     }
   },
   "mcpPage": {
@@ -4319,9 +4270,6 @@
       "disableAria": "Turn off the {{count}} selected Skills in",
       "uninstall": "Uninstall"
     },
-    "piColumnTitle": "Pi counts a Skill as enabled when its folder exists in ~/.pi/agent/skills",
-    "piHelpTitle": "How Pi counts as enabled",
-    "piHelp": "Whether the folder exists in ~/.pi/agent/skills.",
     "pop": {
       "onlyApp": "Show only ones enabled in {{app}}",
       "showAll": "Show all Skills"
@@ -4426,7 +4374,7 @@
       "foundCcSwitch": "CC Switch folder",
       "appsTitle": "Enable in these apps after importing",
       "appsHelpTitle": "Which apps are ticked by default",
-      "appsHelp": "Apps listed under “Found in” are ticked and only enable the Skills found there; any other app you tick enables every imported Skill. Pi is decided by its folder, so it isn't listed.",
+      "appsHelp": "Apps listed under “Found in” are ticked and only enable the Skills found there; any other app you tick enables every imported Skill.",
       "submit": "Import {{count}}"
     },
     "restore": {
@@ -4468,7 +4416,7 @@
     "helpTitle": "What is Accounts?",
     "group": {
       "helpTitle": "How {{service}} accounts are used",
-      "chatgptHelp": "Used by ChatGPT presets in Claude Code and Claude Desktop, and by Codex's official-login binding. Providers without a chosen account use the Default one.",
+      "chatgptHelp": "Used by ChatGPT presets in Claude Code, and by Codex's official-login binding. Providers without a chosen account use the Default one.",
       "agyHelp": "The official sign-in for Antigravity CLI (agy). agy can only be signed in to one account at a time; Switch replaces agy's sign-in with the selected account, and agy sessions started afterwards use it. The account agy was already signed in with is added here automatically, so switching away never loses it.",
       "claudeHelpTerminal": "Official Claude Code subscription accounts (Pro / Max / Team). The Claude config folder is overridden in Settings, so switching cards doesn't change Claude Code's sign-in. Pick an account on an official card and use Open Terminal on the card.",
       "claudeHelpWsl": "Official Claude Code subscription accounts (Pro / Max / Team). Not supported yet while the Claude config folder is in WSL.",
@@ -4585,5 +4533,9 @@
     "hint": "It may have been saved by a newer version of CC Switch. The stored data is kept as is and can't be edited or enabled; upgrading restores it, or you can delete it.",
     "confirmTitle": "Delete unreadable entry",
     "confirmMessage": "Delete “{{name}}”? Only this CC Switch record is removed; the apps' own config files are not changed."
+  },
+  "agyConfig": {
+    "inactiveFieldsHint": "Saved in this provider by an older version; switching no longer applies them. Click one to add it above; after saving it applies to every provider.",
+    "addToGlobalSettings": "Add to global settings"
   }
 }

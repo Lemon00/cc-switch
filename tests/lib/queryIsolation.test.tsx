@@ -202,6 +202,7 @@ describe("desktop IPC query isolation", () => {
       "claude",
       undefined,
       undefined,
+      undefined,
     );
   });
   it("keeps a string IPC error visible", async () => {
@@ -216,6 +217,28 @@ describe("desktop IPC query isolation", () => {
       );
     });
     expect(api.error).toHaveBeenCalledWith("native configuration is read-only");
+  });
+  it("drops the old provider identity on rename without clearing another app's usage", async () => {
+    api.update.mockResolvedValue(true);
+    const { client, wrapper } = setup();
+    const oldKey = usageKeys.script("old-id", "opencode");
+    const newKey = usageKeys.script("new-id", "opencode");
+    const otherAppKey = usageKeys.script("old-id", "claude");
+    for (const key of [oldKey, newKey, otherAppKey])
+      client.setQueryData(key, "cached");
+    const { result } = renderHook(() => useUpdateProviderMutation("opencode"), {
+      wrapper,
+    });
+    await act(async () => {
+      await result.current.mutateAsync({
+        provider: { ...provider, id: "new-id" },
+        originalId: "old-id",
+      });
+    });
+    expect(client.getQueryState(oldKey)).toBeUndefined();
+    expect(client.getQueryState(newKey)?.isInvalidated).toBe(true);
+    expect(client.getQueryData(otherAppKey)).toBe("cached");
+    expect(client.getQueryState(otherAppKey)?.isInvalidated).toBe(false);
   });
   it("gives remote usage its own namespace even for reserved provider IDs", () => {
     expect(usageKeys.script("detail", "claude")).not.toEqual(

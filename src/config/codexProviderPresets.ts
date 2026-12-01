@@ -1,3 +1,4 @@
+import type { PresetIdentity } from "./presetIdentity";
 /**
  * Codex 预设供应商配置模板
  */
@@ -195,8 +196,9 @@ const miniMaxModels = (): CodexCatalogModel[] =>
         "You are Codex, a coding agent based on MiniMax-M3. You and the user share the same workspace and collaborate to achieve the user's goals.",
     },
   ]);
-export const codexProviderPresets: CodexProviderPreset[] = [
+export const codexProviderPresets: (CodexProviderPreset & PresetIdentity)[] = [
   {
+    id: "codex-openai-official",
     name: "OpenAI Official",
     websiteUrl: "https://chatgpt.com/codex",
     isOfficial: true,
@@ -212,234 +214,8 @@ export const codexProviderPresets: CodexProviderPreset[] = [
     icon: "openai",
     iconColor: "#00A67E",
   },
-
-  // ===== 赞助商预设：文件顺序与 README 赞助商表对齐（仅维护约定；应用内一律按显示名排序，不置顶）=====
   {
-    name: "Kimi",
-    family: "kimi",
-    planKey: "payg",
-    regionKey: "cn",
-    primePartner: true,
-    websiteUrl:
-      "https://platform.kimi.com?track_id=track-7cf2b91dcde043eda6ef9a95951a042c&aff=cc-switch",
-    apiKeyUrl: "https://platform.kimi.com/console/api-keys?aff=cc-switch",
-    auth: generateThirdPartyAuth(""),
-    config: generateThirdPartyConfig(
-      "kimi",
-      "https://api.moonshot.cn/v1",
-      "kimi-k3",
-    ),
-    endpointCandidates: ["https://api.moonshot.cn/v1"],
-    // 原生 Responses 直连（不需要本地路由接管）：官方 Codex 接入文档
-    //（platform.kimi.com/docs/guide/codex-kimi.md，直接以 CC Switch 为例）
-    // 给出 base_url = https://api.moonshot.cn/v1 + wire_api = "responses"，
-    // 并明写开放平台「原生支持 Codex 使用的 Responses API，无需协议转换或本
-    // 地代理」；接口参考 platform.kimi.com/docs/api/responses.md（POST
-    // /v1/responses、reasoning.effort 枚举 low/high/max、tool_choice 仅
-    // auto、支持 prompt_cache_key，usage 带 cached_tokens）。2026-09-09 真
-    // Key 探针：Codex 0.153.4 的全量请求形态（include
-    // reasoning.encrypted_content + reasoning.summary + text.verbosity）与
-    // 流式事件序列均 200；kimi-k2.7-code 亦 200——文档只列 kimi-k3，属未文
-    // 档化能力，厂商若收回从 catalog 删行即可。存量 openai_chat 卡片的
-    // thinking/reasoning_effort 注入来自卡片自身 meta.codexChatReasoning
-    //（预设已不再携带），那条路径的 Kimi 400 仍首查该注入
-    apiFormat: "openai_responses",
-    modelCatalog: modelCatalog([
-      // 首行 = 默认模型（catalog[0] 须与 config.toml 的 model 一致）：
-      // kimi-k3 是官方 Codex 文档与 Responses OpenAPI 唯一列出的模型
-      //（Jason 2026-09-10 拍板，推翻 07-17「k3 排在 k2.7-code 之后」的旧序）。
-      // 档位照抄官方参数文档（2026-08-15 盘点，2026-09-09 复核）：k3 不可关
-      // 思考、reasoning.effort 三档官方默认 max；k2.7-code 始终思考、官方标注
-      // 不支持 reasoning_effort → 单档 high（防模板假差异档，LongCat 先例）。
-      // 两模型都关不掉思考，none 一律不列。k3 不声明 default：native 模板
-      // 默认 high ∈ 子集 → 后端保留 high，与本预设 config.toml 顶层
-      // model_reasoning_effort = "high"（实际下发值）一致；catalog 默认只
-      // 标记 Codex /model 选择器，声明 max 会展示一个实际不下发的默认值。
-      // supportsParallelToolCalls 两行填 true：Kimi Code 官方 catalog 对同一
-      // K3 明写 true，且探针里两端点都把 parallel_tool_calls 回显为 true；
-      // 不填会让 Codex ≤0.148 用户从 ProxyChat 模板的 true 退化成 native
-      // 模板的 false（0.153.4 起该字段已不存在，填了无害）
-      {
-        model: "kimi-k3",
-        displayName: "Kimi K3",
-        contextWindow: 1048576,
-        supportsParallelToolCalls: true,
-        reasoningLevels: ["low", "high", "max"],
-      },
-      {
-        model: "kimi-k2.7-code",
-        displayName: "Kimi K2.7 Code",
-        contextWindow: 262144,
-        supportsParallelToolCalls: true,
-        reasoningLevels: ["high"],
-      },
-    ]),
-    category: "cn_official",
-    partnerPromotionKey: "kimi",
-    icon: "kimi",
-    iconColor: "#6366F1",
-  },
-  // API 开放平台海外/Global 变体：platform.kimi.ai + api.moonshot.ai 端点；
-  // 接入形态与国内版一致（原生 Responses 直连），依据见上方国内版注释
-  {
-    name: "Kimi Global",
-    family: "kimi",
-    planKey: "payg",
-    regionKey: "intl",
-    websiteUrl:
-      "https://platform.kimi.ai?track_id=track-674ed6e2af924a5682a87421f7cf753a&aff=cc-switch",
-    apiKeyUrl: "https://platform.kimi.ai/console/api-keys?aff=cc-switch",
-    auth: generateThirdPartyAuth(""),
-    config: generateThirdPartyConfig(
-      "kimi",
-      "https://api.moonshot.ai/v1",
-      "kimi-k3",
-    ),
-    endpointCandidates: ["https://api.moonshot.ai/v1"],
-    apiFormat: "openai_responses",
-    modelCatalog: modelCatalog([
-      {
-        model: "kimi-k3",
-        displayName: "Kimi K3",
-        contextWindow: 1048576,
-        supportsParallelToolCalls: true,
-        reasoningLevels: ["low", "high", "max"],
-      },
-      {
-        model: "kimi-k2.7-code",
-        displayName: "Kimi K2.7 Code",
-        contextWindow: 262144,
-        supportsParallelToolCalls: true,
-        reasoningLevels: ["high"],
-      },
-    ]),
-    category: "cn_official",
-    partnerPromotionKey: "kimi",
-    icon: "kimi",
-    iconColor: "#6366F1",
-  },
-  {
-    name: "Kimi For Coding",
-    family: "kimi",
-    planKey: "coding",
-    regionKey: "cn",
-    primePartner: true,
-    websiteUrl: "https://www.kimi.com/code/?aff=cc-switch",
-    apiKeyUrl: "https://www.kimi.com/code/?aff=cc-switch",
-    auth: generateThirdPartyAuth(""),
-    config: generateThirdPartyConfig(
-      "kimi_coding",
-      "https://api.kimi.com/coding/v1",
-      "kimi-for-coding",
-    ),
-    endpointCandidates: ["https://api.kimi.com/coding/v1"],
-    // 原生 Responses 直连（不需要本地路由接管）：官方 Codex 接入文档
-    //（kimi.com/code/docs/third-party-tools/codex.html，以 CC Switch 为例）
-    // 给出 base_url = https://api.kimi.com/coding/v1 且 wire_api「必须填
-    // responses」，并明写「Kimi Code 服务端原生支持 OpenAI Responses API
-    //（流式/非流式、reasoning、function calling 均可用），无需任何本地路由
-    // 或协议转换工具」。2026-09-09 真 Key 探针：四个模型在 Codex 全量请求
-    // 形态下均 200，reasoning item 带真实 encrypted_content；同
-    // prompt_cache_key 的二次请求命中 cached_tokens——直连时
-    // prompt_cache_key 由 Codex 自己发，不再需要转换层的 promptCacheRouting
-    // 重注入
-    apiFormat: "openai_responses",
-    modelCatalog: modelCatalog([
-      // 官方 Codex 指南（2026-09-15）：kimi-for-coding 已升级 K2.8 Preview，
-      // 最高 1M 上下文、low/high/max。高速版仍为 256K，独立保留其档位。
-      // k3 的 1M 权限取决于会员档位，k3-256k 固定 256K。
-      {
-        model: "kimi-for-coding",
-        displayName: "Kimi For Coding (K2.8 Preview)",
-        contextWindow: 1048576,
-        supportsParallelToolCalls: true,
-        inputModalities: ["text", "image"],
-        reasoningLevels: ["low", "high", "max"],
-        defaultReasoningLevel: "high",
-      },
-      {
-        model: "kimi-for-coding-highspeed",
-        displayName: "Kimi For Coding HighSpeed",
-        contextWindow: 262144,
-        supportsParallelToolCalls: true,
-        reasoningLevels: ["high"],
-      },
-      {
-        model: "k3",
-        displayName: "Kimi K3",
-        contextWindow: 1048576,
-        supportsParallelToolCalls: true,
-        reasoningLevels: ["low", "high", "max"],
-        defaultReasoningLevel: "high",
-      },
-      {
-        model: "k3-256k",
-        displayName: "Kimi K3 256K",
-        contextWindow: 262144,
-        supportsParallelToolCalls: true,
-        reasoningLevels: ["low", "high", "max"],
-        defaultReasoningLevel: "high",
-      },
-    ]),
-    category: "cn_official",
-    icon: "kimi",
-    iconColor: "#6366F1",
-  },
-  // 海外/Global 变体：kimi.ai/code + api.kimi.ai 端点；接入形态与国内版一致
-  //（原生 Responses 直连，wire_api = "responses"），依据见上方国内版注释
-  {
-    name: "Kimi For Coding Global",
-    family: "kimi",
-    planKey: "coding",
-    regionKey: "intl",
-    websiteUrl: "https://www.kimi.ai/code?aff=cc-switch",
-    apiKeyUrl: "https://www.kimi.ai/code?aff=cc-switch",
-    auth: generateThirdPartyAuth(""),
-    config: generateThirdPartyConfig(
-      "kimi_coding",
-      "https://api.kimi.ai/coding/v1",
-      "kimi-for-coding",
-    ),
-    endpointCandidates: ["https://api.kimi.ai/coding/v1"],
-    apiFormat: "openai_responses",
-    modelCatalog: modelCatalog([
-      {
-        model: "kimi-for-coding",
-        displayName: "Kimi For Coding",
-        contextWindow: 1048576,
-        supportsParallelToolCalls: true,
-        reasoningLevels: ["low", "high", "max"],
-        defaultReasoningLevel: "max",
-      },
-      {
-        model: "kimi-for-coding-highspeed",
-        displayName: "Kimi For Coding HighSpeed",
-        contextWindow: 262144,
-        supportsParallelToolCalls: true,
-        reasoningLevels: ["high"],
-      },
-      {
-        model: "k3",
-        displayName: "Kimi K3",
-        contextWindow: 1048576,
-        supportsParallelToolCalls: true,
-        reasoningLevels: ["low", "high", "max"],
-        defaultReasoningLevel: "high",
-      },
-      {
-        model: "k3-256k",
-        displayName: "Kimi K3 256K",
-        contextWindow: 262144,
-        supportsParallelToolCalls: true,
-        reasoningLevels: ["low", "high", "max"],
-        defaultReasoningLevel: "high",
-      },
-    ]),
-    category: "cn_official",
-    icon: "kimi",
-    iconColor: "#6366F1",
-  },
-  {
+    id: "codex-packycode",
     name: "PackyCode",
     websiteUrl: "https://www.packyapi.ai",
     apiKeyUrl: "https://www.packyapi.ai/register?aff=cc-switch",
@@ -461,6 +237,7 @@ export const codexProviderPresets: CodexProviderPreset[] = [
     icon: "packycode",
   },
   {
+    id: "codex-apinebula",
     name: "APINebula",
     websiteUrl: "https://apinebula.ai",
     apiKeyUrl: "https://apinebula.ai/VjM74M",
@@ -483,6 +260,7 @@ requires_openai_auth = true`,
     icon: "apinebula",
   },
   {
+    id: "codex-aicodemirror",
     name: "AICodeMirror",
     websiteUrl: "https://www.aicodemirror.ai",
     apiKeyUrl: "https://www.aicodemirror.ai/register?invitecode=9915W3",
@@ -501,6 +279,7 @@ requires_openai_auth = true`,
     iconColor: "#000000",
   },
   {
+    id: "codex-patewayai",
     name: "PatewayAI",
     websiteUrl: "https://pateway.ai",
     apiKeyUrl: "https://pateway.ai/?ch=etzpm8&aff=WB6M6F67#/",
@@ -517,6 +296,7 @@ requires_openai_auth = true`,
     icon: "pateway",
   },
   {
+    id: "codex-hao-ai",
     name: "hao.ai",
     websiteUrl: "https://hao.ai",
     apiKeyUrl: "https://hao.ai/invite/DTBZS3OR",
@@ -534,6 +314,7 @@ requires_openai_auth = true`,
     icon: "haoai",
   },
   {
+    id: "codex-fennoai",
     name: "FennoAI",
     websiteUrl: "https://api.fenno.ai",
     apiKeyUrl:
@@ -551,6 +332,7 @@ requires_openai_auth = true`,
     icon: "fenno",
   },
   {
+    id: "codex-runapi",
     name: "RunAPI",
     websiteUrl: "https://runapi.host",
     apiKeyUrl: "https://runapi.host/register?aff=iOKB",
@@ -567,6 +349,7 @@ requires_openai_auth = true`,
     icon: "runapi",
   },
   {
+    id: "codex-openmodel",
     name: "OpenModel",
     websiteUrl: "https://www.openmodel.ai",
     apiKeyUrl: "https://www.openmodel.ai?ref=cc-switch",
@@ -582,6 +365,7 @@ requires_openai_auth = true`,
     icon: "openmodel",
   },
   {
+    id: "codex-grooroute-pro",
     name: "GrooRoute Pro",
     websiteUrl: "https://grooroute.pro",
     apiKeyUrl: "https://grooroute.pro/sign-up?aff=qqm9",
@@ -601,6 +385,7 @@ requires_openai_auth = true`,
     icon: "grooroute",
   },
   {
+    id: "codex-buytoken",
     name: "BuyToken",
     websiteUrl: "https://buytoken.work",
     apiKeyUrl: "https://buytoken.work/sign-up?aff=cc-switch",
@@ -617,6 +402,7 @@ requires_openai_auth = true`,
     icon: "buytoken",
   },
   {
+    id: "codex-v-api",
     name: "V-API",
     websiteUrl: "https://gpt.ge",
     apiKeyUrl: "https://gpt.ge/signup?aff=URNP",
@@ -644,6 +430,7 @@ requires_openai_auth = true`,
     icon: "vapi",
   },
   {
+    id: "codex-tokenfactory",
     name: "TokenFactory",
     nameKey: "providerForm.presets.tokenfactory",
     websiteUrl: "https://tokenfactory.cn",
@@ -703,6 +490,7 @@ requires_openai_auth = true`,
     icon: "tokenfactory",
   },
   {
+    id: "codex-fluxa-token-plan",
     // FluxA AgentMarket 以合作价转售的百度智能云 TokenPlan：产品页写明
     // "purchase it through AgentMarket, then use Baidu AI Cloud's endpoint and
     // API key directly"，端点取其所链的百度国际站 Token Plan Enterprise 文档
@@ -794,6 +582,7 @@ requires_openai_auth = true`,
     icon: "fluxa",
   },
   {
+    id: "codex-aigocode",
     name: "AIGoCode",
     websiteUrl: "https://aigocode.net",
     apiKeyUrl: "https://aigocode.net/invite/CC-SWITCH",
@@ -814,6 +603,7 @@ requires_openai_auth = true`,
     iconColor: "#5B7FFF",
   },
   {
+    id: "codex-qiniu",
     name: "Qiniu",
     nameKey: "providerForm.presets.qiniu",
     websiteUrl: "https://s.qiniu.com/nMvAvy",
@@ -834,6 +624,7 @@ requires_openai_auth = true`,
     icon: "qiniu",
   },
   {
+    id: "codex-aicoding",
     name: "AICoding",
     websiteUrl: "https://aicoding.inc",
     apiKeyUrl: "https://aicoding.inc/i/CCSWITCH",
@@ -850,6 +641,7 @@ requires_openai_auth = true`,
     iconColor: "#000000",
   },
   {
+    id: "codex-subrouter",
     name: "SubRouter",
     websiteUrl: "https://subrouter.ai",
     apiKeyUrl: "https://subrouter.ai/register?aff=l3ri",
@@ -866,6 +658,7 @@ requires_openai_auth = true`,
     icon: "subrouter",
   },
   {
+    id: "codex-ospreyai",
     name: "OspreyAI",
     websiteUrl: "https://open.ospreyai.cn",
     apiKeyUrl: "https://open.ospreyai.cn",
@@ -883,6 +676,7 @@ requires_openai_auth = true`,
     icon: "ospreyai",
   },
   {
+    id: "codex-shengsuanyun",
     name: "Shengsuanyun",
     nameKey: "providerForm.presets.shengsuanyun",
     websiteUrl: "https://www.shengsuanyun.com/?from=CH_4HHXMRYF",
@@ -899,6 +693,7 @@ requires_openai_auth = true`,
     icon: "shengsuanyun",
   },
   {
+    id: "codex-88api",
     name: "88API",
     websiteUrl: "https://88api.ai",
     apiKeyUrl: "https://88api.ai/sign-up?aff=HSGY",
@@ -915,6 +710,7 @@ requires_openai_auth = true`,
     icon: "88api",
   },
   {
+    id: "codex-apikey-fun",
     name: "APIKEY.FUN",
     websiteUrl: "https://apikey.fan",
     apiKeyUrl: "https://apikey.fan/register?aff=CCSwitch",
@@ -941,6 +737,7 @@ requires_openai_auth = true`,
     icon: "apikeyfun",
   },
   {
+    id: "codex-9527code",
     name: "9527CODE",
     websiteUrl: "https://9527.codes",
     apiKeyUrl: "https://9527.codes/register?aff=e5zI",
@@ -961,6 +758,7 @@ requires_openai_auth = true`,
     icon: "9527code",
   },
   {
+    id: "codex-code0",
     name: "Code0",
     websiteUrl: "https://code0.ai",
     apiKeyUrl: "https://code0.ai/agent/register/B2XHxGjGmRvqgznY",
@@ -975,6 +773,7 @@ requires_openai_auth = true`,
     icon: "code0",
   },
   {
+    id: "codex-teamorouter",
     name: "TeamoRouter",
     websiteUrl: "https://teamorouter.com",
     apiKeyUrl:
@@ -992,6 +791,7 @@ requires_openai_auth = true`,
     icon: "teamorouter",
   },
   {
+    id: "codex-ppio",
     name: "PPIO",
     websiteUrl: "https://ppio.com",
     apiKeyUrl: "https://ppio.com/activity/ccswitch",
@@ -1025,6 +825,7 @@ requires_openai_auth = true`,
     iconColor: "#2874FF",
   },
   {
+    id: "codex-claudecn",
     name: "ClaudeCN",
     websiteUrl: "https://claudecn.top",
     apiKeyUrl: "https://claudecn.ai/register?aff=HEL9",
@@ -1040,6 +841,7 @@ requires_openai_auth = true`,
     icon: "claudecn",
   },
   {
+    id: "codex-火山-agent-plan",
     name: "火山 Agent Plan",
     family: "volcengine",
     planKey: "agentPlan",
@@ -1079,6 +881,7 @@ requires_openai_auth = true`,
     iconColor: "#3370FF",
   },
   {
+    id: "codex-火山-coding-plan",
     name: "火山 Coding Plan",
     family: "volcengine",
     planKey: "codingPlan",
@@ -1116,6 +919,7 @@ requires_openai_auth = true`,
     iconColor: "#3370FF",
   },
   {
+    id: "codex-byteplus",
     name: "BytePlus",
     websiteUrl:
       "https://www.byteplus.com/en/product/modelark?utm_campaign=hw&utm_content=ccswitch&utm_medium=devrel_tool_web&utm_source=OWO&utm_term=ccswitch",
@@ -1153,6 +957,7 @@ requires_openai_auth = true`,
     iconColor: "#3370FF",
   },
   {
+    id: "codex-volcengine-doubao",
     name: "Volcengine Doubao",
     family: "volcengine",
     planKey: "payg",
@@ -1190,6 +995,7 @@ requires_openai_auth = true`,
     iconColor: "#3370FF",
   },
   {
+    id: "codex-siliconflow",
     name: "SiliconFlow",
     family: "siliconflow",
     regionKey: "cn",
@@ -1232,6 +1038,7 @@ requires_openai_auth = true`,
     iconColor: "#6E29F6",
   },
   {
+    id: "codex-siliconflow-en",
     name: "SiliconFlow en",
     family: "siliconflow",
     regionKey: "intl",
@@ -1263,6 +1070,7 @@ requires_openai_auth = true`,
     iconColor: "#000000",
   },
   {
+    id: "codex-a6api",
     name: "A6API",
     websiteUrl: "https://www.a6api.vip",
     apiKeyUrl: "https://a6api.vip/register?aff=AqNr",
@@ -1279,6 +1087,7 @@ requires_openai_auth = true`,
     icon: "a6api",
   },
   {
+    id: "codex-compshare",
     name: "Compshare",
     family: "compshare",
     planKey: "payg",
@@ -1300,6 +1109,7 @@ requires_openai_auth = true`,
     iconColor: "#000000",
   },
   {
+    id: "codex-compshare-coding-plan",
     name: "Compshare Coding Plan",
     family: "compshare",
     planKey: "codingPlan",
@@ -1321,6 +1131,7 @@ requires_openai_auth = true`,
     iconColor: "#000000",
   },
   {
+    id: "codex-ccsub",
     name: "CCSub",
     websiteUrl: "https://www.ccsub.net",
     apiKeyUrl: "https://www.ccsub.net/register?ref=Y6Z8DXEA",
@@ -1337,6 +1148,7 @@ requires_openai_auth = true`,
     icon: "ccsub",
   },
   {
+    id: "codex-sssaicode",
     name: "SSSAiCode",
     websiteUrl: "https://sssaicodeapi.com",
     apiKeyUrl: "https://sssaicodeapi.com/register?ref=DCP0SM",
@@ -1358,6 +1170,7 @@ requires_openai_auth = true`,
     iconColor: "#000000",
   },
   {
+    id: "codex-soleapi",
     name: "SoleAPI",
     websiteUrl: "https://soleapi.com",
     apiKeyUrl: "https://soleapi.com/r/ccswitch",
@@ -1374,6 +1187,7 @@ requires_openai_auth = true`,
     icon: "soleapi",
   },
   {
+    id: "codex-micu",
     name: "Micu",
     websiteUrl: "https://www.micuapi.ai",
     apiKeyUrl: "https://www.micuapi.ai/register?aff=aOYQ",
@@ -1391,6 +1205,7 @@ requires_openai_auth = true`,
     iconColor: "#000000",
   },
   {
+    id: "codex-rightcode",
     name: "RightCode",
     websiteUrl: "https://www.rightapi.ai",
     apiKeyUrl: "https://www.rightapi.ai/register?aff=CCSWITCH",
@@ -1407,6 +1222,7 @@ requires_openai_auth = true`,
     iconColor: "#E96B2C",
   },
   {
+    id: "codex-cubence",
     name: "Cubence",
     websiteUrl: "https://cubence.com",
     apiKeyUrl: "https://cubence.com/signup?code=CCSWITCH&source=ccs",
@@ -1429,6 +1245,7 @@ requires_openai_auth = true`,
     iconColor: "#000000",
   },
   {
+    id: "codex-crazyrouter",
     name: "CrazyRouter",
     websiteUrl: "https://www.crazyrouter.com",
     apiKeyUrl: "https://www.crazyrouter.com/register?aff=OZcm&ref=cc-switch",
@@ -1445,6 +1262,7 @@ requires_openai_auth = true`,
     iconColor: "#000000",
   },
   {
+    id: "codex-dmxapi",
     name: "DMXAPI",
     websiteUrl: "https://www.dmxapi.cn",
     category: "aggregator",
@@ -1460,6 +1278,7 @@ requires_openai_auth = true`,
     icon: "dmxapi",
   },
   {
+    id: "codex-sudocode-chat",
     name: "SudoCode.chat",
     family: "sudocode",
     websiteUrl: "https://sudocode.chat",
@@ -1487,6 +1306,7 @@ requires_openai_auth = true`,
     icon: "sudocode",
   },
   {
+    id: "codex-sudocode-us",
     name: "SudoCode.us",
     family: "sudocode",
     websiteUrl: "https://sudocode.us",
@@ -1510,6 +1330,7 @@ requires_openai_auth = true`,
     icon: "sudocode-us",
   },
   {
+    id: "codex-xycai",
     name: "XycAi",
     websiteUrl: "https://xycai.us",
     apiKeyUrl: "https://xycai.us/register?aff=Uhu9",
@@ -1529,6 +1350,7 @@ requires_openai_auth = true`,
     icon: "xycai",
   },
   {
+    id: "codex-modelflare",
     name: "Modelflare",
     websiteUrl: "https://modelflare.dev",
     apiKeyUrl:
@@ -1552,6 +1374,7 @@ requires_openai_auth = true`,
     icon: "modelflare",
   },
   {
+    id: "codex-alltokens",
     name: "AllTokens",
     websiteUrl: "https://alltokens.cc",
     apiKeyUrl: "https://alltokens.cc/register",
@@ -1569,6 +1392,7 @@ requires_openai_auth = true`,
     icon: "alltokens",
   },
   {
+    id: "codex-alltokens-si",
     name: "AllTokens SI",
     websiteUrl: "https://alltokens.si",
     // 站点关闭了个人注册（/api/status 的 register_enabled=false），只能企业注册
@@ -1588,6 +1412,7 @@ requires_openai_auth = true`,
   },
   // ===== 非赞助商预设：应用内展示按显示名排序，此处文件顺序不影响展示 =====
   {
+    id: "codex-tu-zi",
     name: "Tu-zi",
     nameKey: "providerForm.presets.tuzi",
     websiteUrl: "https://api.tu-zi.com",
@@ -1608,6 +1433,7 @@ requires_openai_auth = true`,
     icon: "tuzi",
   },
   {
+    id: "codex-amux",
     name: "Amux",
     websiteUrl: "https://amux.ai",
     apiKeyUrl: "https://amux.ai",
@@ -1622,6 +1448,7 @@ requires_openai_auth = true`,
     icon: "amux",
   },
   {
+    id: "codex-atlascloud",
     name: "AtlasCloud",
     websiteUrl: "https://www.atlascloud.ai/console/coding-plan",
     apiKeyUrl: "https://www.atlascloud.ai/console/coding-plan",
@@ -1660,6 +1487,7 @@ requires_openai_auth = true`,
     icon: "atlascloud",
   },
   {
+    id: "codex-soshow",
     // 平台文档只写了 chat/completions 与 messages；/v1/responses 经探测是
     // 真实路由（未知路径 404、该路径 401 缺鉴权），GPT 系按原生 Responses 直连。
     name: "Soshow",
@@ -1675,6 +1503,7 @@ requires_openai_auth = true`,
     icon: "soshow",
   },
   {
+    id: "codex-azure-openai",
     name: "Azure OpenAI",
     websiteUrl:
       "https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/codex",
@@ -1702,6 +1531,7 @@ requires_openai_auth = true`,
     iconColor: "#0078D4",
   },
   {
+    id: "codex-openai-api",
     // OpenAI 平台 API Key 直连（按量计费，和上面的 ChatGPT 登录卡是两套额度）。
     // api.openai.com 已在原生 Responses 白名单里，GPT 行由后端镜像官方目录，不另写 modelCatalog。
     name: "OpenAI API",
@@ -1719,6 +1549,7 @@ requires_openai_auth = true`,
     iconColor: "#00A67E",
   },
   {
+    id: "codex-deepseek",
     name: "DeepSeek",
     websiteUrl: "https://platform.deepseek.com",
     apiKeyUrl: "https://platform.deepseek.com/api_keys",
@@ -1752,6 +1583,7 @@ requires_openai_auth = true`,
     iconColor: "#1E88E5",
   },
   {
+    id: "codex-zhipu-glm",
     name: "Zhipu GLM",
     family: "zhipu",
     regionKey: "cn",
@@ -1817,6 +1649,7 @@ requires_openai_auth = true`,
     iconColor: "#0F62FE",
   },
   {
+    id: "codex-zhipu-glm-en",
     name: "Zhipu GLM en",
     family: "zhipu",
     regionKey: "intl",
@@ -1859,6 +1692,7 @@ requires_openai_auth = true`,
     iconColor: "#0F62FE",
   },
   {
+    id: "codex-baidu-qianfan",
     name: "Baidu Qianfan",
     family: "baidu-qianfan",
     planKey: "payg",
@@ -1893,6 +1727,7 @@ requires_openai_auth = true`,
     iconColor: "#2932E1",
   },
   {
+    id: "codex-baidu-qianfan-coding-plan",
     name: "Baidu Qianfan Coding Plan",
     family: "baidu-qianfan",
     planKey: "codingPlan",
@@ -1933,6 +1768,7 @@ requires_openai_auth = true`,
     iconColor: "#2932E1",
   },
   {
+    id: "codex-baidu-qianfan-token-plan",
     // Token Plan 个人版：2026-07-13 起替代 Coding Plan 发售（Coding Plan
     // 停止新购、存量可用至到期，故上面的旧预设保留）。无别名机制，直接
     // 指定真实模型 id；官方 Codex 接入指南 wire_api 省略=chat 默认，与
@@ -2013,6 +1849,7 @@ requires_openai_auth = true`,
     iconColor: "#2932E1",
   },
   {
+    id: "codex-千问ai平台",
     name: "千问AI平台",
     family: "qianwen",
     planKey: "payg",
@@ -2072,6 +1909,7 @@ requires_openai_auth = true`,
     iconColor: "#624AFF",
   },
   {
+    id: "codex-千问ai平台-token-plan",
     name: "千问AI平台 Token Plan",
     family: "qianwen",
     planKey: "tokenPlan",
@@ -2118,6 +1956,7 @@ requires_openai_auth = true`,
   // 与上面国内条目是两套独立站点：域名、控制台、密钥互不通用。
   // 按量付费与 Token Plan 走 /compatible-mode/v1 原生 Responses。
   {
+    id: "codex-qwencloud",
     name: "QwenCloud",
     family: "qwencloud",
     planKey: "payg",
@@ -2188,6 +2027,7 @@ requires_openai_auth = true`,
     iconColor: "#6336E7",
   },
   {
+    id: "codex-qwencloud-for-coding",
     name: "QwenCloud For Coding",
     family: "qwencloud",
     planKey: "coding",
@@ -2224,6 +2064,7 @@ requires_openai_auth = true`,
     iconColor: "#6336E7",
   },
   {
+    id: "codex-qwencloud-token-plan",
     name: "QwenCloud Token Plan",
     family: "qwencloud",
     planKey: "tokenPlan",
@@ -2272,6 +2113,7 @@ requires_openai_auth = true`,
     iconColor: "#6336E7",
   },
   {
+    id: "codex-tencent-hunyuan",
     name: "Tencent Hunyuan",
     family: "tencent",
     planKey: "payg",
@@ -2335,6 +2177,7 @@ requires_openai_auth = true`,
     iconColor: "#0055E9",
   },
   {
+    id: "codex-tencent-token-plan",
     // 腾讯云 Token Plan 个人版（1823/130060，2026-08-21 版）：通用 + Hy 两
     // 系列共用同一端点与 API Key，catalog 合并两系列；Auto 智能路由的调用
     // ID 是 tc-code-latest。kimi-k2.5 官方标注 2026-08-31 下线不收（真 Key
@@ -2434,6 +2277,7 @@ requires_openai_auth = true`,
     iconColor: "#0052D9",
   },
   {
+    id: "codex-tencent-token-plan-intl",
     // 国际站（新加坡地域）个人版（intl 1300/81315，2026-08-20 版）：
     // Auto 调用 ID 是 auto（≠国内个人版 tc-code-latest），阵容与国内不同
     // （无 GLM-5/5.1/Hy3，多 GLM-5.2/MiniMax-M3）。端点用国际站文档钦定的
@@ -2503,6 +2347,7 @@ requires_openai_auth = true`,
     iconColor: "#0052D9",
   },
   {
+    id: "codex-tencent-token-plan-enterprise-pro",
     // Token Plan 企业版专业套餐（1823/130659，2026-08-25 版，广州地域）：
     // kimi-k2.5 官方标注 2026-08-31 下线不收；minimax-m2.5 型号列表已除名
     // 但真 Key 实测仍可用（2026-08-31），照实收录。新加坡地域阵容不同且
@@ -2642,6 +2487,7 @@ requires_openai_auth = true`,
     iconColor: "#0052D9",
   },
   {
+    id: "codex-tencent-token-plan-enterprise-pro-intl",
     // 国际站企业版专业套餐（intl 1300/81489，2026-08-26 版，新加坡地域）：
     // 阵容为广州地域子集（无 GLM-5/5.1/5-Turbo、Kimi-K2.6、MiniMax-M2.7）
     name: "Tencent Token Plan Enterprise Pro (Intl)",
@@ -2751,6 +2597,7 @@ requires_openai_auth = true`,
     iconColor: "#0052D9",
   },
   {
+    id: "codex-tencent-token-plan-enterprise-lite",
     // Token Plan 企业版轻享套餐（1823/131173，2026-08-28 版）：仅 Auto 模型。
     // 国内 auto 关思考被静默忽略（真 Key 实测 2026-08-31），只列 high
     name: "Tencent Token Plan Enterprise Lite",
@@ -2799,6 +2646,7 @@ requires_openai_auth = true`,
     iconColor: "#0052D9",
   },
   {
+    id: "codex-tencent-token-plan-enterprise-lite-intl",
     // 国际站企业版轻享套餐（intl 1300/81490）：新加坡地域（资源调度范围
     // Global），仅 Auto 模型。INTL auto 关思考真实生效（真 Key 实测）
     name: "Tencent Token Plan Enterprise Lite (Intl)",
@@ -2847,6 +2695,7 @@ requires_openai_auth = true`,
     iconColor: "#0052D9",
   },
   {
+    id: "codex-stepfun-api",
     name: "StepFun API",
     family: "stepfun",
     planKey: "payg",
@@ -2870,6 +2719,7 @@ requires_openai_auth = true`,
     iconColor: "#16D6D2",
   },
   {
+    id: "codex-stepfun-api-en",
     name: "StepFun API en",
     family: "stepfun",
     planKey: "payg",
@@ -2891,6 +2741,7 @@ requires_openai_auth = true`,
     iconColor: "#16D6D2",
   },
   {
+    id: "codex-stepfun",
     name: "StepFun",
     family: "stepfun",
     planKey: "stepPlan",
@@ -2911,6 +2762,7 @@ requires_openai_auth = true`,
     iconColor: "#16D6D2",
   },
   {
+    id: "codex-stepfun-en",
     name: "StepFun en",
     family: "stepfun",
     planKey: "stepPlan",
@@ -2931,6 +2783,7 @@ requires_openai_auth = true`,
     iconColor: "#16D6D2",
   },
   {
+    id: "codex-modelscope",
     name: "ModelScope",
     websiteUrl: "https://modelscope.cn",
     apiKeyUrl: "https://modelscope.cn/my/myaccesstoken",
@@ -2969,6 +2822,7 @@ requires_openai_auth = true`,
     iconColor: "#624AFF",
   },
   {
+    id: "codex-streamlake",
     name: "StreamLake",
     family: "streamlake",
     regionKey: "cn",
@@ -2994,6 +2848,7 @@ requires_openai_auth = true`,
     icon: "streamlake",
   },
   {
+    id: "codex-streamlake-en",
     name: "StreamLake en",
     family: "streamlake",
     regionKey: "intl",
@@ -3015,6 +2870,7 @@ requires_openai_auth = true`,
     icon: "streamlake",
   },
   {
+    id: "codex-longcat",
     name: "Longcat",
     websiteUrl: "https://longcat.chat/platform",
     apiKeyUrl: "https://longcat.chat/platform/api_keys",
@@ -3045,6 +2901,7 @@ requires_openai_auth = true`,
     iconColor: "#29E154",
   },
   {
+    id: "codex-minimax",
     name: "MiniMax",
     family: "minimax",
     regionKey: "cn",
@@ -3074,6 +2931,7 @@ requires_openai_auth = true`,
     iconColor: "#FF6B6B",
   },
   {
+    id: "codex-minimax-en",
     name: "MiniMax en",
     family: "minimax",
     regionKey: "intl",
@@ -3103,6 +2961,7 @@ requires_openai_auth = true`,
     iconColor: "#FF6B6B",
   },
   {
+    id: "codex-astron-coding-plan",
     name: "Astron Coding Plan",
     websiteUrl: "https://maas.xfyun.cn/packageSubscription",
     apiKeyUrl: "https://maas.xfyun.cn/packageSubscription",
@@ -3131,6 +2990,7 @@ requires_openai_auth = true`,
     icon: "astron",
   },
   {
+    id: "codex-bailing",
     name: "BaiLing",
     websiteUrl: "https://developer.ant-ling.com/zh-CN/docs/",
     apiKeyUrl: "https://chat.ant-ling.com/open",
@@ -3153,6 +3013,7 @@ requires_openai_auth = true`,
     icon: "bailing",
   },
   {
+    id: "codex-xiaomi-mimo",
     name: "Xiaomi MiMo",
     family: "xiaomi-mimo",
     planKey: "payg",
@@ -3207,6 +3068,7 @@ requires_openai_auth = true`,
     iconColor: "#000000",
   },
   {
+    id: "codex-xiaomi-mimo-token-plan-china",
     name: "Xiaomi MiMo Token Plan (China)",
     family: "xiaomi-mimo",
     planKey: "tokenPlan",
@@ -3251,6 +3113,7 @@ requires_openai_auth = true`,
     iconColor: "#000000",
   },
   {
+    id: "codex-baseten",
     name: "Baseten",
     websiteUrl: "https://www.baseten.co",
     apiKeyUrl: "https://app.baseten.co/settings/api_keys",
@@ -3328,6 +3191,7 @@ requires_openai_auth = true`,
     icon: "baseten",
   },
   {
+    id: "codex-novita-ai",
     name: "Novita AI",
     websiteUrl: "https://novita.ai",
     apiKeyUrl: "https://novita.ai",
@@ -3364,6 +3228,7 @@ requires_openai_auth = true`,
   },
 
   {
+    id: "codex-nvidia",
     name: "Nvidia",
     websiteUrl: "https://build.nvidia.com",
     apiKeyUrl: "https://build.nvidia.com/settings/api-keys",
@@ -3390,6 +3255,7 @@ requires_openai_auth = true`,
     iconColor: "#000000",
   },
   {
+    id: "codex-ollama-cloud",
     name: "Ollama Cloud",
     websiteUrl: "https://ollama.com",
     apiKeyUrl: "https://ollama.com/settings/keys",
@@ -3446,6 +3312,7 @@ requires_openai_auth = true`,
     icon: "ollama",
   },
   {
+    id: "codex-ollama",
     name: "Ollama",
     websiteUrl: "https://ollama.com",
     // 本机服务端不校验 Key，但表单要求必填，预填占位值 ollama（同官方示例）
@@ -3505,6 +3372,7 @@ requires_openai_auth = true`,
     icon: "ollama",
   },
   {
+    id: "codex-lm-studio",
     name: "LM Studio",
     websiteUrl: "https://lmstudio.ai",
     // 默认不鉴权，但表单要求必填，预填官方占位值 lmstudio；开启 Require
@@ -3547,6 +3415,7 @@ requires_openai_auth = true`,
     icon: "lmstudio",
   },
   {
+    id: "codex-llama-cpp",
     name: "llama.cpp",
     websiteUrl: "https://github.com/ggml-org/llama.cpp",
     // 不带 --api-key 启动时不校验 Key，但表单要求必填，预填占位值 no-key（同
@@ -3592,6 +3461,7 @@ requires_openai_auth = true`,
     icon: "llamacpp",
   },
   {
+    id: "codex-vllm",
     name: "vLLM",
     websiteUrl: "https://vllm.ai",
     // 不带 --api-key 启动时不校验 Key，但表单要求必填，预填官方占位值 dummy
@@ -3640,6 +3510,7 @@ requires_openai_auth = true`,
     icon: "vllm",
   },
   {
+    id: "codex-meta-model-api",
     name: "Meta Model API",
     websiteUrl: "https://dev.meta.ai",
     apiKeyUrl: "https://dev.meta.ai",
@@ -3683,6 +3554,7 @@ requires_openai_auth = true`,
     icon: "meta",
   },
   {
+    id: "codex-deepinfra",
     name: "DeepInfra",
     websiteUrl: "https://deepinfra.com",
     apiKeyUrl: "https://deepinfra.com/dash/api_keys",
@@ -3740,6 +3612,7 @@ requires_openai_auth = true`,
     icon: "deepinfra",
   },
   {
+    id: "codex-vercel-ai-gateway",
     name: "Vercel AI Gateway",
     websiteUrl: "https://vercel.com/ai-gateway",
     apiKeyUrl:
@@ -3811,6 +3684,7 @@ requires_openai_auth = true`,
     icon: "vercel",
   },
   {
+    id: "codex-nebius-token-factory",
     name: "Nebius Token Factory",
     websiteUrl: "https://nebius.com/token-factory",
     apiKeyUrl: "https://tokenfactory.nebius.com/project/api-keys",
@@ -3884,6 +3758,7 @@ requires_openai_auth = true`,
     icon: "nebius",
   },
   {
+    id: "codex-clinepass",
     name: "ClinePass",
     websiteUrl: "https://docs.cline.bot/getting-started/clinepass",
     apiKeyUrl: "https://app.cline.bot",
@@ -4001,6 +3876,7 @@ requires_openai_auth = true`,
     icon: "cline",
   },
   {
+    id: "codex-groq",
     name: "Groq",
     websiteUrl: "https://groq.com",
     apiKeyUrl: "https://console.groq.com/keys",
@@ -4053,6 +3929,7 @@ requires_openai_auth = true`,
     icon: "groq",
   },
   {
+    id: "codex-sambanova",
     name: "SambaNova",
     websiteUrl: "https://sambanova.ai",
     apiKeyUrl: "https://cloud.sambanova.ai/apis",
@@ -4099,6 +3976,7 @@ requires_openai_auth = true`,
     icon: "sambanova",
   },
   {
+    id: "codex-digitalocean",
     name: "DigitalOcean",
     websiteUrl: "https://www.digitalocean.com/products/ai-platform",
     apiKeyUrl: "https://cloud.digitalocean.com/model-studio/manage-keys",
@@ -4156,6 +4034,7 @@ requires_openai_auth = true`,
     icon: "digitalocean",
   },
   {
+    id: "codex-hugging-face",
     name: "Hugging Face",
     websiteUrl: "https://huggingface.co/inference/models",
     apiKeyUrl:
@@ -4221,6 +4100,7 @@ requires_openai_auth = true`,
     icon: "huggingface",
   },
   {
+    id: "codex-fireworks-ai",
     name: "Fireworks AI",
     websiteUrl: "https://fireworks.ai",
     apiKeyUrl: "https://app.fireworks.ai/settings/users/api-keys",
@@ -4285,6 +4165,7 @@ requires_openai_auth = true`,
     icon: "fireworks",
   },
   {
+    id: "codex-mistral-ai",
     name: "Mistral AI",
     websiteUrl: "https://mistral.ai",
     apiKeyUrl: "https://console.mistral.ai/api-keys",
@@ -4329,6 +4210,7 @@ requires_openai_auth = true`,
     hidden: true,
   },
   {
+    id: "codex-cloudflare-ai-gateway",
     name: "Cloudflare AI Gateway",
     websiteUrl: "https://developers.cloudflare.com/ai-gateway/",
     apiKeyUrl: "https://dash.cloudflare.com/profile/api-tokens",
@@ -4353,6 +4235,7 @@ requires_openai_auth = true`,
     icon: "cloudflare",
   },
   {
+    id: "codex-opencode-go",
     name: "OpenCode Go",
     family: "opencode",
     planKey: "coding",
@@ -4422,6 +4305,7 @@ requires_openai_auth = true`,
     iconColor: "#211E1E",
   },
   {
+    id: "codex-opencode-zen",
     // Zen 按量网关：GPT 模型原生走 /v1/responses，直连不需要路由；
     // 免费模型只能在 OpenCode 里用（外部调用 403 FreeTierError），默认不用。
     // 默认不用全仓通用的 gpt-5.6-sol：Zen 上游对它返回 403「Model access is
@@ -4443,6 +4327,7 @@ requires_openai_auth = true`,
     iconColor: "#211E1E",
   },
   {
+    id: "codex-aihubmix",
     name: "AiHubMix",
     websiteUrl: "https://aihubmix.com",
     category: "aggregator",
@@ -4460,6 +4345,7 @@ requires_openai_auth = true`,
     iconColor: "#006FFB",
   },
   {
+    id: "codex-cherryin",
     name: "CherryIN",
     websiteUrl: "https://open.cherryin.ai",
     apiKeyUrl: "https://open.cherryin.ai/console/token",
@@ -4474,6 +4360,7 @@ requires_openai_auth = true`,
     icon: "cherryin",
   },
   {
+    id: "codex-relaxycode",
     name: "RelaxyCode",
     websiteUrl: "https://www.relaxycode.com",
     apiKeyUrl: "https://www.relaxycode.com/register",
@@ -4487,6 +4374,7 @@ requires_openai_auth = true`,
     icon: "relaxcode",
   },
   {
+    id: "codex-e-flowcode",
     name: "E-FlowCode",
     websiteUrl: "https://e-flowcode.cc",
     apiKeyUrl: "https://e-flowcode.cc",
@@ -4510,6 +4398,7 @@ model_auto_compact_token_limit = 9000000`,
     iconColor: "#000000",
   },
   {
+    id: "codex-pipellm",
     name: "PIPELLM",
     websiteUrl: "https://code.pipellm.ai",
     apiKeyUrl: "https://code.pipellm.ai/login?ref=uvw650za",
@@ -4530,6 +4419,7 @@ base_url = "https://cc-api.pipellm.ai/v1"`,
     icon: "pipellm",
   },
   {
+    id: "codex-openrouter",
     name: "OpenRouter",
     websiteUrl: "https://openrouter.ai",
     apiKeyUrl: "https://openrouter.ai/keys",
@@ -4544,6 +4434,7 @@ base_url = "https://cc-api.pipellm.ai/v1"`,
     iconColor: "#6566F1",
   },
   {
+    id: "codex-therouter",
     name: "TheRouter",
     websiteUrl: "https://therouter.ai",
     apiKeyUrl: "https://dashboard.therouter.ai",
@@ -4558,6 +4449,7 @@ base_url = "https://cc-api.pipellm.ai/v1"`,
     icon: "therouter",
   },
   {
+    id: "codex-jiekou-ai",
     name: "JieKou AI",
     websiteUrl: "https://jiekou.ai/#model-library",
     apiKeyUrl: "https://jiekou.ai/settings/key-management",
@@ -4582,6 +4474,7 @@ base_url = "https://cc-api.pipellm.ai/v1"`,
     iconColor: "#000000",
   },
   {
+    id: "codex-aicodewith",
     name: "AICodeWith",
     websiteUrl: "https://aicodewith.ai",
     apiKeyUrl: "https://aicodewith.ai/login?tab=register",
@@ -4598,6 +4491,7 @@ base_url = "https://cc-api.pipellm.ai/v1"`,
     iconColor: "#3A3B40",
   },
   {
+    id: "codex-command-code",
     name: "Command Code",
     websiteUrl: "https://commandcode.ai",
     apiKeyUrl: "https://commandcode.ai/settings/keys",
@@ -4643,6 +4537,7 @@ base_url = "https://cc-api.pipellm.ai/v1"`,
     icon: "commandcode",
   },
   {
+    id: "codex-模力方舟",
     name: "模力方舟",
     websiteUrl: "https://moark.com",
     apiKeyUrl: "https://moark.com/dashboard/tokens",
@@ -4720,6 +4615,7 @@ base_url = "https://cc-api.pipellm.ai/v1"`,
     icon: "moark",
   },
   {
+    id: "codex-soruxgpt",
     name: "SoruxGPT",
     family: "soruxgpt",
     planKey: "payg",
@@ -4742,6 +4638,7 @@ base_url = "https://cc-api.pipellm.ai/v1"`,
     icon: "soruxgpt",
   },
   {
+    id: "codex-soruxgpt-coding-plan",
     name: "SoruxGPT Coding Plan",
     family: "soruxgpt",
     planKey: "codingPlan",
@@ -4761,6 +4658,7 @@ base_url = "https://cc-api.pipellm.ai/v1"`,
     icon: "soruxgpt",
   },
   {
+    id: "codex-ikuncode",
     name: "IKunCode",
     websiteUrl: "https://api.ikuncode.ai",
     apiKeyUrl: "https://api.ikuncode.ai/console/token",
@@ -4778,6 +4676,7 @@ base_url = "https://cc-api.pipellm.ai/v1"`,
     icon: "ikuncode",
   },
   {
+    id: "codex-runtoken",
     name: "RunToken",
     websiteUrl: "https://www.runtoken.ai",
     apiKeyUrl: "https://www.runtoken.ai/console/token",
@@ -4795,6 +4694,7 @@ base_url = "https://cc-api.pipellm.ai/v1"`,
     icon: "runtoken",
   },
   {
+    id: "codex-botcf",
     name: "BotCF",
     websiteUrl: "https://botcf.com",
     apiKeyUrl: "https://botcf.com/console/token",
@@ -4808,6 +4708,7 @@ base_url = "https://cc-api.pipellm.ai/v1"`,
     icon: "botcf",
   },
   {
+    id: "codex-yylx",
     name: "YYLX",
     nameKey: "providerForm.presets.yylx",
     websiteUrl: "https://yylx.io",
@@ -4827,6 +4728,7 @@ base_url = "https://cc-api.pipellm.ai/v1"`,
     icon: "yylx",
   },
   {
+    id: "codex-tokenflux",
     name: "TokenFlux",
     websiteUrl: "https://tokenflux.com",
     apiKeyUrl: "https://tokenflux.com/keys",
@@ -4844,6 +4746,7 @@ base_url = "https://cc-api.pipellm.ai/v1"`,
     icon: "tokenflux",
   },
   {
+    id: "codex-nekocode",
     name: "NekoCode",
     websiteUrl: "https://nekoapi.ai",
     apiKeyUrl: "https://nekoapi.ai/token",
@@ -4857,6 +4760,7 @@ base_url = "https://cc-api.pipellm.ai/v1"`,
     icon: "nekocode",
   },
   {
+    id: "codex-aicoming",
     name: "AIComing",
     websiteUrl: "https://aicoming.top",
     apiKeyUrl: "https://aicoming.top/console#keys",

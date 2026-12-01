@@ -1,8 +1,8 @@
-//! Shared reply handling for the balance and coding plan queries.
+//! Shared reply handling for balance, coding plan and subscription queries.
 
 use reqwest::{RequestBuilder, StatusCode};
 
-const MAX_USAGE_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_USAGE_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ERROR_BODY_CHARS: usize = 1024;
 
 pub fn parse_provider_url(base_url: &str) -> Option<url::Url> {
@@ -28,8 +28,9 @@ pub enum JsonReply {
 
 /// Sends `request` and reads its JSON reply.
 ///
-/// `Err` means the request didn't complete (send failed or the body was cut off), which is
-/// transient and gets retried. Everything the server decided comes back as a [`JsonReply`].
+/// `Err` means sending failed or a successful response body could not be read within
+/// the byte budget. Once a non-success status arrives, preserve it in [`JsonReply`],
+/// even if its error body is incomplete. Callers retain HTTP-based retry semantics.
 pub async fn send_for_json(request: RequestBuilder) -> Result<JsonReply, String> {
     let resp = request
         .send()
@@ -46,10 +47,21 @@ async fn parse_reply(resp: reqwest::Response) -> Result<JsonReply, String> {
     }
     if !status.is_success() {
         let raw =
-            crate::proxy::http_client::read_body_with_limit(resp, MAX_USAGE_RESPONSE_BYTES).await?;
+            match crate::proxy::http_client::read_body_with_limit(resp, MAX_USAGE_RESPONSE_BYTES)
+                .await
+            {
+                Ok(raw) => raw,
+                Err(error) => {
+                    // The status is already authoritative. A truncated/oversized
+                    // error body must not turn a definite 4xx into a transport error.
+                    return Ok(JsonReply::Failed(format!(
+                        "API error (HTTP {status}): failed to read error response: {error}"
+                    )));
+                }
+            };
         let body = String::from_utf8_lossy(&raw);
         let excerpt: String = body.chars().take(MAX_ERROR_BODY_CHARS).collect();
-        let suffix = if body.chars().count() > MAX_ERROR_BODY_CHARS {
+        let suffix = if body.chars().nth(MAX_ERROR_BODY_CHARS).is_some() {
             "…"
         } else {
             ""
@@ -91,11 +103,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_oversized_success_and_error_replies() {
-        for status in [200, 500] {
+    async fn rejects_oversized_success_replies() {
+        let reply = response(200, "x".repeat(MAX_USAGE_RESPONSE_BYTES + 1));
+        assert!(parse_reply(reply).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn oversized_error_bodies_preserve_the_http_status() {
+        for status in [400, 429, 500] {
             let reply = response(status, "x".repeat(MAX_USAGE_RESPONSE_BYTES + 1));
-            assert!(parse_reply(reply).await.is_err());
+            let JsonReply::Failed(message) = parse_reply(reply).await.unwrap() else {
+                panic!("expected HTTP failure");
+            };
+            assert!(message.contains(&format!("HTTP {status}")));
+            assert!(message.len() < 512);
         }
+    }
+
+    #[tokio::test]
+    async fn accepts_a_json_body_at_the_exact_limit() {
+        let body = format!("\"{}\"", "x".repeat(MAX_USAGE_RESPONSE_BYTES - 2));
+        assert!(matches!(
+            parse_reply(response(200, body)).await.unwrap(),
+            JsonReply::Body(_)
+        ));
     }
 
     #[tokio::test]

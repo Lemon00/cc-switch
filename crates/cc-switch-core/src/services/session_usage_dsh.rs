@@ -734,7 +734,6 @@ mod tests {
                 1_700_000_000_200,
             ),
             step_start(1, 2, 1_700_000_010_000),
-            // 第二次调用走 API Key 供应商（pi-ai 路由），不是 DeepSeek 账号
             {
                 let mut message = assistant_message(
                     1,

@@ -54,11 +54,6 @@ import {
   type PasteFormat,
 } from "./mcpDraft";
 type AppsState = Record<McpAppId, boolean>;
-/**
- * 不支持 SSE 的应用。Codex 的 `[mcp_servers.*]` 只有 stdio / Streamable HTTP，
- * 写进去的 SSE 地址会被当成 Streamable HTTP 连接（#8882）；Pi、Antigravity 的
- * 写入直接拒绝 SSE（`mcp/pi.rs`、`mcp/agy.rs`）。
- */
 const SSE_AS_HTTP_APPS: readonly McpAppId[] = ["codex"];
 const SSE_REJECTED_APPS: readonly McpAppId[] = ["agy"];
 interface MetaDraft {
@@ -330,9 +325,6 @@ const McpFormModal: React.FC<McpFormModalProps> = ({
     base?: McpServer,
     metaDraft?: MetaDraft,
   ): McpServer => {
-    // 只用「写入到」里能看到的勾选覆盖原值：隐藏只影响界面，覆盖已有服务器时隐藏
-    // 应用的开关原样带回，否则会被当成关掉、从那些应用的配置里删掉；不支持 MCP 的
-    // 应用（OpenClaw 等）沿用原值，新建时为 false
     const visibleApps = Object.fromEntries(
       visibleAppIds.map((app) => [app, apps[app]]),
     );

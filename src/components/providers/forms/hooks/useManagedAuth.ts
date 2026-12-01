@@ -8,7 +8,7 @@ import type { CodexLoginMethod, ManagedLoginMethod } from "@/lib/api/auth";
 import { CODEX_OAUTH_DUPLICATE_ACCOUNT_ERROR } from "@/lib/api/auth";
 import { deliverLoginLink, readAuthOpenBrowser } from "@/lib/authLoginLink";
 import { copyText } from "@/lib/clipboard";
-import { subscriptionKeys } from "@/lib/query/subscription";
+import { refreshManagedAuthCaches } from "@/lib/query/authCache";
 import { toast } from "@/lib/toast";
 import { extractErrorMessage } from "@/utils/errorUtils";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -86,16 +86,12 @@ export function useManagedAuth(
           deviceCode,
         );
         if (!cancelled) {
-          await queryClient.invalidateQueries({
-            queryKey: ["managed-auth-status", authProvider],
-          });
+          await refreshManagedAuthCaches(queryClient, authProvider);
         }
         return cancelled;
       } catch (e) {
         console.debug("[ManagedAuth] Failed to cancel device flow:", e);
-        await queryClient.invalidateQueries({
-          queryKey: ["managed-auth-status", authProvider],
-        });
+        await refreshManagedAuthCaches(queryClient, authProvider);
         return false;
       }
     },
@@ -186,8 +182,11 @@ export function useManagedAuth(
             flowGenerationRef.current += 1;
             const completionGeneration = flowGenerationRef.current;
             setPollingState("success");
-            await refetchStatus();
-            await queryClient.invalidateQueries({ queryKey });
+            await refreshManagedAuthCaches(
+              queryClient,
+              authProvider,
+              newAccount.id,
+            );
             if (completionGeneration !== flowGenerationRef.current) return;
             setPollingState("idle");
             setDeviceCode(null);
@@ -254,6 +253,7 @@ export function useManagedAuth(
       setPollingState("idle");
       setDeviceCode(null);
       setError(null);
+      await queryClient.cancelQueries({ queryKey });
       queryClient.setQueryData(queryKey, {
         provider: authProvider,
         authenticated: false,
@@ -269,7 +269,6 @@ export function useManagedAuth(
           }),
         );
       }
-      await queryClient.invalidateQueries({ queryKey });
     },
     onError: async (e) => {
       console.error("[ManagedAuth] Failed to logout:", e);
@@ -281,14 +280,9 @@ export function useManagedAuth(
           error: detail,
         }),
       );
-      await refetchStatus();
     },
     onSettled: async () => {
-      if (authProvider === "codex_oauth") {
-        await queryClient.invalidateQueries({
-          queryKey: ["providers", "codex"],
-        });
-      }
+      await refreshManagedAuthCaches(queryClient, authProvider);
     },
   });
   const removeAccountMutation = useMutation({
@@ -315,8 +309,6 @@ export function useManagedAuth(
           }),
         );
       }
-      await refetchStatus();
-      await queryClient.invalidateQueries({ queryKey });
     },
     onError: async (e) => {
       console.error("[ManagedAuth] Failed to remove account:", e);
@@ -328,14 +320,9 @@ export function useManagedAuth(
           error: detail,
         }),
       );
-      await refetchStatus();
     },
-    onSettled: async () => {
-      if (authProvider === "codex_oauth") {
-        await queryClient.invalidateQueries({
-          queryKey: ["providers", "codex"],
-        });
-      }
+    onSettled: async (_data, _error, accountId) => {
+      await refreshManagedAuthCaches(queryClient, authProvider, accountId);
     },
   });
   const setDefaultAccountMutation = useMutation({
@@ -360,14 +347,6 @@ export function useManagedAuth(
           );
         }
       }
-      await refetchStatus();
-      await queryClient.invalidateQueries({ queryKey });
-      // 没绑账号的 Antigravity 官方卡查的是「agy 现在登着的号」，切完重查，别留着上个号的额度
-      if (authProvider === "agy_oauth") {
-        await queryClient.invalidateQueries({
-          queryKey: subscriptionKeys.quota("agy"),
-        });
-      }
     },
     onError: (e) => {
       console.error("[ManagedAuth] Failed to set default account:", e);
@@ -379,6 +358,9 @@ export function useManagedAuth(
           error: detail,
         }),
       );
+    },
+    onSettled: async () => {
+      await refreshManagedAuthCaches(queryClient, authProvider, "default");
     },
   });
   const beginLogin = useCallback(

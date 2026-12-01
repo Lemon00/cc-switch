@@ -19,14 +19,6 @@ vi.mock("@/lib/api", () => ({
   sessionsApi: {},
   settingsApi: {},
 }));
-vi.mock("@/hooks/useHermes", () => ({
-  invalidateHermesProviderCaches: vi.fn(),
-}));
-vi.mock("@/hooks/useOpenClaw", () => ({
-  openclawKeys: {
-    health: ["health"],
-  },
-}));
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
     t: (
@@ -84,6 +76,7 @@ describe("useUpdateProviderMutation", () => {
       "codex",
       undefined,
       undefined,
+      undefined,
     );
     expect(apiMocks.updateTrayMenu).toHaveBeenCalledTimes(1);
     expect(invalidateSpy).toHaveBeenCalledWith({
@@ -96,10 +89,28 @@ describe("useUpdateProviderMutation", () => {
       queryKey: usageKeys.all,
     });
   });
+  it("forwards the opening snapshot without replacing it with the edited provider", async () => {
+    const { wrapper } = createWrapper();
+    const expectedProvider = createProvider({ name: "Opening name" });
+    const provider = { ...expectedProvider, name: "Draft name" };
+    const { result } = renderHook(() => useUpdateProviderMutation("claude"), {
+      wrapper,
+    });
+    await act(async () => {
+      await result.current.mutateAsync({ provider, expectedProvider });
+    });
+    expect(apiMocks.update).toHaveBeenCalledWith(
+      provider,
+      "claude",
+      undefined,
+      undefined,
+      expectedProvider,
+    );
+  });
   it("refreshes DSH provider caches even when an update fails", async () => {
     apiMocks.update.mockRejectedValueOnce(new Error("conflict"));
     const { wrapper, invalidateSpy } = createWrapper();
-    const provider = createProvider({ id: "pi-provider" });
+    const provider = createProvider({ id: "dsh-provider" });
     const { result } = renderHook(() => useUpdateProviderMutation("dsh"), {
       wrapper,
     });

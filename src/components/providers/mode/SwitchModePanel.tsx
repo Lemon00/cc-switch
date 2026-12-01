@@ -91,7 +91,6 @@ interface SwitchModePanelProps extends ListCallbacks {
   /** 正在看的那格变了：新增 / 编辑供应商按它选表单布局。需要是稳定的回调 */
   onViewChange?: (app: ModeAppId, view: AppMode) => void;
 }
-/** Gemini CLI、Grok Build、Claude Desktop 没有聚合模式（Q6）：那一格隐藏，前两格位置不变。 */
 const modesFor = (app: ModeAppId): AppMode[] =>
   isStackAppId(app) ? ["direct", "route", "stack"] : ["direct", "route"];
 /**
@@ -135,7 +134,6 @@ export function SwitchModePanel({
   const { data: proxyStatus } = useProxyStatusQuery();
   const serviceRunning = proxyStatus?.running ?? false;
   const { data: settings } = useSettingsQuery();
-  // Claude Desktop 没有故障转移和路由设置（没有 proxy_config 行）
   const hasFailover = isProxyAppId(app);
   const {
     data: failoverOn = false,

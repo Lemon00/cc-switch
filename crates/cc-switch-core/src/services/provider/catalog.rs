@@ -37,6 +37,11 @@ impl ProviderService {
                     return Ok(state.db.get_provider_rows(&app_type)?.readable);
                 }
             };
+            let new_ids: std::collections::HashSet<_> = native
+                .keys()
+                .filter(|id| !saved.contains_key(*id))
+                .cloned()
+                .collect();
             for (id, config) in &native {
                 if !saved.contains_key(id) {
                     let name = config.get("name").and_then(Value::as_str).unwrap_or(id);
@@ -46,17 +51,31 @@ impl ProviderService {
                     );
                 }
             }
+            let mut changed = Vec::new();
             for (id, provider) in &mut saved {
+                let mut needs_save = new_ids.contains(id);
                 if let Some(config) = native.get(id) {
                     if let Some(name) = config.get("name").and_then(Value::as_str) {
-                        provider.name = name.into();
+                        if provider.name != name {
+                            provider.name = name.into();
+                            needs_save = true;
+                        }
                     }
-                    provider.settings_config = config.clone();
+                    if provider.settings_config != *config {
+                        provider.settings_config = config.clone();
+                        needs_save = true;
+                    }
                 }
-                Self::set_provider_live_config_managed(provider, native.contains_key(id));
-
-                state.db.save_provider(&app_type, provider)?;
+                let managed = native.contains_key(id);
+                if Self::provider_live_config_managed(provider) != Some(managed) {
+                    Self::set_provider_live_config_managed(provider, managed);
+                    needs_save = true;
+                }
+                if needs_save {
+                    changed.push(provider.clone());
+                }
             }
+            state.db.save_providers(&app_type, &changed)?;
             return Ok(saved);
         }
         Ok(state.db.get_provider_rows(&app_type)?.readable)

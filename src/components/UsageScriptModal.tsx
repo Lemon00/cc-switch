@@ -199,12 +199,6 @@ function isOfficialSubscriptionProvider(provider: Provider, appId: AppId) {
       (!baseUrl || (typeof baseUrl === "string" && baseUrl.trim() === ""))
     );
   }
-  // grokbuild 不做配置启发式，只认上方的 category === "official"：官方态判定
-  // 在后端是 TOML 解析（grok_config::is_official_live_config），正则无法忠实
-  // 镜像（引号键/inline table/非法 TOML 均会误判为官方），误判会让本组件的
-  // state 初始化丢弃已保存的非官方脚本。claude/codex/gemini 的启发式建立在
-  // 已解析的 JSON 字段上是精确的，不受此限。官方判定以 category 为 SSOT 的
-  // 理由见 ProviderCard 中的注释。
   return false;
 }
 const NATIVE_USAGE_TEMPLATES = new Set<string>([
@@ -242,8 +236,6 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
         if (!config) return { apiKey: undefined, baseUrl: undefined };
         // 处理不同应用的配置格式
         if (appId === "claude") {
-          // Claude / Claude Desktop: { env: { ANTHROPIC_AUTH_TOKEN | ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL } }
-          // Key fallbacks mirror the backend resolver (Provider::resolve_usage_credentials).
           const env = (config as any).env || {};
           return {
             apiKey:
@@ -275,7 +267,6 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
             baseUrl: env.GOOGLE_GEMINI_BASE_URL,
           };
         } else if (appId === "opencode" || appId === "dsh") {
-          // OpenCode / DeepSeek Harness / MiniMax Code: 凭据嵌在 options.{baseURL, apiKey}。
           const options = (config as any).options || {};
           return {
             apiKey: options.apiKey,
@@ -329,7 +320,7 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
         return {
           ...normalizedScript,
           codingPlanProvider:
-            detectCodingPlanProvider(providerCredentials.baseUrl) || "kimi",
+            detectCodingPlanProvider(providerCredentials.baseUrl) || "zhipu",
         };
       }
       return normalizedScript;
@@ -712,7 +703,7 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
         const autoDetected = detectCodingPlanProvider(
           providerCredentials.baseUrl,
         );
-        const provider = script.codingPlanProvider || autoDetected || "kimi";
+        const provider = script.codingPlanProvider || autoDetected || "zhipu";
         // ZenMux 保留手填 baseUrl/apiKey；火山保留账号 AK/SK；智谱团队保留组织/项目 ID；其余清除。
         const isZenMux = provider === "zenmux";
         const isVolcengine = provider === "volcengine";

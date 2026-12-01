@@ -1,13 +1,5 @@
 use super::*;
 
-/// Whether the upstream belongs to the OpenCode gateway (`opencode.ai`).
-///
-/// That gateway (<https://opencode.ai/docs/go/>) expects clients to identify
-/// themselves with a `User-Agent` and to carry a **stable per-conversation**
-/// session id in `x-opencode-session`; a request without the session header is
-/// rejected with `400 MissingSessionID`. Claude Code and Codex already send
-/// headers the gateway recognises, Claude Desktop does not - the proxy fills
-/// the gap (see the injection site in `forward`).
 pub(super) fn is_opencode_upstream(upstream_host: Option<&str>) -> bool {
     upstream_host
         .map(|host| {
@@ -17,13 +9,6 @@ pub(super) fn is_opencode_upstream(upstream_host: Option<&str>) -> bool {
         .is_some_and(|host| host == "opencode.ai" || host.ends_with(".opencode.ai"))
 }
 
-/// Derive a session id that stays **stable within one conversation**: a digest
-/// of the system prompt plus the first user message.
-///
-/// The gateway uses the session id for upstream routing and prompt caching, so
-/// it must not change between the turns of a conversation. Claude Desktop hands
-/// CC Switch a fresh id on every request, which defeats that; hashing the
-/// conversation prefix keeps the id stable while still separating conversations.
 pub(super) fn conversation_fingerprint(body: &Value) -> Option<String> {
     let mut hasher = Sha256::new();
     let mut fed = false;

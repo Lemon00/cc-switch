@@ -119,16 +119,6 @@ export const handlers = [
     success(null),
   ),
 
-  http.post(`${TAURI_ENDPOINT}/get_openclaw_live_provider_ids`, () =>
-    success([]),
-  ),
-
-  http.post(`${TAURI_ENDPOINT}/get_openclaw_default_model`, () =>
-    success({ primary: null, fallback: [] }),
-  ),
-
-  http.post(`${TAURI_ENDPOINT}/scan_openclaw_config_health`, () => success([])),
-
   http.post(`${TAURI_ENDPOINT}/switch_provider`, async ({ request }) => {
     const { id, app } = await withJson<{ id: string; app: AppId }>(request);
     const providers = listProviders(app);
@@ -403,13 +393,6 @@ export const handlers = [
     success({ success: true }),
   ),
 
-  http.post(`${TAURI_ENDPOINT}/get_pi_current_state`, () =>
-    success({
-      enabledProviderIds: [],
-      defaultProviderId: null,
-    }),
-  ),
-
   // Proxy status (for SettingsPage / ProxyPanel hooks)
   http.post(`${TAURI_ENDPOINT}/get_proxy_status`, () =>
     success({
@@ -455,8 +438,6 @@ export const handlers = [
     success({
       claude: false,
       codex: false,
-      gemini: false,
-      grokbuild: false,
     }),
   ),
 
@@ -521,7 +502,6 @@ export const handlers = [
   http.post(`${TAURI_ENDPOINT}/reset_circuit_breaker`, () => success(true)),
   http.post(`${TAURI_ENDPOINT}/get_circuit_breaker_stats`, () => success(null)),
 
-  // 侧栏：今日花费、授权中心提醒；「应用」页：Claude Desktop 接入状态
   http.post(`${TAURI_ENDPOINT}/get_usage_summary`, () =>
     success({
       totalRequests: 0,
@@ -570,6 +550,10 @@ export const handlers = [
   ),
   // 应用页页头的「提示词：X ›」会读各应用的提示词列表
   http.post(`${TAURI_ENDPOINT}/get_prompts`, () => success({})),
+  http.post(`${TAURI_ENDPOINT}/get_prompt_summaries`, () => success({})),
+  http.post(`${TAURI_ENDPOINT}/get_prompt_snapshot`, () =>
+    success({ prompts: {}, fileContent: null }),
+  ),
   http.post(
     `${TAURI_ENDPOINT}/get_prompt_file_location`,
     async ({ request }) => {
@@ -580,29 +564,6 @@ export const handlers = [
         displayPath: `~/.${app}/${file}`,
       });
     },
-  ),
-  http.post(`${TAURI_ENDPOINT}/get_claude_desktop_status`, () =>
-    success({
-      supported: true,
-      installed: false,
-      configured: false,
-      proxyRunning: false,
-      staleRawModels: false,
-      missingRouteMappings: false,
-      gatewayTokenConfigured: false,
-    }),
-  ),
-  http.post(`${TAURI_ENDPOINT}/get_hermes_memory`, async ({ request }) => {
-    const { kind } = await withJson<{ kind: string }>(request);
-    return success(kind === "user" ? "user profile" : "agent notes");
-  }),
-  http.post(`${TAURI_ENDPOINT}/get_hermes_memory_limits`, () =>
-    success({
-      memory: 2200,
-      user: 1375,
-      memoryEnabled: true,
-      userEnabled: true,
-    }),
   ),
   http.post(`${TAURI_ENDPOINT}/get_custom_icons`, () =>
     success(listCustomIcons()),

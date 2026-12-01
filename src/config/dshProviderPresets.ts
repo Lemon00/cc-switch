@@ -1,3 +1,4 @@
+import type { PresetIdentity } from "./presetIdentity";
 import type { DshProviderConfig, ProviderCategory } from "@/types";
 import type { PresetTheme } from "./claudeProviderPresets";
 import type { PresetFamilyFields } from "./presetFamilies";
@@ -17,163 +18,6 @@ export interface DshProviderPreset extends PresetFamilyFields {
   iconColor?: string;
   endpointCandidates?: string[];
 }
-const kimiK31ProModels = (): DshProviderConfig["models"] => ({
-  "kimi-k3.1-pro": {
-    name: "Kimi K3.1 Pro",
-    modalities: {
-      input: ["text", "image"],
-      output: ["text"],
-    },
-    limit: {
-      context: 1048576,
-      output: 131072,
-    },
-    compat: {
-      supportsStore: false,
-      supportsDeveloperRole: false,
-      supportsReasoningEffort: true,
-      maxTokensField: "max_tokens",
-      supportsStrictMode: false,
-      thinkingFormat: "openai",
-      requiresReasoningContentOnAssistantMessages: true,
-    },
-    reasoning: true,
-    reasoningEfforts: {
-      low: "low",
-      high: "high",
-      max: "max",
-    },
-  },
-  "kimi-k3.1-pro-highspeed": {
-    name: "Kimi K3.1 Pro HighSpeed",
-    modalities: {
-      input: ["text", "image"],
-      output: ["text"],
-    },
-    limit: {
-      context: 1048576,
-      output: 131072,
-    },
-    compat: {
-      supportsStore: false,
-      supportsDeveloperRole: false,
-      supportsReasoningEffort: true,
-      maxTokensField: "max_tokens",
-      supportsStrictMode: false,
-      thinkingFormat: "openai",
-      requiresReasoningContentOnAssistantMessages: true,
-    },
-    reasoning: true,
-    reasoningEfforts: {
-      low: "low",
-      high: "high",
-      max: "max",
-    },
-  },
-  "kimi-k3": {
-    name: "Kimi K3",
-    modalities: {
-      input: ["text", "image"],
-      output: ["text"],
-    },
-    limit: {
-      context: 1048576,
-      output: 131072,
-    },
-    compat: {
-      supportsStore: false,
-      supportsDeveloperRole: false,
-      supportsReasoningEffort: true,
-      maxTokensField: "max_tokens",
-      supportsStrictMode: false,
-      thinkingFormat: "openai",
-      requiresReasoningContentOnAssistantMessages: true,
-    },
-    reasoning: true,
-    reasoningEfforts: {
-      low: "low",
-      high: "high",
-      max: "max",
-    },
-  },
-  "kimi-k2.7-code": {
-    name: "Kimi K2.7 Code",
-    modalities: {
-      input: ["text", "image"],
-      output: ["text"],
-    },
-    limit: {
-      context: 262144,
-      output: 262144,
-    },
-    reasoning: true,
-    reasoningEfforts: {
-      minimal: "minimal",
-      low: "low",
-      medium: "medium",
-      high: "high",
-    },
-  },
-  "kimi-k2.7-code-highspeed": {
-    name: "Kimi K2.7 Code HighSpeed",
-    modalities: {
-      input: ["text", "image"],
-      output: ["text"],
-    },
-    limit: {
-      context: 262144,
-      output: 262144,
-    },
-    reasoning: true,
-    reasoningEfforts: {
-      minimal: "minimal",
-      low: "low",
-      medium: "medium",
-      high: "high",
-    },
-  },
-  "kimi-k2.6": {
-    name: "Kimi K2.6",
-    modalities: {
-      input: ["text", "image"],
-      output: ["text"],
-    },
-    limit: {
-      context: 262144,
-      output: 262144,
-    },
-    reasoning: true,
-    reasoningEfforts: {
-      off: null,
-      minimal: "minimal",
-      low: "low",
-      medium: "medium",
-      high: "high",
-    },
-  },
-});
-
-const kimiForCodingModels = (): DshProviderConfig["models"] => ({
-  "kimi-for-coding": {
-    name: "Kimi For Coding",
-    modalities: {
-      input: ["text", "image"],
-      output: ["text"],
-    },
-    limit: {
-      context: 262144,
-      output: 32768,
-    },
-    reasoning: true,
-    reasoningEfforts: {
-      off: null,
-      minimal: "minimal",
-      low: "low",
-      medium: "medium",
-      high: "high",
-    },
-  },
-});
 
 const claudeOpus55Models = (): DshProviderConfig["models"] => ({
   "claude-opus-5-5": {
@@ -957,106 +801,9 @@ const autoModels = (): DshProviderConfig["models"] => ({
   },
 });
 
-export const dshProviderPresets: DshProviderPreset[] = [
+export const dshProviderPresets: (DshProviderPreset & PresetIdentity)[] = [
   {
-    name: "Kimi",
-    family: "kimi",
-    planKey: "payg",
-    regionKey: "cn",
-    providerKey: "cc-switch-kimi",
-    websiteUrl:
-      "https://platform.kimi.com?track_id=track-7cf2b91dcde043eda6ef9a95951a042c&aff=cc-switch",
-    apiKeyUrl: "https://platform.kimi.com/console/api-keys?aff=cc-switch",
-    settingsConfig: {
-      name: "Kimi",
-      kind: "custom",
-      enabled: true,
-      api: "openai-completions",
-      options: {
-        baseURL: "https://api.moonshot.cn/v1",
-        apiKey: "",
-      },
-      models: kimiK31ProModels(),
-    },
-    category: "cn_official",
-    primePartner: true,
-    partnerPromotionKey: "kimi",
-    icon: "kimi",
-    iconColor: "#6366F1",
-  },
-  {
-    name: "Kimi Global",
-    family: "kimi",
-    planKey: "payg",
-    regionKey: "intl",
-    providerKey: "cc-switch-kimi-global",
-    websiteUrl:
-      "https://platform.kimi.ai?track_id=track-674ed6e2af924a5682a87421f7cf753a&aff=cc-switch",
-    apiKeyUrl: "https://platform.kimi.ai/console/api-keys?aff=cc-switch",
-    settingsConfig: {
-      name: "Kimi Global",
-      kind: "custom",
-      enabled: true,
-      api: "openai-completions",
-      options: {
-        baseURL: "https://api.moonshot.ai/v1",
-        apiKey: "",
-      },
-      models: kimiK31ProModels(),
-    },
-    category: "cn_official",
-    partnerPromotionKey: "kimi",
-    icon: "kimi",
-    iconColor: "#6366F1",
-  },
-  {
-    name: "Kimi For Coding",
-    family: "kimi",
-    planKey: "coding",
-    regionKey: "cn",
-    providerKey: "cc-switch-kimi-for-coding",
-    websiteUrl: "https://www.kimi.com/code/?aff=cc-switch",
-    apiKeyUrl: "https://platform.kimi.com/console/api-keys?aff=cc-switch",
-    settingsConfig: {
-      name: "Kimi For Coding",
-      kind: "custom",
-      enabled: true,
-      api: "anthropic-messages",
-      options: {
-        baseURL: "https://api.kimi.com/coding",
-        apiKey: "",
-      },
-      models: kimiForCodingModels(),
-    },
-    category: "cn_official",
-    primePartner: true,
-    icon: "kimi",
-    iconColor: "#6366F1",
-  },
-  {
-    name: "Kimi For Coding Global",
-    family: "kimi",
-    planKey: "coding",
-    regionKey: "intl",
-    providerKey: "cc-switch-kimi-for-coding-global",
-    websiteUrl: "https://www.kimi.ai/code?aff=cc-switch",
-    apiKeyUrl: "https://www.kimi.ai/code?aff=cc-switch",
-    settingsConfig: {
-      name: "Kimi For Coding Global",
-      kind: "custom",
-      enabled: true,
-      api: "anthropic-messages",
-      options: {
-        baseURL: "https://api.kimi.ai/coding",
-        apiKey: "",
-      },
-      models: kimiForCodingModels(),
-    },
-    category: "cn_official",
-    icon: "kimi",
-    iconColor: "#6366F1",
-  },
-  {
+    id: "dsh-cc-switch-packy-code",
     name: "PackyCode",
     providerKey: "cc-switch-packy-code",
     websiteUrl: "https://www.packyapi.ai",
@@ -1078,6 +825,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "packycode",
   },
   {
+    id: "dsh-cc-switch-apinebula",
     name: "APINebula",
     providerKey: "cc-switch-apinebula",
     websiteUrl: "https://apinebula.ai",
@@ -1099,6 +847,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "apinebula",
   },
   {
+    id: "dsh-cc-switch-aicode-mirror",
     name: "AICodeMirror",
     providerKey: "cc-switch-aicode-mirror",
     websiteUrl: "https://www.aicodemirror.ai",
@@ -1121,6 +870,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "dsh-cc-switch-hao-ai",
     name: "hao.ai",
     providerKey: "cc-switch-hao-ai",
     websiteUrl: "https://hao.ai",
@@ -1185,6 +935,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "haoai",
   },
   {
+    id: "dsh-cc-switch-fenno-ai",
     name: "FennoAI",
     providerKey: "cc-switch-fenno-ai",
     websiteUrl: "https://api.fenno.ai",
@@ -1227,6 +978,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "fenno",
   },
   {
+    id: "dsh-cc-switch-run-api",
     name: "RunAPI",
     providerKey: "cc-switch-run-api",
     websiteUrl: "https://runapi.co",
@@ -1248,6 +1000,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "runapi",
   },
   {
+    id: "dsh-cc-switch-open-model",
     name: "OpenModel",
     providerKey: "cc-switch-open-model",
     websiteUrl: "https://www.openmodel.ai",
@@ -1269,6 +1022,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "openmodel",
   },
   {
+    id: "dsh-cc-switch-grooroute-pro",
     name: "GrooRoute Pro",
     providerKey: "cc-switch-grooroute-pro",
     websiteUrl: "https://grooroute.pro",
@@ -1290,6 +1044,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "grooroute",
   },
   {
+    id: "dsh-cc-switch-buytoken",
     name: "BuyToken",
     providerKey: "cc-switch-buytoken",
     websiteUrl: "https://buytoken.work",
@@ -1311,6 +1066,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "buytoken",
   },
   {
+    id: "dsh-cc-switch-vapi",
     name: "V-API",
     providerKey: "cc-switch-vapi",
     websiteUrl: "https://gpt.ge",
@@ -1332,6 +1088,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "vapi",
   },
   {
+    id: "dsh-cc-switch-tokenfactory",
     name: "TokenFactory",
     nameKey: "providerForm.presets.tokenfactory",
     providerKey: "cc-switch-tokenfactory",
@@ -1467,6 +1224,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "tokenfactory",
   },
   {
+    id: "dsh-cc-switch-fluxa-token-plan",
     name: "FluxA Token Plan",
     providerKey: "cc-switch-fluxa-token-plan",
     websiteUrl: "https://agentmarket.fluxapay.xyz/",
@@ -1622,6 +1380,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "fluxa",
   },
   {
+    id: "dsh-cc-switch-aigo-code",
     name: "AIGoCode",
     providerKey: "cc-switch-aigo-code",
     websiteUrl: "https://aigocode.net",
@@ -1644,6 +1403,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#5B7FFF",
   },
   {
+    id: "dsh-cc-switch-qiniu",
     name: "Qiniu",
     nameKey: "providerForm.presets.qiniu",
     providerKey: "cc-switch-qiniu",
@@ -1743,6 +1503,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "qiniu",
   },
   {
+    id: "dsh-cc-switch-aicoding",
     name: "AICoding",
     providerKey: "cc-switch-aicoding",
     websiteUrl: "https://aicoding.inc",
@@ -1765,6 +1526,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "dsh-cc-switch-sub-router",
     name: "SubRouter",
     providerKey: "cc-switch-sub-router",
     websiteUrl: "https://subrouter.ai",
@@ -1786,6 +1548,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "subrouter",
   },
   {
+    id: "dsh-cc-switch-ospreyai",
     name: "OspreyAI",
     providerKey: "cc-switch-ospreyai",
     websiteUrl: "https://open.ospreyai.cn",
@@ -1807,6 +1570,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "ospreyai",
   },
   {
+    id: "dsh-cc-switch-shengsuanyun",
     name: "Shengsuanyun",
     nameKey: "providerForm.presets.shengsuanyun",
     providerKey: "cc-switch-shengsuanyun",
@@ -1829,6 +1593,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "shengsuanyun",
   },
   {
+    id: "dsh-cc-switch-88api",
     name: "88API",
     providerKey: "cc-switch-88api",
     websiteUrl: "https://88api.ai",
@@ -1850,6 +1615,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "88api",
   },
   {
+    id: "dsh-cc-switch-apikey-fun",
     name: "APIKEY.FUN",
     providerKey: "cc-switch-apikey-fun",
     websiteUrl: "https://apikey.fan",
@@ -1871,6 +1637,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "apikeyfun",
   },
   {
+    id: "dsh-cc-switch-9527-code",
     name: "9527CODE",
     providerKey: "cc-switch-9527-code",
     websiteUrl: "https://9527.codes",
@@ -1892,6 +1659,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "9527code",
   },
   {
+    id: "dsh-cc-switch-code0",
     name: "Code0",
     providerKey: "cc-switch-code0",
     websiteUrl: "https://code0.ai",
@@ -1911,6 +1679,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "code0",
   },
   {
+    id: "dsh-cc-switch-teamo-router",
     name: "TeamoRouter",
     providerKey: "cc-switch-teamo-router",
     websiteUrl: "https://teamorouter.com",
@@ -1991,6 +1760,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "teamorouter",
   },
   {
+    id: "dsh-cc-switch-teamo-router-claude",
     name: "TeamoRouter Claude",
     providerKey: "cc-switch-teamo-router-claude",
     websiteUrl: "https://teamorouter.com",
@@ -2013,6 +1783,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "teamorouter",
   },
   {
+    id: "dsh-cc-switch-ppio",
     name: "PPIO",
     providerKey: "cc-switch-ppio",
     websiteUrl: "https://ppio.com",
@@ -2098,6 +1869,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#2874FF",
   },
   {
+    id: "dsh-cc-switch-claude-cn",
     name: "ClaudeCN",
     providerKey: "cc-switch-claude-cn",
     websiteUrl: "https://claudecn.top",
@@ -2119,6 +1891,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "claudecn",
   },
   {
+    id: "dsh-cc-switch-agentplan",
     name: "火山 Agent Plan",
     family: "volcengine",
     planKey: "agentPlan",
@@ -2145,6 +1918,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#3370FF",
   },
   {
+    id: "dsh-cc-switch-codingplan",
     name: "火山 Coding Plan",
     family: "volcengine",
     planKey: "codingPlan",
@@ -2171,6 +1945,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#3370FF",
   },
   {
+    id: "dsh-cc-switch-byte-plus",
     name: "BytePlus",
     providerKey: "cc-switch-byte-plus",
     websiteUrl:
@@ -2195,6 +1970,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#3370FF",
   },
   {
+    id: "dsh-cc-switch-dou-bao-seed",
     name: "Volcengine Doubao",
     family: "volcengine",
     planKey: "payg",
@@ -2242,6 +2018,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#3370FF",
   },
   {
+    id: "dsh-cc-switch-a6-api",
     name: "A6API",
     providerKey: "cc-switch-a6-api",
     websiteUrl: "https://www.a6api.vip",
@@ -2263,6 +2040,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "a6api",
   },
   {
+    id: "dsh-cc-switch-ccsub",
     name: "CCSub",
     providerKey: "cc-switch-ccsub",
     websiteUrl: "https://www.ccsub.net",
@@ -2342,6 +2120,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "ccsub",
   },
   {
+    id: "dsh-cc-switch-sssai-code",
     name: "SSSAiCode",
     providerKey: "cc-switch-sssai-code",
     websiteUrl: "https://sssaicodeapi.com",
@@ -2364,6 +2143,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "dsh-cc-switch-sole-api",
     name: "SoleAPI",
     providerKey: "cc-switch-sole-api",
     websiteUrl: "https://soleapi.com",
@@ -2385,6 +2165,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "soleapi",
   },
   {
+    id: "dsh-cc-switch-micu",
     name: "Micu",
     providerKey: "cc-switch-micu",
     websiteUrl: "https://www.micuapi.ai",
@@ -2407,6 +2188,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "dsh-cc-switch-right-code",
     name: "RightCode",
     providerKey: "cc-switch-right-code",
     websiteUrl: "https://www.rightapi.ai",
@@ -2450,6 +2232,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#E96B2C",
   },
   {
+    id: "dsh-cc-switch-cubence",
     name: "Cubence",
     providerKey: "cc-switch-cubence",
     websiteUrl: "https://cubence.com",
@@ -2472,6 +2255,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "dsh-cc-switch-crazy-router",
     name: "CrazyRouter",
     providerKey: "cc-switch-crazy-router",
     websiteUrl: "https://www.crazyrouter.com",
@@ -2494,6 +2278,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "dsh-cc-switch-dmxapi",
     name: "DMXAPI",
     providerKey: "cc-switch-dmxapi",
     websiteUrl: "https://www.dmxapi.cn",
@@ -2515,6 +2300,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "dmxapi",
   },
   {
+    id: "dsh-cc-switch-sudo-code-chat",
     name: "SudoCode.chat",
     family: "sudocode",
     providerKey: "cc-switch-sudo-code-chat",
@@ -2618,6 +2404,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "sudocode",
   },
   {
+    id: "dsh-cc-switch-sudo-code-us",
     name: "SudoCode.us",
     family: "sudocode",
     providerKey: "cc-switch-sudo-code-us",
@@ -2639,6 +2426,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "sudocode-us",
   },
   {
+    id: "dsh-cc-switch-modelflare",
     name: "Modelflare",
     providerKey: "cc-switch-modelflare",
     websiteUrl: "https://modelflare.dev",
@@ -2661,6 +2449,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "modelflare",
   },
   {
+    id: "dsh-cc-switch-alltokens",
     name: "AllTokens",
     providerKey: "cc-switch-alltokens",
     websiteUrl: "https://alltokens.cc",
@@ -2682,6 +2471,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "alltokens",
   },
   {
+    id: "dsh-cc-switch-alltokens-si",
     name: "AllTokens SI",
     providerKey: "cc-switch-alltokens-si",
     websiteUrl: "https://alltokens.si",
@@ -2703,6 +2493,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "alltokens-si",
   },
   {
+    id: "dsh-cc-switch-amux",
     name: "Amux",
     providerKey: "cc-switch-amux",
     websiteUrl: "https://amux.ai",
@@ -2722,6 +2513,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "amux",
   },
   {
+    id: "dsh-cc-switch-atlas-cloud",
     name: "AtlasCloud",
     providerKey: "cc-switch-atlas-cloud",
     websiteUrl: "https://www.atlascloud.ai/console/coding-plan",
@@ -2799,6 +2591,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "atlascloud",
   },
   {
+    id: "dsh-cc-switch-soshow",
     name: "Soshow",
     providerKey: "cc-switch-soshow",
     websiteUrl: "https://aimarket.so-show.com",
@@ -2867,6 +2660,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "soshow",
   },
   {
+    id: "dsh-cc-switch-deep-seek",
     name: "DeepSeek",
     providerKey: "cc-switch-deep-seek",
     websiteUrl: "https://platform.deepseek.com",
@@ -2905,6 +2699,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#1E88E5",
   },
   {
+    id: "dsh-cc-switch-zhipu-glm",
     name: "Zhipu GLM",
     family: "zhipu",
     regionKey: "cn",
@@ -2927,6 +2722,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#0F62FE",
   },
   {
+    id: "dsh-cc-switch-zhipu-glm-en",
     name: "Zhipu GLM en",
     family: "zhipu",
     regionKey: "intl",
@@ -2949,6 +2745,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#0F62FE",
   },
   {
+    id: "dsh-cc-switch-qianwenai",
     name: "千问AI平台",
     family: "qianwen",
     planKey: "payg",
@@ -2996,6 +2793,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#624AFF",
   },
   {
+    id: "dsh-cc-switch-qianwenai-token-plan",
     name: "千问AI平台 Token Plan",
     family: "qianwen",
     planKey: "tokenPlan",
@@ -3067,6 +2865,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#624AFF",
   },
   {
+    id: "dsh-cc-switch-qwencloud",
     name: "QwenCloud",
     family: "qwencloud",
     planKey: "payg",
@@ -3090,6 +2889,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#6336E7",
   },
   {
+    id: "dsh-cc-switch-qwencloud-coding",
     name: "QwenCloud For Coding",
     family: "qwencloud",
     planKey: "coding",
@@ -3144,6 +2944,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#6336E7",
   },
   {
+    id: "dsh-cc-switch-qwencloud-token-plan",
     name: "QwenCloud Token Plan",
     family: "qwencloud",
     planKey: "tokenPlan",
@@ -3167,6 +2968,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#6336E7",
   },
   {
+    id: "dsh-cc-switch-step-fun",
     name: "StepFun",
     family: "stepfun",
     regionKey: "cn",
@@ -3189,6 +2991,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#16D6D2",
   },
   {
+    id: "dsh-cc-switch-step-fun-en",
     name: "StepFun en",
     family: "stepfun",
     regionKey: "intl",
@@ -3211,6 +3014,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#16D6D2",
   },
   {
+    id: "dsh-cc-switch-step-fun-step-plan",
     name: "StepFun Step Plan",
     providerKey: "cc-switch-step-fun-step-plan",
     websiteUrl: "https://platform.stepfun.com/docs/zh/step-plan/overview",
@@ -3289,6 +3093,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#005AFF",
   },
   {
+    id: "dsh-cc-switch-model-scope",
     name: "ModelScope",
     providerKey: "cc-switch-model-scope",
     websiteUrl: "https://modelscope.cn",
@@ -3329,6 +3134,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#624AFF",
   },
   {
+    id: "dsh-cc-switch-streamlake",
     name: "StreamLake",
     family: "streamlake",
     regionKey: "cn",
@@ -3351,6 +3157,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "streamlake",
   },
   {
+    id: "dsh-cc-switch-kat-coder",
     name: "StreamLake en",
     family: "streamlake",
     regionKey: "intl",
@@ -3372,6 +3179,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "streamlake",
   },
   {
+    id: "dsh-cc-switch-longcat",
     name: "Longcat",
     providerKey: "cc-switch-longcat",
     websiteUrl: "https://longcat.chat/platform",
@@ -3412,6 +3220,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#29E154",
   },
   {
+    id: "dsh-cc-switch-mini-max",
     name: "MiniMax",
     family: "minimax",
     regionKey: "cn",
@@ -3438,6 +3247,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#FF6B6B",
   },
   {
+    id: "dsh-cc-switch-mini-max-en",
     name: "MiniMax en",
     family: "minimax",
     regionKey: "intl",
@@ -3464,6 +3274,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#FF6B6B",
   },
   {
+    id: "dsh-cc-switch-bai-ling",
     name: "BaiLing",
     providerKey: "cc-switch-bai-ling",
     websiteUrl: "https://developer.ant-ling.com/zh-CN/docs/",
@@ -3496,6 +3307,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "bailing",
   },
   {
+    id: "dsh-cc-switch-xiaomi-mi-mo",
     name: "Xiaomi MiMo",
     family: "xiaomi-mimo",
     planKey: "payg",
@@ -3588,6 +3400,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "dsh-cc-switch-xiaomi-mi-mo-token-plan-china",
     name: "Xiaomi MiMo Token Plan (China)",
     family: "xiaomi-mimo",
     planKey: "tokenPlan",
@@ -3657,6 +3470,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "dsh-cc-switch-open-code-go",
     name: "OpenCode Go",
     providerKey: "cc-switch-open-code-go",
     websiteUrl: "https://opencode.ai/go",
@@ -3844,6 +3658,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#211E1E",
   },
   {
+    id: "dsh-cc-switch-ai-hub-mix",
     name: "AiHubMix",
     providerKey: "cc-switch-ai-hub-mix",
     websiteUrl: "https://aihubmix.com",
@@ -3864,6 +3679,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#006FFB",
   },
   {
+    id: "dsh-cc-switch-cherry-in",
     name: "CherryIN",
     providerKey: "cc-switch-cherry-in",
     websiteUrl: "https://open.cherryin.ai",
@@ -3883,6 +3699,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "cherryin",
   },
   {
+    id: "dsh-cc-switch-open-router",
     name: "OpenRouter",
     providerKey: "cc-switch-open-router",
     websiteUrl: "https://openrouter.ai",
@@ -3988,6 +3805,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#6566F1",
   },
   {
+    id: "dsh-cc-switch-the-router",
     name: "TheRouter",
     providerKey: "cc-switch-the-router",
     websiteUrl: "https://therouter.ai",
@@ -4122,6 +3940,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "therouter",
   },
   {
+    id: "dsh-cc-switch-baseten",
     name: "Baseten",
     providerKey: "cc-switch-baseten",
     websiteUrl: "https://www.baseten.co",
@@ -4237,6 +4056,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "baseten",
   },
   {
+    id: "dsh-cc-switch-novita-ai",
     name: "Novita AI",
     providerKey: "cc-switch-novita-ai",
     websiteUrl: "https://novita.ai",
@@ -4391,6 +4211,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "dsh-cc-switch-nvidia",
     name: "Nvidia",
     providerKey: "cc-switch-nvidia",
     websiteUrl: "https://build.nvidia.com",
@@ -4469,6 +4290,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "dsh-cc-switch-ollama-cloud",
     name: "Ollama Cloud",
     providerKey: "cc-switch-ollama-cloud",
     websiteUrl: "https://ollama.com",
@@ -4584,6 +4406,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "ollama",
   },
   {
+    id: "dsh-cc-switch-ollama",
     name: "Ollama",
     providerKey: "cc-switch-ollama",
     websiteUrl: "https://ollama.com",
@@ -4641,6 +4464,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "ollama",
   },
   {
+    id: "dsh-cc-switch-lmstudio",
     name: "LM Studio",
     providerKey: "cc-switch-lmstudio",
     websiteUrl: "https://lmstudio.ai",
@@ -4684,6 +4508,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "lmstudio",
   },
   {
+    id: "dsh-cc-switch-vllm",
     name: "vLLM",
     providerKey: "cc-switch-vllm",
     websiteUrl: "https://vllm.ai",
@@ -4722,6 +4547,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "vllm",
   },
   {
+    id: "dsh-cc-switch-meta",
     name: "Meta Model API",
     providerKey: "cc-switch-meta",
     websiteUrl: "https://dev.meta.ai",
@@ -4782,6 +4608,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "meta",
   },
   {
+    id: "dsh-cc-switch-deepinfra",
     name: "DeepInfra",
     providerKey: "cc-switch-deepinfra",
     websiteUrl: "https://deepinfra.com",
@@ -4878,6 +4705,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "deepinfra",
   },
   {
+    id: "dsh-cc-switch-vercel-ai-gateway",
     name: "Vercel AI Gateway",
     providerKey: "cc-switch-vercel-ai-gateway",
     websiteUrl: "https://vercel.com/ai-gateway",
@@ -5013,6 +4841,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "vercel",
   },
   {
+    id: "dsh-cc-switch-nebius-token-factory",
     name: "Nebius Token Factory",
     providerKey: "cc-switch-nebius-token-factory",
     websiteUrl: "https://nebius.com/token-factory",
@@ -5166,6 +4995,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "nebius",
   },
   {
+    id: "dsh-cc-switch-clinepass",
     name: "ClinePass",
     providerKey: "cc-switch-clinepass",
     websiteUrl: "https://docs.cline.bot/getting-started/clinepass",
@@ -5414,6 +5244,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "cline",
   },
   {
+    id: "dsh-cc-switch-groq",
     name: "Groq",
     providerKey: "cc-switch-groq",
     websiteUrl: "https://groq.com",
@@ -5482,6 +5313,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "groq",
   },
   {
+    id: "dsh-cc-switch-sambanova",
     name: "SambaNova",
     providerKey: "cc-switch-sambanova",
     websiteUrl: "https://sambanova.ai",
@@ -5548,6 +5380,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "sambanova",
   },
   {
+    id: "dsh-cc-switch-digitalocean",
     name: "DigitalOcean",
     providerKey: "cc-switch-digitalocean",
     websiteUrl: "https://www.digitalocean.com/products/ai-platform",
@@ -5644,6 +5477,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "digitalocean",
   },
   {
+    id: "dsh-cc-switch-hugging-face",
     name: "Hugging Face",
     providerKey: "cc-switch-hugging-face",
     websiteUrl: "https://huggingface.co/inference/models",
@@ -5741,6 +5575,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "huggingface",
   },
   {
+    id: "dsh-cc-switch-microsoft-foundry",
     name: "Microsoft Foundry",
     providerKey: "cc-switch-microsoft-foundry",
     websiteUrl: "https://azure.microsoft.com/en-us/products/ai-foundry",
@@ -5761,6 +5596,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#0078D4",
   },
   {
+    id: "dsh-cc-switch-pipellm",
     name: "PIPELLM",
     providerKey: "cc-switch-pipellm",
     websiteUrl: "https://code.pipellm.ai",
@@ -5780,6 +5616,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "pipellm",
   },
   {
+    id: "dsh-cc-switch-aicode-with",
     name: "AICodeWith",
     providerKey: "cc-switch-aicode-with",
     websiteUrl: "https://aicodewith.ai",
@@ -5800,6 +5637,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#3A3B40",
   },
   {
+    id: "dsh-cc-switch-e-flow-code",
     name: "E-FlowCode",
     providerKey: "cc-switch-e-flow-code",
     websiteUrl: "https://e-flowcode.cc",
@@ -5820,6 +5658,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#000000",
   },
   {
+    id: "dsh-cc-switch-tencent-token-plan",
     name: "Tencent Token Plan",
     family: "tencent",
     planKey: "tokenPlan",
@@ -5993,6 +5832,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#00A4FF",
   },
   {
+    id: "dsh-cc-switch-tencent-token-plan-intl",
     name: "Tencent Token Plan (Intl)",
     family: "tencent",
     planKey: "tokenPlan",
@@ -6109,6 +5949,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#00A4FF",
   },
   {
+    id: "dsh-cc-switch-tencent-token-plan-enterprise-pro",
     name: "Tencent Token Plan Enterprise Pro",
     family: "tencent",
     planKey: "enterprisePro",
@@ -6383,6 +6224,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#00A4FF",
   },
   {
+    id: "dsh-cc-switch-tencent-token-plan-enterprise-pro-intl",
     name: "Tencent Token Plan Enterprise Pro (Intl)",
     family: "tencent",
     planKey: "enterprisePro",
@@ -6581,6 +6423,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#00A4FF",
   },
   {
+    id: "dsh-cc-switch-tencent-token-plan-enterprise-lite",
     name: "Tencent Token Plan Enterprise Lite",
     family: "tencent",
     planKey: "enterpriseLite",
@@ -6604,6 +6447,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#00A4FF",
   },
   {
+    id: "dsh-cc-switch-tencent-token-plan-enterprise-lite-intl",
     name: "Tencent Token Plan Enterprise Lite (Intl)",
     family: "tencent",
     planKey: "enterpriseLite",
@@ -6627,6 +6471,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#00A4FF",
   },
   {
+    id: "dsh-cc-switch-tencent-tokenhub",
     name: "Tencent TokenHub",
     family: "tencent",
     planKey: "payg",
@@ -7064,6 +6909,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#00A4FF",
   },
   {
+    id: "dsh-cc-switch-tencent-tokenhub-intl",
     name: "Tencent TokenHub (Intl)",
     family: "tencent",
     planKey: "payg",
@@ -7524,6 +7370,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     iconColor: "#00A4FF",
   },
   {
+    id: "dsh-cc-switch-tuzi",
     name: "Tu-zi",
     nameKey: "providerForm.presets.tuzi",
     providerKey: "cc-switch-tuzi",
@@ -7544,6 +7391,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "tuzi",
   },
   {
+    id: "dsh-cc-switch-moark",
     name: "模力方舟",
     providerKey: "cc-switch-moark",
     websiteUrl: "https://moark.com",
@@ -7716,6 +7564,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "moark",
   },
   {
+    id: "dsh-cc-switch-sorux-gpt",
     name: "SoruxGPT",
     providerKey: "cc-switch-sorux-gpt",
     websiteUrl: "https://ai.soruxgpt.com",
@@ -7735,6 +7584,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "soruxgpt",
   },
   {
+    id: "dsh-cc-switch-ikun-code",
     name: "IKunCode",
     providerKey: "cc-switch-ikun-code",
     websiteUrl: "https://api.ikuncode.ai",
@@ -7754,6 +7604,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "ikuncode",
   },
   {
+    id: "dsh-cc-switch-run-token",
     name: "RunToken",
     providerKey: "cc-switch-run-token",
     websiteUrl: "https://www.runtoken.ai",
@@ -7773,6 +7624,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "runtoken",
   },
   {
+    id: "dsh-cc-switch-bot-cf",
     name: "BotCF",
     providerKey: "cc-switch-bot-cf",
     websiteUrl: "https://botcf.com",
@@ -7792,6 +7644,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "botcf",
   },
   {
+    id: "dsh-cc-switch-yylx",
     name: "YYLX",
     nameKey: "providerForm.presets.yylx",
     providerKey: "cc-switch-yylx",
@@ -7812,6 +7665,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "yylx",
   },
   {
+    id: "dsh-cc-switch-token-flux",
     name: "TokenFlux",
     providerKey: "cc-switch-token-flux",
     websiteUrl: "https://tokenflux.com",
@@ -7831,6 +7685,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "tokenflux",
   },
   {
+    id: "dsh-cc-switch-neko-code",
     name: "NekoCode",
     providerKey: "cc-switch-neko-code",
     websiteUrl: "https://nekoapi.ai",
@@ -7853,6 +7708,7 @@ export const dshProviderPresets: DshProviderPreset[] = [
     icon: "nekocode",
   },
   {
+    id: "dsh-cc-switch-aicoming",
     name: "AIComing",
     providerKey: "cc-switch-aicoming",
     websiteUrl: "https://aicoming.top",

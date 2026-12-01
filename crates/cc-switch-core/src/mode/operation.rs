@@ -120,8 +120,7 @@ pub fn run(
 
     // 4. 逐个发布：rename 前最后重读一次，被改过就以新内容为底重算。
     let mut published_any = false;
-    for (index, (planned, patch)) in plans.iter().enumerate() {
-        let mut current_planned = planned.clone();
+    for (index, (mut current_planned, patch)) in plans.into_iter().enumerate() {
         let mut replans = 0;
         loop {
             failpoint::before_publish(index, &current_planned.file.path);
@@ -167,7 +166,7 @@ pub fn run(
             }
             // 以新内容为底重算失败（新内容解析不了，或补丁拒绝在它上面改）：还没发布过
             // 任何文件就整体放弃，已发布过就留着 pending 等前滚。
-            let replanned = match plan_from(&current_planned.file, *patch, current) {
+            let replanned = match plan_from(&current_planned.file, patch, current) {
                 Ok(replanned) => replanned,
                 Err(err) => {
                     if !published_any {
@@ -178,16 +177,23 @@ pub fn run(
             };
             if replanned.is_noop() {
                 // 外部写入的结果恰好就是目标内容。
-                discard_staged(&pending.files[index]);
-                pending.files[index] = pending_file(&replanned, None);
-                state::set_pending(store, guard.app(), Some(pending.clone()))?;
+                replace_pending_file(
+                    store,
+                    guard,
+                    &mut pending,
+                    index,
+                    pending_file(&replanned, None),
+                )?;
                 break;
             }
-            let old = pending.files[index].clone();
             let new_staged = stage(&replanned)?.map(|write| write.tmp_path().to_path_buf());
-            pending.files[index] = pending_file(&replanned, new_staged);
-            state::set_pending(store, guard.app(), Some(pending.clone()))?;
-            discard_staged(&old);
+            replace_pending_file(
+                store,
+                guard,
+                &mut pending,
+                index,
+                pending_file(&replanned, new_staged),
+            )?;
             current_planned = replanned;
         }
         failpoint::hit(&format!("published:{index}"))?;
@@ -489,7 +495,6 @@ pub fn mirror_proxy_flag(
     app: &str,
     proxy: bool,
 ) -> Result<(), AppError> {
-    // Claude Desktop 没有 `proxy_config` 行（表的 CHECK 也不允许），旧版不认它的模式。
     let Some(app) = app
         .parse::<crate::app_config::AppType>()
         .ok()
@@ -523,6 +528,28 @@ pub fn recover_on_startup(db: &crate::database::Database) {
             Err(err) => log::error!("[{app}] 补完上次未完成的写入失败: {err}"),
         }
     }
+}
+
+/// Hand the new staged file to the durable intent before discarding the old one.
+/// A failed intent update must leave its old recovery file available and must
+/// not leak the new, unreferenced file (which can contain credentials).
+fn replace_pending_file(
+    store: &DeviceStore,
+    guard: &AppWriteGuard,
+    pending: &mut Pending,
+    index: usize,
+    replacement: PendingFile,
+) -> Result<(), AppError> {
+    let previous = std::mem::replace(&mut pending.files[index], replacement);
+    let saved = failpoint::hit("replan_pending")
+        .and_then(|()| state::set_pending(store, guard.app(), Some(pending.clone())));
+    if let Err(error) = saved {
+        discard_staged(&pending.files[index]);
+        pending.files[index] = previous;
+        return Err(error);
+    }
+    discard_staged(&previous);
+    Ok(())
 }
 
 fn pending_file(planned: &Planned, staged: Option<PathBuf>) -> PendingFile {
@@ -586,7 +613,8 @@ fn give_up_on_conflict(
     .into()
 }
 
-/// 测试用的故障注入点：模拟进程在某一步崩溃（直接返回错误，不做任何清理）。
+/// 测试用的故障注入点：通常模拟崩溃并直接返回；`replan_pending` 模拟意图保存失败，
+/// 由调用方执行正常的暂存清理。
 pub mod failpoint {
     #[cfg(test)]
     use std::cell::RefCell;
@@ -1240,6 +1268,70 @@ mod tests {
         assert_eq!(*pointer.borrow(), None);
         assert_eq!(state::pending(&fx.store, &fx.app).unwrap(), None);
         assert!(fx.temp_files().is_empty());
+    }
+
+    fn assert_failed_replan_keeps_durable_staging(already_at_target: bool) {
+        let fx = Fixture::new();
+        let pointer = RefCell::new(None);
+        let external = if already_at_target {
+            set_key("new")
+                .apply(&fx.b, Some(&fs::read(&fx.b).unwrap()))
+                .unwrap()
+        } else {
+            b"{\"key\":\"old\",\"external\":true}".to_vec()
+        };
+        let b = fx.b.clone();
+        let bytes = external.clone();
+        failpoint::on_before_publish(Some(Box::new(move |index, _| {
+            if index == 1 {
+                fs::write(&b, &bytes).unwrap();
+            }
+        })));
+        failpoint::crash_at(Some("replan_pending"));
+        let result = switch(&fx, &pointer);
+        failpoint::on_before_publish(None);
+        failpoint::crash_at(None);
+
+        assert!(result.unwrap_err().to_string().contains("replan_pending"));
+        let pending = state::pending(&fx.store, &fx.app).unwrap().unwrap();
+        assert!(pending.published);
+        let retained = pending.files[1].staged.as_ref().unwrap();
+        assert_eq!(
+            fx.temp_files(),
+            vec![retained.clone()],
+            "only the durable intent owns staging"
+        );
+        assert_eq!(
+            digest(Some(&fs::read(retained).unwrap())),
+            pending.files[1].planned
+        );
+        assert_eq!(fs::read(&fx.b).unwrap(), external);
+        assert_eq!(*pointer.borrow(), None);
+
+        let recovery = recover_now(&fx, &pointer).unwrap();
+        if already_at_target {
+            assert_eq!(recovery, RecoveryOutcome::RolledForward);
+        } else {
+            assert_eq!(
+                recovery,
+                RecoveryOutcome::RolledForwardExcept {
+                    paths: vec![fx.b.clone()]
+                }
+            );
+        }
+        assert_eq!(fs::read(&fx.b).unwrap(), external);
+        assert_eq!(*pointer.borrow(), Some("B".into()));
+        assert!(fx.temp_files().is_empty());
+    }
+
+    #[test]
+    fn failed_replan_intent_discards_new_staging_and_retains_old_staging() {
+        assert_failed_replan_keeps_durable_staging(false);
+    }
+
+    #[test]
+    fn failed_noop_replan_intent_retains_its_recorded_staging() {
+        assert_failed_replan_keeps_durable_staging(true);
     }
 
     #[test]

@@ -8,7 +8,7 @@ import {
   fireEvent,
   within,
 } from "@testing-library/react";
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { resetProviderState } from "../msw/state";
 import { emitTauriEvent } from "../msw/tauriMocks";
@@ -228,7 +228,7 @@ const sidebarApp = (name: string) =>
     name,
     hidden: true,
   });
-const renderApp = (AppComponent: ComponentType) => {
+const renderApp = async (AppComponent: ComponentType) => {
   const client = createTestQueryClient();
   const result = render(
     <QueryClientProvider client={client}>
@@ -237,6 +237,10 @@ const renderApp = (AppComponent: ComponentType) => {
       </Suspense>
     </QueryClientProvider>,
   );
+  // Resolve lazy page modules before checking navigation or draft state.
+  await act(async () => {
+    await vi.dynamicImportSettled();
+  });
   return { ...result, client };
 };
 vi.mock("@/components/providers/mode/SwitchModePanel", () => ({
@@ -250,6 +254,10 @@ vi.mock("@/components/providers/mode/SwitchModePanel", () => ({
   ),
 }));
 describe("Startup navigation regressions", () => {
+  beforeAll(async () => {
+    // App transformation is test setup, outside individual navigation deadlines.
+    await import("@/App");
+  }, 30000);
   beforeEach(() => {
     resetProviderState();
     toastSuccessMock.mockReset();
@@ -274,7 +282,7 @@ describe("Startup navigation regressions", () => {
   it("preserves settings drafts and their leave guard through shortcut navigation", async () => {
     localStorage.setItem("cc-switch-last-view", "settings");
     const { default: App } = await import("@/App");
-    renderApp(App);
+    await renderApp(App);
     const input = await screen.findByLabelText("settings-draft");
     fireEvent.change(input, { target: { value: "/unsaved/config" } });
     expect(hasUnsavedChanges()).toBe(true);
@@ -291,7 +299,7 @@ describe("Startup navigation regressions", () => {
     fireEvent.click(await screen.findByText("confirm-delete"));
     await screen.findByTestId("provider-list");
     expect(hasUnsavedChanges()).toBe(false);
-  });
+  }, 15000);
   it("retains the settings leave guard when the tray changes settings sections", async () => {
     let pending: unknown = null;
     let takes = 0;
@@ -305,7 +313,7 @@ describe("Startup navigation regressions", () => {
     );
     localStorage.setItem("cc-switch-last-view", "settings");
     const { default: App } = await import("@/App");
-    renderApp(App);
+    await renderApp(App);
     const input = await screen.findByLabelText("settings-draft");
     await waitFor(() => expect(takes).toBe(1));
     fireEvent.change(input, { target: { value: "/unsaved/config" } });
@@ -327,7 +335,7 @@ describe("Startup navigation regressions", () => {
     const { default: App } = await import("@/App");
     localStorage.setItem("cc-switch-last-app", "codex");
     localStorage.setItem("cc-switch-last-view", "workspace");
-    renderApp(App);
+    await renderApp(App);
     await waitFor(() =>
       expect(screen.getByTestId("provider-list")).toHaveTextContent("codex-1"),
     );
@@ -338,7 +346,7 @@ describe("Startup navigation regressions", () => {
     localStorage.setItem("cc-switch-last-app", "openclaw");
     localStorage.setItem("cc-switch-last-view", "workspace");
     const { default: App } = await import("@/App");
-    const { client } = renderApp(App);
+    const { client } = await renderApp(App);
     await screen.findByTestId("provider-list");
     await waitFor(() =>
       expect(client.getQueryData(["settings"])).toBeDefined(),
@@ -359,7 +367,7 @@ describe("Startup navigation regressions", () => {
   }, 15000);
   it("retains dirty state when a pending navigation becomes blocked", async () => {
     const { default: App } = await import("@/App");
-    renderApp(App);
+    await renderApp(App);
     await screen.findByTestId("provider-list");
     fireEvent.click(sidebarApp("MCP"));
     fireEvent.input(await screen.findByLabelText("mcp-field"), {
@@ -391,7 +399,7 @@ describe("Startup navigation regressions", () => {
       }),
     );
     const { default: App } = await import("@/App");
-    const { client } = renderApp(App);
+    const { client } = await renderApp(App);
     await waitFor(() => expect(takes).toBe(1));
     pending = { app: "codex", intent: "add" };
     act(() => emitTauriEvent("tray-navigate", null));
@@ -427,7 +435,7 @@ describe("Startup navigation regressions", () => {
       }),
     );
     const { default: App } = await import("@/App");
-    renderApp(App);
+    await renderApp(App);
     await waitFor(() => expect(takes).toBe(1));
     await waitFor(() =>
       expect(screen.getByTestId("provider-list").textContent).toContain(
@@ -453,7 +461,7 @@ describe("Startup navigation regressions", () => {
       }),
     );
     const { default: App } = await import("@/App");
-    renderApp(App);
+    await renderApp(App);
     await waitFor(() => expect(takes).toBe(1));
     await waitFor(() =>
       expect(screen.getByTestId("provider-list").textContent).toContain(

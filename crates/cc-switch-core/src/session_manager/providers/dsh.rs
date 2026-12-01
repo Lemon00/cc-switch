@@ -10,9 +10,11 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
+static PARSE_CACHE: LazyLock<utils::FileParseCache> = LazyLock::new(utils::FileParseCache::new);
 
 pub fn session_roots() -> Vec<PathBuf> {
     vec![crate::dsh_config::data_dir().join("sessions")]
@@ -29,11 +31,23 @@ fn generation(path: &Path) -> Option<u64> {
 
 /// Decompress complete independent frames; a partially appended final frame waits for the next scan.
 pub fn read_session(path: &Path) -> Result<Vec<u8>, String> {
-    let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
-    if metadata.len() > MAX_BYTES {
+    read_session_with_limit(path, MAX_BYTES)
+}
+
+fn read_session_with_limit(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if metadata.len() > max_bytes {
         return Err("DeepSeek Harness session is too large".into());
     }
-    let bytes = fs::read(path).map_err(|error| error.to_string())?;
+    // The native writer may append after metadata(). Bound the actual read too.
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > max_bytes {
+        return Err("DeepSeek Harness session is too large".into());
+    }
     if path.extension().is_none_or(|ext| ext != "zstd") {
         return Ok(bytes);
     }
@@ -49,10 +63,10 @@ pub fn read_session(path: &Path) -> Result<Vec<u8>, String> {
         let decoder =
             zstd::stream::read::Decoder::new(&frame[..size]).map_err(|error| error.to_string())?;
         decoder
-            .take(MAX_BYTES + 1 - output.len() as u64)
+            .take(max_bytes + 1 - output.len() as u64)
             .read_to_end(&mut output)
             .map_err(|error| error.to_string())?;
-        if output.len() as u64 > MAX_BYTES {
+        if output.len() as u64 > max_bytes {
             return Err("DeepSeek Harness session is too large".into());
         }
         offset += size;
@@ -102,37 +116,43 @@ pub fn scan_sessions() -> Vec<SessionMeta> {
 }
 
 fn scan(root: &Path) -> Vec<SessionMeta> {
-    files(root)
-        .into_iter()
-        .filter_map(|path| {
-            let data = read_session(&path).ok()?;
-            let mut lines = data.split(|byte| *byte == b'\n');
-            let header: Value = serde_json::from_slice(lines.next()?).ok()?;
-            if !matches!(header["type"].as_str(), Some("session" | "header")) {
-                return None;
-            }
-            let id = header["id"]
-                .as_str()
-                .filter(|id| !id.is_empty())?
-                .to_string();
-            let messages = parse_messages(&data).ok()?;
-            let title = messages
-                .iter()
-                .find(|message| message.role == "user" && !message.injected)
-                .map(|message| utils::truncate_summary(&message.content, utils::TITLE_MAX_CHARS));
-            Some(SessionMeta {
-                provider_id: "dsh".into(),
-                session_id: id,
-                title,
-                summary: None,
-                project_dir: header["cwd"].as_str().map(str::to_string),
-                created_at: header["createdAt"].as_i64(),
-                last_active_at: messages.iter().filter_map(|message| message.ts).max(),
-                source_path: Some(path.to_string_lossy().into_owned()),
-                resume_command: None,
-            })
-        })
-        .collect()
+    PARSE_CACHE.scan(files(root), parse_session)
+}
+
+fn parse_session(path: &Path) -> std::io::Result<Option<SessionMeta>> {
+    // Do not cache transient read/decompression errors as an absent session.
+    let data = read_session(path).map_err(std::io::Error::other)?;
+    let header: Value =
+        serde_json::from_slice(data.split(|byte| *byte == b'\n').next().unwrap_or(&[]))
+            .map_err(std::io::Error::other)?;
+    if !matches!(header["type"].as_str(), Some("session" | "header")) {
+        return Ok(None);
+    }
+    let Some(id) = header["id"].as_str().filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    let messages = parse_messages(&data).map_err(std::io::Error::other)?;
+    let title = messages
+        .iter()
+        .find(|message| message.role == "user" && !message.injected)
+        .map(|message| utils::truncate_summary(&message.content, utils::TITLE_MAX_CHARS));
+    Ok(Some(SessionMeta {
+        provider_id: "dsh".into(),
+        session_id: id.to_string(),
+        title,
+        summary: None,
+        project_dir: header["cwd"].as_str().map(str::to_string),
+        created_at: header["createdAt"].as_i64(),
+        last_active_at: messages.iter().filter_map(|message| message.ts).max(),
+        source_path: Some(path.to_string_lossy().into_owned()),
+        resume_command: None,
+    }))
+}
+
+pub(in crate::session_manager) fn project_dir(path: &Path) -> Result<Option<String>, String> {
+    parse_session(path)
+        .map(|meta| meta.and_then(|meta| meta.project_dir))
+        .map_err(|error| error.to_string())
 }
 
 pub fn load_messages(path: &Path) -> Result<Vec<SessionMessage>, String> {
@@ -261,6 +281,77 @@ mod tests {
          json!({"type":"assistant/message","seq":2,"surfaceOp":"append","time":2000,"data":{"message":{"id":"a","source":{"model":"route:model"},"content":[{"type":"text","text":"Fixed"},{"type":"tool-call","id":"call","name":"read","arguments":"{\"path\":\"test.rs\"}"}]},"usage":{"inputTokens":10,"outputTokens":20,"cacheReadTokens":30}}}),
          json!({"type":"tool/result","seq":3,"surfaceOp":"append","time":2001,"data":{"message":{"id":"result","role":"tool","toolCallId":"call","isError":false,"content":[{"type":"text","text":"contents"}]}}})]
             .iter().map(|line| format!("{line}\n")).collect::<String>().into_bytes()
+    }
+
+    #[test]
+    fn summary_cache_reuses_unchanged_frames_and_refreshes_appends_and_generations() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project/test");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("session.v4.jsonl.zstd");
+        let mut compressed = zstd::encode_all(fixture().as_slice(), 1).unwrap();
+        fs::write(&path, &compressed).unwrap();
+        let cache = utils::FileParseCache::new();
+        let calls = std::cell::Cell::new(0);
+        let scan_cached = || {
+            cache.scan(files(temp.path()), |path| {
+                calls.set(calls.get() + 1);
+                parse_session(path)
+            })
+        };
+        let first = scan_cached();
+        assert_eq!(first[0].title.as_deref(), Some("Fix this"));
+        assert_eq!(first[0].last_active_at, Some(2001));
+        assert_eq!(scan_cached()[0].last_active_at, first[0].last_active_at);
+        assert_eq!(calls.get(), 1);
+
+        let appended = format!(
+            "{}\n",
+            json!({"type":"user/message","time":3000,"data":{"id":"next","content":[{"type":"text","text":"Continue"}]}})
+        );
+        let frame = zstd::encode_all(appended.as_bytes(), 1).unwrap();
+        let split = frame.len() / 2;
+        compressed.extend_from_slice(&frame[..split]);
+        fs::write(&path, &compressed).unwrap();
+        assert_eq!(scan_cached()[0].last_active_at, Some(2001));
+        compressed.extend_from_slice(&frame[split..]);
+        fs::write(&path, &compressed).unwrap();
+        assert_eq!(scan_cached()[0].last_active_at, Some(3000));
+        assert_eq!(calls.get(), 3);
+
+        let next = root.join("session.v5.jsonl");
+        fs::write(&next, fixture()).unwrap();
+        assert_eq!(
+            scan_cached()[0].source_path.as_deref().map(Path::new),
+            Some(next.as_path())
+        );
+        assert_eq!(calls.get(), 4);
+        fs::remove_file(next).unwrap();
+        // The old generation was pruned; returning to it must read it again.
+        assert_eq!(scan_cached()[0].last_active_at, Some(3000));
+        assert_eq!(calls.get(), 5);
+    }
+
+    #[test]
+    fn session_limits_cover_plain_bytes_and_expanded_frames() {
+        let temp = tempfile::tempdir().unwrap();
+        let plain = temp.path().join("session.v1.jsonl");
+        fs::write(&plain, vec![b'a'; 129]).unwrap();
+        assert!(read_session_with_limit(&plain, 128)
+            .unwrap_err()
+            .contains("too large"));
+        assert_eq!(read_session_with_limit(&plain, 129).unwrap().len(), 129);
+        let compressed = temp.path().join("session.v1.jsonl.zstd");
+        let mut frames = zstd::encode_all(vec![b'a'; 80].as_slice(), 1).unwrap();
+        frames.extend(zstd::encode_all(vec![b'b'; 80].as_slice(), 1).unwrap());
+        fs::write(&compressed, frames).unwrap();
+        assert!(read_session_with_limit(&compressed, 128)
+            .unwrap_err()
+            .contains("too large"));
+        assert_eq!(
+            read_session_with_limit(&compressed, 160).unwrap().len(),
+            160
+        );
     }
 
     #[test]

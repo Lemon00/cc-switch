@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::collections::HashSet;
 
 use crate::config;
+use crate::services::usage_http::{send_for_json, JsonReply, MAX_USAGE_RESPONSE_BYTES};
 
 // ── 数据类型 ──────────────────────────────────────────────
 
@@ -437,62 +438,48 @@ const KNOWN_TIERS: &[&str] = &[
     TIER_SEVEN_DAY_SONNET,
 ];
 
+/// HTTP 分类由余额/套餐共用读取器负责；这里仅映射订阅的凭据状态和重登提示。
+fn subscription_json_body(
+    reply: JsonReply,
+    tool: &str,
+    expired_message: &str,
+) -> Result<serde_json::Value, SubscriptionQuota> {
+    match reply {
+        JsonReply::Body(body) => Ok(body),
+        JsonReply::Denied(status) => Err(SubscriptionQuota::error(
+            tool,
+            CredentialStatus::Expired,
+            format!("{expired_message} (HTTP {status})"),
+        )),
+        JsonReply::Failed(message) => Err(SubscriptionQuota::error(
+            tool,
+            CredentialStatus::Valid,
+            message,
+        )),
+    }
+}
+
 /// 查询 Claude 官方订阅额度
 ///
 /// 瞬时传输失败（网络/超时/读体中断）返回 `Err`（前端 reject → retry + 保留上次
 /// 成功值）；确定性失败（鉴权/非 2xx/响应体非法 JSON）返回 `Ok(success:false)`。
-/// codex/gemini 两个查询函数遵守同一约定。
+/// Codex 查询遵守同一约定，成功/错误响应体均有 4 MiB 上限。
 async fn query_claude_quota(access_token: &str) -> Result<SubscriptionQuota, String> {
     let client = crate::proxy::http_client::get();
 
-    let resp = client
+    let request = client
         .get("https://api.anthropic.com/api/oauth/usage")
         .header("Authorization", format!("Bearer {access_token}"))
         .header("anthropic-beta", "oauth-2025-04-20")
         .header("Accept", "application/json")
-        .timeout(std::time::Duration::from_secs(15))
-        .send()
-        .await;
-
-    let resp = match resp {
-        Ok(r) => r,
-        Err(e) => return Err(format!("Network error: {e}")),
-    };
-
-    let status = resp.status();
-
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Ok(SubscriptionQuota::error(
-            "claude",
-            CredentialStatus::Expired,
-            format!("Authentication failed (HTTP {status}). Please re-login with Claude CLI."),
-        ));
-    }
-
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Ok(SubscriptionQuota::error(
-            "claude",
-            CredentialStatus::Valid,
-            format!("API error (HTTP {status}): {body}"),
-        ));
-    }
-
-    // 先 bytes() 再解析：读体失败（超时/连接中断）是瞬时 → Err；拿到完整响应体
-    // 后解析失败才是确定性。reqwest 的 json() 把读体错误也包成 decode，无法区分。
-    let raw = match resp.bytes().await {
-        Ok(b) => b,
-        Err(e) => return Err(format!("Failed to read API response: {e}")),
-    };
-    let body: serde_json::Value = match serde_json::from_slice(&raw) {
-        Ok(v) => v,
-        Err(e) => {
-            return Ok(SubscriptionQuota::error(
-                "claude",
-                CredentialStatus::Valid,
-                format!("Failed to parse API response: {e}"),
-            ));
-        }
+        .timeout(std::time::Duration::from_secs(15));
+    let body = match subscription_json_body(
+        send_for_json(request).await?,
+        "claude",
+        "Authentication failed. Please re-login with Claude CLI.",
+    ) {
+        Ok(body) => body,
+        Err(quota) => return Ok(quota),
     };
 
     Ok(parse_claude_quota(&body))
@@ -991,7 +978,9 @@ async fn query_codex_reset_credits(
         log::debug!("Codex reset credits query failed: HTTP {}", resp.status());
         return None;
     }
-    let raw = resp.bytes().await.ok()?;
+    let raw = crate::proxy::http_client::read_body_with_limit(resp, MAX_USAGE_RESPONSE_BYTES)
+        .await
+        .ok()?;
     parse_codex_reset_credits(&raw, chrono::Utc::now())
 }
 
@@ -1035,35 +1024,15 @@ pub async fn query_codex_usage(
         req = req.header("ChatGPT-Account-Id", id);
     }
 
-    let resp = match req.timeout(std::time::Duration::from_secs(15)).send().await {
-        Ok(r) => r,
-        Err(e) => return Err(format!("Network error: {e}")),
+    let raw = match subscription_json_body(
+        send_for_json(req.timeout(std::time::Duration::from_secs(15))).await?,
+        tool_label,
+        expired_message,
+    ) {
+        Ok(body) => body,
+        Err(quota) => return Ok(quota),
     };
-
-    let status = resp.status();
-
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Ok(SubscriptionQuota::error(
-            tool_label,
-            CredentialStatus::Expired,
-            format!("{expired_message} (HTTP {status})"),
-        ));
-    }
-
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Ok(SubscriptionQuota::error(
-            tool_label,
-            CredentialStatus::Valid,
-            format!("API error (HTTP {status}): {body}"),
-        ));
-    }
-
-    let raw = match resp.bytes().await {
-        Ok(b) => b,
-        Err(e) => return Err(format!("Failed to read API response: {e}")),
-    };
-    let body: CodexUsageResponse = match serde_json::from_slice(&raw) {
+    let body: CodexUsageResponse = match serde_json::from_value(raw) {
         Ok(v) => v,
         Err(e) => {
             return Ok(SubscriptionQuota::error(
@@ -1227,7 +1196,10 @@ pub async fn get_claude_account_quota(
 async fn get_local_claude_quota() -> Result<SubscriptionQuota, String> {
     use crate::services::claude_account::{snapshot, usage};
 
-    let direct = claude_quota_from(read_claude_credentials()).await?;
+    let credentials = tokio::task::spawn_blocking(read_claude_credentials)
+        .await
+        .map_err(|error| format!("Credential read task failed: {error}"))?;
+    let direct = claude_quota_from(credentials).await?;
     // 改了配置目录时登录不一定在 ~/.claude，在那里跑会拿到别的号的额度
     if !needs_cli_usage(&direct)
         || crate::settings::get_override_dir(&crate::app_config::AppType::Claude).is_some()
@@ -1303,7 +1275,10 @@ pub async fn get_subscription_quota(tool: &str) -> Result<SubscriptionQuota, Str
     match tool {
         "claude" => get_local_claude_quota().await,
         "codex" => {
-            let (token, account_id, status, message) = read_codex_credentials();
+            let (token, account_id, status, message) =
+                tokio::task::spawn_blocking(read_codex_credentials)
+                    .await
+                    .map_err(|error| format!("Credential read task failed: {error}"))?;
 
             match status {
                 CredentialStatus::NotFound => Ok(SubscriptionQuota::not_found("codex")),
@@ -1362,6 +1337,39 @@ fn now_millis() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_http_mapping_preserves_body_and_failure_categories() {
+        let body = serde_json::json!({"five_hour": {"utilization": 12.0}});
+        assert_eq!(
+            subscription_json_body(JsonReply::Body(body.clone()), "claude", "login").unwrap(),
+            body
+        );
+        for tool in ["claude", "codex", "codex_oauth"] {
+            for status in [
+                reqwest::StatusCode::UNAUTHORIZED,
+                reqwest::StatusCode::FORBIDDEN,
+            ] {
+                let quota = subscription_json_body(JsonReply::Denied(status), tool, "login here")
+                    .unwrap_err();
+                assert!(!quota.success);
+                assert_eq!(quota.tool, tool);
+                assert!(matches!(quota.credential_status, CredentialStatus::Expired));
+                assert!(quota.error.unwrap().contains("login here"));
+            }
+            for message in [
+                "API error (HTTP 429): busy",
+                "Failed to parse response: invalid",
+            ] {
+                let quota =
+                    subscription_json_body(JsonReply::Failed(message.into()), tool, "login")
+                        .unwrap_err();
+                assert!(!quota.success);
+                assert!(matches!(quota.credential_status, CredentialStatus::Valid));
+                assert_eq!(quota.error.as_deref(), Some(message));
+            }
+        }
+    }
 
     // ── 绑号卡额度：令牌过期时才借 Claude Code 的缓存，太旧的缓存不用 ──
 

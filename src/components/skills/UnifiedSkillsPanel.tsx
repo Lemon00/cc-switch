@@ -114,11 +114,6 @@ function isEditableTarget(target: EventTarget | null) {
   }
   return false;
 }
-/**
- * Skills 全局页（v7）：「已安装」矩阵 +「发现」合成一页。
- * Pi 列常驻（应用页里隐藏 Pi 时才不显示）；Pi 的状态来自后端对 ~/.pi/agent/skills 的目录检查，
- * get_installed_skills 返回前会用这个检查结果覆盖 apps.pi，所以这里显示的不是数据库里的开关。
- */
 const UnifiedSkillsPanel: React.FC<UnifiedSkillsPanelProps> = ({
   initialView = "installed",
   onInteractionBlockedChange,
@@ -613,6 +608,7 @@ const UnifiedSkillsPanel: React.FC<UnifiedSkillsPanelProps> = ({
     checkUpdatesLockRef.current = true;
     try {
       const result = await checkUpdates();
+      if (result.isError) throw result.error;
       const installedIds = new Set(installedSkills.map((skill) => skill.id));
       const updates = (result.data?.updates ?? []).filter((update) =>
         installedIds.has(update.id),
@@ -642,6 +638,7 @@ const UnifiedSkillsPanel: React.FC<UnifiedSkillsPanelProps> = ({
     if (!beginWrite()) return;
     try {
       const result = await scanUnmanaged();
+      if (result.isError) throw result.error;
       if (!result.data || result.data.length === 0) {
         toast.success(t("skills.noUnmanagedFound"), { closeButton: true });
         return;

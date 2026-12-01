@@ -1,0 +1,306 @@
+[
+  {
+    "name": "claude native default",
+    "app": "claude",
+    "provider": {
+      "id": "contract-provider",
+      "name": "claude native default",
+      "settingsConfig": {}
+    },
+    "needsRouting": false,
+    "failover": true
+  },
+  {
+    "name": "codex native default",
+    "app": "codex",
+    "provider": {
+      "id": "contract-provider",
+      "name": "codex native default",
+      "settingsConfig": {}
+    },
+    "needsRouting": false,
+    "failover": true
+  },
+  {
+    "name": "opencode native default",
+    "app": "opencode",
+    "provider": {
+      "id": "contract-provider",
+      "name": "opencode native default",
+      "settingsConfig": {}
+    },
+    "needsRouting": false,
+    "failover": true
+  },
+  {
+    "name": "dsh native default",
+    "app": "dsh",
+    "provider": {
+      "id": "contract-provider",
+      "name": "dsh native default",
+      "settingsConfig": {}
+    },
+    "needsRouting": false,
+    "failover": true
+  },
+  {
+    "name": "agy native default",
+    "app": "agy",
+    "provider": {
+      "id": "contract-provider",
+      "name": "agy native default",
+      "settingsConfig": {}
+    },
+    "needsRouting": false,
+    "failover": true
+  },
+  {
+    "name": "Claude native protocol",
+    "app": "claude",
+    "provider": {
+      "id": "contract-provider",
+      "name": "Claude native protocol",
+      "settingsConfig": {
+        "env": {}
+      },
+      "meta": {
+        "apiFormat": "anthropic"
+      }
+    },
+    "needsRouting": false,
+    "failover": true
+  },
+  {
+    "name": "Claude Responses needs conversion",
+    "app": "claude",
+    "provider": {
+      "id": "contract-provider",
+      "name": "Claude Responses needs conversion",
+      "settingsConfig": {
+        "env": {}
+      },
+      "meta": {
+        "apiFormat": "openai_responses"
+      }
+    },
+    "needsRouting": true,
+    "failover": true
+  },
+  {
+    "name": "Claude full URL",
+    "app": "claude",
+    "provider": {
+      "id": "contract-provider",
+      "name": "Claude full URL",
+      "settingsConfig": {},
+      "meta": {
+        "isFullUrl": true
+      }
+    },
+    "needsRouting": true,
+    "failover": true
+  },
+  {
+    "name": "Claude managed OAuth",
+    "app": "claude",
+    "provider": {
+      "id": "contract-provider",
+      "name": "Claude managed OAuth",
+      "settingsConfig": {},
+      "meta": {
+        "providerType": "codex_oauth"
+      }
+    },
+    "needsRouting": true,
+    "failover": true
+  },
+  {
+    "name": "Codex native Responses",
+    "app": "codex",
+    "provider": {
+      "id": "contract-provider",
+      "name": "Codex native Responses",
+      "settingsConfig": {
+        "auth": {
+          "OPENAI_API_KEY": "fixture-key"
+        },
+        "config": "wire_api = \"responses\"\n"
+      }
+    },
+    "needsRouting": false,
+    "failover": true
+  },
+  {
+    "name": "Codex Chat conversion",
+    "app": "codex",
+    "provider": {
+      "id": "contract-provider",
+      "name": "Codex Chat conversion",
+      "settingsConfig": {},
+      "meta": {
+        "apiFormat": "openai_chat"
+      }
+    },
+    "needsRouting": true,
+    "failover": true
+  },
+  {
+    "name": "Codex Anthropic conversion",
+    "app": "codex",
+    "provider": {
+      "id": "contract-provider",
+      "name": "Codex Anthropic conversion",
+      "settingsConfig": {},
+      "meta": {
+        "apiFormat": "anthropic"
+      }
+    },
+    "needsRouting": true,
+    "failover": true
+  },
+  {
+    "name": "Codex Gemini conversion",
+    "app": "codex",
+    "provider": {
+      "id": "contract-provider",
+      "name": "Codex Gemini conversion",
+      "settingsConfig": {},
+      "meta": {
+        "apiFormat": "gemini_native"
+      }
+    },
+    "needsRouting": true,
+    "failover": true
+  },
+  {
+    "name": "Codex full URL",
+    "app": "codex",
+    "provider": {
+      "id": "contract-provider",
+      "name": "Codex full URL",
+      "settingsConfig": {},
+      "meta": {
+        "isFullUrl": true
+      }
+    },
+    "needsRouting": true,
+    "failover": true
+  },
+  {
+    "name": "Codex selected wire protocol",
+    "app": "codex",
+    "provider": {
+      "id": "contract-provider",
+      "name": "Codex selected wire protocol",
+      "settingsConfig": {
+        "config": "model_provider = \"relay\"\n[model_providers.relay]\nwire_api = \"chat\"\n"
+      }
+    },
+    "needsRouting": true,
+    "failover": true
+  },
+  {
+    "name": "Codex inactive table ignored",
+    "app": "codex",
+    "provider": {
+      "id": "contract-provider",
+      "name": "Codex inactive table ignored",
+      "settingsConfig": {
+        "config": "model_provider = \"active\"\n[model_providers.active]\nwire_api = \"responses\"\n[model_providers.inactive]\nwire_api = \"chat\"\n"
+      }
+    },
+    "needsRouting": false,
+    "failover": true
+  },
+  {
+    "name": "Codex native login",
+    "app": "codex",
+    "provider": {
+      "id": "contract-provider",
+      "name": "Codex native login",
+      "settingsConfig": {
+        "auth": {},
+        "config": ""
+      },
+      "category": "official"
+    },
+    "needsRouting": false,
+    "failover": false
+  },
+  {
+    "name": "Codex official API key",
+    "app": "codex",
+    "provider": {
+      "id": "contract-provider",
+      "name": "Codex official API key",
+      "settingsConfig": {
+        "auth": {
+          "OPENAI_API_KEY": "fixture-key"
+        },
+        "config": ""
+      },
+      "category": "official"
+    },
+    "needsRouting": false,
+    "failover": true
+  },
+  {
+    "name": "Codex managed account without category",
+    "app": "codex",
+    "provider": {
+      "id": "contract-provider",
+      "name": "Codex managed account without category",
+      "settingsConfig": {
+        "auth": {},
+        "config": ""
+      },
+      "meta": {
+        "authBinding": {
+          "source": "managed_account",
+          "authProvider": "codex_oauth",
+          "accountId": "fixture-account"
+        }
+      }
+    },
+    "needsRouting": false,
+    "failover": false
+  },
+  {
+    "name": "Codex fixed legacy official card",
+    "app": "codex",
+    "provider": {
+      "id": "codex-official",
+      "name": "Codex fixed legacy official card",
+      "settingsConfig": {
+        "auth": {
+          "OPENAI_API_KEY": "fixture-key"
+        },
+        "config": ""
+      },
+      "category": "official"
+    },
+    "needsRouting": false,
+    "failover": false
+  },
+  {
+    "name": "Codex explicit upstream disqualifies native identity",
+    "app": "codex",
+    "provider": {
+      "id": "contract-provider",
+      "name": "Codex explicit upstream disqualifies native identity",
+      "settingsConfig": {
+        "auth": {},
+        "config": "model_provider = \"relay\"\n[model_providers.relay]\nbase_url = \"https://relay.example/v1\"\nwire_api = \"responses\"\n"
+      },
+      "meta": {
+        "authBinding": {
+          "source": "managed_account",
+          "authProvider": "codex_oauth",
+          "accountId": "fixture-account"
+        }
+      }
+    },
+    "needsRouting": false,
+    "failover": true
+  }
+]

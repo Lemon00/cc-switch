@@ -36,7 +36,7 @@ import {
   orderAppIds,
 } from "@/config/appConfig";
 import { useUpdate } from "@/contexts/UpdateContext";
-import { useLastValidValue } from "@/hooks/useLastValidValue";
+import { useEnvironmentConflicts } from "@/hooks/useEnvironmentConflicts";
 import { useProfileCacheBridge } from "@/hooks/useProfileCacheBridge";
 import { useProviderActions } from "@/hooks/useProviderActions";
 import { useProxyStatus } from "@/hooks/useProxyStatus";
@@ -53,12 +53,6 @@ import {
   type AppId,
   type ProviderSwitchEvent,
 } from "@/lib/api";
-import {
-  checkAllEnvConflicts,
-  checkEnvConflicts,
-  flattenEnvConflicts,
-  summarizeEnvCheckFailures,
-} from "@/lib/api/env";
 import type { ProviderEditorSave } from "@/lib/api/providers";
 import {
   appPageBelongsTo,
@@ -94,7 +88,6 @@ import {
 } from "@/lib/toolUpdates";
 import { discardUnsavedChanges, hasUnsavedChanges } from "@/lib/unsavedChanges";
 import type { Provider, VisibleApps } from "@/types";
-import type { EnvConflict } from "@/types/env";
 import type { AppMode } from "@/types/proxy";
 import { KNOWN_APP_TYPES, type AppTypeFilter } from "@/types/usage";
 import { deepClone } from "@/utils/deepClone";
@@ -193,10 +186,6 @@ function App() {
     PROMPT_APP_IDS.includes(sharedFeatureApp) ? sharedFeatureApp : "claude",
   );
   const [isAddOpen, setIsAddOpen] = useState(false);
-  const [hasOpenedAdd, setHasOpenedAdd] = useState(false);
-  useEffect(() => {
-    if (isAddOpen) setHasOpenedAdd(true);
-  }, [isAddOpen]);
   // 供应商搜索面板：页头按钮和 ⌘F 都能打开；换应用或离开供应商页就收起
   const [providerSearchOpen, setProviderSearchOpen] = useState(false);
   const [connectionStatusSlot, setConnectionStatusSlot] =
@@ -269,15 +258,15 @@ function App() {
     provider: Provider;
     appId: AppId;
   } | null>(null);
-  const [envConflicts, setEnvConflicts] = useState<EnvConflict[]>([]);
-  const [envCheckFailure, setEnvCheckFailure] = useState<{
-    apps: string[];
-    message: string;
-  } | null>(null);
-  const [showEnvBanner, setShowEnvBanner] = useState(false);
-  const [showEnvCheckFailureBanner, setShowEnvCheckFailureBanner] =
-    useState(false);
-  const effectiveUsageProvider = useLastValidValue(usageProvider);
+  const {
+    envConflicts,
+    envCheckFailure,
+    showEnvBanner,
+    showEnvCheckFailureBanner,
+    dismissEnvBanner,
+    dismissEnvCheckFailureBanner,
+    refreshEnvConflicts,
+  } = useEnvironmentConflicts(activeApp);
   const mainScrollRef = useRef<HTMLElement>(null);
   const providerScrollContainerRef = useRef<HTMLDivElement>(null);
   useUsageCacheBridge();
@@ -363,36 +352,10 @@ function App() {
       },
     });
   };
-  useEffect(() => {
-    let unsubscribe: (() => void) | undefined;
-    let active = true;
-    const setupListener = async () => {
-      try {
-        const off = await providersApi.onSwitched(
-          async (event: ProviderSwitchEvent) => {
-            await settleProviderChange(queryClient, event.appType);
-            await invalidateProviderCaches(
-              queryClient,
-              event.appType,
-              "switch",
-            );
-          },
-        );
-        if (!active) {
-          off();
-          return;
-        }
-        unsubscribe = off;
-      } catch (error) {
-        console.error("[App] Failed to subscribe provider switch event", error);
-      }
-    };
-    void setupListener();
-    return () => {
-      active = false;
-      unsubscribe?.();
-    };
-  }, [queryClient]);
+  useTauriEvent<ProviderSwitchEvent>("provider-switched", async (event) => {
+    await settleProviderChange(queryClient, event.appType);
+    await invalidateProviderCaches(queryClient, event.appType, "switch");
+  });
   useTauriEvent<{
     id?: string;
   }>("universal-provider-synced", async (payload) => {
@@ -603,47 +566,6 @@ function App() {
     };
   }, [useAppWindowControls]);
   useEffect(() => {
-    const checkEnvOnStartup = async () => {
-      try {
-        const allResults = await checkAllEnvConflicts();
-        const failureSummary = summarizeEnvCheckFailures(allResults);
-        if (failureSummary) {
-          console.error(
-            "[App] Partial environment conflict check failures:",
-            allResults,
-          );
-          setEnvCheckFailure(failureSummary);
-          const dismissed = sessionStorage.getItem(
-            "env_check_failure_dismissed",
-          );
-          if (!dismissed) setShowEnvCheckFailureBanner(true);
-        } else {
-          setEnvCheckFailure(null);
-          setShowEnvCheckFailureBanner(false);
-        }
-        const flatConflicts = flattenEnvConflicts(allResults);
-        setEnvConflicts(flatConflicts);
-        if (flatConflicts.length > 0) {
-          const dismissed = sessionStorage.getItem("env_banner_dismissed");
-          if (!dismissed) {
-            setShowEnvBanner(true);
-          }
-        }
-      } catch (error) {
-        console.error(
-          "[App] Failed to check environment conflicts on startup:",
-          error,
-        );
-        setEnvCheckFailure({
-          apps: [],
-          message: extractErrorMessage(error) || String(error),
-        });
-        setShowEnvCheckFailureBanner(true);
-      }
-    };
-    checkEnvOnStartup();
-  }, []);
-  useEffect(() => {
     const checkMigration = async () => {
       try {
         const migrated = await invoke<boolean>("get_migration_result");
@@ -686,57 +608,6 @@ function App() {
     };
     checkSkillsMigration();
   }, [t, queryClient]);
-  useEffect(() => {
-    const checkEnvOnSwitch = async () => {
-      if (activeApp === "dsh" || activeApp === "agy") return;
-      try {
-        const conflicts = await checkEnvConflicts(activeApp);
-        // 该应用检查成功：从失败汇总里摘掉它；整批失败（apps 为空）也一并清掉
-        setEnvCheckFailure((prev) => {
-          if (!prev) return null;
-          if (prev.apps.length === 0) return null;
-          if (!prev.apps.includes(activeApp)) return prev;
-          const apps = prev.apps.filter((app) => app !== activeApp);
-          return apps.length === 0 ? null : { apps, message: prev.message };
-        });
-        if (conflicts.length > 0) {
-          setEnvConflicts((prev) => {
-            const existingKeys = new Set(
-              prev.map((c) => `${c.varName}:${c.sourcePath}`),
-            );
-            const newConflicts = conflicts.filter(
-              (c) => !existingKeys.has(`${c.varName}:${c.sourcePath}`),
-            );
-            return [...prev, ...newConflicts];
-          });
-          const dismissed = sessionStorage.getItem("env_banner_dismissed");
-          if (!dismissed) {
-            setShowEnvBanner(true);
-          }
-        }
-      } catch (error) {
-        console.error(
-          "[App] Failed to check environment conflicts on app switch:",
-          error,
-        );
-        const detail = extractErrorMessage(error) || String(error);
-        setEnvCheckFailure((prev) => {
-          const apps = prev?.apps.includes(activeApp)
-            ? prev.apps
-            : [...(prev?.apps ?? []), activeApp];
-          return {
-            apps,
-            message: prev?.message
-              ? `${prev.message}\n${activeApp}: ${detail}`
-              : `${activeApp}: ${detail}`,
-          };
-        });
-        const dismissed = sessionStorage.getItem("env_check_failure_dismissed");
-        if (!dismissed) setShowEnvCheckFailureBanner(true);
-      }
-    };
-    checkEnvOnSwitch();
-  }, [activeApp]);
   const currentViewRef = useRef(currentView);
   const managementBusy =
     mcpManagementBusy || skillsNavigationBusy || promptNavigationBusy;
@@ -829,7 +700,6 @@ function App() {
     setCurrentView("providers");
     return true;
   };
-  /** 应用内页签（OpenClaw/Hermes）统一走未保存保护，不得直接 setCurrentView */
   const changeAppView = (view: View) => {
     if (currentViewRef.current === view) return;
     if (confirmLeave(() => changeAppView(view))) return;
@@ -939,13 +809,17 @@ function App() {
     provider,
     originalId,
     editorSave,
+    expectedProvider,
   }: {
     provider: Provider;
     originalId?: string;
     editorSave?: ProviderEditorSave;
+    expectedProvider?: Provider;
   }) => {
-    await updateProvider(provider, originalId, editorSave);
-    editProviderStore.close();
+    const request = editProviderStore.getSnapshot();
+    await updateProvider(provider, originalId, editorSave, expectedProvider);
+    // A save can finish after navigation or reopening the same provider.
+    if (editProviderStore.getSnapshot() === request) editProviderStore.close();
   };
   // 累加式应用的「已添加」和「默认」都现读客户端文件，移除前后重读一遍
   const refreshAdditiveLiveState = (app: AppId) =>
@@ -956,8 +830,6 @@ function App() {
     setConfirmActionPending(true);
     try {
       if (action === "remove") {
-        // Remove from live config only (for additive mode apps like OpenCode/OpenClaw)
-        // Does NOT delete from database - provider remains in the list
         try {
           const removed = await providersApi.removeFromLiveConfig(
             provider.id,
@@ -1198,8 +1070,6 @@ function App() {
       );
     }
   };
-  // ─── 应用页 ─────────────────────────────────────────────────────────────
-  // 应用页 ⋯ →「查看此应用的用量」：带上这个应用的筛选（Claude Desktop 的流量并在 Claude 里）
   const usageAppOf = (app: AppId): AppTypeFilter | null => {
     const type = sharedFeatureAppOf(app);
     return (KNOWN_APP_TYPES as ReadonlyArray<string>).includes(type)
@@ -1314,11 +1184,6 @@ function App() {
       }
     />
   );
-  // OpenClaw / Hermes 没有模式 tab，那一行放它们自己的页面导航。
-  // 换整块内容的是页面导航，用下划线页签；分段控件只留给模式和页内筛选。
-  const renderAppSegments = () => {
-    return null;
-  };
   const listCallbacks = {
     onEdit: (provider: Provider) =>
       editProviderStore.open(provider, currentModeView),
@@ -1455,7 +1320,7 @@ function App() {
     return (
       <>
         {renderAppPageHeader()}
-        {renderAppSegments()}
+
         {null}
         {body}
       </>
@@ -1595,41 +1460,13 @@ function App() {
                 title={t("env.checkFailed.title", {
                   defaultValue: "部分应用的环境变量检查失败",
                 })}
-                onDismiss={() => {
-                  setShowEnvCheckFailureBanner(false);
-                  sessionStorage.setItem("env_check_failure_dismissed", "true");
-                }}
+                onDismiss={dismissEnvCheckFailureBanner}
                 dismissLabel={t("common.close")}
                 actions={
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={() => {
-                      void (async () => {
-                        try {
-                          const allResults = await checkAllEnvConflicts();
-                          const failureSummary =
-                            summarizeEnvCheckFailures(allResults);
-                          setEnvCheckFailure(failureSummary);
-                          setShowEnvCheckFailureBanner(Boolean(failureSummary));
-                          const flatConflicts = flattenEnvConflicts(allResults);
-                          setEnvConflicts(flatConflicts);
-                          if (flatConflicts.length > 0) {
-                            setShowEnvBanner(true);
-                          }
-                        } catch (error) {
-                          console.error(
-                            "[App] Failed to retry environment conflict check:",
-                            error,
-                          );
-                          setEnvCheckFailure({
-                            apps: [],
-                            message:
-                              extractErrorMessage(error) || String(error),
-                          });
-                        }
-                      })();
-                    }}
+                    onClick={() => void refreshEnvConflicts()}
                   >
                     {t("common.retry")}
                   </Button>
@@ -1648,42 +1485,8 @@ function App() {
           {showEnvBanner && envConflicts.length > 0 && (
             <EnvWarningBanner
               conflicts={envConflicts}
-              onDismiss={() => {
-                setShowEnvBanner(false);
-                sessionStorage.setItem("env_banner_dismissed", "true");
-              }}
-              onDeleted={async () => {
-                try {
-                  const allResults = await checkAllEnvConflicts();
-                  const failureSummary = summarizeEnvCheckFailures(allResults);
-                  if (failureSummary) {
-                    console.error(
-                      "[App] Partial environment conflict check failures:",
-                      allResults,
-                    );
-                    setEnvCheckFailure(failureSummary);
-                    setShowEnvCheckFailureBanner(true);
-                  } else {
-                    setEnvCheckFailure(null);
-                    setShowEnvCheckFailureBanner(false);
-                  }
-                  const flatConflicts = flattenEnvConflicts(allResults);
-                  setEnvConflicts(flatConflicts);
-                  if (flatConflicts.length === 0) {
-                    setShowEnvBanner(false);
-                  }
-                } catch (error) {
-                  console.error(
-                    "[App] Failed to re-check conflicts after deletion:",
-                    error,
-                  );
-                  setEnvCheckFailure({
-                    apps: [],
-                    message: extractErrorMessage(error) || String(error),
-                  });
-                  setShowEnvCheckFailureBanner(true);
-                }
-              }}
+              onDismiss={dismissEnvBanner}
+              onDeleted={() => void refreshEnvConflicts()}
             />
           )}
           <div
@@ -1702,7 +1505,7 @@ function App() {
       </div>
 
       <Suspense fallback={null}>
-        {(isAddOpen || hasOpenedAdd) && (
+        {isAddOpen && (
           <AddProviderDialog
             open={isAddOpen}
             onOpenChange={setIsAddOpen}
@@ -1720,10 +1523,10 @@ function App() {
           currentProviderId={currentProviderId}
         />
 
-        {effectiveUsageProvider && (
+        {usageProvider && (
           <UsageScriptModal
-            key={effectiveUsageProvider.id}
-            provider={effectiveUsageProvider}
+            key={JSON.stringify([activeApp, usageProvider.id])}
+            provider={usageProvider}
             appId={activeApp}
             isOpen={Boolean(usageProvider)}
             onClose={() => setUsageProvider(null)}

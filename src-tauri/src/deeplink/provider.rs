@@ -103,10 +103,6 @@ pub fn import_provider_from_deeplink(
 
     let provider_id = provider.id.clone();
 
-    // `enabled` 是确认框里「导入后立即切换 / 添加到应用」开关的值（链接里的 `enabled` 只是它的
-    // 初始值）。累加式应用（OpenCode、OpenClaw、Hermes、Pi）没有「切换」：开关决定这家要不要
-    // 写进应用的配置文件；旧链接没写时照旧写进去。切换式应用开关关闭时只存进列表：`add` 在
-    // 还没有当前供应商时会让这家直接生效，所以走不写客户端配置的路径。
     let additive = app_type.is_additive_mode();
     let activate = if additive {
         merged_request.enabled.unwrap_or(true)
@@ -193,11 +189,6 @@ impl ApiFormat {
         }
     }
 
-    /// 这个格式在应用里对应的值；应用不支持这种接口时为 `None`。
-    ///
-    /// Claude Code、Codex、Grok Build 写进 `meta.apiFormat`（非原生格式由本地路由转换）；
-    /// 其余应用写进各自配置里选择协议的字段：OpenCode 的 `npm`、OpenClaw / Pi 的 `api`、
-    /// Hermes 的 `api_mode`。Gemini CLI 只有原生接口。
     fn native_value(self, app_type: &AppType) -> Option<&'static str> {
         use ApiFormat::*;
         match (app_type, self) {
@@ -263,15 +254,6 @@ fn native_protocol(app_type: &AppType, api_format: Option<ApiFormat>) -> &'stati
         .unwrap_or_default()
 }
 
-/// 累加式应用读配置时会解释的字符串写法，链接带了就拒绝导入。
-///
-/// - Pi：`apiKey` 以 `!` 开头会被当成 shell 命令执行；`$NAME`、`${NAME}` 会换成环境变量。
-/// - OpenCode：`{env:NAME}` 读环境变量，`{file:path}` 读本机文件。
-/// - OpenClaw、Hermes：`${NAME}` 读环境变量。
-///
-/// 链接是不可信输入：这些写法会让客户端执行链接里的命令，或把本机的密钥、文件内容随请求
-/// 发到链接给的地址。确认框把 Key 打码显示，用户也看不出来，所以在后端拒绝。
-/// 名称、地址、Key、模型都会写进这些应用的配置，都要查。
 pub(super) fn check_link_values(
     app_type: &AppType,
     request: &DeepLinkImportRequest,
@@ -299,8 +281,6 @@ pub(super) fn check_link_values(
     Ok(())
 }
 
-/// 值里有没有环境变量或文件引用。`${` 和 OpenCode 的 `{env:` / `{file:` 对所有累加式应用
-/// 都拒绝；Pi 还会展开不带花括号的 `$NAME`。
 fn has_dynamic_reference(value: &str) -> bool {
     value.contains("${") || value.contains("{env:") || value.contains("{file:")
 }
@@ -339,8 +319,6 @@ pub(crate) fn build_provider_from_request(
 
     // Build usage script configuration if provided
     let mut meta = build_provider_meta(app_type, request)?;
-    // Claude Code、Codex、Grok Build 的格式记在 meta 上：非原生格式的卡片会带「需要路由」，
-    // 切过去时由本地路由转换。链接没写时不加这个字段，和旧链接导入的行一致。
     if matches!(app_type, AppType::Claude | AppType::Codex) {
         if let Some(value) = api_format.and_then(|format| format.native_value(app_type)) {
             meta.get_or_insert_with(ProviderMeta::default).api_format = Some(value.to_string());
@@ -920,7 +898,6 @@ fn merge_codex_config(
             request.api_key = Some(api_key.to_string());
         }
     }
-    // 只给了 env_key：Key 在本机环境变量里，不能从不可信的链接导入（同 Grok Build）
     if request.api_key.as_ref().is_none_or(|s| s.is_empty())
         && link.as_ref().is_some_and(|link| link.declares_env_key)
     {
@@ -984,10 +961,6 @@ fn merge_agy_config(
     merge_agy_env_config(request, env)
 }
 
-/// Merge configuration for additive mode apps (OpenClaw, OpenCode)
-///
-/// These apps use JSON config directly, so we only extract common fields
-/// (api_key, endpoint, model) from the config if not already set in URL params.
 fn merge_additive_config(
     request: &mut DeepLinkImportRequest,
     config: &serde_json::Value,

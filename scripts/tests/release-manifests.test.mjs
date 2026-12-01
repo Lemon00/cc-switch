@@ -125,6 +125,25 @@ test("standalone CLI-only releases work, including optional Windows builds", (t)
   assert.equal(manifest.files[0].kind, "cli");
 });
 
+test("download hashes cover empty files and binary data spanning multiple read buffers", (t) => {
+  const f = fixture(t);
+  const binary = Buffer.alloc(3 * 64 * 1024 + 17);
+  for (let i = 0; i < binary.length; i++) binary[i] = i % 251;
+  const entries = [
+    ["cc-switch-cli", Buffer.alloc(0)],
+    ["CC-Switch-v1.0.0-Windows.msi", binary],
+  ];
+  for (const [name, content] of entries) writeFileSync(join(f.assets, name), content);
+  const result = generate(f);
+  assert.equal(result.status, 0, result.stderr);
+  const manifest = JSON.parse(readFileSync(f.output, "utf8"));
+  for (const [name, content] of entries) {
+    const file = manifest.files.find((entry) => entry.name === name);
+    assert.equal(file.size, content.length);
+    assert.equal(file.sha256, createHash("sha256").update(content).digest("hex"));
+  }
+});
+
 test("tag path segments and filenames are URL encoded without losing release identity", (t) => {
   const f = fixture(t);
   const releaseTag = "v1.0.0/test #1";

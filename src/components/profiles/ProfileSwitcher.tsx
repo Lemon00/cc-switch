@@ -82,10 +82,11 @@ function ProfileSwitcherSession({ activeApp }: ProfileSwitcherProps) {
   }
   const profiles = data?.profiles ?? [];
   const currentId = data?.currentIds?.[CURRENT_ID_KEY[scope]] ?? null;
+  const pendingId = data?.pendingIds?.[CURRENT_ID_KEY[scope]] ?? null;
   const currentProfile = profiles.find((p) => p.id === currentId);
   const handleApply = (id: string) => {
     setOpen(false);
-    if (id !== currentId) {
+    if (id !== currentId || pendingId) {
       applyMutation.mutate({ id, scope });
     }
   };
@@ -133,6 +134,14 @@ function ProfileSwitcherSession({ activeApp }: ProfileSwitcherProps) {
             <span className="max-w-[9rem] truncate">
               {currentProfile?.name ?? t("profiles.none")}
             </span>
+            {pendingId && (
+              <span
+                className="text-xs text-amber-600"
+                title={t("profiles.retryHint")}
+              >
+                {t("profiles.incomplete")}
+              </span>
+            )}
             <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 opacity-50" />
           </button>
         </PopoverTrigger>
@@ -165,6 +174,11 @@ function ProfileSwitcherSession({ activeApp }: ProfileSwitcherProps) {
                         )}
                       />
                       <span className="truncate">{profile.name}</span>
+                      {pendingId === profile.id && (
+                        <span className="ml-auto shrink-0 pl-2 text-xs text-amber-600">
+                          {t("profiles.retryApply")}
+                        </span>
+                      )}
                       {!hasScopeSnapshot(profile, scope) && (
                         <span className="ml-auto shrink-0 pl-2 text-xs text-fg-2">
                           {t("profiles.noSnapshotForScope")}
@@ -187,7 +201,7 @@ function ProfileSwitcherSession({ activeApp }: ProfileSwitcherProps) {
                   <Plus className="mr-2 h-4 w-4 shrink-0" />
                   {t("profiles.createFromCurrent")}
                 </CommandItem>
-                {currentId && (
+                {(currentId || pendingId) && (
                   <CommandItem
                     value="__clear__"
                     keywords={[t("profiles.none")]}

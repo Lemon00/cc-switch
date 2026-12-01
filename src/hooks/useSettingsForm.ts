@@ -28,6 +28,28 @@ function sameSettingValue(
 export type SettingsFormState = Omit<Settings, "language"> & {
   language: Language;
 };
+
+function normalizeSettingsForm(
+  data: Settings,
+  fallbackLanguage: Language,
+): SettingsFormState {
+  return {
+    ...data,
+    showInTray: data.showInTray ?? true,
+    minimizeToTrayOnClose: data.minimizeToTrayOnClose ?? true,
+    useAppWindowControls: data.useAppWindowControls ?? false,
+    enableClaudePluginIntegration: data.enableClaudePluginIntegration ?? false,
+    silentStartup: data.silentStartup ?? false,
+    skipClaudeOnboarding: data.skipClaudeOnboarding ?? false,
+    preserveCodexOfficialAuthOnSwitch:
+      data.preserveCodexOfficialAuthOnSwitch ?? false,
+    unifyCodexSessionHistory: data.unifyCodexSessionHistory ?? false,
+    codexStackClassicTools: data.codexStackClassicTools ?? true,
+    ...sanitizeDirectoryFields(data),
+    language: normalizeLanguage(data.language ?? fallbackLanguage),
+  };
+}
+
 export interface UseSettingsFormResult {
   settings: SettingsFormState | null;
   isLoading: boolean;
@@ -79,25 +101,7 @@ export function useSettingsForm(): UseSettingsFormResult {
   // 初始化设置数据
   useEffect(() => {
     if (!data) return;
-    const normalizedLanguage = normalizeLanguage(
-      data.language ?? readPersistedLanguage(),
-    );
-    const normalized: SettingsFormState = {
-      ...data,
-      showInTray: data.showInTray ?? true,
-      minimizeToTrayOnClose: data.minimizeToTrayOnClose ?? true,
-      useAppWindowControls: data.useAppWindowControls ?? false,
-      enableClaudePluginIntegration:
-        data.enableClaudePluginIntegration ?? false,
-      silentStartup: data.silentStartup ?? false,
-      skipClaudeOnboarding: data.skipClaudeOnboarding ?? false,
-      preserveCodexOfficialAuthOnSwitch:
-        data.preserveCodexOfficialAuthOnSwitch ?? false,
-      unifyCodexSessionHistory: data.unifyCodexSessionHistory ?? false,
-      codexStackClassicTools: data.codexStackClassicTools ?? true,
-      ...sanitizeDirectoryFields(data),
-      language: normalizedLanguage,
-    };
+    const normalized = normalizeSettingsForm(data, readPersistedLanguage());
     for (const [key, value] of draftsRef.current) {
       if (sameSettingValue(key, value, normalized[key])) {
         draftsRef.current.delete(key);
@@ -109,7 +113,7 @@ export function useSettingsForm(): UseSettingsFormResult {
     };
     savedSettingsRef.current = normalized;
     setSettingsState(refreshed);
-    initialLanguageRef.current = normalizedLanguage;
+    initialLanguageRef.current = normalized.language;
     syncLanguage(refreshed.language);
   }, [data, readPersistedLanguage, syncLanguage]);
   const updateSettings = useCallback(
@@ -155,30 +159,15 @@ export function useSettingsForm(): UseSettingsFormResult {
   const resetSettings = useCallback(
     (serverData: Settings | null) => {
       if (!serverData) return;
-      const normalizedLanguage = normalizeLanguage(
-        serverData.language ?? readPersistedLanguage(),
+      const normalized = normalizeSettingsForm(
+        serverData,
+        readPersistedLanguage(),
       );
-      const normalized: SettingsFormState = {
-        ...serverData,
-        showInTray: serverData.showInTray ?? true,
-        minimizeToTrayOnClose: serverData.minimizeToTrayOnClose ?? true,
-        useAppWindowControls: serverData.useAppWindowControls ?? false,
-        enableClaudePluginIntegration:
-          serverData.enableClaudePluginIntegration ?? false,
-        silentStartup: serverData.silentStartup ?? false,
-        skipClaudeOnboarding: serverData.skipClaudeOnboarding ?? false,
-        preserveCodexOfficialAuthOnSwitch:
-          serverData.preserveCodexOfficialAuthOnSwitch ?? false,
-        unifyCodexSessionHistory: serverData.unifyCodexSessionHistory ?? false,
-        codexStackClassicTools: serverData.codexStackClassicTools ?? true,
-        ...sanitizeDirectoryFields(serverData),
-        language: normalizedLanguage,
-      };
       draftsRef.current.clear();
       savedSettingsRef.current = normalized;
       setSettingsState(normalized);
-      initialLanguageRef.current = normalizedLanguage;
-      syncLanguage(normalizedLanguage);
+      initialLanguageRef.current = normalized.language;
+      syncLanguage(normalized.language);
     },
     [readPersistedLanguage, syncLanguage],
   );

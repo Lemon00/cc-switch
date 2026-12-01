@@ -16,10 +16,11 @@
 pub mod keychain;
 pub mod oauth;
 pub mod quota;
+mod refresh;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -153,6 +154,8 @@ pub struct AgyAccountManager {
     /// 账号表；同时充当所有改动（含写钥匙串）的互斥锁
     store: Mutex<StoreFile>,
     pending: Mutex<HashMap<String, PendingLogin>>,
+    /// 同账号的令牌刷新串行；空闲锁只保留弱引用，下次使用时回收。
+    refresh_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     /// 读取/解析 `agy_accounts.json` 失败时禁止 persist，避免空表覆盖原文件。
     load_failed: bool,
 }
@@ -185,6 +188,7 @@ impl AgyAccountManager {
             login,
             store: Mutex::new(store),
             pending: Mutex::new(HashMap::new()),
+            refresh_locks: Mutex::new(HashMap::new()),
             load_failed,
         }
     }
@@ -426,7 +430,7 @@ impl AgyAccountManager {
         match quota::fetch(&token).await {
             Ok(tiers) => Ok(tiers),
             Err(quota::QuotaError::Unauthorized) => {
-                let token = self.refresh_account(account_id).await?;
+                let token = self.refresh_account(account_id, Some(&token)).await?;
                 quota::fetch(&token)
                     .await
                     .map_err(|error| AccountQuotaError::Failed(error.to_string()))
@@ -489,44 +493,7 @@ impl AgyAccountManager {
                 return Ok(token.to_string());
             }
         }
-        self.refresh_account(account_id).await
-    }
-
-    /// 续期并存回 CC Switch 的副本（不写钥匙串）。续期时不持锁，存回前确认副本没被换掉。
-    async fn refresh_account(&self, account_id: &str) -> Result<String, AccountQuotaError> {
-        let refresh_token = {
-            let store = self.store.lock().await;
-            let account = store
-                .accounts
-                .get(account_id)
-                .ok_or(AccountQuotaError::NotFound)?;
-            refresh_token_of(&account.credential)
-                .ok_or(AccountQuotaError::NeedsReauth)?
-                .to_string()
-        };
-        let outcome = oauth::refresh(&refresh_token).await;
-        let mut current = self.store.lock().await;
-        let mut store = current.clone();
-        let account = store
-            .accounts
-            .get_mut(account_id)
-            .filter(|account| refresh_token_of(&account.credential) == Some(refresh_token.as_str()))
-            .ok_or(AccountQuotaError::NotFound)?;
-        let result = match outcome {
-            Ok(tokens) => {
-                oauth::apply_refresh(&mut account.credential, &tokens);
-                Ok(tokens.access_token)
-            }
-            Err(AgyOAuthError::InvalidGrant) => {
-                account.requires_reauth = true;
-                Err(AccountQuotaError::NeedsReauth)
-            }
-            Err(error) => return Err(AccountQuotaError::Failed(error.to_string())),
-        };
-        self.persist(&store)
-            .map_err(|error| AccountQuotaError::Failed(error.to_string()))?;
-        *current = store;
-        result
+        self.refresh_account(account_id, None).await
     }
 
     // ---------- 内部 ----------

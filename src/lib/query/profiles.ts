@@ -9,9 +9,13 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { invalidateQueriesAfterChange } from "./invalidation";
+import {
+  invalidateQueriesAfterChange,
+  resetQueriesAfterIdentityChange,
+} from "./invalidation";
 import { claudeLoginQueryKeys } from "./providerCache";
 import { proxyKeys } from "./proxy";
+import { nativeIdentityQueryKeys } from "./subscriptionKeys";
 /** UI 和托盘应用 Profile 共用同一份失效清单。旧事件无 scope 时刷新所有受支持分组。 */
 export async function invalidateProfileCaches(
   queryClient: QueryClient,
@@ -19,8 +23,12 @@ export async function invalidateProfileCaches(
 ) {
   const scopes: ProfileScope[] = ["claude", "codex"];
   const apps = scope && scopes.includes(scope) ? [scope] : scopes;
-  await Promise.all(
-    [
+  await Promise.all([
+    resetQueriesAfterIdentityChange(
+      queryClient,
+      apps.flatMap(nativeIdentityQueryKeys),
+    ),
+    ...[
       ["profiles"],
       ["mcp", "all"],
       ["skills"],
@@ -32,7 +40,7 @@ export async function invalidateProfileCaches(
     ].map((queryKey) =>
       invalidateQueriesAfterChange(queryClient, { queryKey }),
     ),
-  );
+  ]);
 }
 const updateTrayMenuSafely = async () => {
   try {

@@ -3,6 +3,8 @@ import type { AppId } from "@/lib/api/types";
 import type { SubscriptionQuota } from "@/types/subscription";
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import { proxyKeys } from "./proxyKeys";
+import { nativeIdentityQueryKeys } from "./subscriptionKeys";
+import { resetQueriesAfterIdentityChange } from "./invalidation";
 import { usageKeys } from "./usageKeys";
 export type ProviderChange =
   | "add"
@@ -14,8 +16,24 @@ export type ProviderChange =
 /** Switching or reapplying a bound Claude card can replace the native login. */
 export const claudeLoginQueryKeys = [
   ["managed-auth-status", "claude_official"],
-  ["claude_official", "default_plan"],
 ] as const;
+/** Removed/renamed IDs must not leave credentials-derived usage or health snapshots behind. */
+export async function removeProviderDetailCaches(
+  client: QueryClient,
+  app: AppId,
+  providerIds: readonly string[],
+) {
+  const keys = [...new Set(providerIds)].flatMap((id) => [
+    usageKeys.script(id, app),
+    usageKeys.limits(id, app),
+    ["providerHealth", id, app] as const,
+    ["circuitBreakerStats", id, app] as const,
+  ]);
+  await Promise.all(
+    keys.map((queryKey) => client.cancelQueries({ queryKey, exact: true })),
+  );
+  for (const queryKey of keys) client.removeQueries({ queryKey, exact: true });
+}
 /** Shared by mutations, confirmation dialogs and backend/tray events. */
 export async function invalidateProviderCaches(
   client: QueryClient,
@@ -23,6 +41,9 @@ export async function invalidateProviderCaches(
   change: ProviderChange,
   providerIds: readonly string[] = [],
 ) {
+  if (change === "delete") {
+    await removeProviderDetailCaches(client, app, providerIds);
+  }
   const keys: QueryKey[] = [["providers", app]];
   if (
     isProxyAppId(app) &&
@@ -49,13 +70,18 @@ export async function invalidateProviderCaches(
   if (app === "claude" && ["switch", "mode", "update"].includes(change)) {
     keys.push(...claudeLoginQueryKeys);
   }
+  const identityKeys = ["switch", "mode", "update", "live"].includes(change)
+    ? nativeIdentityQueryKeys(app)
+    : [];
   if (change === "update") {
-    for (const id of new Set(providerIds)) keys.push(usageKeys.script(id, app));
+    for (const id of new Set(providerIds))
+      identityKeys.push(usageKeys.script(id, app));
   }
   // invalidateQueries alone reuses an initial request with no cached data.
   // Cancel first so a pre-write snapshot cannot clear the invalidation later.
   await Promise.all(keys.map((queryKey) => client.cancelQueries({ queryKey })));
   await Promise.all([
+    resetQueriesAfterIdentityChange(client, identityKeys),
     ...keys.map((queryKey) => client.invalidateQueries({ queryKey })),
     ...(change === "switch"
       ? [

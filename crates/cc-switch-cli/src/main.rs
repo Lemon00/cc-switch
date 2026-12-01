@@ -30,6 +30,7 @@
 
 use std::env;
 use std::fs::{self, OpenOptions};
+use std::io::IsTerminal;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{exit, Child, Command, Stdio};
@@ -43,6 +44,7 @@ use cc_switch_core::proxy::providers::codex_oauth_auth::CodexOAuthManager;
 
 use cc_switch_core::{config, frontend_apps, AppState, AppType, ProviderService};
 
+mod provider_display;
 mod tui;
 
 #[cfg(windows)]
@@ -633,47 +635,12 @@ fn parse_bool(s: &str) -> Result<bool, String> {
     }
 }
 
-/// 终端显示列宽：CJK / 全角 / emoji 占 2 列，组合符号和控制字符不占列。
-/// 只用于把 `provider list` 的列对齐，不引入 unicode-width 依赖。
-fn char_width(c: char) -> usize {
-    let u = c as u32;
-    if u == 0 || u < 0x20 || (0x7f..0xa0).contains(&u) {
-        return 0;
-    }
-    if (0x0300..=0x036f).contains(&u)
-        || (0x1ab0..=0x1aff).contains(&u)
-        || (0x1dc0..=0x1dff).contains(&u)
-        || (0xfe00..=0xfe0f).contains(&u)
-        || (0xfe20..=0xfe2f).contains(&u)
-    {
-        return 0;
-    }
-    if (0x1100..=0x115f).contains(&u)
-        || (0x2e80..=0x303e).contains(&u)
-        || (0x3041..=0x33ff).contains(&u)
-        || (0x3400..=0x4dbf).contains(&u)
-        || (0x4e00..=0x9fff).contains(&u)
-        || (0xa000..=0xa4cf).contains(&u)
-        || (0xac00..=0xd7a3).contains(&u)
-        || (0xf900..=0xfaff).contains(&u)
-        || (0xfe10..=0xfe19).contains(&u)
-        || (0xfe30..=0xfe6f).contains(&u)
-        || (0xff00..=0xff60).contains(&u)
-        || (0xffe0..=0xffe6).contains(&u)
-        || (0x1f300..=0x1faff).contains(&u)
-        || (0x20000..=0x3fffd).contains(&u)
-    {
-        return 2;
-    }
-    1
-}
-
 fn display_width(s: &str) -> usize {
-    s.chars().map(char_width).sum()
+    unicode_width::UnicodeWidthStr::width(s)
 }
 
 fn pad_display(s: &str, width: usize) -> String {
-    format!("{s}{}", " ".repeat(width.saturating_sub(display_width(s))))
+    provider_display::pad(s, width)
 }
 
 /// CLI 代理状态事件的 sink：没有前端可推，写到 stderr（低频事件）。
@@ -1027,6 +994,23 @@ fn cmd_provider(state: &AppState, app: AppType, args: &[String]) {
                 Err(e) => err(&format!("列供应商失败: {e}")),
             };
             let current = ProviderService::current(state, app.clone()).unwrap_or_default();
+            if std::io::stdout().is_terminal() {
+                let width = crossterm::terminal::size().map_or(80, |(w, _)| w as usize);
+                let color =
+                    env::var_os("NO_COLOR").is_none() && env::var("TERM").as_deref() != Ok("dumb");
+                print!(
+                    "{}",
+                    provider_display::terminal_list(
+                        &list.values().collect::<Vec<_>>(),
+                        &current,
+                        &app,
+                        width,
+                        color,
+                    )
+                );
+                return;
+            }
+
             if list.is_empty() {
                 println!("（{} 暂无供应商）", app.as_str());
                 return;
@@ -1056,7 +1040,7 @@ fn cmd_provider(state: &AppState, app: AppType, args: &[String]) {
                     "{}  {}  {}",
                     pad_display(mark, 4),
                     pad_display(id, id_width),
-                    p.name
+                    provider_display::clean(&p.name)
                 );
             }
         }

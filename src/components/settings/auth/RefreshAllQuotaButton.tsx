@@ -14,7 +14,6 @@ const QUOTA_SERVICES = new Set([
 
   "codex_oauth",
 
-  "kimi_oauth",
   "agy_oauth",
 ]);
 function isAccountQuotaQuery({ queryKey }: Query): boolean {

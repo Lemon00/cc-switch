@@ -71,7 +71,7 @@ describe("ProviderCardActions — mode items in the more menu", () => {
           label: "providerCard.action.setDefault",
           onSelect,
           submenu: {
-            title: "openclaw.selectDefaultModel",
+            title: "Select default model",
             options: [
               {
                 key: "m-1",
@@ -89,7 +89,7 @@ describe("ProviderCardActions — mode items in the more menu", () => {
     expect(trigger).toHaveTextContent("providerCard.action.setDefault");
     await user.click(trigger);
     const submenu = (await screen.findAllByRole("menu")).at(-1)!;
-    expect(submenu).toHaveTextContent("openclaw.selectDefaultModel");
+    expect(submenu).toHaveTextContent("Select default model");
     // jsdom 里点子菜单项不会触发选择，改用键盘选
     fireEvent.keyDown(within(submenu).getByRole("menuitem", { name: "m-2" }), {
       key: "Enter",

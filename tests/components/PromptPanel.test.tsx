@@ -204,6 +204,7 @@ describe("PromptPanel", () => {
       displayPath: `~/.${app}/CLAUDE.md`,
     }));
     vi.spyOn(promptsApi, "getPrompts").mockResolvedValue({});
+    vi.spyOn(promptsApi, "getSummaries").mockResolvedValue({});
     vi.spyOn(promptsApi, "upsertPrompt").mockResolvedValue(undefined);
     vi.spyOn(promptsApi, "enablePrompt").mockResolvedValue(undefined);
     vi.spyOn(promptsApi, "deletePrompt").mockResolvedValue(undefined);
@@ -395,7 +396,7 @@ describe("PromptPanel", () => {
     ).not.toBeInTheDocument();
   });
   it("copies a prompt to supported apps without same-name prompts", async () => {
-    vi.mocked(promptsApi.getPrompts).mockImplementation(
+    vi.mocked(promptsApi.getSummaries).mockImplementation(
       async (app): Promise<Record<string, Prompt>> =>
         app === "codex"
           ? {

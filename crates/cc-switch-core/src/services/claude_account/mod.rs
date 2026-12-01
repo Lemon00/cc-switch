@@ -137,7 +137,7 @@ pub struct ClaudeAccountManager {
     ended: std::sync::Mutex<HashMap<String, FlowEnd>>,
 }
 
-/// 账号表文件的进程内互斥：管理器和切换（收录默认槽位里原来的登录）都会改它。
+/// 账号表文件的进程内互斥：管理器和记套餐（[`note_plan`]）都会改它。
 /// 改之前先从磁盘重读，改完立刻落盘，中间不跨 await。
 static STORE_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -190,13 +190,15 @@ pub fn sync_shared(config_dir: &Path) {
 
 /// 同步本机全部账号目录的共享层（启动时、MCP 同步后）。
 pub fn sync_all_shared(data_dir: &Path) {
-    let _ = sync_all_shared_checked(data_dir);
+    if let Err(error) = sync_all_shared_checked(data_dir) {
+        log::warn!("[ClaudeAccount] 同步全部账号共享层失败: {error}");
+    }
 }
 
 /// 与 [`sync_all_shared`] 相同，但任一账号镜像失败时返回错误（MCP 写路径用，避免
 /// 主 `.claude.json` 已回滚 / DB 已提交而账号目录仍是半新半旧）。
 pub fn sync_all_shared_checked(data_dir: &Path) -> Result<(), crate::error::AppError> {
-    let store = load_store(data_dir);
+    let store = load_store_checked(data_dir)?;
     let mut errors = Vec::new();
     for data in store.accounts.values() {
         if !layout::valid_local_id(&data.local_id) {
@@ -442,6 +444,8 @@ impl ClaudeAccountManager {
                 if let Some(plan) = snapshot::dir_plan(&config_dir) {
                     note_plan(&data_dir, &key, &plan);
                 }
+                // 切卡时暂存过这个号的登录（当时还没收录）：现在有正式的账号目录了，暂存的删掉
+                snapshot::discard_stash_of(&data_dir, &key);
             })
             .await;
         }
@@ -501,21 +505,16 @@ impl ClaudeAccountManager {
 
     // ---------- 列表、删除、解析 ----------
 
-    pub async fn list(&self) -> Vec<ClaudeAccount> {
-        let accounts: Vec<(String, AccountData)> = {
-            let mut store = self.store.lock().await;
-            // 切换时可能收录了新账号（默认槽位里原来的登录）
-            *store = load_store(&self.data_dir);
-            store
-                .accounts
-                .iter()
-                .map(|(key, data)| (key.clone(), data.clone()))
-                .collect()
-        };
+    pub async fn list(&self) -> Result<Vec<ClaudeAccount>, AppError> {
+        let _store = self.store.lock().await;
         let data_dir = self.data_dir.clone();
         tokio::task::spawn_blocking(move || {
+            // The file is authoritative. A failed read must not replace the last
+            // trusted status with an apparently successful empty account list.
+            let store = load_store_checked(&data_dir)?;
             let expiry = snapshot::load_state(&data_dir).login_expiry;
-            let mut list: Vec<ClaudeAccount> = accounts
+            let mut list: Vec<ClaudeAccount> = store
+                .accounts
                 .iter()
                 .map(|(key, data)| {
                     let mut account = to_account(key, data, &data_dir);
@@ -527,10 +526,10 @@ impl ClaudeAccountManager {
                 })
                 .collect();
             list.sort_by_key(|account| account.label().to_lowercase());
-            list
+            Ok(list)
         })
         .await
-        .unwrap_or_default()
+        .map_err(|error| AppError::Message(format!("读取 Claude 账号任务失败: {error}")))?
     }
 
     /// 从 CC Switch 删掉这个账号：删目录和钥匙串里的条目。不吊销、不登出，服务端的令牌到期自然失效。
@@ -649,7 +648,7 @@ fn create_private_dir(dir: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
-/// 按磁盘上的账号表找账号目录、收录新账号：切换路径上用（拿不到 Tauri 状态）。
+/// 按磁盘上的账号表找账号目录：切换路径上用（拿不到 Tauri 状态）。
 pub struct DiskAccounts {
     pub data_dir: PathBuf,
 }
@@ -657,45 +656,6 @@ pub struct DiskAccounts {
 impl snapshot::Accounts for DiskAccounts {
     fn dir_of(&self, account: &str) -> Option<PathBuf> {
         config_dir_on_disk(&self.data_dir, account)
-    }
-}
-
-impl snapshot::Adopter for DiskAccounts {
-    /// 给默认槽位里原来的登录建一个账号目录：只写资料（`oauthAccount`），凭据由切换随后放进去。
-    fn adopt(
-        &self,
-        found: &identity::Identity,
-        profile: &serde_json::Value,
-    ) -> Result<PathBuf, AppError> {
-        let local_id = layout::new_local_id();
-        let config_dir = layout::config_dir(&self.data_dir, &local_id);
-        layout::assert_config_dir(&self.data_dir, &config_dir)?;
-        create_private_dir(&config_dir)?;
-        let doc = serde_json::json!({
-            "oauthAccount": profile,
-            "hasCompletedOnboarding": true,
-        });
-        let bytes =
-            serde_json::to_vec_pretty(&doc).map_err(|source| AppError::JsonSerialize { source })?;
-        crate::config::atomic_write_private(&config_dir.join(".claude.json"), &bytes)?;
-        sync_shared(&config_dir);
-
-        let _file = store_file_guard();
-        let mut store = load_store(&self.data_dir);
-        store.accounts.insert(
-            found.key.clone(),
-            AccountData {
-                local_id,
-                email: found.email.clone(),
-                org_name: found.org_name.clone(),
-                plan: None,
-                rate_limit_tier: None,
-                added_at: chrono::Utc::now().timestamp(),
-            },
-        );
-        persist_store(&self.data_dir, &store)?;
-        log::info!("[ClaudeAccount] 已把默认登录收录为账号");
-        Ok(config_dir)
     }
 }
 

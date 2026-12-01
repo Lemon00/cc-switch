@@ -169,10 +169,6 @@ function ModelOptionKeyInput({
     />
   );
 }
-/**
- * DeepSeek Harness 的思考档位：列出的档位才提供，值是发给上游的档位名（null 表示不带）。
- * 新打开的档位按同名透传；只管理 Pi 档位表中的键，不静默写回未知非法键。
- */
 function ReasoningEffortsField({
   modelKey,
   efforts,
@@ -261,7 +257,6 @@ interface OpenCodeFormFieldsProps {
   allowBuiltinDefaults?: boolean;
   /** 模型字段方言：DeepSeek Harness 多出思考档位和接口兼容性。 */
   modelDialect?: OpenCodeModelDialect;
-  /** 选中拉取到的模型时补参数所查的预设（MiniMax Code 传自己的）。 */
   presetModelSources?: () => readonly PresetModelSource[];
   apiFormats?: ReadonlyArray<{
     value: string;

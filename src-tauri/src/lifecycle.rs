@@ -35,6 +35,24 @@ impl ExitCleanup {
     }
 }
 
+/// Maintenance never queues behind an equivalent user/background operation.
+/// The blocking worker owns the permit, so cancelling its async caller cannot
+/// let another operation start while the original disk work is still running.
+#[cfg(any(feature = "session-monitor", test))]
+pub(crate) async fn try_run_background_work<T: Send + 'static>(
+    lock: &'static tokio::sync::Mutex<()>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<Result<T, tokio::task::JoinError>> {
+    let guard = lock.try_lock().ok()?;
+    Some(
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            work()
+        })
+        .await,
+    )
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum StartupVisibility {
     Show,
@@ -67,6 +85,60 @@ mod tests {
     };
     use std::time::Duration;
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn background_work_skips_busy_lock_without_queuing() {
+        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let guard = LOCK.lock().await;
+        assert!(tokio::time::timeout(
+            Duration::from_secs(1),
+            try_run_background_work(&LOCK, || panic!("busy work must not run")),
+        )
+        .await
+        .unwrap()
+        .is_none());
+        drop(guard);
+        assert_eq!(
+            try_run_background_work(&LOCK, || 42)
+                .await
+                .unwrap()
+                .unwrap(),
+            42
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_background_waiter_keeps_worker_serialized() {
+        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let (started, start) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let caller = tokio::spawn(try_run_background_work(&LOCK, move || {
+            started.send(()).unwrap();
+            released.recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        start.await.unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert!(tokio::time::timeout(
+            Duration::from_secs(1),
+            try_run_background_work(&LOCK, || panic!("worker is still running")),
+        )
+        .await
+        .unwrap()
+        .is_none());
+        release.send(()).unwrap();
+        let guard = tokio::time::timeout(Duration::from_secs(5), LOCK.lock())
+            .await
+            .unwrap();
+        drop(guard);
+        assert_eq!(
+            try_run_background_work(&LOCK, || 42)
+                .await
+                .unwrap()
+                .unwrap(),
+            42
+        );
+    }
 
     #[tokio::test]
     async fn startup_waits_until_complete_and_remembers_completion() {

@@ -9,6 +9,93 @@ fn provider(id: &str) -> Provider {
 }
 
 #[test]
+fn catalog_and_endpoints_share_one_snapshot_during_external_writes() {
+    let db = Database::memory().unwrap();
+    let mut initial = provider("snapshot");
+    initial.name = "https://version-0.test".into();
+    db.save_provider(&AppType::Claude, &initial).unwrap();
+    db.add_custom_endpoint(&AppType::Claude, &initial.id, &initial.name)
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("providers.db");
+    {
+        let mut conn = db.conn.lock().unwrap();
+        conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        *conn = rusqlite::Connection::open(&path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    }
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let ready = Arc::clone(&barrier);
+    let writer = std::thread::spawn(move || {
+        let mut conn = rusqlite::Connection::open(path).unwrap();
+        ready.wait();
+        for version in 1..150 {
+            let value = format!("https://version-{version}.test");
+            let tx = conn.transaction().unwrap();
+            tx.execute(
+                "UPDATE providers SET name = ?1 WHERE id = 'snapshot'",
+                [&value],
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE provider_endpoints SET url = ?1 WHERE provider_id = 'snapshot'",
+                [&value],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+    });
+    barrier.wait();
+    for _ in 0..150 {
+        let rows = db.get_all_providers(&AppType::Claude).unwrap();
+        let provider = &rows["snapshot"];
+        let endpoints = &provider.meta.as_ref().unwrap().custom_endpoints;
+        assert_eq!(endpoints.len(), 1);
+        assert!(endpoints.contains_key(&provider.name));
+    }
+    writer.join().unwrap();
+}
+
+#[test]
+fn batch_provider_save_rolls_back_all_rows_when_a_later_write_fails() {
+    let db = Database::memory().unwrap();
+    let original = provider("first");
+    db.save_provider(&AppType::Dsh, &original).unwrap();
+    db.add_custom_endpoint(&AppType::Dsh, "first", "https://existing.test")
+        .unwrap();
+    db.conn
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_second_provider BEFORE INSERT ON providers
+         WHEN NEW.id = 'second' BEGIN SELECT RAISE(ABORT, 'fixture batch failure'); END;",
+        )
+        .unwrap();
+    let mut changed = original.clone();
+    changed.name = "Changed".into();
+    assert!(db
+        .save_providers(&AppType::Dsh, &[changed, provider("second")])
+        .is_err());
+    let saved = db
+        .get_all_providers(&AppType::Dsh)
+        .unwrap()
+        .swap_remove("first")
+        .unwrap();
+    assert_eq!(saved.name, original.name);
+    assert_eq!(saved.meta.unwrap().custom_endpoints.len(), 1);
+    assert!(!db.provider_exists("second", &AppType::Dsh).unwrap());
+    db.conn
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_second_provider;")
+        .unwrap();
+    db.save_providers(&AppType::Dsh, &[provider("second"), provider("third")])
+        .unwrap();
+    assert_eq!(db.get_all_providers(&AppType::Dsh).unwrap().len(), 3);
+}
+
+#[test]
 fn unchanged_provider_save_does_not_emit_a_database_change() {
     let db = Database::memory().unwrap();
     let mut provider = provider("same");

@@ -4,7 +4,7 @@ use std::path::Path;
 use crate::app_config::AppType;
 use crate::config::write_text_file;
 use crate::error::AppError;
-use crate::prompt::{Prompt, PromptWriteExpectation};
+use crate::prompt::{Prompt, PromptSnapshot, PromptWriteExpectation};
 use crate::prompt_files::{
     prompt_file_path, read_text_file, validate_prompt_content,
     CONTENT_WRITE_LOCK as PROMPT_FILE_LOCK,
@@ -70,14 +70,11 @@ impl PromptService {
         let mut prompts = state.db.get_prompts(&app)?;
         // External editors change the live file without updating the saved
         // selection. Refresh only that selection; inactive templates are separate.
-        if let Some(prompt) = prompts.values_mut().find(|prompt| prompt.enabled) {
+        if prompts.values().any(|prompt| prompt.enabled) {
             match Self::get_current_file_content(app.clone()) {
-                Ok(Some(content)) if !content.trim().is_empty() && prompt.content != content => {
-                    prompt.content = content;
-                    prompt.updated_at = Some(get_unix_timestamp()?);
-                    state.db.save_prompt(&app, prompt)?;
+                Ok(content) => {
+                    refresh_active_prompt(state, &app, &mut prompts, content.as_deref())?
                 }
-                Ok(_) => {}
                 Err(error) => log::warn!(
                     "Failed to refresh {} prompt from live file; keeping saved prompts: {error}",
                     app.as_str()
@@ -85,6 +82,26 @@ impl PromptService {
             }
         }
         Ok(prompts)
+    }
+
+    /// Read the native file once, using those same bytes for backfill and the
+    /// editor's write expectation. Two separate reads can accept an unseen edit.
+    /// Call outside `sync_mutex`; restore paths use `sync_to_live` instead.
+    pub async fn get_prompt_snapshot(
+        state: &AppState,
+        app: AppType,
+    ) -> Result<PromptSnapshot, AppError> {
+        // Wait for restore/projection (or another reader) without blocking a
+        // runtime worker. The blocking task owns the guard until backfill ends,
+        // even if the caller stops waiting for this snapshot.
+        let sync_guard = super::sync_protocol::sync_mutex().lock().await;
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || {
+            let _sync_guard = sync_guard;
+            read_prompt_snapshot(&state, &app, &prompt_file_path(&app)?)
+        })
+        .await
+        .map_err(|error| AppError::Message(format!("Prompt snapshot task failed: {error}")))?
     }
 
     pub fn upsert_prompt(
@@ -163,9 +180,6 @@ impl PromptService {
     /// This deliberately does not call `enable_prompt`: restore paths must not
     /// read stale live content and write it back into the freshly imported DB.
     pub fn sync_to_live(state: &AppState, app: AppType) -> Result<(), AppError> {
-        // Pi derives activation from its native AGENTS.md; its persisted prompt
-        // rows are intentionally disabled and must not drive generic projection.
-
         let _guard = PROMPT_FILE_LOCK
             .lock()
             .map_err(|error| AppError::Message(error.to_string()))?;
@@ -217,7 +231,6 @@ impl PromptService {
 
         let file_path = prompt_file_path(&app)?;
 
-        // 读取文件内容。Pi 与交互式管理路径共用限长读取和协调锁。
         let content = {
             match read_startup_prompt(&file_path)? {
                 Some(content) => content,
@@ -244,8 +257,6 @@ impl PromptService {
             ),
             content,
             description: Some("Automatically imported on first launch".to_string()),
-            // Pi derives active state from AGENTS.md. Other apps retain their
-            // established persisted prompt selection.
             enabled: true,
             created_at: Some(timestamp),
             updated_at: Some(timestamp),
@@ -261,6 +272,43 @@ impl PromptService {
 
 fn read_startup_prompt(path: &Path) -> Result<Option<String>, AppError> {
     read_text_file(path)
+}
+
+fn read_prompt_snapshot(
+    state: &AppState,
+    app: &AppType,
+    target_path: &Path,
+) -> Result<PromptSnapshot, AppError> {
+    let _guard = PROMPT_FILE_LOCK
+        .lock()
+        .map_err(|error| AppError::Message(error.to_string()))?;
+    let mut prompts = state.db.get_prompts(app)?;
+    // A read failure is not a missing file. Do not publish a partial snapshot.
+    let file_content = read_text_file(target_path)?;
+    refresh_active_prompt(state, app, &mut prompts, file_content.as_deref())?;
+    Ok(PromptSnapshot {
+        prompts,
+        file_content,
+    })
+}
+
+fn refresh_active_prompt(
+    state: &AppState,
+    app: &AppType,
+    prompts: &mut IndexMap<String, Prompt>,
+    content: Option<&str>,
+) -> Result<(), AppError> {
+    if let (Some(prompt), Some(content)) = (
+        prompts.values_mut().find(|prompt| prompt.enabled),
+        content.filter(|content| !content.trim().is_empty()),
+    ) {
+        if prompt.content != content {
+            prompt.content = content.to_string();
+            prompt.updated_at = Some(get_unix_timestamp()?);
+            state.db.save_prompt(app, prompt)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -403,8 +451,10 @@ fn backfill_live_prompt(
     if !live_content.trim().is_empty() {
         let timestamp = get_unix_timestamp()?;
         if let Some(current) = prompts.values_mut().find(|prompt| prompt.enabled) {
-            current.content = live_content;
-            current.updated_at = Some(timestamp);
+            if current.content != live_content {
+                current.content = live_content;
+                current.updated_at = Some(timestamp);
+            }
         } else if !prompts
             .values()
             .any(|prompt| prompt.content.trim() == live_content.trim())
@@ -432,6 +482,149 @@ fn backfill_live_prompt(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn editor_snapshot_waits_for_sync_without_blocking_the_runtime() {
+        if !crate::sync_utils::in_isolated_process(
+            "services::prompt::tests::editor_snapshot_waits_for_sync_without_blocking_the_runtime",
+        ) {
+            return;
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let state = crate::store::AppState::new(std::sync::Arc::new(
+                crate::database::Database::memory().unwrap(),
+            ));
+            let sync_guard = crate::services::sync_protocol::sync_mutex().lock().await;
+            let request = tokio::spawn(async move {
+                super::PromptService::get_prompt_snapshot(&state, AppType::Codex).await
+            });
+            tokio::task::yield_now().await;
+            assert!(!request.is_finished());
+            drop(sync_guard);
+            let snapshot = tokio::time::timeout(std::time::Duration::from_secs(5), request)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(snapshot.prompts.is_empty());
+            assert_eq!(snapshot.file_content, None);
+        });
+    }
+
+    #[test]
+    fn editor_snapshot_backfills_the_same_native_bytes_and_rejects_later_edits() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("AGENTS.md");
+        let state = crate::store::AppState::new(std::sync::Arc::new(
+            crate::database::Database::memory().unwrap(),
+        ));
+        state
+            .db
+            .save_prompt(&AppType::Codex, &prompt("active", "old", true))
+            .unwrap();
+        let inactive = prompt("inactive", "saved template", false);
+        state.db.save_prompt(&AppType::Codex, &inactive).unwrap();
+        std::fs::write(&path, "  中文\r\n").unwrap();
+
+        let snapshot = super::read_prompt_snapshot(&state, &AppType::Codex, &path).unwrap();
+        assert_eq!(snapshot.file_content.as_deref(), Some("  中文\r\n"));
+        assert_eq!(snapshot.prompts["active"].content, "  中文\r\n");
+        assert_eq!(snapshot.prompts["inactive"], inactive);
+        let saved = state.db.get_prompts(&AppType::Codex).unwrap();
+        assert_eq!(snapshot.prompts, saved);
+
+        std::fs::write(&path, "later external edit").unwrap();
+        let expected = crate::prompt::PromptWriteExpectation {
+            prompt: Some(snapshot.prompts["active"].clone()),
+            file_content: snapshot.file_content,
+        };
+        let error = super::upsert_file_prompt_checked(
+            &state,
+            &AppType::Codex,
+            "active",
+            prompt("active", "draft", true),
+            &path,
+            Some(&expected),
+        )
+        .unwrap_err();
+        assert!(matches!(error, crate::error::AppError::Conflict(_)));
+        assert_eq!(state.db.get_prompts(&AppType::Codex).unwrap(), saved);
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "later external edit"
+        );
+    }
+
+    #[test]
+    fn editor_snapshot_distinguishes_missing_empty_and_failed_reads() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("AGENTS.md");
+        let state = crate::store::AppState::new(std::sync::Arc::new(
+            crate::database::Database::memory().unwrap(),
+        ));
+        let active = prompt("active", "saved", true);
+        state.db.save_prompt(&AppType::Codex, &active).unwrap();
+        let missing = super::read_prompt_snapshot(&state, &AppType::Codex, &path).unwrap();
+        assert_eq!(missing.file_content, None);
+        assert_eq!(missing.prompts["active"], active);
+        std::fs::write(&path, "").unwrap();
+        let empty = super::read_prompt_snapshot(&state, &AppType::Codex, &path).unwrap();
+        assert_eq!(empty.file_content.as_deref(), Some(""));
+        assert_eq!(empty.prompts["active"], active);
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(super::read_prompt_snapshot(&state, &AppType::Codex, &path).is_err());
+        assert_eq!(
+            state.db.get_prompts(&AppType::Codex).unwrap()["active"],
+            active
+        );
+    }
+
+    #[test]
+    fn editor_snapshot_fails_when_backfill_cannot_commit() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("AGENTS.md");
+        let state = crate::store::AppState::new(std::sync::Arc::new(
+            crate::database::Database::memory().unwrap(),
+        ));
+        let active = prompt("active", "saved", true);
+        state.db.save_prompt(&AppType::Codex, &active).unwrap();
+        std::fs::write(&path, "external").unwrap();
+        state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA query_only = ON")
+            .unwrap();
+        assert!(super::read_prompt_snapshot(&state, &AppType::Codex, &path).is_err());
+        assert_eq!(
+            state.db.get_prompts(&AppType::Codex).unwrap()["active"],
+            active
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "external");
+    }
+
+    #[test]
+    fn reactivating_unchanged_prompt_keeps_its_timestamp() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("AGENTS.md");
+        let state = crate::store::AppState::new(std::sync::Arc::new(
+            crate::database::Database::memory().unwrap(),
+        ));
+        let mut active = prompt("active", "same", true);
+        active.updated_at = Some(1);
+        state.db.save_prompt(&AppType::Codex, &active).unwrap();
+        std::fs::write(&path, "same").unwrap();
+        super::enable_file_prompt(&state, &AppType::Codex, "active", &path).unwrap();
+        assert_eq!(
+            state.db.get_prompts(&AppType::Codex).unwrap()["active"],
+            active
+        );
+    }
+
     #[test]
     fn checked_edits_and_disables_preserve_changed_native_content_and_database() {
         let directory = tempfile::tempdir().unwrap();

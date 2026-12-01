@@ -9,6 +9,7 @@ import {
 import { usageKeys } from "@/lib/query/usage";
 import type { Provider, SessionMeta, Settings, UsageResult } from "@/types";
 import { extractErrorMessage } from "@/utils/errorUtils";
+import { sortProviderList } from "@/utils/providerSort";
 import {
   focusManager,
   useQuery,
@@ -17,24 +18,13 @@ import {
 } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
 import { refreshNativeProviderCatalog } from "./providerActions";
+import { usagePollingInterval } from "./polling";
 const sortProviders = (
   providers: Record<string, Provider>,
 ): Record<string, Provider> => {
-  const sortedEntries = Object.values(providers)
-    .sort((a, b) => {
-      const indexA = a.sortIndex ?? Number.MAX_SAFE_INTEGER;
-      const indexB = b.sortIndex ?? Number.MAX_SAFE_INTEGER;
-      if (indexA !== indexB) {
-        return indexA - indexB;
-      }
-      const timeA = a.createdAt ?? 0;
-      const timeB = b.createdAt ?? 0;
-      if (timeA === timeB) {
-        return a.name.localeCompare(b.name, "zh-CN");
-      }
-      return timeA - timeB;
-    })
-    .map((provider) => [provider.id, provider] as const);
+  const sortedEntries = sortProviderList(providers).map(
+    (provider) => [provider.id, provider] as const,
+  );
   return Object.fromEntries(sortedEntries);
 };
 export interface ProvidersQueryData {
@@ -43,15 +33,13 @@ export interface ProvidersQueryData {
 }
 export interface UseProvidersQueryOptions {
   isProxyRunning?: boolean; // 代理服务是否运行中
+  enabled?: boolean;
 }
-/**
- * 供应商列表的查询键与读取函数。App 启动后用它把其他应用的列表预取进缓存，
- * 第一次切过去时直接有数据，不用先画骨架。
- */
+/** 供应商列表的查询键与只读快照；短暂切换应用时复用，闲置后释放完整配置。 */
 export const providersQueryOptions = (appId: AppId) => ({
   queryKey: ["providers", appId] as const,
-  // 列表很小：没人订阅时也一直留在缓存里，过了默认的 5 分钟再切过去也不画骨架
-  gcTime: Infinity,
+  // settingsConfig 可包含大型模型目录、脚本和图标，不能永久保留未使用应用的数据。
+  gcTime: 5 * 60 * 1000,
   queryFn: async (): Promise<ProvidersQueryData> => {
     const [providers, currentProviderId] = await Promise.all([
       providersApi.getAll(appId),
@@ -67,11 +55,11 @@ export const useProvidersQuery = (
   appId: AppId,
   options?: UseProvidersQueryOptions,
 ): UseQueryResult<ProvidersQueryData> => {
-  const { isProxyRunning = false } = options || {};
+  const { isProxyRunning = false, enabled = true } = options || {};
   const client = useQueryClient();
   const native = hasNativeProviderCatalog(appId);
   useEffect(() => {
-    if (!native) return;
+    if (!native || !enabled) return;
     const refresh = () => {
       if (!focusManager.isFocused()) return;
       void refreshNativeProviderCatalog(client, appId).catch((error) => {
@@ -99,14 +87,15 @@ export const useProvidersQuery = (
       unsubscribe();
       if (timer !== undefined) window.clearInterval(timer);
     };
-  }, [appId, client, native, isProxyRunning]);
+  }, [appId, client, native, isProxyRunning, enabled]);
   // 不设 keepPreviousData：键只随应用变化，占位数据就是上一个应用的列表，
   // 切应用时会先闪一下别家的卡片
   const query = useQuery({
     ...providersQueryOptions(appId),
+    enabled,
     // 当代理服务运行时，每 10 秒刷新一次供应商列表
     // 这样可以自动反映后端熔断器自动禁用代理目标的变更
-    refetchInterval: isProxyRunning && !native ? 10000 : false,
+    refetchInterval: enabled && isProxyRunning && !native ? 10000 : false,
   });
   return {
     ...query,
@@ -264,18 +253,15 @@ export const useUsageQuery = (
   const { enabled = true, autoQueryInterval = 0 } = options || {};
   // 计算 staleTime：如果有自动刷新间隔，使用该间隔；否则默认 5 分钟
   // 这样可以避免切换 app 页面时重复触发查询
-  const staleTime =
-    autoQueryInterval > 0
-      ? autoQueryInterval * 60 * 1000 // 与刷新间隔保持一致
-      : 5 * 60 * 1000; // 默认 5 分钟
+  const refetchInterval = usagePollingInterval(autoQueryInterval);
+  const staleTime = refetchInterval || 5 * 60 * 1000;
+  const queryClient = useQueryClient();
+  const queryKey = usageKeys.script(providerId, appId);
   const query = useQuery<UsageResult>({
-    queryKey: usageKeys.script(providerId, appId),
+    queryKey,
     queryFn: async () => usageApi.query(providerId, appId),
     enabled: enabled && !!providerId,
-    refetchInterval:
-      autoQueryInterval > 0
-        ? Math.max(autoQueryInterval, 1) * 60 * 1000 // 最小1分钟
-        : false,
+    refetchInterval,
     refetchIntervalInBackground: true, // 后台也继续定时查询
     refetchOnWindowFocus: false,
     // 用量查询面向跨境/第三方端点，单次网络抖动或瞬时 5xx 不应直接判失败。
@@ -288,14 +274,32 @@ export const useUsageQuery = (
     gcTime: 10 * 60 * 1000, // 缓存保留 10 分钟（组件卸载后）
   });
   // Keep-last-good：失败时在 10 分钟窗口内继续展示上一次成功值（见 resolveDisplayUsage）。
-  const scopeKey = `${appId}:${providerId}`;
+  const cache = queryClient.getQueryCache();
+  const { queryHash } = queryClient.defaultQueryOptions({ queryKey });
+  const cachedQuery = cache.get(queryHash);
   const lastGoodRef = useRef<{
-    key: string;
+    query: typeof cachedQuery;
     snap: LastGoodUsage | null;
-  }>({ key: scopeKey, snap: null });
-  if (lastGoodRef.current.key !== scopeKey) {
-    lastGoodRef.current = { key: scopeKey, snap: null };
+  }>({ query: cachedQuery, snap: null });
+  if (lastGoodRef.current.query !== cachedQuery || query.data === undefined) {
+    lastGoodRef.current = { query: cachedQuery, snap: null };
   }
+  useEffect(
+    () =>
+      cache.subscribe((event) => {
+        if (event.query !== lastGoodRef.current.query) return;
+        // A reset and a fast failed refresh can be batched into one React render.
+        if (
+          event.type === "removed" ||
+          (event.type === "updated" &&
+            event.action.type === "setState" &&
+            event.query.state.data === undefined)
+        ) {
+          lastGoodRef.current.snap = null;
+        }
+      }),
+    [cache],
+  );
   const { data, lastQueriedAt, lastGood } = resolveDisplayUsage(
     query.data,
     query.dataUpdatedAt,

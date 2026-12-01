@@ -1,6 +1,6 @@
 [package]
 name = "cc-switch"
-version = "1.0.1"
+version = "1.0.3"
 description = "Assistant for Claude Code, Codex, OpenCode, DeepSeek Harness and Antigravity"
 authors = ["Jason Young"]
 license = "MIT"

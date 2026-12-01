@@ -24,7 +24,6 @@ export const validateJsonConfig = (
     return `${fieldName}JSON格式错误，请检查语法`;
   }
 };
-// 读取配置中的 API Key（支持 Claude, Codex, Gemini）
 export const getApiKeyFromConfig = (
   jsonString: string,
   appType?: string,

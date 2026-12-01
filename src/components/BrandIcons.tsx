@@ -42,7 +42,6 @@ export function GeminiIcon({ size = 16, className = "" }: IconProps) {
     />
   );
 }
-// Claude Desktop-style Skills scroll, based on the reference image.
 export function SkillsIcon({ size = 16, className = "" }: IconProps) {
   return (
     <svg

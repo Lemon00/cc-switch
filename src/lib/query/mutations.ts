@@ -2,9 +2,9 @@ import { providersApi, sessionsApi, settingsApi, type AppId } from "@/lib/api";
 import type { ProviderEditorSave, SwitchResult } from "@/lib/api/providers";
 import type { DeleteSessionOptions } from "@/lib/api/sessions";
 import { parseLiveEditConflict } from "@/lib/errors/liveEditConflict";
-import { sessionKeys } from "@/lib/query/sessions";
+import { removeDeletedSessions } from "@/lib/query/sessionCache";
 import { toast } from "@/lib/toast";
-import type { Provider, SessionMeta, Settings } from "@/types";
+import type { Provider, Settings } from "@/types";
 import { extractErrorMessage } from "@/utils/errorUtils";
 import { generateUUID } from "@/utils/uuid";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -15,7 +15,10 @@ import {
   refreshProviderTray,
   settleProviderChange,
 } from "./providerActions";
-import { invalidateProviderCaches } from "./providerCache";
+import {
+  invalidateProviderCaches,
+  removeProviderDetailCaches,
+} from "./providerCache";
 export const useAddProviderMutation = (appId: AppId) => {
   const queryClient = useQueryClient();
   const { t } = useTranslation();
@@ -108,16 +111,19 @@ export const useUpdateProviderMutation = (appId: AppId) => {
       provider,
       originalId,
       editorSave,
+      expectedProvider,
     }: {
       provider: Provider;
       originalId?: string;
       editorSave?: ProviderEditorSave;
+      expectedProvider?: Provider;
     }) => {
       const updated = await providersApi.update(
         provider,
         appId,
         originalId,
         editorSave,
+        expectedProvider,
       );
       if (!updated) {
         throw new Error(
@@ -130,9 +136,13 @@ export const useUpdateProviderMutation = (appId: AppId) => {
       return provider;
     },
     onSuccess: async (provider, variables) => {
+      if (variables.originalId && variables.originalId !== provider.id) {
+        await removeProviderDetailCaches(queryClient, appId, [
+          variables.originalId,
+        ]);
+      }
       await invalidateProviderCaches(queryClient, appId, "update", [
         provider.id,
-        ...(variables.originalId ? [variables.originalId] : []),
       ]);
       await refreshProviderTray();
       toast.success(
@@ -250,35 +260,8 @@ export const useDeleteSessionMutation = () => {
       return input;
     },
     onSuccess: async (input) => {
-      await queryClient.cancelQueries({ queryKey: ["sessions"] });
-      const deleted = queryClient
-        .getQueryData<SessionMeta[]>(["sessions"])
-        ?.find(
-          (session) =>
-            session.providerId === input.providerId &&
-            session.sessionId === input.sessionId &&
-            session.sourcePath === input.sourcePath,
-        );
+      const [deleted] = await removeDeletedSessions(queryClient, [input]);
       const deletedTitle = deleted?.title?.trim() || deleted?.summary?.trim();
-      queryClient.setQueryData<SessionMeta[]>(["sessions"], (current) =>
-        (current ?? []).filter(
-          (session) =>
-            !(
-              session.providerId === input.providerId &&
-              session.sessionId === input.sessionId &&
-              session.sourcePath === input.sourcePath
-            ),
-        ),
-      );
-      queryClient.removeQueries({
-        queryKey: sessionKeys.messages(input.providerId, input.sourcePath),
-      });
-      queryClient.removeQueries({
-        queryKey: sessionKeys.transcript(input.providerId, input.sourcePath),
-      });
-      queryClient.removeQueries({
-        queryKey: sessionKeys.blockContents(input.providerId, input.sourcePath),
-      });
       await invalidateQueriesAfterChange(queryClient, {
         queryKey: ["sessions"],
       });

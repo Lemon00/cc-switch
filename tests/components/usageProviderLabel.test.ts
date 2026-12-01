@@ -15,11 +15,11 @@ describe("getUsageProviderLabel", () => {
       shortLabel: "usage.sessionProvider.short",
       hint: "usage.sessionProvider.hint",
     });
-    expect(getUsageProviderLabel("Gemini (Session)", t).label).toBe(
-      "usage.sessionProvider.label:Gemini CLI",
+    expect(getUsageProviderLabel("Antigravity (Session)", t).label).toBe(
+      "usage.sessionProvider.label:Antigravity",
     );
-    expect(getUsageProviderLabel("Oh My Pi (Session)", t).label).toBe(
-      "usage.sessionProvider.label:Oh My Pi",
+    expect(getUsageProviderLabel("DeepSeek Harness (Session)", t).label).toBe(
+      "usage.sessionProvider.label:DeepSeek Harness",
     );
   });
   it("translates every placeholder name the backend can return", () => {

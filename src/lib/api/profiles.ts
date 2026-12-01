@@ -10,8 +10,6 @@ export type ProfileScope = "claude" | "codex";
  */
 export interface PerApp<T> {
   claude: T;
-  /** 旧快照的非活动字段，仅保留数据兼容。 */
-  "claude-desktop"?: T;
   codex: T;
 }
 /**
@@ -43,6 +41,8 @@ export interface CurrentProfileIds {
 export interface ProfilesResponse {
   profiles: Profile[];
   currentIds: CurrentProfileIds;
+  /** Interrupted or partially applied targets. Optional for older backends. */
+  pendingIds?: CurrentProfileIds;
 }
 export const profilesApi = {
   /**

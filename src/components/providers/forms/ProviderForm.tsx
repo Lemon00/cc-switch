@@ -95,7 +95,10 @@ import {
 import { CodexFormFields } from "./CodexFormFields";
 import { CommonConfigEditor } from "./CommonConfigEditor";
 import { DshProviderForm } from "./DshProviderForm";
-import { normalizeEnabledCodexChatEffortParam } from "./helpers/codexChatReasoning";
+import {
+  normalizeCodexCatalogModelsForSave,
+  normalizeCodexChatReasoningForSave,
+} from "./helpers/codexFormSave";
 import {
   CLAUDE_DEFAULT_CONFIG,
   CODEX_DEFAULT_CONFIG,
@@ -163,90 +166,7 @@ function getPresetProviderType(
     ? preset.providerType
     : undefined;
 }
-export const normalizeCodexCatalogModelsForSave = (
-  models: CodexCatalogModel[],
-): CodexCatalogModel[] => {
-  const seen = new Set<string>();
-  const normalized: CodexCatalogModel[] = [];
-  for (const item of models) {
-    const model = item.model.trim();
-    if (!model || seen.has(model)) continue;
-    seen.add(model);
-    const displayName = item.displayName?.trim();
-    const rawContextWindow = String(item.contextWindow ?? "").replace(
-      /[^\d]/g,
-      "",
-    );
-    const contextWindow = rawContextWindow
-      ? Number.parseInt(rawContextWindow, 10)
-      : undefined;
-    const inputModalities = item.inputModalities?.filter(
-      (m) => typeof m === "string" && m.trim(),
-    );
-    const baseInstructions = item.baseInstructions?.trim();
-    const reasoningLevels = item.reasoningLevels
-      ?.filter((level) => typeof level === "string" && level.trim())
-      .map((level) => level.trim());
-    const defaultReasoningLevel = item.defaultReasoningLevel?.trim();
-    normalized.push({
-      model,
-      ...(displayName ? { displayName } : {}),
-      ...(contextWindow && contextWindow > 0 ? { contextWindow } : {}),
-      // Native Responses profile overrides (ignored by the chat/proxy profile).
-      ...(typeof item.supportsParallelToolCalls === "boolean"
-        ? { supportsParallelToolCalls: item.supportsParallelToolCalls }
-        : {}),
-      ...(inputModalities && inputModalities.length > 0
-        ? { inputModalities }
-        : {}),
-      ...(baseInstructions ? { baseInstructions } : {}),
-      ...(reasoningLevels && reasoningLevels.length > 0
-        ? { reasoningLevels }
-        : {}),
-      ...(defaultReasoningLevel ? { defaultReasoningLevel } : {}),
-    });
-  }
-  return normalized;
-};
-const normalizeCodexChatReasoningForSave = (
-  value?: CodexChatReasoning,
-): CodexChatReasoning | undefined => {
-  const supportsEffort = value?.supportsEffort === true;
-  // #8970: supportsThinking 只取显式值，不再由 supportsEffort 派生，
-  // 否则“只透传 reasoning_effort、不注入 thinking”在保存时会被改回 thinking。
-  const supportsThinking = value?.supportsThinking === true;
-  const hasExplicitConfig = value && Object.keys(value).length > 0;
-  if (!supportsThinking && !supportsEffort) {
-    return hasExplicitConfig
-      ? {
-          supportsThinking: false,
-          supportsEffort: false,
-          thinkingParam: "none",
-          effortParam: "none",
-          outputFormat: value?.outputFormat ?? "auto",
-        }
-      : undefined;
-  }
-  return {
-    supportsThinking,
-    supportsEffort,
-    // 只透传 reasoning_effort 的上游：supportsThinking=false 必须显式写
-    // thinkingParam="none"，否则预设/导入卡里残留的 "thinking" 会让后端继续注入
-    // thinking 字段，界面上「支持思考模式」显示为关却关不掉（#8970）。
-    // supportsThinking=true 时保留显式值（含 "none"：后端 none 优先，是合法的
-    // effort-only 组合），只在缺省时补 "thinking"。
-    thinkingParam: !supportsThinking
-      ? "none"
-      : value?.thinkingParam || "thinking",
-    effortParam: supportsEffort
-      ? normalizeEnabledCodexChatEffortParam(value?.effortParam)
-      : "none",
-    effortValueMode: supportsEffort
-      ? (value?.effortValueMode ?? "passthrough")
-      : undefined,
-    outputFormat: value?.outputFormat ?? "auto",
-  };
-};
+export { normalizeCodexCatalogModelsForSave } from "./helpers/codexFormSave";
 const normalizeProviderKey = (value: string) =>
   value.toLowerCase().replace(/[^a-z0-9-]/g, "");
 /**
@@ -296,17 +216,12 @@ export interface ProviderFormProps {
   };
   showButtons?: boolean;
   isProxyTakeover?: boolean;
-  /** 编辑器里行保存着、但不随切换生效的字段（Claude Code、Codex、Gemini CLI、Grok Build）。 */
   inactiveFields?: ProviderEditorInactiveField[];
   /**
    * Claude 新增：当前 live 去掉当前供应商的关键字段后的样子。预设的关键字段套在它上面
    * 显示，保存时其余部分的改动写进 live。
    */
   claudeLiveBase?: Record<string, unknown>;
-  /**
-   * Codex、Gemini CLI、Grok Build 新增：预设或模板投影到当前配置文件上之后的内容，保存时
-   * 作为三方比较的底；投影进行中或失败时为 `null`。
-   */
   onEditorBaseChange?: EditorBaseChange;
   /**
    * 从供应商页哪一格（直连 / 路由 / 聚合）打开的：Claude Code、Codex 按它选布局，在聚合那格
@@ -370,6 +285,40 @@ function ProviderFormFull({
   const [selectedPresetId, setSelectedPresetId] = useState<string | null>(
     initialData ? null : "custom",
   );
+  const presetEntries = useMemo(() => {
+    // Stable descriptor IDs survive filtering and display-order changes.
+    if (appId === "codex") {
+      return codexProviderPresets
+        .map<PresetEntry>((preset) => ({
+          id: preset.id,
+          preset,
+        }))
+        .filter((entry) => !(entry.preset as CodexProviderPreset).hidden);
+    } else if (usesAgyForm(appId)) {
+      return agyProviderPresets.map<PresetEntry>((preset) => ({
+        id: preset.id,
+        preset,
+      }));
+    } else if (appId === "opencode") {
+      return opencodeProviderPresets.map<PresetEntry>((preset) => ({
+        id: preset.id,
+        preset,
+      }));
+    } else;
+    return providerPresets
+      .map<PresetEntry>((preset) => ({
+        id: preset.id,
+        preset,
+      }))
+      .filter((entry) => !(entry.preset as ProviderPreset).hidden);
+  }, [appId]);
+  const selectedPresetEntry = useMemo(
+    () =>
+      selectedPresetId && selectedPresetId !== "custom"
+        ? (presetEntries.find((entry) => entry.id === selectedPresetId) ?? null)
+        : null,
+    [presetEntries, selectedPresetId],
+  );
   const [activePreset, setActivePreset] = useState<{
     id: string;
     category?: ProviderCategory;
@@ -395,6 +344,7 @@ function ProviderFormFull({
   });
   const { category } = useProviderCategory({
     appId,
+    preset: selectedPresetEntry?.preset,
     selectedPresetId,
     isEditMode,
     initialCategory:
@@ -863,41 +813,6 @@ function ProviderFormFull({
     }),
     [t],
   );
-  const presetEntries = useMemo(() => {
-    // 先编号再过滤 hidden：id 里的序号是原数组下标，AddProviderDialog /
-    // useProviderCategory 按它回查预设，先过滤会让隐藏项之后的预设全部错位
-    if (appId === "codex") {
-      return codexProviderPresets
-        .map<PresetEntry>((preset, index) => ({
-          id: `codex-${index}`,
-          preset,
-        }))
-        .filter((entry) => !(entry.preset as CodexProviderPreset).hidden);
-    } else if (usesAgyForm(appId)) {
-      return agyProviderPresets.map<PresetEntry>((preset, index) => ({
-        id: `gemini-${index}`,
-        preset,
-      }));
-    } else if (appId === "opencode") {
-      return opencodeProviderPresets.map<PresetEntry>((preset, index) => ({
-        id: `opencode-${index}`,
-        preset,
-      }));
-    } else;
-    return providerPresets
-      .map<PresetEntry>((preset, index) => ({
-        id: `claude-${index}`,
-        preset,
-      }))
-      .filter((entry) => !(entry.preset as ProviderPreset).hidden);
-  }, [appId]);
-  const selectedPresetEntry = useMemo(
-    () =>
-      selectedPresetId && selectedPresetId !== "custom"
-        ? (presetEntries.find((entry) => entry.id === selectedPresetId) ?? null)
-        : null,
-    [presetEntries, selectedPresetId],
-  );
   const presetProviderType = getPresetProviderType(selectedPresetEntry?.preset);
   const initialProviderType = initialData?.meta?.providerType;
 
@@ -947,45 +862,45 @@ function ProviderFormFull({
     onConfigChange: handleSettingsConfigChange,
   });
   const {
-    geminiEnv,
-    geminiConfig,
-    geminiApiKey,
-    geminiBaseUrl,
-    geminiModel,
+    agyEnv,
+    agyConfig,
+    agyApiKey,
+    agyBaseUrl,
+    agyModel,
     envError,
-    configError: geminiConfigError,
-    handleGeminiApiKeyChange: originalHandleGeminiApiKeyChange,
-    handleGeminiBaseUrlChange: originalHandleGeminiBaseUrlChange,
-    handleGeminiModelChange: originalHandleGeminiModelChange,
-    handleGeminiEnvChange,
-    handleGeminiConfigChange,
-    resetGeminiConfig,
+    configError: agyConfigError,
+    handleAgyApiKeyChange: originalHandleAgyApiKeyChange,
+    handleAgyBaseUrlChange: originalHandleAgyBaseUrlChange,
+    handleAgyModelChange: originalHandleAgyModelChange,
+    handleAgyEnvChange,
+    handleAgyConfigChange,
+    resetAgyConfig,
     envStringToObj,
   } = useAgyConfigState({
     initialData: usesAgyForm(appId) ? initialData : undefined,
     preferConfigModel: appId === "agy",
   });
-  const projectGeminiDraft = useCallback(
+  const projectAgyDraft = useCallback(
     (
       env: Record<string, unknown>,
       config: Record<string, unknown>,
       category?: string,
     ) =>
       projectDraft({ env, config }, category, (shown) =>
-        resetGeminiConfig(asRecord(shown.env), asRecord(shown.config)),
+        resetAgyConfig(asRecord(shown.env), asRecord(shown.config)),
       ),
-    [projectDraft, resetGeminiConfig],
+    [projectDraft, resetAgyConfig],
   );
-  // resetGeminiConfig 随编辑内容变，不能放进下面的依赖，否则每次编辑都会重新投影、冲掉
+  // resetAgyConfig 随编辑内容变，不能放进下面的依赖，否则每次编辑都会重新投影、冲掉
   // 输入；只在打开和切回「自定义」时投影。
-  const projectGeminiDraftRef = useRef(projectGeminiDraft);
-  projectGeminiDraftRef.current = projectGeminiDraft;
+  const projectAgyDraftRef = useRef(projectAgyDraft);
+  projectAgyDraftRef.current = projectAgyDraft;
   useEffect(() => {
     if (usesAgyForm(appId) && !initialData && selectedPresetId === "custom") {
-      projectGeminiDraftRef.current({}, {});
+      projectAgyDraftRef.current({}, {});
     }
   }, [appId, initialData, selectedPresetId]);
-  const updateGeminiEnvField = useCallback(
+  const updateAgyEnvField = useCallback(
     (
       key: "GEMINI_API_KEY" | "GOOGLE_GEMINI_BASE_URL" | "GEMINI_MODEL",
       value: string,
@@ -1003,37 +918,40 @@ function ProviderFormFull({
     },
     [form, handleSettingsConfigChange],
   );
-  const handleGeminiApiKeyChange = useCallback(
+  const handleAgyApiKeyChange = useCallback(
     (key: string) => {
-      originalHandleGeminiApiKeyChange(key);
-      updateGeminiEnvField("GEMINI_API_KEY", key.trim());
+      originalHandleAgyApiKeyChange(key);
+      updateAgyEnvField("GEMINI_API_KEY", key.trim());
     },
-    [originalHandleGeminiApiKeyChange, updateGeminiEnvField],
+    [originalHandleAgyApiKeyChange, updateAgyEnvField],
   );
-  const handleGeminiBaseUrlChange = useCallback(
+  const handleAgyBaseUrlChange = useCallback(
     (url: string) => {
-      originalHandleGeminiBaseUrlChange(url);
-      updateGeminiEnvField(
+      originalHandleAgyBaseUrlChange(url);
+      updateAgyEnvField(
         "GOOGLE_GEMINI_BASE_URL",
         url.trim().replace(/\/+$/, ""),
       );
     },
-    [originalHandleGeminiBaseUrlChange, updateGeminiEnvField],
+    [originalHandleAgyBaseUrlChange, updateAgyEnvField],
   );
-  const handleGeminiModelChange = useCallback(
+  const handleAgyModelChange = useCallback(
     (model: string) => {
-      originalHandleGeminiModelChange(model);
-      updateGeminiEnvField("GEMINI_MODEL", model.trim());
+      originalHandleAgyModelChange(model);
+      updateAgyEnvField("GEMINI_MODEL", model.trim());
     },
-    [originalHandleGeminiModelChange, updateGeminiEnvField],
+    [originalHandleAgyModelChange, updateAgyEnvField],
   );
-  // ── Extracted hooks: OpenCode / OMO / OpenClaw ─────────────────────
   const {
     omoModelOptions,
     omoModelVariantsMap,
     omoPresetMetaMap,
     existingOpencodeKeys,
-  } = useOmoModelSource({ isOmoCategory: isAnyOmoCategory, providerId });
+  } = useOmoModelSource({
+    isOmoCategory: isAnyOmoCategory,
+    providerId,
+    needsProviderCatalog: appId === "opencode",
+  });
   const {
     data: opencodeLiveProviderIds = [],
     isLoading: isOpencodeLiveProviderIdsLoading,
@@ -1368,14 +1286,7 @@ function ProviderFormFull({
       if (usesAgyForm(appId)) {
         // agy 只填 Key 不填地址是合法用法（走 Google 默认 API）；不填 Key 的登录模式就是官方卡，
         // 不该再存一张非官方的。
-        if (appId !== "agy" && !geminiBaseUrl.trim()) {
-          issues.push(
-            t("providerForm.endpointRequired", {
-              defaultValue: "非官方供应商请填写 API 端点",
-            }),
-          );
-        }
-        if (!geminiApiKey.trim()) {
+        if (!agyApiKey.trim()) {
           issues.push(
             t("providerForm.apiKeyRequired", {
               defaultValue: "非官方供应商请填写 API Key",
@@ -1469,8 +1380,8 @@ function ProviderFormFull({
       }
     } else if (usesAgyForm(appId)) {
       try {
-        const envObj = envStringToObj(geminiEnv);
-        const configObj = geminiConfig.trim() ? JSON.parse(geminiConfig) : {};
+        const envObj = envStringToObj(agyEnv);
+        const configObj = agyConfig.trim() ? JSON.parse(agyConfig) : {};
         const combined = {
           env: envObj,
           config: configObj,
@@ -1536,7 +1447,6 @@ function ProviderFormFull({
       if (activePreset.isPartner) {
         payload.isPartner = activePreset.isPartner;
       }
-      // OpenClaw: align preset model refs with the actual submitted provider key.
     }
     if (!isEditMode && isCodexOfficialManagedOauthBound) {
       const selectedAccountLogin = codexOauthAccounts.find(
@@ -1611,7 +1521,7 @@ function ProviderFormFull({
     const nextMeta: ProviderMeta = {
       ...(baseMeta ?? {}),
       opencodeConfigFormat: isNativeOpencode ? "v2" : undefined,
-      // Claude Code、Codex、Gemini CLI 的通用配置片段已冻结：沿用行里原有的标记，新增时
+      // Claude Code、Codex、Agy CLI 的通用配置片段已冻结：沿用行里原有的标记，新增时
       // 由后端写 true（兼容旧版）。
       commonConfigEnabled:
         appId === "claude" || appId === "codex" || usesAgyForm(appId)
@@ -1758,17 +1668,17 @@ function ProviderFormFull({
     formBaseUrl: codexBaseUrl,
   });
   const {
-    shouldShowApiKeyLink: shouldShowGeminiApiKeyLink,
-    websiteUrl: geminiWebsiteUrl,
-    isPartner: isGeminiPartner,
-    partnerPromotionKey: geminiPartnerPromotionKey,
+    shouldShowApiKeyLink: shouldShowAgyApiKeyLink,
+    websiteUrl: agyWebsiteUrl,
+    isPartner: isAgyPartner,
+    partnerPromotionKey: agyPartnerPromotionKey,
   } = useApiKeyLink({
     appId: "agy",
     category,
     selectedPresetId,
     presetEntries,
     formWebsiteUrl: form.watch("websiteUrl") || "",
-    formBaseUrl: geminiBaseUrl,
+    formBaseUrl: agyBaseUrl,
   });
   const {
     shouldShowApiKeyLink: shouldShowOpencodeApiKeyLink,
@@ -1812,8 +1722,8 @@ function ProviderFormFull({
         projectCodexDraft(template.auth, template.config);
       }
       if (usesAgyForm(appId)) {
-        resetGeminiConfig({}, {});
-        projectGeminiDraft({}, {});
+        resetAgyConfig({}, {});
+        projectAgyDraft({}, {});
       }
       if (appId === "opencode") {
         opencodeForm.resetOpencodeState();
@@ -1859,7 +1769,7 @@ function ProviderFormFull({
       const preset = entry.preset as AgyProviderPreset;
       const env = (preset.settingsConfig as any)?.env ?? {};
       const config = (preset.settingsConfig as any)?.config ?? {};
-      resetGeminiConfig(env, config);
+      resetAgyConfig(env, config);
       form.reset({
         name: preset.nameKey ? t(preset.nameKey) : preset.name,
         websiteUrl: preset.websiteUrl ?? "",
@@ -1867,7 +1777,7 @@ function ProviderFormFull({
         icon: preset.icon ?? "",
         iconColor: preset.iconColor ?? "",
       });
-      projectGeminiDraft(env, config, preset.category);
+      projectAgyDraft(env, config, preset.category);
       return;
     }
     if (appId === "opencode") {
@@ -2194,24 +2104,24 @@ function ProviderFormFull({
                 form.getValues("settingsConfig"),
                 isEditMode,
               )}
-              apiKey={geminiApiKey}
-              onApiKeyChange={handleGeminiApiKeyChange}
+              apiKey={agyApiKey}
+              onApiKeyChange={handleAgyApiKeyChange}
               category={category}
-              shouldShowApiKeyLink={shouldShowGeminiApiKeyLink}
-              websiteUrl={geminiWebsiteUrl}
-              isPartner={isGeminiPartner}
-              partnerPromotionKey={geminiPartnerPromotionKey}
+              shouldShowApiKeyLink={shouldShowAgyApiKeyLink}
+              websiteUrl={agyWebsiteUrl}
+              isPartner={isAgyPartner}
+              partnerPromotionKey={agyPartnerPromotionKey}
               shouldShowSpeedTest={shouldShowSpeedTest}
-              baseUrl={geminiBaseUrl}
-              onBaseUrlChange={handleGeminiBaseUrlChange}
+              baseUrl={agyBaseUrl}
+              onBaseUrlChange={handleAgyBaseUrlChange}
               isEndpointModalOpen={isEndpointModalOpen}
               onEndpointModalToggle={setIsEndpointModalOpen}
               onCustomEndpointsChange={setDraftCustomEndpoints}
               autoSelect={endpointAutoSelect}
               onAutoSelectChange={setEndpointAutoSelect}
               shouldShowModelField={true}
-              model={geminiModel}
-              onModelChange={handleGeminiModelChange}
+              model={agyModel}
+              onModelChange={handleAgyModelChange}
               speedTestEndpoints={speedTestEndpoints}
             />
           )}
@@ -2291,13 +2201,12 @@ function ProviderFormFull({
           ) : usesAgyForm(appId) ? (
             <>
               <AgyConfigEditor
-                isAgy={appId === "agy"}
-                envValue={geminiEnv}
-                configValue={geminiConfig}
-                onEnvChange={handleGeminiEnvChange}
-                onConfigChange={handleGeminiConfigChange}
+                envValue={agyEnv}
+                configValue={agyConfig}
+                onEnvChange={handleAgyEnvChange}
+                onConfigChange={handleAgyConfigChange}
                 envError={envError}
-                configError={geminiConfigError}
+                configError={agyConfigError}
                 inactiveFields={inactiveFields}
               />
               {settingsConfigErrorField}
@@ -2434,7 +2343,7 @@ export type ProviderFormValues = ProviderFormData & {
   presetCategory?: ProviderCategory;
   isPartner?: boolean;
   meta?: ProviderMeta;
-  providerKey?: string; // OpenCode/OpenClaw: user-defined provider key
+  providerKey?: string;
 };
 export function ProviderForm(props: ProviderFormProps) {
   return (

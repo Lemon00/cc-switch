@@ -16,7 +16,7 @@ import {
 } from "vitest";
 import { useUsageAutoRefresh } from "@/hooks/useUsageAutoRefresh";
 import { usageApi } from "@/lib/api/usage";
-import { localUsageQueryFilters, usageKeys } from "@/lib/query/usage";
+import { usageLogQueryFilters, usageKeys } from "@/lib/query/usageKeys";
 import type { SessionSyncResult } from "@/types/usage";
 vi.mock("@/lib/api/usage", () => ({
   usageApi: { syncSessionUsage: vi.fn() },
@@ -210,7 +210,7 @@ describe("useUsageAutoRefresh", () => {
     await advance(59999);
     expect(invalidate).not.toHaveBeenCalled();
     await advance(1);
-    expect(invalidate).toHaveBeenCalledWith(localUsageQueryFilters);
+    expect(invalidate).toHaveBeenCalledWith(usageLogQueryFilters);
     expect(client.getQueryState(remoteKey)?.isInvalidated).toBe(false);
     focusManager.setFocused(false);
     await advance(60000);

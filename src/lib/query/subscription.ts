@@ -13,15 +13,15 @@ import {
   useQuery,
   useQueryClient,
   type QueryClient,
+  type QueryKey,
   type UseQueryResult,
 } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
 import { resolveDisplayUsage, type LastGoodSnapshot } from "./queries";
+import { subscriptionKeys } from "./subscriptionKeys";
+import { usagePollingInterval } from "./polling";
+export { subscriptionKeys } from "./subscriptionKeys";
 const REFETCH_INTERVAL = 5 * 60 * 1000; // 5 minutes
-export const subscriptionKeys = {
-  all: ["subscription"] as const,
-  quota: (appId: AppId) => [...subscriptionKeys.all, "quota", appId] as const,
-};
 /**
  * reject 且无可展示值时的失败占位：首次查询就失败（data 为 undefined），或
  * react-query 保留的旧成功已超出 keep-last-good 窗口——合成一个失败结果，让
@@ -46,20 +46,41 @@ const QUERY_REJECTED_PLACEHOLDER: SubscriptionQuota = {
  * 返回的瞬时失败（HTTP 5xx/429）行为一致。确定性失败（过期/鉴权/解析）不掩盖，
  * 立即透出。
  *
- * `scopeKey` 标识查询身份（appId / 绑定的账号 id）：身份变化时丢弃旧快照，
- * 避免用上一个账号的额度掩盖新账号的瞬时失败。
+ * 用查询实例隔离身份；显式 reset 时同步丢弃快照，避免用上一个账号的额度
+ * 掩盖新账号的瞬时失败，即使 React 合并了 reset 和失败响应的通知。
  */
 function useQuotaKeepLastGood(
   query: UseQueryResult<SubscriptionQuota>,
-  scopeKey: string,
+  queryKey: QueryKey,
 ) {
+  const queryClient = useQueryClient();
+  const cache = queryClient.getQueryCache();
+  const { queryHash } = queryClient.defaultQueryOptions({ queryKey });
+  const cachedQuery = cache.get(queryHash);
   const lastGoodRef = useRef<{
-    key: string;
+    query: typeof cachedQuery;
     snap: LastGoodSnapshot<SubscriptionQuota> | null;
-  }>({ key: scopeKey, snap: null });
-  if (lastGoodRef.current.key !== scopeKey) {
-    lastGoodRef.current = { key: scopeKey, snap: null };
+  }>({ query: cachedQuery, snap: null });
+  if (lastGoodRef.current.query !== cachedQuery || query.data === undefined) {
+    lastGoodRef.current = { query: cachedQuery, snap: null };
   }
+  useEffect(
+    () =>
+      cache.subscribe((event) => {
+        if (event.query !== lastGoodRef.current.query) return;
+        // Observe resets synchronously: React may batch a reset and a fast failed
+        // refetch into one render, skipping the intermediate empty query result.
+        if (
+          event.type === "removed" ||
+          (event.type === "updated" &&
+            event.action.type === "setState" &&
+            event.query.state.data === undefined)
+        ) {
+          lastGoodRef.current.snap = null;
+        }
+      }),
+    [cache],
+  );
   const { data, lastGood } = resolveDisplayUsage(
     query.data,
     query.dataUpdatedAt,
@@ -91,8 +112,7 @@ function autoRefetch(
   refetchIntervalInBackground: boolean;
   refetchOnWindowFocus: boolean;
 } {
-  const refetchInterval =
-    autoQuery && minutes > 0 ? Math.max(minutes, 1) * 60 * 1000 : false;
+  const refetchInterval = autoQuery ? usagePollingInterval(minutes) : false;
   return {
     refetchInterval,
     refetchIntervalInBackground: Boolean(refetchInterval),
@@ -111,12 +131,10 @@ export function useSubscriptionQuota(
     enabled: enabled && ["claude", "codex", "agy"].includes(appId),
     ...autoRefetch(autoQuery, autoQueryIntervalMinutes),
     staleTime:
-      autoQueryIntervalMinutes > 0
-        ? Math.max(autoQueryIntervalMinutes, 1) * 60 * 1000
-        : REFETCH_INTERVAL,
+      usagePollingInterval(autoQueryIntervalMinutes) || REFETCH_INTERVAL,
     retry: 1,
   });
-  return useQuotaKeepLastGood(query, appId);
+  return useQuotaKeepLastGood(query, subscriptionKeys.quota(appId));
 }
 export interface UseCodexOauthQuotaOptions {
   enabled?: boolean;
@@ -147,12 +165,14 @@ export function useCodexOauthQuotaByAccountId(
     enabled,
     ...autoRefetch(autoQuery, autoQueryIntervalMinutes),
     staleTime:
-      autoQueryIntervalMinutes > 0
-        ? Math.max(autoQueryIntervalMinutes, 1) * 60 * 1000
-        : REFETCH_INTERVAL,
+      usagePollingInterval(autoQueryIntervalMinutes) || REFETCH_INTERVAL,
     retry: 1,
   });
-  return useQuotaKeepLastGood(query, accountId ?? "default");
+  return useQuotaKeepLastGood(query, [
+    "codex_oauth",
+    "quota",
+    accountId ?? "default",
+  ]);
 }
 /**
  * Codex OAuth (ChatGPT Plus/Pro 反代) 订阅额度查询 hook
@@ -190,7 +210,7 @@ export function useAgyAccountQuota(
     staleTime: REFETCH_INTERVAL,
     retry: 1,
   });
-  return useQuotaKeepLastGood(query, accountId);
+  return useQuotaKeepLastGood(query, ["agy_oauth", "quota", accountId]);
 }
 /**
  * 绑了账号的 Claude 官方卡额度（按账号查）：在用的号读默认登录，没在用的读它自己的账号目录。
@@ -225,7 +245,7 @@ export function useClaudeAccountQuota(
     query.dataUpdatedAt,
     query.isSuccess,
   ]);
-  return useQuotaKeepLastGood(query, accountId);
+  return useQuotaKeepLastGood(query, ["claude_official", "quota", accountId]);
 }
 /**
  * 查额度时后端顺手把凭据里的套餐记进了账号；和账号列表里的不一样（升级 / 降级过）时重新拉

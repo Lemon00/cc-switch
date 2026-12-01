@@ -6,6 +6,7 @@ import type {
   UnreadableEntry,
 } from "@/types";
 import type { RouteSwitchResult } from "@/types/proxy";
+import { cleanupTauriListener } from "@/lib/tauriEventCleanup";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { AppId } from "./types";
@@ -76,12 +77,14 @@ export const providersApi = {
     appId: AppId,
     originalId?: string,
     editorSave?: ProviderEditorSave,
+    expectedProvider?: Provider,
   ): Promise<boolean> {
     return await invoke("update_provider", {
       provider,
       app: appId,
       originalId,
       ...(editorSave ? { editorSave } : {}),
+      ...(expectedProvider ? { expectedProvider } : {}),
     });
   },
 
@@ -107,7 +110,6 @@ export const providersApi = {
   async getUnreadable(appId: AppId): Promise<UnreadableEntry[]> {
     return await invoke("get_unreadable_providers", { app: appId });
   },
-  /** Kimi「添加」：写进 config.toml 但不改默认模型（「切换」才改） */
   /**
    * Remove provider from live config only (for additive mode apps like OpenCode)
    * Does NOT delete from database - provider remains in the list
@@ -131,12 +133,28 @@ export const providersApi = {
     return await invoke("update_providers_sort_order", { updates, app: appId });
   },
   async onSwitched(
-    handler: (event: ProviderSwitchEvent) => void,
+    handler: (event: ProviderSwitchEvent) => void | Promise<void>,
   ): Promise<UnlistenFn> {
-    return await listen("provider-switched", (event) => {
-      const payload = event.payload as ProviderSwitchEvent;
-      handler(payload);
-    });
+    let active = true;
+    const report = (error: unknown) => {
+      console.error("Failed to handle provider-switched event", error);
+    };
+    const off = await listen<ProviderSwitchEvent>(
+      "provider-switched",
+      (event) => {
+        if (!active) return;
+        try {
+          void Promise.resolve(handler(event.payload)).catch(report);
+        } catch (error) {
+          report(error);
+        }
+      },
+    );
+    return () => {
+      if (!active) return;
+      active = false;
+      cleanupTauriListener(off, "provider-switched");
+    };
   },
   /**
    * 打开指定提供商的终端

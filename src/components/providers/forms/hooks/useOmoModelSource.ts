@@ -10,9 +10,26 @@ import { useTranslation } from "react-i18next";
 import { parseOpencodeConfigStrict } from "../helpers/opencodeFormUtils";
 const EMPTY_DISCOVERED_MODELS: Awaited<ReturnType<typeof getOpenCodeModels>> =
   [];
+
+function enabledVariantKeys(variants: object): string[] {
+  return Object.entries(variants as Record<string, unknown>)
+    .filter(
+      ([key, variant]) =>
+        Boolean(key) &&
+        !(
+          variant &&
+          typeof variant === "object" &&
+          "disabled" in variant &&
+          variant.disabled === true
+        ),
+    )
+    .map(([key]) => key);
+}
+
 interface UseOmoModelSourceParams {
   isOmoCategory: boolean;
   providerId?: string;
+  needsProviderCatalog?: boolean;
 }
 interface OmoModelBuild {
   options: Array<{
@@ -54,6 +71,7 @@ export interface OmoModelSourceResult {
 export function useOmoModelSource({
   isOmoCategory,
   providerId,
+  needsProviderCatalog = true,
 }: UseOmoModelSourceParams): OmoModelSourceResult {
   const { t } = useTranslation();
   const {
@@ -68,7 +86,9 @@ export function useOmoModelSource({
     refetchOnWindowFocus: false,
     retry: 1,
   });
-  const { data: opencodeProvidersData } = useProvidersQuery("opencode");
+  const { data: opencodeProvidersData } = useProvidersQuery("opencode", {
+    enabled: needsProviderCatalog,
+  });
   const existingOpencodeKeys = useMemo(() => {
     if (!opencodeProvidersData?.providers) return [];
     return Object.keys(opencodeProvidersData.providers).filter(
@@ -189,12 +209,12 @@ export function useOmoModelSource({
           if (
             rawVariants &&
             typeof rawVariants === "object" &&
-            !Array.isArray(rawVariants)
+            !Array.isArray(rawVariants) &&
+            Object.keys(rawVariants).some(Boolean)
           ) {
-            const variantKeys = Object.keys(rawVariants).filter(Boolean);
-            if (variantKeys.length > 0) {
-              variantsMap[value] = variantKeys;
-            }
+            // Keep an empty entry when all configured variants are disabled so
+            // the preset fallback cannot make them selectable again.
+            variantsMap[value] = enabledVariantKeys(rawVariants);
           }
         }
         // Preset fallback: for models without config-defined variants,
@@ -208,7 +228,7 @@ export function useOmoModelSource({
             if (!preset) continue;
             // Variant fallback
             if (!variantsMap[fullKey] && preset.variants) {
-              const presetKeys = Object.keys(preset.variants).filter(Boolean);
+              const presetKeys = enabledVariantKeys(preset.variants);
               if (presetKeys.length > 0) {
                 variantsMap[fullKey] = presetKeys;
               }

@@ -41,10 +41,8 @@ export interface GroupAccountRow {
   users: ManagedAccountUser[];
   /** 右侧的额度（AccountQuotaColumn）；需要重新登录的账号不传 */
   quota?: React.ReactNode;
-  /** ⋯ 里删除项的文案（Kimi Code 自己的登录是「移出列表」） */
+  /** ⋯ 里删除项的文案（DeepSeek Harness 使用「退出登录」） */
   removeLabel?: string;
-  /** 删除项不能点的原因（Kimi 正在用的号要先切走），照常列出、原因写在下面 */
-  removeDisabledReason?: string;
 }
 export interface GroupLoginFlow {
   /** 正在向服务要验证码（还没拿到） */
@@ -692,22 +690,14 @@ function AccountRow({
             </DropdownMenuItem>
           )}
           <DropdownMenuItem
-            disabled={removing || Boolean(account.removeDisabledReason)}
+            disabled={removing}
             onSelect={() => onRemove(account.id, account.login)}
-            className={cn(
-              "min-h-[30px] flex-col items-start justify-center gap-0 rounded-control px-2.5 text-body text-danger-text focus:text-danger-text",
-              account.removeDisabledReason && "data-[disabled]:opacity-100",
-            )}
+            className="min-h-[30px] flex-col items-start justify-center gap-0 rounded-control px-2.5 text-body text-danger-text focus:text-danger-text"
           >
-            <span className={cn(account.removeDisabledReason && "text-fg-3")}>
+            <span>
               {account.removeLabel ??
                 t("authCenter.removeAccount", { defaultValue: "删除账号…" })}
             </span>
-            {account.removeDisabledReason && (
-              <span className="text-caption text-fg-3">
-                {account.removeDisabledReason}
-              </span>
-            )}
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>

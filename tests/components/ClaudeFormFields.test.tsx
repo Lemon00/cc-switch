@@ -1,4 +1,5 @@
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -94,11 +95,12 @@ const renderClaudeForm = (overrides: Partial<ClaudeFormFieldsProps> = {}) => {
     onLocalProxyBodyOverrideChange: vi.fn(),
     ...overrides,
   };
-  return render(
+  const view = render(
     <FormShell>
       <ClaudeFormFields {...props} />
     </FormShell>,
   );
+  return { ...view, props };
 };
 const renderCodexOauthForm = (overrides: Partial<ClaudeFormFieldsProps> = {}) =>
   renderClaudeForm({
@@ -108,6 +110,108 @@ const renderCodexOauthForm = (overrides: Partial<ClaudeFormFieldsProps> = {}) =>
     ...overrides,
   });
 describe("ClaudeFormFields", () => {
+  it.each(["resolve", "reject"] as const)(
+    "ignores an old model request that %s after changing credentials",
+    async (outcome) => {
+      let oldResolve!: (models: unknown[]) => void;
+      let oldReject!: (error: Error) => void;
+      let newResolve!: (models: unknown[]) => void;
+      modelFetchApiMock.fetchModelsForConfig
+        .mockReturnValueOnce(
+          new Promise((resolve, reject) => {
+            oldResolve = resolve;
+            oldReject = reject;
+          }),
+        )
+        .mockReturnValueOnce(
+          new Promise((resolve) => {
+            newResolve = resolve;
+          }),
+        );
+      const { props, rerender } = renderClaudeForm({
+        usesOAuth: false,
+        category: "custom",
+        shouldShowApiKey: true,
+        apiKey: "first",
+        baseUrl: "https://example.test",
+        apiFormat: "openai_chat",
+      });
+      const button = () =>
+        screen.getByRole("button", { name: "providerForm.fetchModels" });
+      fireEvent.click(button());
+      expect(button()).toBeDisabled();
+      rerender(
+        <FormShell>
+          <ClaudeFormFields {...props} apiKey="second" />
+        </FormShell>,
+      );
+      expect(button()).toBeEnabled();
+      fireEvent.click(button());
+      await act(async () => {
+        if (outcome === "resolve") oldResolve([{ id: "stale", ownedBy: null }]);
+        else oldReject(new Error("stale error"));
+      });
+      expect(button()).toBeDisabled();
+      expect(modelFetchApiMock.showFetchModelsError).not.toHaveBeenCalled();
+      expect(screen.queryByText("stale")).not.toBeInTheDocument();
+      await act(async () => newResolve([]));
+      expect(button()).toBeEnabled();
+    },
+  );
+  it("ignores a model failure after the editor unmounts", async () => {
+    let reject!: (error: Error) => void;
+    modelFetchApiMock.fetchModelsForConfig.mockReturnValueOnce(
+      new Promise((_, fail) => {
+        reject = fail;
+      }),
+    );
+    const { unmount } = renderClaudeForm({
+      usesOAuth: false,
+      apiKey: "key",
+      baseUrl: "https://example.test",
+      apiFormat: "openai_chat",
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "providerForm.fetchModels" }),
+    );
+    unmount();
+    await act(async () => reject(new Error("late error")));
+    expect(modelFetchApiMock.showFetchModelsError).not.toHaveBeenCalled();
+  });
+  // #6308: the model display name is free-form text that CJK users type through
+  // an IME. #6333 fixed the equivalent Hermes / OpenClaw rows; this editor kept
+  // a raw controlled input, so a parent render mid-composition could replace the
+  // marked text the platform IME still owns.
+  it("keeps model display name composition local until the IME commits", () => {
+    const onModelChange = vi.fn();
+    const { props, rerender } = renderClaudeForm({ onModelChange });
+    const displayNameInput = screen.getByDisplayValue("Claude Sonnet");
+
+    fireEvent.compositionStart(displayNameInput);
+    fireEvent.change(displayNameInput, { target: { value: "深度求索 V4" } });
+
+    expect(displayNameInput).toHaveValue("深度求索 V4");
+    expect(onModelChange).not.toHaveBeenCalled();
+
+    rerender(
+      <FormShell>
+        <ClaudeFormFields {...props} />
+      </FormShell>,
+    );
+    expect(displayNameInput).toHaveValue("深度求索 V4");
+
+    fireEvent.compositionEnd(displayNameInput, {
+      data: "深度求索 V4",
+      target: { value: "深度求索 V4" },
+    });
+
+    expect(onModelChange).toHaveBeenCalledTimes(1);
+    expect(onModelChange).toHaveBeenCalledWith(
+      "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME",
+      "深度求索 V4",
+    );
+  });
+
   beforeEach(() => {
     modelFetchApiMock.fetchCodexOauthModels.mockResolvedValue([]);
     modelFetchApiMock.fetchModelsForConfig.mockResolvedValue([]);

@@ -2,7 +2,6 @@ import { APP_DISPLAY_NAME } from "@/components/shell/AppGlyph";
 import { Button } from "@/components/ui/button";
 import type { AppId, Prompt } from "@/lib/api";
 import { Download, FileText, Plus } from "lucide-react";
-import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import PromptListItem from "./PromptListItem";
 import {
@@ -13,7 +12,7 @@ import {
   utf8Bytes,
 } from "./promptUtils";
 interface PromptLibraryProps {
-  prompts: Record<string, Prompt>;
+  entries: Array<[string, Prompt]>;
   searchQuery: string;
   listLabel: string;
   disabled?: boolean;
@@ -40,7 +39,7 @@ export function filterPromptEntries(
 }
 /** 提示库列表（Prompts.dc.html 第 165–190 行）。空库由页面自己画空状态，这里只管有条目时。 */
 export function PromptLibrary({
-  prompts,
+  entries,
   searchQuery,
   listLabel,
   disabled = false,
@@ -53,12 +52,7 @@ export function PromptLibrary({
   getDeleteBlockedReason,
 }: PromptLibraryProps) {
   const { t, i18n } = useTranslation();
-  const entries = useMemo(() => Object.entries(prompts), [prompts]);
-  const filtered = useMemo(
-    () => filterPromptEntries(entries, searchQuery),
-    [entries, searchQuery],
-  );
-  if (filtered.length === 0) {
+  if (entries.length === 0) {
     return (
       <div className="flex flex-col items-center gap-3 rounded-panel border border-border bg-surface px-6 py-10 text-center">
         <span className="text-body text-fg-2">
@@ -75,7 +69,7 @@ export function PromptLibrary({
       aria-label={listLabel}
       className="m-0 min-h-0 shrink list-none overflow-y-auto scroll-stable rounded-panel border border-border bg-surface p-0"
     >
-      {filtered.map(([id, prompt], index) => {
+      {entries.map(([id, prompt], index) => {
         const summary =
           prompt.description?.trim() ||
           firstLine(prompt.content) ||

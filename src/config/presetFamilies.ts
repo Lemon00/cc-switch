@@ -22,10 +22,6 @@ export const PRESET_FAMILIES = {
   "aws-bedrock": { name: "AWS Bedrock" },
   "baidu-qianfan": { name: "Baidu Qianfan" },
   compshare: { name: "Compshare", nameKey: "providerForm.presets.ucloud" },
-  kimi: {
-    name: "Kimi",
-    planOrder: ["payg", "coding"],
-  },
   minimax: { name: "MiniMax" },
   // Go 是编程订阅、Zen 是按量付费，同一个工作区 Key
   opencode: {

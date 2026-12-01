@@ -1,3 +1,4 @@
+import { syncDocumentLanguage } from "@/i18n/language";
 import { ProviderIcon } from "@/components/ProviderIcon";
 import { AppGlyph } from "@/components/shell/AppGlyph";
 import { cleanupTauriListener } from "@/lib/tauriEventCleanup";
@@ -84,6 +85,7 @@ function readTab(): Tab {
   }
 }
 function syncLanguage() {
+  syncDocumentLanguage(i18n.resolvedLanguage || i18n.language);
   try {
     const language = supportedLanguage(
       window.localStorage.getItem(LANGUAGE_KEY),
@@ -532,7 +534,7 @@ export function TrayPanel() {
       },
     [nativePlacement, coordinateScale],
   );
-  const { state, load, clearFeedback, hasSnapshot } = usePanelState();
+  const { state, load, pause, clearFeedback, hasSnapshot } = usePanelState();
   const [visible, setVisible] = useState(false);
   const visibleRef = useRef(false);
   const [tab, setTab] = useState<Tab>(readTab);
@@ -641,6 +643,7 @@ export function TrayPanel() {
           shownSeq.current = event.payload;
           visibleRef.current = false;
           setVisible(false);
+          pause();
           window.clearTimeout(hoverTimer.current);
         });
         if (disposed) {
@@ -663,7 +666,7 @@ export function TrayPanel() {
       window.clearTimeout(hoverTimer.current);
       offs.forEach((off) => cleanupTauriListener(off, "tray panel"));
     };
-  }, [begin, load]);
+  }, [begin, load, pause]);
   useEffect(() => {
     if (!placement) return;
     document.documentElement.dataset.glass = placement.glass;

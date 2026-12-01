@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   QueryClient,
   QueryClientProvider,
+  QueryObserver,
   useQuery,
 } from "@tanstack/react-query";
 import { Profiler } from "react";
@@ -22,6 +23,8 @@ import { peekPendingDeepLink, setPendingDeepLink } from "../msw/state";
 import { pngDataUri } from "../fixtures/customIcon";
 import { toast } from "@/lib/toast";
 import { deeplinkApi } from "@/lib/api/deeplink";
+import { mcpApi } from "@/lib/api/mcp";
+import type { McpServersMap } from "@/types";
 import { parseMcpDeepLinkConfig } from "@/components/deeplink/McpConfirmation";
 // jsdom 没有 canvas，重新编码这一步换成可控的假实现
 const { normalizeIconDataUri } = vi.hoisted(() => ({
@@ -71,6 +74,169 @@ const Wrapper = ({ children }: { children: React.ReactNode }) => (
   </QueryClientProvider>
 );
 describe("DeepLinkImportDialog", () => {
+  it.each([
+    { resource: "mcp", cold: false },
+    { resource: "mcp", cold: true },
+    { resource: "skill", cold: false },
+    { resource: "skill", cold: true },
+  ] as const)(
+    "refreshes imported resources once and rejects pre-import reads: %j",
+    async ({ resource, cold }) => {
+      const client = new QueryClient({
+        defaultOptions: { queries: { staleTime: Infinity, retry: false } },
+      });
+      const keys =
+        resource === "mcp"
+          ? [["mcp", "all"]]
+          : [
+              ["skills", "discoverable"],
+              ["skills", "installed"],
+              ["skills", "repos"],
+            ];
+      const pending: Array<() => void> = [];
+      const before: McpServersMap = {};
+      const after: McpServersMap = {
+        created: {
+          id: "created",
+          name: "Created",
+          server: { command: "test" },
+          apps: {
+            claude: false,
+            codex: false,
+            opencode: false,
+            dsh: false,
+            agy: false,
+          },
+        },
+      };
+      let committed = false;
+      const reads = keys.map((key) => {
+        if (!cold) client.setQueryData(key, before);
+        return vi.fn(() =>
+          committed
+            ? Promise.resolve(after)
+            : new Promise<McpServersMap>((resolve) =>
+                pending.push(() => resolve(before)),
+              ),
+        );
+      });
+      // The real confirmation also subscribes to mcp/all. Both observers must use
+      // the same controllable backend read, including after its options update.
+      const readMcp =
+        resource === "mcp"
+          ? vi.spyOn(mcpApi, "getAllServers").mockImplementation(reads[0])
+          : undefined;
+      const unsubscribes = keys.map((queryKey, index) =>
+        new QueryObserver(client, {
+          queryKey,
+          queryFn: reads[index],
+        }).subscribe(() => {}),
+      );
+      client.setQueryData(["unrelated"], "keep");
+      const importing = vi
+        .spyOn(deeplinkApi, "importFromDeeplink")
+        .mockImplementation(async () => {
+          committed = true;
+          return resource === "mcp"
+            ? {
+                type: "mcp",
+                importedCount: 1,
+                importedIds: ["created"],
+                failed: [],
+              }
+            : { type: "skill", key: "owner/repo" };
+        });
+      const merge = vi
+        .spyOn(deeplinkApi, "mergeDeeplinkConfig")
+        .mockImplementation(async (request) => request);
+      const view = render(
+        <QueryClientProvider client={client}>
+          <DeepLinkImportDialog />
+        </QueryClientProvider>,
+      );
+      try {
+        act(() =>
+          deliverDeepLink({
+            version: "v1",
+            resource,
+            name: "Import cache regression",
+            ...(resource === "mcp"
+              ? {
+                  apps: "claude",
+                  config: btoa(
+                    JSON.stringify({
+                      mcpServers: { created: { command: "test" } },
+                    }),
+                  ),
+                }
+              : { repo: "owner/repo" }),
+          }),
+        );
+        await userEvent.click(
+          await screen.findByRole("button", { name: "deeplink.import" }),
+        );
+        await waitFor(() =>
+          expect(screen.getByTestId("deeplink-dialog")).toHaveAttribute(
+            "data-open",
+            "false",
+          ),
+        );
+        await act(async () => pending.forEach((resolve) => resolve()));
+        for (const [index, key] of keys.entries()) {
+          expect(reads[index]).toHaveBeenCalledTimes(cold ? 2 : 1);
+          expect(client.getQueryData(key)).toEqual(after);
+        }
+        expect(importing).toHaveBeenCalledTimes(1);
+        expect(client.getQueryState(["unrelated"])?.isInvalidated).toBe(false);
+      } finally {
+        view.unmount();
+        unsubscribes.forEach((unsubscribe) => unsubscribe());
+        importing.mockRestore();
+        merge.mockRestore();
+        readMcp?.mockRestore();
+        client.clear();
+      }
+    },
+  );
+  it("awaits discovery refresh failures after a committed skill import", async () => {
+    const client = new QueryClient();
+    const refresh = vi
+      .spyOn(client, "cancelQueries")
+      .mockRejectedValueOnce(new Error("Discovery refresh failed"));
+    const importing = vi
+      .spyOn(deeplinkApi, "importFromDeeplink")
+      .mockResolvedValue({ type: "skill", key: "owner/repo" });
+    const warning = vi.spyOn(toast, "warning");
+    const view = render(
+      <QueryClientProvider client={client}>
+        <DeepLinkImportDialog />
+      </QueryClientProvider>,
+    );
+    try {
+      act(() =>
+        deliverDeepLink({
+          version: "v1",
+          resource: "skill",
+          repo: "owner/repo",
+        }),
+      );
+      await userEvent.click(
+        await screen.findByRole("button", { name: "deeplink.import" }),
+      );
+      await waitFor(() => expect(warning).toHaveBeenCalledTimes(1));
+      expect(screen.getByTestId("deeplink-dialog")).toHaveAttribute(
+        "data-open",
+        "false",
+      );
+      expect(importing).toHaveBeenCalledTimes(1);
+    } finally {
+      view.unmount();
+      refresh.mockRestore();
+      importing.mockRestore();
+      warning.mockRestore();
+      client.clear();
+    }
+  });
   it("refreshes prompt badges even when the prompt editor is not mounted", async () => {
     const client = new QueryClient();
     const key = ["prompts", "list", "claude"];
@@ -404,13 +570,13 @@ describe("DeepLinkImportDialog", () => {
   it.each([
     {
       app: "codex",
-      endpoint: "https://api.kimi.com/coding/v1",
+      endpoint: "https://open.bigmodel.cn/api/anthropic",
       usageEnabled: undefined,
       expected: "已启用",
     },
     {
       app: "codex",
-      endpoint: "https://api.kimi.com/coding/v1",
+      endpoint: "https://open.bigmodel.cn/api/anthropic",
       usageEnabled: false,
       expected: "未启用",
     },
@@ -433,7 +599,9 @@ describe("DeepLinkImportDialog", () => {
       await waitFor(() => {
         expect(screen.getByText(expected)).toBeInTheDocument();
       });
-      expect(screen.getByText("套餐额度：Kimi For Coding")).toBeInTheDocument();
+      expect(
+        screen.getByText("套餐额度：Zhipu GLM (智谱)"),
+      ).toBeInTheDocument();
     },
   );
   it("does not show a usage row for ZenMux outside Claude", async () => {

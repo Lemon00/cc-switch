@@ -226,7 +226,12 @@ fn expected_en(expected: &str) -> &'static str {
 
 /// 字节偏移 → (行, 列)，都从 1 开始。
 pub fn line_column(text: &str, offset: usize) -> (usize, usize) {
-    let offset = offset.min(text.len());
+    let mut offset = offset.min(text.len());
+    // Parser byte offsets can point inside a multibyte character. Reporting an
+    // invalid document must never panic (and poison a caller's write lock).
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
     let before = &text[..offset];
     let line = before.matches('\n').count() + 1;
     let column = before.rfind('\n').map_or(before.chars().count(), |nl| {
@@ -261,5 +266,20 @@ mod tests {
         assert_eq!(line_column(text, 0), (1, 1));
         assert_eq!(line_column(text, 4), (2, 2));
         assert_eq!(line_column(text, text.len()), (3, 2));
+    }
+
+    #[test]
+    fn line_column_accepts_offsets_inside_unicode_and_past_eof() {
+        let text = "中\n😀x";
+        for offset in 0..3 {
+            assert_eq!(line_column(text, offset), (1, 1));
+        }
+        assert_eq!(line_column(text, 3), (1, 2));
+        for offset in 4..8 {
+            assert_eq!(line_column(text, offset), (2, 1));
+        }
+        assert_eq!(line_column(text, 8), (2, 2));
+        assert_eq!(line_column(text, usize::MAX), (2, 3));
+        assert_eq!(line_column("", usize::MAX), (1, 1));
     }
 }

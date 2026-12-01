@@ -36,6 +36,32 @@ struct ModelsResponse {
 struct ModelEntry {
     id: String,
     owned_by: Option<String>,
+    /// new-api 系中转站给每个模型标的接口类型，主类型排第一位，如
+    /// `["image-generation", "gemini", "openai"]`。收成 `Value`：形状对不上时
+    /// 只当没有这个字段，不连累整个响应解析失败（同 #7593）。
+    #[serde(default)]
+    supported_endpoint_types: Option<serde_json::Value>,
+}
+
+/// new-api 的非对话接口类型：图片、视频、向量、重排。
+const NON_CHAT_ENDPOINT_TYPES: &[&str] = &[
+    "image-generation",
+    "openai-video",
+    "embeddings",
+    "jina-rerank",
+];
+
+/// 主接口类型（第一位）是图片 / 视频 / 向量 / 重排的模型选进编程客户端只会
+/// 每条消息都失败（#10026），获取模型列表时直接滤掉。没有这个字段、形状不对、
+/// 或主类型不认识的一律保留，不改变其他供应商的行为。
+fn is_non_chat_model(entry: &ModelEntry) -> bool {
+    let Some(serde_json::Value::Array(types)) = &entry.supported_endpoint_types else {
+        return false;
+    };
+    types
+        .first()
+        .and_then(|t| t.as_str())
+        .is_some_and(|t| NON_CHAT_ENDPOINT_TYPES.contains(&t))
 }
 
 /// `models[]` 条目对应的模型 id：`slug` 优先，回退 OpenAI 风格的 `id`；
@@ -112,60 +138,93 @@ pub async fn fetch_models(
     };
     let headers =
         build_model_fetch_headers(api_key, api_format, user_agent.as_ref(), request_headers)?;
-    let mut last_err: Option<String> = None;
     let mut known_secrets = vec![api_key.to_string()];
     if let Some(request_headers) = request_headers {
         known_secrets.extend(request_headers.values().cloned());
     }
 
-    for url in &candidates {
-        log::debug!(
-            "[ModelFetch] Trying endpoint: {}",
-            crate::url_for_log_with_secrets(url, &known_secrets)
-        );
-        let client = crate::proxy::http_client::no_redirect_for_url(url)
-            .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
-        let request = client
-            .get(url)
-            .headers(headers.clone())
-            .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS));
-        let response = match request.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                return Err(format!("Request failed: {}", e.without_url()));
-            }
-        };
+    fetch_model_candidates(
+        &candidates,
+        &headers,
+        &known_secrets,
+        Duration::from_secs(FETCH_TIMEOUT_SECS),
+    )
+    .await
+}
 
-        let status = response.status();
+async fn fetch_model_candidates(
+    candidates: &[String],
+    headers: &HeaderMap,
+    known_secrets: &[String],
+    timeout: Duration,
+) -> Result<Vec<FetchedModel>, String> {
+    // Fallback endpoints share one wall-clock budget, including response bodies.
+    // A sequence of slow 404/405 responses must not multiply the user's wait.
+    tokio::time::timeout(timeout, async {
+        let mut last_err: Option<String> = None;
 
-        if status.is_success() {
-            const MAX_MODEL_FETCH_BYTES: usize = 16 * 1024 * 1024;
-            let body =
-                crate::proxy::http_client::read_body_with_limit(response, MAX_MODEL_FETCH_BYTES)
-                    .await
-                    .map_err(|e| format!("Failed to read response: {e}"))?;
-            let resp: ModelsResponse = serde_json::from_slice(&body)
-                .map_err(|e| format!("Failed to parse response: {e}"))?;
-
-            let mut models: Vec<FetchedModel> = if let Some(data) = resp.data {
-                data.into_iter()
-                    .map(|m| FetchedModel {
-                        id: m.id,
-                        owned_by: m.owned_by,
-                    })
-                    .collect()
-            } else {
-                catalog_model_ids(resp.models)
-                    .into_iter()
-                    .map(|id| FetchedModel { id, owned_by: None })
-                    .collect()
+        for url in candidates {
+            log::debug!(
+                "[ModelFetch] Trying endpoint: {}",
+                crate::url_for_log_with_secrets(url, &known_secrets)
+            );
+            let client = crate::proxy::http_client::no_redirect_for_url(url)
+                .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+            let request = client
+                .get(url)
+                .headers(headers.clone())
+                .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS));
+            let response = match request.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    return Err(format!("Request failed: {}", e.without_url()));
+                }
             };
 
-            models.sort_by(|a, b| a.id.cmp(&b.id));
-            return Ok(models);
-        }
+            let status = response.status();
 
-        if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED {
+            if status.is_success() {
+                const MAX_MODEL_FETCH_BYTES: usize = 16 * 1024 * 1024;
+                let body = crate::proxy::http_client::read_body_with_limit(
+                    response,
+                    MAX_MODEL_FETCH_BYTES,
+                )
+                .await
+                .map_err(|e| format!("Failed to read response: {e}"))?;
+                let resp: ModelsResponse = serde_json::from_slice(&body)
+                    .map_err(|e| format!("Failed to parse response: {e}"))?;
+
+                let mut models: Vec<FetchedModel> = if let Some(data) = resp.data {
+                    data.into_iter()
+                        .filter(|m| !is_non_chat_model(m))
+                        .map(|m| FetchedModel {
+                            id: m.id,
+                            owned_by: m.owned_by,
+                        })
+                        .collect()
+                } else {
+                    catalog_model_ids(resp.models)
+                        .into_iter()
+                        .map(|id| FetchedModel { id, owned_by: None })
+                        .collect()
+                };
+
+                models.sort_by(|a, b| a.id.cmp(&b.id));
+                return Ok(models);
+            }
+
+            if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED {
+                let body = redact_model_fetch_error_body(
+                    crate::proxy::http_client::read_body_with_limit(response, 64 * 1024)
+                        .await
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        .unwrap_or_default(),
+                    &known_secrets,
+                );
+                last_err = Some(format!("HTTP {status}: {body}"));
+                continue;
+            }
+
             let body = redact_model_fetch_error_body(
                 crate::proxy::http_client::read_body_with_limit(response, 64 * 1024)
                     .await
@@ -173,24 +232,16 @@ pub async fn fetch_models(
                     .unwrap_or_default(),
                 &known_secrets,
             );
-            last_err = Some(format!("HTTP {status}: {body}"));
-            continue;
+            return Err(format!("HTTP {status}: {body}"));
         }
 
-        let body = redact_model_fetch_error_body(
-            crate::proxy::http_client::read_body_with_limit(response, 64 * 1024)
-                .await
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                .unwrap_or_default(),
-            &known_secrets,
-        );
-        return Err(format!("HTTP {status}: {body}"));
-    }
-
-    Err(format!(
-        "All candidates failed: {}",
-        last_err.unwrap_or_else(|| "no candidates".to_string())
-    ))
+        Err(format!(
+            "All candidates failed: {}",
+            last_err.unwrap_or_else(|| "no candidates".to_string())
+        ))
+    })
+    .await
+    .map_err(|_| "Request failed: model discovery timed out".to_string())?
 }
 
 fn redact_model_fetch_error_body(body: String, known_secrets: &[String]) -> String {
@@ -383,6 +434,78 @@ fn ends_with_version_segment(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn model_candidates_share_one_timeout_and_keep_fast_fallbacks() {
+        use axum::{http::StatusCode, routing::get, Json, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let started = Arc::new(AtomicUsize::new(0));
+        let count = started.clone();
+        let router = Router::new()
+            .route("/missing", get(|| async { StatusCode::NOT_FOUND }))
+            .route(
+                "/models",
+                get(|| async { Json(serde_json::json!({"data": [{"id": "fixture"}]})) }),
+            )
+            .route(
+                "/slow",
+                get(move || {
+                    let count = count.clone();
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        StatusCode::NOT_FOUND
+                    }
+                }),
+            )
+            .route(
+                "/body",
+                get(|| async {
+                    axum::body::Body::from_stream(futures::stream::pending::<
+                        Result<bytes::Bytes, std::io::Error>,
+                    >())
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let headers = build_model_fetch_headers("fixture-key", None, None, None).unwrap();
+        let result = fetch_model_candidates(
+            &[format!("{url}/missing"), format!("{url}/models")],
+            &headers,
+            &[],
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result[0].id, "fixture");
+        let error = fetch_model_candidates(
+            &vec![format!("{url}/slow"); 6],
+            &headers,
+            &[],
+            Duration::from_millis(500),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "Request failed: model discovery timed out");
+        assert!(started.load(Ordering::SeqCst) < 6);
+        let error = fetch_model_candidates(
+            &[format!("{url}/body")],
+            &headers,
+            &[],
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "Request failed: model discovery timed out");
+        server.abort();
+        let _ = server.await;
+    }
 
     #[tokio::test]
     async fn network_failures_do_not_expose_url_credentials() {
@@ -726,6 +849,39 @@ mod tests {
         let data = resp.data.unwrap();
         assert_eq!(data[0].id, "my-model");
         assert!(data[0].owned_by.is_none());
+    }
+
+    #[test]
+    fn test_non_chat_models_filtered_by_endpoint_types() {
+        // #10026：new-api 系中转站用 supported_endpoint_types 标主接口类型。
+        let json = r#"{"data":[
+            {"id":"deepseek-flash","supported_endpoint_types":["openai"]},
+            {"id":"gemini-nano-banana-2.1","supported_endpoint_types":["image-generation","gemini","openai"]},
+            {"id":"dreamina-seedance-2-5-260628","supported_endpoint_types":["openai-video"]},
+            {"id":"text-embedding-3-small","supported_endpoint_types":["embeddings"]},
+            {"id":"claude-sonnet","supported_endpoint_types":["anthropic","openai"]},
+            {"id":"plain-model"},
+            {"id":"empty-types","supported_endpoint_types":[]},
+            {"id":"odd-shape","supported_endpoint_types":"image-generation"}
+        ]}"#;
+        let resp: ModelsResponse = serde_json::from_str(json).unwrap();
+        let kept: Vec<String> = resp
+            .data
+            .unwrap()
+            .into_iter()
+            .filter(|m| !is_non_chat_model(m))
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                "deepseek-flash",
+                "claude-sonnet",
+                "plain-model",
+                "empty-types",
+                "odd-shape"
+            ]
+        );
     }
 
     #[test]

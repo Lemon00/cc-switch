@@ -64,18 +64,27 @@ pub(super) async fn ensure_update_node(tool: &str) -> Result<(), String> {
 /// 升级默认那处时用到的 node 版本：与锚定升级同源，先找安装旁边的 node，再按 PATH 找。
 /// 默认那处不由 node 运行（原生二进制、Homebrew 管、bun）时返回 None。
 fn update_node_version(tool: &str) -> Option<String> {
-    let installs = enumerate_tool_installations(tool);
-    let inst = default_install(&installs)?;
-    let real = inst.real.to_string_lossy();
-    if !real.replace('\\', "/").contains("/node_modules/") || inst.source == "bun" {
+    // Only the default launcher matters here. Diagnostics still enumerate and probe
+    // every installation, but a Node check must not run all of their --version commands.
+    let deadline = CommandDeadline::from_timeout(Some(INSTALL_PROBE_TIMEOUT));
+    let launcher = locate_default_tool(tool, deadline).ok()?;
+    let real = std::fs::canonicalize(&launcher).unwrap_or_else(|_| launcher.clone());
+    let (launcher, real) = resolve_mise_shim_install(tool, launcher, real, &mut None, deadline);
+    update_node_version_for_install(&launcher, &real)
+}
+
+fn update_node_version_for_install(launcher: &Path, real: &Path) -> Option<String> {
+    let source = infer_install_source_for_install(launcher, real);
+    let real_text = real.to_string_lossy();
+    if !real_text.replace('\\', "/").contains("/node_modules/") || source == "bun" {
         return None;
     }
     #[cfg(not(target_os = "windows"))]
-    if is_brew_managed_path(&real) {
+    if is_brew_managed_path(&real_text) {
         return None;
     }
 
-    let sibling = Path::new(&inst.path)
+    let sibling = launcher
         .parent()
         .map(|dir| {
             dir.join(if cfg!(target_os = "windows") {
@@ -117,15 +126,7 @@ async fn fetch_engines_node(
         "https://registry.npmjs.org/{}/{version}",
         package.replace('/', "%2f")
     );
-    let json = client
-        .get(url)
-        .timeout(LATEST_PROBE_TIMEOUT)
-        .send()
-        .await
-        .ok()?
-        .json::<serde_json::Value>()
-        .await
-        .ok()?;
+    let json: serde_json::Value = fetch_version_json(client, &url).await?;
     let range = json.get("engines")?.get("node")?.as_str()?.trim();
     (!range.is_empty()).then(|| range.to_string())
 }
@@ -261,6 +262,33 @@ fn comparator(op: &str, parts: &[u64]) -> Option<Vec<Bound>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn node_check_uses_sibling_node_without_running_the_tool() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join(".nvm/versions/node/v22/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let launcher = bin.join("codex");
+        // If the tool is accidentally executed, it creates a visible sentinel.
+        std::fs::write(&launcher, "#!/bin/sh\ntouch \"$0.ran\"\nexit 1\n").unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let node = bin.join("node");
+        std::fs::write(&node, "#!/bin/sh\nprintf 'v22.16.0\\n'\n").unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let real = dir
+            .path()
+            .join("lib/node_modules/@openai/codex/bin/codex.js");
+        assert_eq!(
+            update_node_version_for_install(&launcher, &real).as_deref(),
+            Some("22.16.0")
+        );
+        assert!(!bin.join("codex.ran").exists());
+        assert!(
+            update_node_version_for_install(&launcher, &dir.path().join("native/codex")).is_none()
+        );
+    }
 
     #[test]
     fn common_engine_ranges() {

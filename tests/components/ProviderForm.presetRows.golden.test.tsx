@@ -5,8 +5,7 @@
  * 填 API Key（有模板变量的一并填上）、提交，把 onSubmit 收到的载荷做稳定化后存快照：
  * - 先 JSON 往返一次（与 Tauri IPC 序列化一致：值为 undefined 的键不会进 DB）；
  * - settingsConfig 从 JSON 字符串解析成对象，便于读 diff；
- * - presetId 是按预设列表下标生成的（claude-N / codex-N），下标替换成 <index>，
- *   另行断言它仍指回被点中的预设，避免新增预设导致无关的快照抖动；
+ * - presetId 使用源码声明的稳定身份，断言它仍指回被点中的预设；
  * - meta 原样保留（commonConfigEnabled / apiFormat / endpointAutoSelect 等都在快照里）；
  * - apiKeyLocations 列出测试 Key 在行里出现的所有位置（含 TOML 字符串内），审 Key 落点用。
  *
@@ -20,8 +19,7 @@
  *
  * 预设取舍：
  * - Claude「需要格式转换的 openai_chat」：选 Nvidia；
- * - Claude「上下文窗口类键」：Kimi For Coding（同时带 CLAUDE_CODE_MAX_CONTEXT_TOKENS
- *   和 CLAUDE_CODE_AUTO_COMPACT_WINDOW）；
+ * - Claude 上下文窗口由 claudeProviderPresets 中的 Codex 预设测试单独覆盖；
  * - Codex「openai_chat + 模型目录」：Nvidia（另带 codexChatReasoning）。
  */
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -111,7 +109,6 @@ const CLAUDE_CASES: GoldenCase[] = [
     templateValues: { AWS_REGION: "us-east-1" },
   },
   { preset: "Nvidia", fillApiKey: true },
-  { preset: "Kimi For Coding", fillApiKey: true },
   { preset: "E-FlowCode", fillApiKey: true },
 ];
 const CODEX_CASES: GoldenCase[] = [
@@ -123,12 +120,13 @@ const API_KEY_INPUT_ID: Record<GoldenAppId, string> = {
   claude: "apiKey",
   codex: "codexApiKey",
 };
-function presetNameAt(appId: GoldenAppId, index: number): string | undefined {
-  // 与 ProviderForm 的 presetEntries 生成方式一致：先按原数组下标编号再滤掉
-  // hidden，所以序号直接回查原数组（AddProviderDialog 也这样回查）
-  return appId === "claude"
-    ? providerPresets[index]?.name
-    : codexProviderPresets[index]?.name;
+function presetNameAt(
+  appId: GoldenAppId,
+  id: string | undefined,
+): string | undefined {
+  return (appId === "claude" ? providerPresets : codexProviderPresets).find(
+    (preset) => preset.id === id,
+  )?.name;
 }
 function renderForm(
   appId: GoldenAppId,
@@ -221,7 +219,7 @@ function findApiKeyLocations(value: unknown, path = ""): string[] {
   }
   return [];
 }
-function toGoldenRow(appId: GoldenAppId, values: ProviderFormValues) {
+function toGoldenRow(values: ProviderFormValues) {
   // JSON 往返：与 invoke 序列化一致，丢掉值为 undefined 的键
   const serialized = JSON.parse(JSON.stringify(values)) as Record<
     string,
@@ -230,10 +228,7 @@ function toGoldenRow(appId: GoldenAppId, values: ProviderFormValues) {
   const { settingsConfig, presetId, ...rest } = serialized;
   const row = {
     ...rest,
-    presetId:
-      typeof presetId === "string"
-        ? presetId.replace(new RegExp(`^${appId}-\\d+$`), `${appId}-<index>`)
-        : presetId,
+    presetId,
     settingsConfig: JSON.parse(settingsConfig as string) as unknown,
   };
   return {
@@ -257,10 +252,8 @@ async function submitPresetRow(appId: GoldenAppId, testCase: GoldenCase) {
   // 软校验确认框没弹出：说明预设 + Key 已满足提交条件
   expect(screen.queryByText("仍要保存")).not.toBeInTheDocument();
   const values = onSubmit.mock.calls[0][0] as ProviderFormValues;
-  // presetId 必须指回被点中的预设（快照里只保留形如 claude-<index> 的格式）
-  const presetIndex = Number(values.presetId?.replace(`${appId}-`, ""));
-  expect(presetNameAt(appId, presetIndex)).toBe(testCase.preset);
-  return toGoldenRow(appId, values);
+  expect(presetNameAt(appId, values.presetId)).toBe(testCase.preset);
+  return toGoldenRow(values);
 }
 describe("ProviderForm 预设新增行金标", () => {
   beforeEach(() => {

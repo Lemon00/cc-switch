@@ -5,7 +5,7 @@
 //! 不写也不删。
 //!
 //! 只有「整个前缀都属于连接和鉴权」的地方才按前缀匹配（`ANTHROPIC_*`、`AWS_*`、
-//! Gemini 的 `GOOGLE_*`）。漏掉的键会被当作用户键原样保留，失败方向是安全的。
+//! `VERTEX_REGION_*`）。漏掉的键会被当作用户键原样保留，失败方向是安全的。
 //!
 //! 供应商独有字段是上游的兼容开关和窗口值：切入时写入，切走时只删上一家带进来、而且
 //! 值没被改过的。它们不是关键字段，因为用户也可能把它们设成全局。
@@ -161,26 +161,6 @@ pub const CODEX_EXCLUSIVE_TOP: &[&str] = &[
     "model_supports_reasoning_summaries",
     "model_verbosity",
 ];
-
-/// Gemini CLI `settings.json` 里的关键字段：按键路径只清这两个键。
-pub const GEMINI_FLOOR_SETTINGS: &[&[&str]] =
-    &[&["security", "auth", "selectedType"], &["model", "name"]];
-
-/// Claude Desktop 的 `configLibrary/<id>.json` 里的关键字段。
-pub const DESKTOP_PROFILE_FLOOR: &[&str] = &[
-    "inferenceProvider",
-    "inferenceGatewayBaseUrl",
-    "inferenceGatewayApiKey",
-    "inferenceGatewayAuthScheme",
-    "inferenceModels",
-    // 路由 / 聚合模式写 true（只为让本地 /v1/models 补上模型说明），直连模式清掉
-    "modelDiscoveryEnabled",
-];
-
-/// Claude Desktop profile 里的策略键：缺失时写入，存在时不动，用户可以自己收紧
-/// 出站白名单、打开部署模式选择器。
-pub const DESKTOP_PROFILE_SEED: &[&str] =
-    &["disableDeploymentModeChooser", "coworkEgressAllowedHosts"];
 
 #[cfg(test)]
 mod tests {

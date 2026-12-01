@@ -84,6 +84,52 @@ fn write_ssot_skill(directory: &str) {
 }
 
 #[test]
+fn partial_profile_apply_preserves_snapshots_when_switching_or_clearing() {
+    let _guard = test_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    reset_test_fs();
+    let state = create_test_state().unwrap();
+    let mut first = ProfileService::create(&state, "First", ProfileScope::Claude).unwrap();
+    first.payload = r#"{"providers":{"claude":"missing-provider"}}"#.into();
+    state.db.save_profile(&first).unwrap();
+    let second = ProfileService::create(&state, "Second", ProfileScope::Claude).unwrap();
+    assert!(
+        !ProfileService::apply(&state, &first.id, ProfileScope::Claude)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        state
+            .db
+            .get_pending_profile_id("claude")
+            .unwrap()
+            .as_deref(),
+        Some(first.id.as_str())
+    );
+    assert_eq!(
+        state
+            .db
+            .get_current_profile_id("claude")
+            .unwrap()
+            .as_deref(),
+        Some(first.id.as_str())
+    );
+    ProfileService::apply(&state, &second.id, ProfileScope::Claude).unwrap();
+    assert_eq!(
+        state.db.get_profile(&first.id).unwrap().unwrap().payload,
+        first.payload
+    );
+    assert_eq!(state.db.get_pending_profile_id("claude").unwrap(), None);
+    ProfileService::apply(&state, &first.id, ProfileScope::Claude).unwrap();
+    ProfileService::clear_current(&state, ProfileScope::Claude).unwrap();
+    assert_eq!(
+        state.db.get_profile(&first.id).unwrap().unwrap().payload,
+        first.payload
+    );
+    assert_eq!(state.db.get_pending_profile_id("claude").unwrap(), None);
+    assert_eq!(state.db.get_current_profile_id("claude").unwrap(), None);
+}
+
+#[test]
 fn profile_snapshot_apply_roundtrip_restores_configuration() {
     let _guard = test_mutex().lock().unwrap_or_else(|e| e.into_inner());
     reset_test_fs();
@@ -156,10 +202,6 @@ fn profile_snapshot_apply_roundtrip_restores_configuration() {
         "codex side not captured when creating from the claude group"
     );
     assert_eq!(payload.mcp.codex, None, "uncaptured side stays None");
-    assert_eq!(
-        payload.providers.claude_desktop, None,
-        "legacy desktop slot stays empty"
-    );
 
     // ---- 改动全部四类配置（走真实切换路径）----
     ProviderService::switch(&state, AppType::Claude, "p2").expect("switch to p2");
@@ -260,7 +302,6 @@ fn shared_profile_sides_are_isolated_and_mergeable() {
         "claude slot not captured by codex-side snapshot"
     );
     assert_eq!(payload.mcp.claude, None);
-    assert_eq!(payload.providers.claude_desktop, None);
     assert_eq!(payload.mcp.codex, Some(vec![]), "codex side captured");
 
     // 按 Codex 组应用：只动 codex 组的 current 标记，Claude 侧原样不动

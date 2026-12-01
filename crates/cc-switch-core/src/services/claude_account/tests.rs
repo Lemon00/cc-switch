@@ -1,6 +1,22 @@
 use super::*;
 
 #[tokio::test]
+async fn list_reports_corrupt_index_and_recovers_without_replacing_trusted_accounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = ClaudeAccountManager::new(dir.path().into());
+    manager.insert_for_test("account", "me@example.com").await;
+    let path = dir.path().join(STORE_FILENAME);
+    let good = std::fs::read(&path).unwrap();
+    assert_eq!(manager.list().await.unwrap().len(), 1);
+    std::fs::write(&path, b"{broken").unwrap();
+    assert!(manager.list().await.is_err());
+    assert_eq!(manager.store.lock().await.accounts.len(), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), b"{broken");
+    std::fs::write(&path, good).unwrap();
+    assert_eq!(manager.list().await.unwrap()[0].id, "account");
+}
+
+#[tokio::test]
 async fn corrupt_account_index_is_not_overwritten_by_logout_or_new_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(STORE_FILENAME);
@@ -45,7 +61,7 @@ async fn persists_and_reloads_accounts() {
     let dir = manager.insert_for_test("acc:org", "me@example.com").await;
 
     let reloaded = ClaudeAccountManager::new(tmp.path().to_path_buf());
-    let accounts = reloaded.list().await;
+    let accounts = reloaded.list().await.unwrap();
     assert_eq!(accounts.len(), 1);
     assert_eq!(accounts[0].id, "acc:org");
     assert_eq!(accounts[0].label(), "me@example.com");
@@ -60,10 +76,10 @@ async fn account_without_credentials_needs_reauth() {
     let manager = ClaudeAccountManager::new(tmp.path().to_path_buf());
     let dir = manager.insert_for_test("acc:", "me@example.com").await;
     // 只看在不在：测试环境的钥匙串里没有这个目录的条目
-    assert!(manager.list().await[0].requires_reauth);
+    assert!(manager.list().await.unwrap()[0].requires_reauth);
 
     std::fs::write(dir.join(".credentials.json"), "{}").unwrap();
-    assert!(!manager.list().await[0].requires_reauth);
+    assert!(!manager.list().await.unwrap()[0].requires_reauth);
 }
 
 #[tokio::test]
@@ -79,7 +95,7 @@ async fn backup_login_counts_and_expiry_is_listed_and_removed() {
     })
     .unwrap();
 
-    let listed = &manager.list().await[0];
+    let listed = &manager.list().await.unwrap()[0];
     assert!(!listed.requires_reauth);
     assert_eq!(listed.login_expires_at, Some(42));
 
@@ -95,7 +111,7 @@ async fn missing_dir_resolves_to_none() {
     let dir = manager.insert_for_test("acc:", "me@example.com").await;
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(manager.config_dir_of("acc:").await, None);
-    assert!(manager.list().await[0].requires_reauth);
+    assert!(manager.list().await.unwrap()[0].requires_reauth);
 }
 
 #[tokio::test]
@@ -115,7 +131,7 @@ async fn remove_deletes_account_dir_but_not_link_targets() {
     assert!(!dir.exists());
     assert!(!dir.parent().unwrap().exists());
     assert!(shared.join("keep.md").is_file());
-    assert!(manager.list().await.is_empty());
+    assert!(manager.list().await.unwrap().is_empty());
     assert!(manager.remove("acc:").await.is_err());
 }
 
@@ -141,7 +157,7 @@ async fn corrupt_local_id_never_resolves() {
     }
     assert_eq!(manager.config_dir_of("acc:").await, None);
     assert!(manager.all_config_dirs().await.is_empty());
-    assert!(manager.list().await[0].requires_reauth);
+    assert!(manager.list().await.unwrap()[0].requires_reauth);
 }
 
 #[tokio::test]
@@ -155,7 +171,7 @@ async fn polls_after_login_ends_never_report_expired() {
     assert!(manager.poll_login("flow").await.unwrap().is_none());
 
     manager.insert_for_test("acc:", "me@example.com").await;
-    let account = manager.list().await.remove(0);
+    let account = manager.list().await.unwrap().remove(0);
     manager
         .ended_flows()
         .insert("flow".to_string(), FlowEnd::Added(account));
@@ -177,7 +193,7 @@ async fn plan_from_the_credentials_updates_the_account() {
         rate_limit_tier: Some("default_claude_max_20x".to_string()),
     };
     note_plan(tmp.path(), "acc:org", &max_20x);
-    let listed = &manager.list().await[0];
+    let listed = &manager.list().await.unwrap()[0];
     assert_eq!(listed.plan.as_deref(), Some("max"));
     assert_eq!(
         listed.rate_limit_tier.as_deref(),
@@ -186,7 +202,7 @@ async fn plan_from_the_credentials_updates_the_account() {
 
     // 凭据里没写套餐（旧版 Claude Code）：不抹掉已有的记录
     note_plan(tmp.path(), "acc:org", &AccountPlan::default());
-    let listed = &manager.list().await[0];
+    let listed = &manager.list().await.unwrap()[0];
     assert_eq!(
         listed.rate_limit_tier.as_deref(),
         Some("default_claude_max_20x")
@@ -202,7 +218,7 @@ async fn plan_from_the_credentials_updates_the_account() {
         },
     );
     note_plan(tmp.path(), "other:org", &max_20x);
-    let accounts = manager.list().await;
+    let accounts = manager.list().await.unwrap();
     assert_eq!(accounts.len(), 1);
     assert_eq!(accounts[0].plan.as_deref(), Some("pro"));
     assert_eq!(accounts[0].rate_limit_tier, None);

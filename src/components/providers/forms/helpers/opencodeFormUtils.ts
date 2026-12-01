@@ -108,10 +108,6 @@ export function isKnownModelKey(key: string): boolean {
     key as (typeof OPENCODE_KNOWN_MODEL_KEYS)[number],
   );
 }
-/**
- * 模型字段的方言：OpenCode 和 MiniMax Code 用 OpenCode 的模型结构；DeepSeek Harness
- * 走 pi-ai 适配器，多认 `reasoningEfforts`（档位 → 上游值）和 `compat`。
- */
 export type OpenCodeModelDialect = "opencode" | "dsh";
 type Modalities = {
   input: string[];

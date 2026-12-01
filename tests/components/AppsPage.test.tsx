@@ -44,14 +44,8 @@ const mocks = vi.hoisted(() => ({
   updateSettings: vi.fn(),
   autoSaveSettings: vi.fn(async () => null),
   dragEndHandlers: [] as ((event: DragEndEvent) => void)[],
-  desktopStatus: { supported: true, installed: true, configured: true },
 }));
 vi.mock("@/lib/api", () => ({ settingsApi: mocks }));
-vi.mock("@/lib/api/providers", () => ({
-  providersApi: {
-    getClaudeDesktopStatus: async () => mocks.desktopStatus,
-  },
-}));
 vi.mock("@/hooks/useSettings", () => ({
   useSettings: () => ({
     settings: mocks.settings,
@@ -218,11 +212,6 @@ describe("AppsPage concurrent CLI upgrades", { timeout: 10000 }, () => {
     missing.clear();
     mocks.settings = {};
     mocks.dragEndHandlers = [];
-    mocks.desktopStatus = {
-      supported: true,
-      installed: true,
-      configured: true,
-    };
     mocks.updateSettings.mockReset();
     mocks.autoSaveSettings.mockReset().mockResolvedValue(null);
     mocks.copyText.mockReset().mockResolvedValue(undefined);
@@ -1226,7 +1215,7 @@ describe("AppsPage concurrent CLI upgrades", { timeout: 10000 }, () => {
       expect(mocks.success).not.toHaveBeenCalled();
     },
   );
-  it("ignores a late probe from the old page after the remounted page upgrades a tool", async () => {
+  it("shares the old page's pending scan before upgrading on the remounted page", async () => {
     const stale = deferred<ToolVersions>();
     const getVersions = mocks.getToolVersions.getMockImplementation()!;
     let firstClaudeProbe = true;
@@ -1246,11 +1235,12 @@ describe("AppsPage concurrent CLI upgrades", { timeout: 10000 }, () => {
       expect(mocks.getToolVersions).toHaveBeenCalledTimes(TOOL_NAMES.length),
     );
     view.unmount();
-    const remounted = await renderApps();
+    const remounted = mountApps(AppsPage);
+    expect(mocks.getToolVersions).toHaveBeenCalledTimes(TOOL_NAMES.length);
+    await act(async () => stale.resolve(oldResult));
+    await waitFor(() => expect(updateButton("Claude Code")).toBeEnabled());
     fireEvent.click(updateButton("Claude Code"));
     await waitFor(() => expect(isReady("Claude Code")).toBe(true));
-    await act(async () => stale.resolve(oldResult));
-    expect(isReady("Claude Code")).toBe(true);
     expect(card("Claude Code").queryByText("1.0.0")).not.toBeInTheDocument();
     remounted.unmount();
     await renderApps();

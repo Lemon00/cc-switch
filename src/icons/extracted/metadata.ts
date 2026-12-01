@@ -183,7 +183,6 @@ export const iconMetadata: Record<string, IconMetadata> = {
       "claude",
       "codex",
       "gemini",
-      "openclaw",
     ],
     defaultColor: "#111111",
   },
@@ -200,7 +199,6 @@ export const iconMetadata: Record<string, IconMetadata> = {
       "claude",
       "codex",
       "gemini",
-      "openclaw",
     ],
     defaultColor: "#111111",
   },
@@ -492,13 +490,6 @@ export const iconMetadata: Record<string, IconMetadata> = {
     keywords: [],
     defaultColor: "currentColor",
   },
-  grok: {
-    name: "grok",
-    displayName: "grok",
-    category: "other",
-    keywords: [],
-    defaultColor: "currentColor",
-  },
   grooroute: {
     name: "grooroute",
     displayName: "GrooRoute Pro",
@@ -527,13 +518,6 @@ export const iconMetadata: Record<string, IconMetadata> = {
     category: "other",
     keywords: [],
     defaultColor: "currentColor",
-  },
-  kimi: {
-    name: "kimi",
-    displayName: "Kimi",
-    category: "ai-provider",
-    keywords: ["moonshot"],
-    defaultColor: "#1783FF",
   },
   meta: {
     name: "meta",

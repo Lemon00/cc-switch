@@ -563,8 +563,6 @@ pub fn write_text_file(path: &Path, data: &str) -> Result<(), AppError> {
     atomic_write(path, data.as_bytes())
 }
 
-/// 同 [`write_text_file`]，用于含凭据的 live 文件（Codex / Grok Build 的
-/// `config.toml`，第三方 Key 就写在里面）：Unix 下 0600。
 pub fn write_text_file_private(path: &Path, data: &str) -> Result<(), AppError> {
     atomic_write_private(path, data.as_bytes())
 }

@@ -79,4 +79,51 @@ describe("tray panel snapshot reads", () => {
     await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
     expect(lastState.current).toBe("");
   });
+  it.each([false, true])(
+    "drops queued reads while hidden, including failed IPC (fails=%s)",
+    async (fails) => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const pending = deferred<TrayPanelState>();
+      const read = vi
+        .spyOn(trayPanelApi, "state")
+        .mockResolvedValueOnce(snapshot("cached"))
+        .mockReturnValueOnce(pending.promise);
+      const { result } = renderHook(() => usePanelState());
+      await act(() => result.current.load());
+      let completion!: Promise<void>;
+      act(() => {
+        completion = result.current.load();
+        void result.current.load();
+        result.current.pause();
+      });
+      await act(async () => {
+        if (fails) pending.reject(new Error("hidden read failed"));
+        else pending.resolve(snapshot("hidden"));
+        await completion;
+      });
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(result.current.state?.feedback).toBe("cached");
+    },
+  );
+  it("waits for hidden IPC to settle before reading a fresh snapshot on reopen", async () => {
+    const pending = deferred<TrayPanelState>();
+    const read = vi
+      .spyOn(trayPanelApi, "state")
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(snapshot("reopened"));
+    const { result } = renderHook(() => usePanelState());
+    let completion!: Promise<void>;
+    act(() => {
+      void result.current.load();
+      result.current.pause();
+      completion = result.current.load();
+    });
+    expect(read).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      pending.resolve(snapshot("stale"));
+      await completion;
+    });
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(result.current.state?.feedback).toBe("reopened");
+  });
 });

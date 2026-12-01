@@ -278,7 +278,6 @@ fn parse_provider_deeplink(
 
     // Extract optional fields
     let model = params.get("model").cloned();
-    // Pi 的节点没有模型就选不到任何模型（见 `provider::build_pi_settings`）
 
     let notes = params.get("notes").cloned();
     let haiku_model = params.get("haikuModel").cloned();

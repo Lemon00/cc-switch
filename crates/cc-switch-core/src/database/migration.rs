@@ -8,6 +8,12 @@ use crate::error::AppError;
 use rusqlite::{params, Connection};
 
 impl Database {
+    const LEGACY_JSON_MIGRATION_COMPLETE_KEY: &'static str = "legacy_json_migration_complete_v1";
+
+    pub fn is_legacy_json_migration_complete(&self) -> Result<bool, AppError> {
+        self.get_bool_flag(Self::LEGACY_JSON_MIGRATION_COMPLETE_KEY)
+    }
+
     /// 从 MultiAppConfig 迁移数据到数据库
     pub fn migrate_from_json(&self, config: &MultiAppConfig) -> Result<(), AppError> {
         let mut conn = lock_conn!(self.conn);
@@ -16,6 +22,14 @@ impl Database {
             .map_err(|e| AppError::Database(e.to_string()))?;
 
         Self::migrate_from_json_tx(&tx, config)?;
+
+        // Archiving config.json is a separate filesystem operation and can fail
+        // after commit. Keep completion with the imported rows so an empty
+        // provider table (including deliberate deletion) cannot replay old data.
+        tx.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, 'true')",
+            [Self::LEGACY_JSON_MIGRATION_COMPLETE_KEY],
+        )?;
 
         tx.commit()
             .map_err(|e| AppError::Database(format!("Commit migration failed: {e}")))?;

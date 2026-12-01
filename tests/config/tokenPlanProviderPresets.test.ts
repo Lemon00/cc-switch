@@ -416,5 +416,3 @@ describe("Tencent Token Plan provider presets", () => {
     }
   });
 });
-// OpenClaw 把 agents.defaults.models 当白名单：modelCatalog 的 key 若在
-// settingsConfig.models 里没有对应条目，导入后会被静默丢弃（openclaw#30152）。

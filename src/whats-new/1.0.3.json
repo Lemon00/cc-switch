@@ -1,0 +1,25 @@
+{
+  "version": "1.0.3",
+  "items": [
+    {
+      "type": "improve",
+      "zh": "重设计 CLI 供应商列表与详情，突出当前状态，适配宽窄终端",
+      "en": "Redesigned CLI provider lists and details with clear current status and adaptive layouts"
+    },
+    {
+      "type": "improve",
+      "zh": "优化终端配色、中文截断和命令输出，隐藏地址摘要中的凭据",
+      "en": "Refined terminal colors, Unicode truncation and command output; redacted address credentials"
+    },
+    {
+      "type": "fix",
+      "zh": "修复额度轮询与旧缓存，限制模型请求等待和工具历史内存占用",
+      "en": "Fixed quota polling and stale caches; bounded model fetch waits and tool-history memory"
+    },
+    {
+      "type": "fix",
+      "zh": "加强配置失败回滚、账号损坏处理及流式用量解析",
+      "en": "Improved configuration rollback, corrupt account data handling and streaming usage parsing"
+    }
+  ]
+}

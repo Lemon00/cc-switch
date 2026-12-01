@@ -122,10 +122,6 @@ pub fn should_send_codex_chat_prompt_cache_key(provider: &Provider) -> bool {
 
     match url.host_str() {
         Some("api.openai.com") => true,
-        Some("api.kimi.com") => {
-            let path = url.path().trim_end_matches('/');
-            path == "/coding" || path.starts_with("/coding/")
-        }
         _ => false,
     }
 }
@@ -753,18 +749,6 @@ pub fn infer_chat_reasoning_config(
         });
     }
 
-    if haystack.contains("kimi") || haystack.contains("moonshot") {
-        return Some(CodexChatReasoningConfig {
-            supports_thinking: Some(true),
-            supports_effort: Some(false),
-            thinking_param: Some("thinking".to_string()),
-            effort_param: Some("none".to_string()),
-            effort_value_mode: None,
-            output_format: Some("reasoning_content".to_string()),
-            effort_levels: None,
-        });
-    }
-
     if haystack.contains("glm") || haystack.contains("zhipu") || haystack.contains("z.ai") {
         return Some(CodexChatReasoningConfig {
             supports_thinking: Some(true),
@@ -1308,11 +1292,11 @@ mod tests {
 
     #[test]
     fn prompt_cache_routing_auto_enables_known_upstreams_only() {
-        let kimi = create_provider(json!({
+        let known = create_provider(json!({
             "config": r#"
 model_provider = "custom"
 [model_providers.custom]
-base_url = "https://api.kimi.com/coding/v1"
+base_url = "https://api.openai.com/v1"
 wire_api = "responses"
 "#
         }));
@@ -1323,21 +1307,21 @@ wire_api = "responses"
             "base_url": "https://strict.example.com/v1"
         }));
 
-        assert!(should_send_codex_chat_prompt_cache_key(&kimi));
+        assert!(should_send_codex_chat_prompt_cache_key(&known));
         assert!(should_send_codex_chat_prompt_cache_key(&openai));
         assert!(!should_send_codex_chat_prompt_cache_key(&unknown));
     }
 
     #[test]
     fn prompt_cache_routing_user_override_wins_over_auto_detection() {
-        let mut kimi = create_provider(json!({
-            "base_url": "https://api.kimi.com/coding/v1"
+        let mut known = create_provider(json!({
+            "base_url": "https://api.openai.com/v1"
         }));
-        kimi.meta = Some(crate::provider::ProviderMeta {
+        known.meta = Some(crate::provider::ProviderMeta {
             prompt_cache_routing: Some("disabled".to_string()),
             ..Default::default()
         });
-        assert!(!should_send_codex_chat_prompt_cache_key(&kimi));
+        assert!(!should_send_codex_chat_prompt_cache_key(&known));
 
         let mut unknown = create_provider(json!({
             "base_url": "https://strict.example.com/v1"
@@ -1352,9 +1336,9 @@ wire_api = "responses"
     #[test]
     fn prompt_cache_key_prefers_explicit_key_then_real_session() {
         let provider = create_provider(json!({
-            "base_url": "https://api.kimi.com/coding/v1"
+            "base_url": "https://api.openai.com/v1"
         }));
-        let mut explicit_body = json!({ "model": "kimi-for-coding" });
+        let mut explicit_body = json!({ "model": "test-model" });
         assert!(inject_codex_chat_prompt_cache_key(
             &provider,
             &mut explicit_body,
@@ -1363,7 +1347,7 @@ wire_api = "responses"
         ));
         assert_eq!(explicit_body["prompt_cache_key"], "request-key");
 
-        let mut session_body = json!({ "model": "kimi-for-coding" });
+        let mut session_body = json!({ "model": "test-model" });
         assert!(inject_codex_chat_prompt_cache_key(
             &provider,
             &mut session_body,
@@ -1375,12 +1359,12 @@ wire_api = "responses"
 
     #[test]
     fn prompt_cache_key_is_not_injected_without_real_session_or_support() {
-        let kimi = create_provider(json!({
-            "base_url": "https://api.kimi.com/coding/v1"
+        let known = create_provider(json!({
+            "base_url": "https://api.openai.com/v1"
         }));
-        let mut no_session_body = json!({ "model": "kimi-for-coding" });
+        let mut no_session_body = json!({ "model": "test-model" });
         assert!(!inject_codex_chat_prompt_cache_key(
-            &kimi,
+            &known,
             &mut no_session_body,
             None,
             None,

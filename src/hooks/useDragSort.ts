@@ -3,6 +3,7 @@ import { providersApi, type AppId } from "@/lib/api";
 import { invalidateQueriesAfterChange } from "@/lib/query/invalidation";
 import { toast } from "@/lib/toast";
 import type { Provider } from "@/types";
+import { sortProviderList } from "@/utils/providerSort";
 import {
   KeyboardSensor,
   PointerSensor,
@@ -17,30 +18,10 @@ import { useTranslation } from "react-i18next";
 export function useDragSort(providers: Record<string, Provider>, appId: AppId) {
   const queryClient = useQueryClient();
   const { t, i18n } = useTranslation();
-  const sortedProviders = useMemo(() => {
-    const locale =
-      i18n.language === "zh"
-        ? "zh-CN"
-        : i18n.language === "zh-TW"
-          ? "zh-TW"
-          : "en-US";
-    return Object.values(providers).sort((a, b) => {
-      if (a.sortIndex !== undefined && b.sortIndex !== undefined) {
-        if (a.sortIndex !== b.sortIndex) return a.sortIndex - b.sortIndex;
-      } else {
-        if (a.sortIndex !== undefined) return -1;
-        if (b.sortIndex !== undefined) return 1;
-      }
-      const timeA = a.createdAt ?? 0;
-      const timeB = b.createdAt ?? 0;
-      // Missing timestamps must have a fixed position. Falling back to names
-      // for only some pairs makes the comparator non-transitive.
-      if (timeA !== timeB) {
-        return timeA - timeB;
-      }
-      return a.name.localeCompare(b.name, locale) || a.id.localeCompare(b.id);
-    });
-  }, [providers, i18n.language]);
+  const sortedProviders = useMemo(
+    () => sortProviderList(providers, i18n.language),
+    [providers, i18n.language],
+  );
   const sensors = useSensors(
     useSensor(PointerSensor, {
       activationConstraint: { distance: 8 },

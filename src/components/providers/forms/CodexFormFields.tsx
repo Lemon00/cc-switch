@@ -155,8 +155,6 @@ interface CodexFormFieldsProps {
   // Default model (config.toml top-level `model`)
   codexModel?: string;
   onModelChange?: (model: string) => void;
-  // Subagent defaults (config.toml `[agents]`). Codex only: Grok Build has no
-  // such keys, and the Stack layout omits them (subagents follow the main model).
   subagentModel?: string;
   onSubagentModelChange?: (model: string) => void;
   subagentReasoningEffort?: string;
@@ -647,8 +645,11 @@ export function CodexFormFields({
   // Key 的模型授权或请求头身份返回，换号/换 Header 后残留旧列表会误导选择
   const fetchModelsSeqRef = useRef(0);
   useEffect(() => {
-    fetchModelsSeqRef.current += 1;
     setFetchedModels((prev) => (prev.length === 0 ? prev : []));
+    setIsFetchingModels(false);
+    return () => {
+      fetchModelsSeqRef.current += 1;
+    };
   }, [
     codexBaseUrl,
     isFullUrl,
@@ -664,12 +665,7 @@ export function CodexFormFields({
   const isChatFormat = effectiveApiFormat === "openai_chat";
   const isAnthropicFormat = effectiveApiFormat === "anthropic";
   const isGeminiFormat = effectiveApiFormat === "gemini_native";
-  // Grok Build 复用本表单，但语义与 Codex 有差异（无模型映射、协议由 TOML 的
-  // api_backend 声明、请求体也不是 Codex 发出的）——提示文案按 appId 分流，
-  // 对应词条在 grokBuild.* 下。
   const canEditCatalog = Boolean(onCatalogModelsChange);
-  // 有模型列表的卡（两种布局）：列表第一行就是默认模型，没有单独的默认模型框；列表为空时
-  // 直连布局才显示默认模型框。Grok Build 没有列表，官方卡不显示列表。
   const firstRowIsDefault = canEditCatalog && category !== "official";
   const canEditReasoning = Boolean(onCodexChatReasoningChange);
   // #8970: 思考模式开关只反映显式 supportsThinking，不再由 supportsEffort 派生。
@@ -812,7 +808,9 @@ export function CodexFormFields({
           console.warn(errorLogMessage, err);
           showFetchModelsError(err, t);
         })
-        .finally(() => setIsFetchingModels(false));
+        .finally(() => {
+          if (seq === fetchModelsSeqRef.current) setIsFetchingModels(false);
+        });
     },
     [canEditCatalog, t],
   );
@@ -1767,9 +1765,6 @@ export function CodexFormFields({
       </SelectContent>
     </Select>
   );
-  // 默认模型 —— config.toml 顶层 model，Codex 启动时默认请求的模型。实时写回 TOML；留空则删行。
-  // 有模型列表时第一行就是它，不显示这个框（Grok Build 没有列表，一直显示）；列表为空时
-  // 两种布局都显示，聚合模式下发布的就是它。
   const defaultModelField = category !== "official" &&
     onModelChange &&
     (!firstRowIsDefault || catalogRows.length === 0) && (

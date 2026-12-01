@@ -1,6 +1,6 @@
 [package]
 name = "cc-switch-core"
-version = "1.0.1"
+version = "1.0.3"
 edition = "2021"
 rust-version = "1.85"
 description = "cc-switch backend core: database, providers, proxy, live writers. No Tauri, no WebKit."
@@ -44,7 +44,7 @@ reqwest = { version = "0.12", default-features = false, features = [
 flate2 = "1"
 brotli = "7"
 zstd = "0.13"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "net", "process", "signal"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "net", "process", "signal", "fs", "io-util"] }
 futures = "0.3"
 # rmcp 只在 GUI 的 services/mcp_connectivity.rs 里使用，core 源码零引用；
 # GUI 自己在 src-tauri/Cargo.toml 里声明了 rmcp，删掉这里不影响 GUI，

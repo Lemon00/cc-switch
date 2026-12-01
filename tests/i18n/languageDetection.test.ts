@@ -28,6 +28,7 @@ describe("bilingual startup language", () => {
     const { default: i18n } = await import("@/i18n");
     loadedI18n = i18n;
     expect(i18n.language).toBe(expected);
+    expect(document.documentElement.lang).toBe(expected === "zh" ? "zh-CN" : "en");
     expect(i18n.t("common.save")).toBe(expected === "zh" ? "保存" : "Save");
   });
   it.each(["zh", "en"])(
@@ -48,6 +49,14 @@ describe("bilingual startup language", () => {
     const { default: i18n } = await import("@/i18n");
     loadedI18n = i18n;
     expect(i18n.language).toBe("zh");
+  });
+  it("updates the document language when the user changes language", async () => {
+    const { default: i18n } = await import("@/i18n");
+    loadedI18n = i18n;
+    await i18n.changeLanguage("en");
+    expect(document.documentElement.lang).toBe("en");
+    await i18n.changeLanguage("zh");
+    expect(document.documentElement.lang).toBe("zh-CN");
   });
   it("detects English when storage is inaccessible", async () => {
     vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {

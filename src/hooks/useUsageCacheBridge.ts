@@ -4,6 +4,7 @@ import { usageKeys } from "@/lib/query/usage";
 import type { UsageResult } from "@/types";
 import type { SubscriptionQuota } from "@/types/subscription";
 import { useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef } from "react";
 import { useTauriEvent } from "./useTauriEvent";
 type UsageCacheUpdatedPayload =
   | {
@@ -24,19 +25,35 @@ type UsageCacheUpdatedPayload =
  */
 export function useUsageCacheBridge() {
   const queryClient = useQueryClient();
+  const updates = useRef(new WeakMap<object, object>());
+  useEffect(() => () => {
+    updates.current = new WeakMap();
+  }, [queryClient]);
   useTauriEvent<UsageCacheUpdatedPayload>(
     "usage-cache-updated",
     async (payload) => {
-      if (payload.kind === "script") {
-        const queryKey = usageKeys.script(payload.providerId, payload.appType);
-        // 等待取消引起的状态回滚，再写入事件快照，阻止旧 invoke 迟到覆盖。
-        await queryClient.cancelQueries({ queryKey, exact: true });
-        queryClient.setQueryData<UsageResult>(queryKey, payload.data);
-      } else if (payload.kind === "subscription") {
-        const queryKey = subscriptionKeys.quota(payload.appType);
-        await queryClient.cancelQueries({ queryKey, exact: true });
-        queryClient.setQueryData<SubscriptionQuota>(queryKey, payload.data);
+      const queryKey =
+        payload.kind === "script"
+          ? usageKeys.script(payload.providerId, payload.appType)
+          : subscriptionKeys.quota(payload.appType);
+      const query = queryClient.getQueryCache().find({ queryKey, exact: true });
+      // 后端仍可能完成已删除供应商的请求，也可能刷新从未展示的托盘配额。
+      // 仅桥接已有缓存，避免事件重新创建已清理或未使用的查询。
+      if (!query) return;
+      const update = {};
+      updates.current.set(query, update);
+      await queryClient.cancelQueries({ queryKey, exact: true });
+      if (
+        updates.current.get(query) !== update ||
+        queryClient.getQueryCache().find({ queryKey, exact: true }) !== query
+      ) {
+        return;
       }
+      // 等待取消引起的状态回滚，再写入最新事件快照，阻止旧 invoke 迟到覆盖。
+      queryClient.setQueryData<UsageResult | SubscriptionQuota>(
+        queryKey,
+        payload.data,
+      );
     },
   );
 }

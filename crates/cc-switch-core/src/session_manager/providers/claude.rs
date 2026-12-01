@@ -85,6 +85,12 @@ fn parse_session(path: &Path) -> Option<SessionMeta> {
     scan_session_file(path).ok().flatten()
 }
 
+pub(in crate::session_manager) fn project_dir(path: &Path) -> Result<Option<String>, String> {
+    scan_session_file(path)
+        .map(|meta| meta.and_then(|meta| meta.project_dir))
+        .map_err(|error| error.to_string())
+}
+
 /// Claude Code keeps session metadata (`last-prompt`, `custom-title`, `relocated`, …)
 /// within the last 64 KiB of the transcript instead of appending it after every turn,
 /// so a `/cd` record can sit tens of kilobytes before EOF. The 30-line head/tail
@@ -299,8 +305,6 @@ fn collect_jsonl_files(root: &Path, files: &mut Vec<PathBuf>) {
 }
 
 fn remove_path_if_exists(path: &Path) -> std::io::Result<()> {
-    // Use symlink_metadata so a sidecar that is itself a symlink is unlinked
-    // without recursing into (or deleting) the link target — same as OMP.
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {

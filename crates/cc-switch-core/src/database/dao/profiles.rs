@@ -15,6 +15,10 @@ fn current_profile_key(scope: &str) -> String {
     format!("{CURRENT_PROFILE_ID_KEY_PREFIX}{scope}")
 }
 
+fn pending_profile_key(scope: &str) -> String {
+    format!("pending_profile_apply_{scope}")
+}
+
 /// 项目 Profile 记录（全应用共享，无所属分组）
 #[derive(Debug, Clone)]
 pub struct Profile {
@@ -128,6 +132,48 @@ impl Database {
         self.get_setting(&current_profile_key(scope))
     }
 
+    /// A durable marker protects snapshots if applying a profile stops midway.
+    pub fn get_pending_profile_id(&self, scope: &str) -> Result<Option<String>, AppError> {
+        self.get_setting(&pending_profile_key(scope))
+    }
+
+    pub fn begin_profile_apply(&self, scope: &str, id: &str) -> Result<(), AppError> {
+        self.set_setting(&pending_profile_key(scope), id)
+    }
+
+    /// Publish the pointer and completion together. Partial applies retain the
+    /// marker even when best-effort semantics advance the current pointer.
+    pub fn finish_profile_apply(
+        &self,
+        scope: &str,
+        id: Option<&str>,
+        complete: bool,
+    ) -> Result<(), AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        match id {
+            Some(id) => tx.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                params![current_profile_key(scope), id],
+            ),
+            None => tx.execute(
+                "DELETE FROM settings WHERE key = ?1",
+                params![current_profile_key(scope)],
+            ),
+        }
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        if complete {
+            tx.execute(
+                "DELETE FROM settings WHERE key = ?1",
+                params![pending_profile_key(scope)],
+            )
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| AppError::Database(e.to_string()))
+    }
+
     /// 设置某分组当前激活的项目 id；None 表示"不使用项目"（删除 key）
     pub fn set_current_profile_id(&self, scope: &str, id: Option<&str>) -> Result<(), AppError> {
         let key = current_profile_key(scope);
@@ -146,6 +192,52 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_completion_and_pending_marker_commit_together() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        db.set_current_profile_id("claude", Some("old"))?;
+        db.begin_profile_apply("claude", "target")?;
+        db.begin_profile_apply("codex", "independent")?;
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_profile_completion BEFORE DELETE ON settings
+             WHEN OLD.key = 'pending_profile_apply_claude'
+             BEGIN SELECT RAISE(ABORT, 'fixture completion failure'); END;",
+            )
+            .unwrap();
+        assert!(db
+            .finish_profile_apply("claude", Some("target"), true)
+            .is_err());
+        assert_eq!(db.get_current_profile_id("claude")?.as_deref(), Some("old"));
+        assert_eq!(
+            db.get_pending_profile_id("claude")?.as_deref(),
+            Some("target")
+        );
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER reject_profile_completion;")
+            .unwrap();
+        db.finish_profile_apply("claude", Some("target"), false)?;
+        assert_eq!(
+            db.get_pending_profile_id("claude")?.as_deref(),
+            Some("target")
+        );
+        db.finish_profile_apply("claude", Some("target"), true)?;
+        assert_eq!(
+            db.get_current_profile_id("claude")?.as_deref(),
+            Some("target")
+        );
+        assert_eq!(db.get_pending_profile_id("claude")?, None);
+        assert_eq!(
+            db.get_pending_profile_id("codex")?.as_deref(),
+            Some("independent")
+        );
+        Ok(())
+    }
 
     fn sample(id: &str, name: &str, sort_order: Option<i64>) -> Profile {
         Profile {

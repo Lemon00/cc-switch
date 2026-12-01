@@ -17,6 +17,51 @@ import {
   reportFrontendError,
 } from "@/lib/frontendLogger";
 describe("frontendLogger", () => {
+  it("uses the same policy for namespaced credentials and keeps redaction idempotent", () => {
+    const input =
+      'Failed: {"OPENAI_API_KEY":"private-value","x-api-key":"other-value","monkey":"visible","status":400}';
+    const redacted = redactFrontendLogText(input);
+    expect(redacted).not.toContain("private-value");
+    expect(redacted).not.toContain("other-value");
+    expect(redacted).toContain('"monkey":"visible"');
+    expect(redacted).toContain('"status":400');
+    expect(redactFrontendLogText(redacted)).toBe(redacted);
+  });
+  it.each([
+    "key",
+    "keys",
+    "access_key",
+    "privateKey",
+    "session_id",
+    "credentials",
+  ])(
+    "redacts short scalar %s values in prefixed JSON without hiding adjacent diagnostics",
+    (key) => {
+      const result = redactFrontendLogText(
+        `Failed: ${JSON.stringify({ [key]: "short-private", status: 400, monkey: "visible" })}`,
+      );
+      expect(result).not.toContain("short-private");
+      expect(result).toContain('"status":400');
+      expect(result).toContain('"monkey":"visible"');
+    },
+  );
+
+  it.each([
+    'Failed: {"password":"first\\"private-tail","status":400}',
+    'Failed: {"password":"first\nprivate-tail","status":400}',
+    'Failed: {"password":"first private-tail',
+    'Failed: {"body":"{\\"key\\":\\"first private-tail\\"}"}',
+  ])(
+    "redacts escaped, multiline, incomplete and encoded scalar values: %s",
+    (input) => {
+      const result = redactFrontendLogText(input);
+      expect(result).not.toContain("first");
+      expect(result).not.toContain("private-tail");
+      expect(result).toContain("[REDACTED]");
+      if (input.endsWith("400}")) expect(result).toContain('"status":400');
+    },
+  );
+
   it("redacts nested, quoted and truncated credential containers in prefixed errors", () => {
     for (const input of [
       'Failed: {"auth":{"nested":{"value":"short-private"}},"status":400}',

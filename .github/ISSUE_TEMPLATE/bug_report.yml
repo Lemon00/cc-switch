@@ -57,15 +57,10 @@ body:
       multiple: true
       options:
         - Claude Code
-        - Claude Desktop
         - Codex
-        - Gemini CLI
-        - Grok Build
         - OpenCode
-        - OpenClaw
-        - Hermes
-        - Pi
-        - MiniMax Code
+        - DeepSeek Harness
+        - Antigravity
         - Other / 其他
     validations:
       required: true

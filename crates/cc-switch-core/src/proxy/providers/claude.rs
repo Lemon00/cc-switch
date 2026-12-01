@@ -380,9 +380,13 @@ pub fn transform_claude_request_for_api_format(
                 codex_fast_mode,
             )?;
 
-            // OpenAI 自己的 `{"type":"web_search"}` 保持不动。
-            {}
-            {}
+            if result
+                .get("model")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.to_ascii_lowercase().contains("gemini"))
+            {
+                super::transform_responses::demote_mid_conversation_system_messages(&mut result);
+            }
             super::claude_reasoning::apply(&mut result, api_format, effort_plan);
             Ok(result)
         }
@@ -406,8 +410,13 @@ pub fn transform_claude_request_for_api_format(
             // 整笔 input/output/cache 漏记（与 Codex Responses→Chat 路径同源）。
             super::transform::inject_openai_stream_include_usage(&mut result);
 
-            // OpenAI 兼容上游（如 OpenRouter）继续保留 stop 语义。
-            {}
+            if result
+                .get("model")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.to_ascii_lowercase().contains("gemini"))
+            {
+                super::transform::demote_mid_conversation_system_messages(&mut result);
+            }
             super::claude_reasoning::apply(&mut result, api_format, effort_plan);
             Ok(result)
         }
@@ -717,7 +726,7 @@ impl ProviderAdapter for ClaudeAdapter {
                 // a fresh access_token. Until that path exists, degrade to
                 // plain GoogleOAuth strategy (which still sends the raw key
                 // as a fallback) and log loudly so users know to refresh
-                // their `~/.gemini/oauth_creds.json`.
+                // their provider OAuth credentials.
                 match super::gemini::GeminiAdapter::new().parse_oauth_credentials(&key) {
                     Some(creds) if !creds.access_token.is_empty() => {
                         Some(AuthInfo::with_access_token(key, creds.access_token))
@@ -726,7 +735,7 @@ impl ProviderAdapter for ClaudeAdapter {
                         log::warn!(
                             "[Gemini OAuth] access_token missing or empty for provider `{}`; \
                              bearer auth will likely fail with 401. Refresh \
-                             ~/.gemini/oauth_creds.json via the gemini CLI to obtain a new token.",
+                             the provider OAuth credentials to obtain a new access token.",
                             provider.id
                         );
                         Some(AuthInfo::new(key, AuthStrategy::GoogleOAuth))

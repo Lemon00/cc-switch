@@ -539,62 +539,40 @@ impl Database {
         error_msg: Option<String>,
         failure_threshold: u32,
     ) -> Result<(), AppError> {
-        let mut guard = lock_conn!(self.conn);
-        let conn = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-
         let now = chrono::Utc::now().to_rfc3339();
-
-        // 先查询当前状态
-        let current: Option<u32> = conn
-            .query_row(
-                "SELECT consecutive_failures FROM provider_health
-             WHERE provider_id = ?1 AND app_type = ?2",
-                rusqlite::params![provider_id, app_type],
-                |row| row.get(0),
-            )
-            .optional()?;
-
-        let (is_healthy, consecutive_failures) = if success {
-            // 成功：重置失败计数
-            (1, 0)
-        } else {
-            // 失败：增加失败计数
-            let failures = current.unwrap_or(0).saturating_add(1);
-            // 使用传入的阈值而非硬编码
-            let healthy = if failures >= failure_threshold { 0 } else { 1 };
-            (healthy, failures)
-        };
-
-        let (last_success_at, last_failure_at) = if success {
-            (Some(now.clone()), None)
-        } else {
-            (None, Some(now.clone()))
-        };
-
-        // UPSERT
-        conn.execute(
-            "INSERT OR REPLACE INTO provider_health
+        let conn = lock_conn!(self.conn);
+        // 单条语句原子累加，复用预编译语句；避免每次结果先 SELECT、再 REPLACE
+        // 并通过子查询回读时间戳。保留另一种结果的时间和 u32 饱和计数语义。
+        // 非法历史计数通过 NOT NULL 约束拒绝，保持原先 u32 读取失败的行为。
+        conn.prepare_cached(
+            "INSERT INTO provider_health
              (provider_id, app_type, is_healthy, consecutive_failures,
               last_success_at, last_failure_at, last_error, updated_at)
-             VALUES (?1, ?2, ?3, ?4,
-                     COALESCE(?5, (SELECT last_success_at FROM provider_health
-                                   WHERE provider_id = ?1 AND app_type = ?2)),
-                     COALESCE(?6, (SELECT last_failure_at FROM provider_health
-                                   WHERE provider_id = ?1 AND app_type = ?2)),
-                     ?7, ?8)",
-            rusqlite::params![
-                provider_id,
-                app_type,
-                is_healthy,
-                consecutive_failures as i64,
-                last_success_at,
-                last_failure_at,
-                error_msg,
-                &now,
-            ],
-        )
-        .map_err(|e| AppError::Database(e.to_string()))?;
-        conn.commit()?;
+             VALUES (?1, ?2, CASE WHEN ?3 THEN 1 ELSE 1 < ?4 END,
+                     CASE WHEN ?3 THEN 0 ELSE 1 END,
+                     CASE WHEN ?3 THEN ?6 END, CASE WHEN NOT ?3 THEN ?6 END, ?5, ?6)
+             ON CONFLICT(provider_id, app_type) DO UPDATE SET
+                 is_healthy = CASE WHEN ?3 THEN 1
+                     ELSE MIN(provider_health.consecutive_failures + 1, ?7) < ?4 END,
+                 consecutive_failures = CASE
+                     WHEN typeof(provider_health.consecutive_failures) != 'integer'
+                       OR provider_health.consecutive_failures NOT BETWEEN 0 AND ?7 THEN NULL
+                     WHEN ?3 THEN 0
+                     ELSE MIN(provider_health.consecutive_failures + 1, ?7) END,
+                 last_success_at = COALESCE(excluded.last_success_at, provider_health.last_success_at),
+                 last_failure_at = COALESCE(excluded.last_failure_at, provider_health.last_failure_at),
+                 last_error = excluded.last_error,
+                 updated_at = excluded.updated_at",
+        )?
+        .execute(rusqlite::params![
+            provider_id,
+            app_type,
+            success,
+            failure_threshold,
+            error_msg,
+            now,
+            i64::from(u32::MAX),
+        ])?;
         Ok(())
     }
 
@@ -871,6 +849,145 @@ mod tests {
     use crate::app_config::AppType;
     use crate::database::Database;
     use crate::error::AppError;
+
+    fn health_database() -> Database {
+        let db = Database::memory().unwrap();
+        let provider = crate::provider::Provider::with_id(
+            "health".into(),
+            "Health".into(),
+            serde_json::json!({}),
+            None,
+        );
+        for app in [AppType::Claude, AppType::Codex] {
+            db.save_provider(&app, &provider).unwrap();
+        }
+        db
+    }
+
+    #[tokio::test]
+    async fn health_upsert_preserves_history_thresholds_and_app_isolation() {
+        let db = health_database();
+        let app = AppType::Claude;
+        db.update_provider_health_with_threshold("health", &app, true, None, 2)
+            .await
+            .unwrap();
+        let initial = db.get_provider_health("health", &app).await.unwrap();
+        assert!(initial.is_healthy);
+        assert_eq!(initial.consecutive_failures, 0);
+        assert!(initial.last_success_at.is_some());
+        assert!(initial.last_failure_at.is_none());
+
+        for failures in 1..=2 {
+            db.update_provider_health_with_threshold(
+                "health",
+                &app,
+                false,
+                Some("offline".into()),
+                2,
+            )
+            .await
+            .unwrap();
+            let health = db.get_provider_health("health", &app).await.unwrap();
+            assert_eq!(health.consecutive_failures, failures);
+            assert_eq!(health.is_healthy, failures < 2);
+            assert_eq!(health.last_success_at, initial.last_success_at);
+            assert_eq!(health.last_failure_at.as_ref(), Some(&health.updated_at));
+            assert_eq!(health.last_error.as_deref(), Some("offline"));
+        }
+        let failed = db.get_provider_health("health", &app).await.unwrap();
+        db.update_provider_health_with_threshold("health", &app, true, None, 2)
+            .await
+            .unwrap();
+        let recovered = db.get_provider_health("health", &app).await.unwrap();
+        assert!(recovered.is_healthy);
+        assert_eq!(recovered.consecutive_failures, 0);
+        assert_eq!(recovered.last_failure_at, failed.last_failure_at);
+        assert_eq!(
+            recovered.last_success_at.as_ref(),
+            Some(&recovered.updated_at)
+        );
+        assert!(recovered.last_error.is_none());
+
+        db.update_provider_health_with_threshold("health", &AppType::Codex, false, None, 1)
+            .await
+            .unwrap();
+        assert!(
+            !db.get_provider_health("health", &AppType::Codex)
+                .await
+                .unwrap()
+                .is_healthy
+        );
+        assert!(
+            db.get_provider_health("health", &app)
+                .await
+                .unwrap()
+                .is_healthy
+        );
+    }
+
+    #[tokio::test]
+    async fn health_upsert_saturates_and_a_rejected_write_leaves_the_row_intact() {
+        let db = health_database();
+        let app = AppType::Claude;
+        db.update_provider_health("health", &app, false, Some("offline".into()))
+            .await
+            .unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE provider_health SET consecutive_failures = ?1 WHERE app_type = 'claude'",
+                [i64::from(u32::MAX)],
+            )
+            .unwrap();
+        db.update_provider_health_with_threshold("health", &app, false, None, u32::MAX)
+            .await
+            .unwrap();
+        let saturated = db.get_provider_health("health", &app).await.unwrap();
+        assert_eq!(saturated.consecutive_failures, u32::MAX);
+        assert!(!saturated.is_healthy);
+
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_health_update BEFORE UPDATE ON provider_health
+             BEGIN SELECT RAISE(ABORT, 'health write rejected'); END;",
+            )
+            .unwrap();
+        assert!(db
+            .update_provider_health("health", &app, true, None)
+            .await
+            .is_err());
+        let after = db.get_provider_health("health", &app).await.unwrap();
+        assert_eq!(after.consecutive_failures, saturated.consecutive_failures);
+        assert_eq!(after.updated_at, saturated.updated_at);
+        assert_eq!(after.last_success_at, saturated.last_success_at);
+        assert!(db
+            .update_provider_health("missing", &app, true, None)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn health_upsert_rejects_invalid_stored_counters_even_on_success() {
+        let db = health_database();
+        let app = AppType::Claude;
+        db.update_provider_health("health", &app, true, None)
+            .await
+            .unwrap();
+        for counter in ["-1", "4294967296", "'invalid'"] {
+            db.conn.lock().unwrap().execute(
+                &format!("UPDATE provider_health SET consecutive_failures = {counter} WHERE app_type = 'claude'"), [],
+            ).unwrap();
+            for success in [true, false] {
+                assert!(db
+                    .update_provider_health("health", &app, success, None)
+                    .await
+                    .is_err());
+            }
+        }
+    }
 
     #[tokio::test]
     async fn proxy_defaults_only_seed_supported_apps_and_preserve_existing_rows() {

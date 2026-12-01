@@ -328,7 +328,6 @@ pub fn codex_model_ids(key: &str, provider: &Provider) -> Vec<String> {
         .collect()
 }
 
-/// Claude Desktop Stack 供应商发布的一个模型。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopStackModel {
     /// 发布给 Desktop 的 id（`claude-fable-ccs-<数字>`）。
@@ -955,7 +954,6 @@ mod tests {
         assert_eq!(model_description("glm-5.2", 1_000_000), "glm-5.2 · 1M");
         assert_eq!(model_description("glm-5.2", 1_050_000), "glm-5.2 · 1050K");
         assert_eq!(model_description("m", 0), "m");
-        // Claude Code、Claude Desktop 的说明带供应商名。
         assert_eq!(
             provider_model_description("Kimi", "kimi-k3", 256_000),
             "Kimi · kimi-k3 · 256K"

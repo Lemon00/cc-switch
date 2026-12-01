@@ -11,7 +11,6 @@ use std::borrow::Cow;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
 
 use base64::Engine;
 use rusqlite::{Connection, OpenFlags};
@@ -503,7 +502,7 @@ pub fn load_image(source: &ValidatedSource, image: &ImageRef) -> Result<Vec<u8>,
             let canonical = canonical_local_image(path)?;
             let mut allowed = local_image_dirs(source);
             if !allowed.iter().any(|dir| canonical.starts_with(dir)) {
-                // 最后才查会话的 project_dir（需要扫描该 provider 的会话列表）
+                // 最后才读取会话的项目目录；缓存依赖与授权规则由 project 模块管理。
                 if let Some(project) = project_dir_for(source) {
                     allowed.push(project);
                 }
@@ -588,48 +587,13 @@ fn read_local_image(canonical: &Path, allowed: &[PathBuf], max: u64) -> Result<V
     read_limited(canonical, max, TOO_LARGE_IMAGE)
 }
 
-/// 会话的项目目录：从该 provider 的会话列表里按 sourcePath 查（扫描有文件级缓存），
-/// 结果按 (provider, sourcePath) 记住。项目目录为文件系统根时不采用。
-fn project_dir_cache() -> &'static Mutex<std::collections::HashMap<(String, String), PathBuf>> {
-    static PROJECT_DIRS: LazyLock<Mutex<std::collections::HashMap<(String, String), PathBuf>>> =
-        LazyLock::new(Default::default);
-    &PROJECT_DIRS
-}
-
 /// Drop a cached project-dir allowlist entry after the session is deleted or moved.
 pub fn invalidate_project_dir(provider_id: &str, source_path: &str) {
-    if let Ok(mut map) = project_dir_cache().lock() {
-        map.remove(&(provider_id.to_string(), source_path.to_string()));
-    }
+    super::project::invalidate(provider_id, source_path);
 }
 
 fn project_dir_for(source: &ValidatedSource) -> Option<PathBuf> {
-    let key = (source.provider_id.clone(), source.raw.clone());
-    if let Some(dir) = project_dir_cache().lock().ok()?.get(&key) {
-        return Some(dir.clone());
-    }
-
-    use super::providers::{claude, codex, opencode};
-    let sessions = match source.provider_id.as_str() {
-        "codex" => codex::scan_sessions(),
-        "claude" => claude::scan_sessions(),
-        "opencode" => opencode::scan_sessions(),
-
-        "dsh" => super::providers::dsh::scan_sessions(),
-        "agy" => super::providers::agy::scan_sessions(),
-        _ => return None,
-    };
-    let project = sessions
-        .into_iter()
-        .find(|meta| meta.source_path.as_deref() == Some(source.raw.as_str()))?
-        .project_dir?;
-    let dir = Path::new(&project).canonicalize().ok()?;
-    // 文件系统根没有父目录：不把整个磁盘当作项目目录
-    dir.parent()?;
-    if let Ok(mut map) = project_dir_cache().lock() {
-        map.insert(key, dir.clone());
-    }
-    Some(dir)
+    super::project::get(source)
 }
 
 /// `reveal_session_path` 的路径校验：绝对路径或 `file://` URL，且必须已存在。

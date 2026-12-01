@@ -66,6 +66,28 @@ const provider = () =>
     "Gateway",
   );
 describe("UniversalProviderFormModal", () => {
+  it("drops retired client fields when saving an older provider", async () => {
+    const editing = provider();
+    Object.assign(editing.apps, { gemini: true });
+    Object.assign(editing.models, { gemini: { model: "retired-model" } });
+    const onSave = vi.fn(async (_value: UniversalProvider) => true);
+    render(
+      <UniversalProviderFormModal
+        isOpen
+        onClose={vi.fn()}
+        onSave={onSave}
+        editingProvider={editing}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "添加" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    const saved = onSave.mock.calls[0][0];
+    expect(saved.apps).toEqual({ claude: true, codex: true });
+    expect(saved.models).toEqual({
+      claude: editing.models.claude,
+      codex: editing.models.codex,
+    });
+  });
   it("waits for saving, prevents duplicate submissions, and retains a failed draft", async () => {
     let finish!: (result: boolean) => void;
     const onSave = vi.fn(
@@ -181,7 +203,6 @@ describe("UniversalProviderFormModal", () => {
   it("previews explicitly empty model fields without substituting defaults", () => {
     const editing = provider();
     editing.models.claude = { model: "" };
-    editing.models.gemini = { model: "" };
     render(
       <UniversalProviderFormModal
         isOpen

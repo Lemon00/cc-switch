@@ -6,7 +6,6 @@ import { useAddProviderMutation } from "@/lib/query/mutations";
 const apiMocks = vi.hoisted(() => ({
   add: vi.fn(),
   refresh: vi.fn(),
-  ensureClaudeDesktopOfficialProvider: vi.fn(),
   getAll: vi.fn(),
   updateTrayMenu: vi.fn(),
 }));
@@ -22,8 +21,6 @@ vi.mock("@/lib/api", () => ({
   providersApi: {
     add: (...args: unknown[]) => apiMocks.add(...args),
     refresh: (...args: unknown[]) => apiMocks.refresh(...args),
-    ensureClaudeDesktopOfficialProvider: (...args: unknown[]) =>
-      apiMocks.ensureClaudeDesktopOfficialProvider(...args),
     getAll: (...args: unknown[]) => apiMocks.getAll(...args),
     updateTrayMenu: (...args: unknown[]) => apiMocks.updateTrayMenu(...args),
   },
@@ -51,9 +48,6 @@ function createWrapper() {
 beforeEach(() => {
   apiMocks.add.mockReset().mockResolvedValue(true);
   apiMocks.refresh.mockReset().mockResolvedValue({});
-  apiMocks.ensureClaudeDesktopOfficialProvider
-    .mockReset()
-    .mockResolvedValue(true);
   apiMocks.getAll.mockReset().mockResolvedValue({});
   apiMocks.updateTrayMenu.mockReset().mockResolvedValue(true);
   uuidMocks.generateUUID.mockReset().mockReturnValue("generated-uuid");

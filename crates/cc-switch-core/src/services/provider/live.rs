@@ -1,7 +1,3 @@
-//! Live 配置的读取、首次导入和按模式分发的写入。
-//!
-//! 切换式应用（Claude Code、Codex、Gemini CLI、Grok Build）的客户端文件只经写入引擎写
-//! （`*_direct.rs`），这里只负责分发；Claude Desktop 和累加式应用仍在这里写。
 
 use std::sync::Arc;
 
@@ -844,8 +840,6 @@ pub fn read_live_settings(app_type: AppType) -> Result<Value, AppError> {
 /// Returns `Ok(true)` if a provider was actually imported,
 /// `Ok(false)` if skipped (providers already exist for this app).
 pub fn import_default_config(state: &AppState, app_type: AppType) -> Result<bool, AppError> {
-    // Additive mode apps (OpenCode, OpenClaw) should use their dedicated
-    // import_xxx_providers_from_live functions, not this generic default config import
     if app_type.is_additive_mode() {
         return Ok(false);
     }
@@ -888,7 +882,13 @@ pub fn import_default_config(state: &AppState, app_type: AppType) -> Result<bool
         }
 
         AppType::Agy => {
-            let live = crate::agy_config::read_live_settings()?;
+            let live = match crate::agy_config::read_live_settings() {
+                Err(AppError::Localized {
+                    key: "agy.config.missing",
+                    ..
+                }) => return Ok(false),
+                other => other?,
+            };
             // agy 首次启动就会写出空的 settings.json；没有 Key、端点、模型的配置
             // 不是用户的供应商，不导入。
             if !crate::agy_config::has_managed_content(&live) {
@@ -896,7 +896,6 @@ pub fn import_default_config(state: &AppState, app_type: AppType) -> Result<bool
             }
             live
         }
-        // OpenCode, OpenClaw and Hermes use additive mode and are handled by early return above
         AppType::OpenCode | AppType::Dsh => {
             unreachable!("additive mode apps are handled by early return")
         }
@@ -942,11 +941,6 @@ pub fn import_default_config(state: &AppState, app_type: AppType) -> Result<bool
     state.db.set_current_provider(&app_type, &provider.id)?;
     crate::settings::set_current_provider(&app_type, Some(provider.id.as_str()))?;
 
-    // 初次导入已有配置时随手补出官方入口，对齐其它应用"首启动 = 导入 default
-    // + 播种官方条目"的观感。grokbuild 种子晚于 `official_providers_seeded`
-    // flag 引入，存量库的主播种不会再跑，只能挂在导入动作上补。
-    // 只在导入成功时执行；live 完全不可导入（文件缺失/语法错误/残缺配置）
-    // 不会到达这里。失败只 warn。
 
     Ok(true) // 真正导入了
 }

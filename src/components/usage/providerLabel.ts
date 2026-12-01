@@ -13,16 +13,6 @@ const SESSION_PROVIDER_APPS: Record<string, AppId> = {
   "Antigravity (Session)": "agy",
   "DeepSeek Harness (Session)": "dsh",
 };
-// Old SQLite usage rows remain readable after a client is retired. These labels
-// are display-only compatibility data; they do not enable a retired client.
-const LEGACY_SESSION_PROVIDER_NAMES: Record<string, string> = {
-  "Gemini (Session)": "Gemini CLI",
-  "Grok Build (Session)": "Grok Build",
-  "Kimi Code (Session)": "Kimi Code",
-  "MiniMax Code (Session)": "MiniMax Code",
-  "Pi (Session)": "Pi",
-  "Oh My Pi (Session)": "Oh My Pi",
-};
 /**
  * 同样来自会话日志、但能认出走的是官方账号登录（OAuth）的占位名。
  * DeepSeek Harness 的 Web 与 Desktop 共用一份 DeepSeek 账号登录，用量合并记在 dsh 下。
@@ -57,9 +47,7 @@ export function getUsageProviderLabel(
     };
   }
   const app = SESSION_PROVIDER_APPS[name];
-  const appName = app
-    ? APP_DISPLAY_NAME[app]
-    : LEGACY_SESSION_PROVIDER_NAMES[name];
+  const appName = app ? APP_DISPLAY_NAME[app] : undefined;
   if (!appName) return { label: name, shortLabel: name };
   return {
     label: t("usage.sessionProvider.label", { app: appName }),

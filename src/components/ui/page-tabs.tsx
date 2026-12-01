@@ -1,11 +1,6 @@
 import { cn } from "@/lib/utils";
 import * as React from "react";
 import { TabUnderline, useSlidingIndicator } from "./sliding-indicator";
-/**
- * 下划线页签：页面级导航（换的是整块内容，例如用量页的「请求日志 / 供应商 / …」、
- * OpenClaw 的「供应商 / 工作区 / 配置」）。
- * 分段控件只留给模式和页内筛选，两者别混用。
- */
 export interface PageTabItem<T extends string> {
   value: T;
   label: React.ReactNode;

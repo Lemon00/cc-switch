@@ -110,21 +110,30 @@ struct OpenCodeDocument {
     document: JsoncDocument,
 }
 
+fn config_source<'a>(path: &Path, contents: Option<&'a [u8]>) -> Result<&'a str, AppError> {
+    match contents {
+        Some(contents) => std::str::from_utf8(contents).map_err(|e| {
+            AppError::Config(format!(
+                "Invalid UTF-8 in OpenCode config {}: {e}",
+                path.display()
+            ))
+        }),
+        None => Ok("{\n  \"$schema\": \"https://opencode.ai/config.json\"\n}\n"),
+    }
+}
+
+fn invalid_config(path: &Path, error: AppError) -> AppError {
+    AppError::Config(format!(
+        "Invalid OpenCode config {}: {error}",
+        path.display()
+    ))
+}
+
 impl OpenCodeDocument {
     fn load(path: &Path) -> Result<Self, AppError> {
         let previous_contents = read_config_contents(path)?;
-        let source = match &previous_contents {
-            Some(contents) => std::str::from_utf8(contents).map_err(|e| {
-                AppError::Config(format!(
-                    "Invalid UTF-8 in OpenCode config {}: {e}",
-                    path.display()
-                ))
-            })?,
-            None => "{\n  \"$schema\": \"https://opencode.ai/config.json\"\n}\n",
-        };
-        let document = JsoncDocument::parse(source).map_err(|e| {
-            AppError::Config(format!("Invalid OpenCode config {}: {e}", path.display()))
-        })?;
+        let source = config_source(path, previous_contents.as_deref())?;
+        let document = JsoncDocument::parse(source).map_err(|e| invalid_config(path, e))?;
         Ok(Self {
             path: path.to_path_buf(),
             previous_contents,
@@ -133,7 +142,9 @@ impl OpenCodeDocument {
     }
 
     // The caller holds opencode_config_lock from path selection through commit.
-    fn save(self) -> Result<(), AppError> {
+    // Return the exact validated bytes for guarded rollback; callers must not
+    // serialize and validate the same syntax tree again to build an expectation.
+    fn save(&self) -> Result<Vec<u8>, AppError> {
         let source = self.document.validated_source()?;
         if read_config_contents(&self.path)? != self.previous_contents {
             return Err(AppError::Config(format!(
@@ -144,12 +155,14 @@ impl OpenCodeDocument {
         if self.previous_contents.as_deref() != Some(source.as_bytes()) {
             atomic_write_private(&self.path, source.as_bytes())?;
         }
-        Ok(())
+        Ok(source.into_bytes())
     }
 }
 
 pub fn read_opencode_config_from_path(path: &Path) -> Result<Value, AppError> {
-    Ok(OpenCodeDocument::load(path)?.document.value().clone())
+    let contents = read_config_contents(path)?;
+    let source = config_source(path, contents.as_deref())?;
+    JsoncDocument::parse_value(source).map_err(|e| invalid_config(path, e))
 }
 
 pub fn read_opencode_config() -> Result<Value, AppError> {
@@ -835,13 +848,9 @@ fn edit_plugins_with_commit(
     let mut desired = document.document.value().clone();
     edit(&mut desired);
     let changed = document.document.apply(&desired)?;
-    let previous = document.previous_contents.clone();
-    let expected = document.document.validated_source()?.as_bytes().to_vec();
-    if changed {
-        document.save()?;
-    }
+    let written = changed.then(|| document.save()).transpose()?;
     if let Err(error) = commit() {
-        if changed {
+        if let Some(expected) = written {
             let rollback = (|| -> Result<(), AppError> {
                 if read_config_contents(&path)?.as_deref() != Some(expected.as_slice()) {
                     return Err(AppError::Conflict(format!(
@@ -849,7 +858,7 @@ fn edit_plugins_with_commit(
                         path.display()
                     )));
                 }
-                match previous {
+                match document.previous_contents {
                     Some(contents) => atomic_write_private(&path, &contents),
                     None => std::fs::remove_file(&path).map_err(|error| AppError::io(&path, error)),
                 }
@@ -1785,5 +1794,75 @@ mod tests {
             assert!(document.save().is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         }
+    }
+
+    #[test]
+    fn read_only_config_preserves_defaults_and_reports_invalid_input() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("opencode.jsonc");
+        assert_eq!(
+            read_opencode_config_from_path(&path).unwrap(),
+            json!({"$schema": "https://opencode.ai/config.json"})
+        );
+        assert!(!path.exists());
+        for bytes in [b"[]".as_slice(), b"{broken", b"", b"\xff"] {
+            std::fs::write(&path, bytes).unwrap();
+            let error = read_opencode_config_from_path(&path).unwrap_err();
+            assert!(error.to_string().contains("opencode.jsonc"));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        assert!(read_opencode_config_from_path(temp.path()).is_err());
+    }
+
+    #[test]
+    fn save_returns_the_validated_bytes_used_for_rollback() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("opencode.jsonc");
+        let source = "{/* keep */\"model\":\"old\"}\r\n";
+        std::fs::write(&path, source).unwrap();
+        let _guard = opencode_config_lock().lock().unwrap();
+        let mut document = OpenCodeDocument::load(&path).unwrap();
+        document.document.apply(&json!({"model":"new"})).unwrap();
+        let written = document.save().unwrap();
+        assert_eq!(written, std::fs::read(&path).unwrap());
+        assert_eq!(written, source.replace("old", "new").as_bytes());
+        assert_eq!(
+            document.previous_contents.as_deref(),
+            Some(source.as_bytes())
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn plugin_commit_failure_restores_original_but_keeps_external_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let _home = TestHomeGuard::set(temp.path());
+        std::fs::create_dir_all(get_opencode_dir()).unwrap();
+        let path = get_opencode_config_path().unwrap();
+        for original in [None, Some("{/* keep */\"theme\":\"dark\"}\r\n")] {
+            if let Some(source) = original {
+                std::fs::write(&path, source).unwrap();
+            }
+            let result = add_plugin_with_commit("example", || {
+                Err(AppError::Message("commit failed".into()))
+            });
+            assert!(result.is_err());
+            assert_eq!(
+                read_config_contents(&path).unwrap(),
+                original.map(|s| s.as_bytes().to_vec())
+            );
+        }
+        let result = add_plugin_with_commit("example", || {
+            std::fs::write(&path, "{\"theme\":\"external\"}").unwrap();
+            Err(AppError::Message("commit failed".into()))
+        });
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("refusing rollback"));
+        assert_eq!(
+            read_opencode_config_from_path(&path).unwrap(),
+            json!({"theme":"external"})
+        );
     }
 }

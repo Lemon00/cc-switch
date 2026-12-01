@@ -5,7 +5,7 @@
 // Usage: node scripts/generate-download-manifest.mjs <assets-dir> <tag> <base-url> [output] [pub-date]
 
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createReadStream, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   assetUrl,
@@ -105,14 +105,21 @@ try {
           : RULES.find((rule) => name === `${assetPrefix}${rule.suffix}`);
     if (!rule) continue;
     const path = join(assetsDir, name);
-    const content = readFileSync(path);
+    // Read one artifact at a time with bounded buffers, including large installers.
+    // Count the same bytes that are hashed instead of racing a separate stat call.
+    const hash = createHash("sha256");
+    let size = 0;
+    for await (const chunk of createReadStream(path, { highWaterMark: 64 * 1024 })) {
+      size += chunk.length;
+      hash.update(chunk);
+    }
     files.push({
       platform: rule.platform,
       kind: rule.kind,
       arch: rule.arch,
       name,
-      size: content.length,
-      sha256: createHash("sha256").update(content).digest("hex"),
+      size,
+      sha256: hash.digest("hex"),
       url: assetUrl(normalizedBase, tag, name),
     });
   }

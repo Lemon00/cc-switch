@@ -115,6 +115,44 @@ const fetchButton = () =>
   })[0];
 const providerKinds: ProviderKind[] = ["config"];
 describe("Codex model-fetch lifecycle", () => {
+  it.each(["resolve", "reject"] as const)(
+    "does not let an old request %s clear a newer request's loading state",
+    async (outcome) => {
+      const old = pendingModels();
+      const next = pendingModels();
+      vi.mocked(fetchModelsForConfig)
+        .mockReturnValueOnce(old.promise)
+        .mockReturnValueOnce(next.promise);
+      const props = makeProps("config");
+      const { rerender } = render(<Harness {...props} />);
+      fireEvent.click(fetchButton());
+      rerender(<Harness {...props} codexApiKey="new-key" />);
+      expect(fetchButton()).toBeEnabled();
+      fireEvent.click(fetchButton());
+      await act(async () => {
+        if (outcome === "resolve") old.resolve([advertisedModel("stale")]);
+        else old.reject(new Error("stale error"));
+      });
+      expect(fetchButton()).toBeDisabled();
+      expect(showFetchModelsError).not.toHaveBeenCalled();
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      await act(async () => next.resolve([advertisedModel("fresh")]));
+      expect(fetchButton()).toBeEnabled();
+      expect(screen.getByTestId("model-options")).toHaveTextContent("fresh");
+      expect(screen.getByTestId("model-options")).not.toHaveTextContent(
+        "stale",
+      );
+    },
+  );
+  it("ignores a late model error after unmount", async () => {
+    const pending = pendingModels();
+    vi.mocked(fetchModelsForConfig).mockReturnValue(pending.promise);
+    const { unmount } = render(<Harness {...makeProps("config")} />);
+    fireEvent.click(fetchButton());
+    unmount();
+    await act(async () => pending.reject(new Error("late error")));
+    expect(showFetchModelsError).not.toHaveBeenCalled();
+  });
   beforeEach(() => {
     vi.resetAllMocks();
     vi.spyOn(console, "warn").mockImplementation(() => {});

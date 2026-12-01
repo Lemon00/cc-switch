@@ -22,7 +22,9 @@ import {
   useSessionsQuery,
   useSettingsQuery,
 } from "@/lib/query";
-import { sessionKeys, useSessionTranscript } from "@/lib/query/sessions";
+import { useSessionTranscript } from "@/lib/query/sessions";
+import { removeDeletedSessions } from "@/lib/query/sessionCache";
+import { invalidateQueriesAfterChange } from "@/lib/query/invalidation";
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import type { SessionMeta } from "@/types";
@@ -176,8 +178,6 @@ export function SessionManagerPage({
       // 同上
     }
   }, [expanded]);
-  // 下拉里只列「应用」页设为显示的应用；Claude Code 的会话在 Claude Desktop 显示时也算，
-  // DeepSeek Harness（Web 与 Desktop 共用会话目录，合并成一项）在 Desktop 显示时也算
   const availableApps = useMemo(() => {
     const visible = { ...DEFAULT_VISIBLE_APPS, ...settings?.visibleApps };
     return SESSION_APP_IDS.filter((app) => visible[app] || app === appFilter);
@@ -469,42 +469,18 @@ export function SessionManagerPage({
       const failedErrors = results
         .filter((result) => !result.success)
         .map((result) => result.error || t("common.unknown"));
-      if (deletedKeys.length > 0) {
-        const deletedKeySet = new Set(deletedKeys);
-        queryClient.setQueryData<SessionMeta[]>(["sessions"], (current) =>
-          (current ?? []).filter(
-            (session) => !deletedKeySet.has(getSessionKey(session)),
-          ),
-        );
-      }
-      results
-        .filter((result) => result.success)
-        .forEach((result) => {
-          queryClient.removeQueries({
-            queryKey: sessionKeys.messages(
-              result.providerId,
-              result.sourcePath,
-            ),
-          });
-          queryClient.removeQueries({
-            queryKey: sessionKeys.transcript(
-              result.providerId,
-              result.sourcePath,
-            ),
-          });
-          queryClient.removeQueries({
-            queryKey: sessionKeys.blockContents(
-              result.providerId,
-              result.sourcePath,
-            ),
-          });
-        });
+      await removeDeletedSessions(
+        queryClient,
+        results.filter((result) => result.success),
+      );
       setSelectedKeys((current) => {
         const next = new Set(current);
         deletedKeys.forEach((key) => next.delete(key));
         return next;
       });
-      await queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      await invalidateQueriesAfterChange(queryClient, {
+        queryKey: ["sessions"],
+      });
       if (deletedKeys.length > 0) {
         toast.success(
           t("sessionManager.batchDeleteSuccess", {

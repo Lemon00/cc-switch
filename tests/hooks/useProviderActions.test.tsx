@@ -48,18 +48,9 @@ vi.mock("@/lib/query", () => ({
 }));
 const providersApiUpdateMock = vi.fn();
 const providersApiUpdateTrayMenuMock = vi.fn();
-const piApiUpdateProviderUsageScriptMock = vi.fn();
 const settingsApiGetMock = vi.fn();
 const settingsApiApplyMock = vi.fn();
-const openclawApiGetModelCatalogMock = vi.fn();
-const openclawApiSetModelCatalogMock = vi.fn();
-const openclawApiGetDefaultModelMock = vi.fn();
-const openclawApiSetDefaultModelMock = vi.fn();
 vi.mock("@/lib/api", () => ({
-  piApi: {
-    updateProviderUsageScript: (...args: unknown[]) =>
-      piApiUpdateProviderUsageScriptMock(...args),
-  },
   providersApi: {
     update: (...args: unknown[]) => providersApiUpdateMock(...args),
     updateTrayMenu: (...args: unknown[]) =>
@@ -69,16 +60,6 @@ vi.mock("@/lib/api", () => ({
     get: (...args: unknown[]) => settingsApiGetMock(...args),
     applyClaudePluginConfig: (...args: unknown[]) =>
       settingsApiApplyMock(...args),
-  },
-  openclawApi: {
-    getModelCatalog: (...args: unknown[]) =>
-      openclawApiGetModelCatalogMock(...args),
-    setModelCatalog: (...args: unknown[]) =>
-      openclawApiSetModelCatalogMock(...args),
-    getDefaultModel: (...args: unknown[]) =>
-      openclawApiGetDefaultModelMock(...args),
-    setDefaultModel: (...args: unknown[]) =>
-      openclawApiSetDefaultModelMock(...args),
   },
 }));
 interface WrapperProps {
@@ -107,13 +88,8 @@ beforeEach(() => {
   switchProviderMutateAsync.mockReset();
   providersApiUpdateMock.mockReset();
   providersApiUpdateTrayMenuMock.mockReset();
-  piApiUpdateProviderUsageScriptMock.mockReset();
   settingsApiGetMock.mockReset();
   settingsApiApplyMock.mockReset();
-  openclawApiGetModelCatalogMock.mockReset();
-  openclawApiSetModelCatalogMock.mockReset();
-  openclawApiGetDefaultModelMock.mockReset();
-  openclawApiSetDefaultModelMock.mockReset();
   toastSuccessMock.mockReset();
   toastErrorMock.mockReset();
   toastInfoMock.mockReset();

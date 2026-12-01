@@ -3,10 +3,6 @@ use std::collections::HashMap;
 
 use crate::skill_model::SkillStore;
 
-/// 「启用到了哪些应用」的一组开关（Claude Desktop、OpenClaw 不参与）。
-///
-/// MCP 和 Skill 各生成一个同样的结构体；分成两个具名类型只是为了让 serde 的
-/// 报错（`expected struct McpApps`）保持原样。
 macro_rules! app_flags {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
@@ -554,8 +550,6 @@ impl MultiAppConfig {
 
             AppType::OpenCode => &mut config.prompts.opencode.prompts,
 
-            // Pi was added after prompts moved to SQLite. Keeping it out of
-            // this legacy config avoids a second, unused prompt state.
             AppType::Dsh | AppType::Agy => return Ok(false),
         };
 
@@ -588,13 +582,10 @@ impl MultiAppConfig {
         for app in [AppType::Claude, AppType::Codex, AppType::OpenCode] {
             let old_servers = match app {
                 AppType::Claude => &self.mcp.claude.servers,
-                // Claude Desktop 3P profiles don't use MCP here
                 AppType::Codex => &self.mcp.codex.servers,
 
                 AppType::OpenCode => &self.mcp.opencode.servers,
-                // OpenClaw MCP is still in development, skip
-                // Hermes didn't exist in v3.6.x, skip
-                AppType::Dsh | AppType::Agy => continue, // Pi didn't exist in v3.6.x, skip
+                AppType::Dsh | AppType::Agy => continue,
             };
 
             for (id, entry) in old_servers {

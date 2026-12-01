@@ -242,14 +242,6 @@ impl RequestForwarder {
             && super::media_sanitizer::is_unsupported_image_error(error)
     }
 
-    /// 反应式密文重试判定：原样转发的 Responses 上游拒绝了请求里别家签发的密文时，
-    /// 返回要去掉哪些状态，对同一供应商重试一次。
-    ///
-    /// 转成 Chat / Anthropic 的上游收不到这些密文，不参与。受整流器总开关管辖。
-    ///
-    /// Claude / Claude Desktop 转 Responses 时，上游的推理条目藏在 thinking 签名里回放
-    /// （#9424），请求体是 Anthropic Messages，整流用 [`rectify_claude_responses_replay`]。
-    /// 这条路径不看上游格式：只有 Responses 上游会签发推理信封，也只有它会用这些措辞拒绝。
     fn opaque_state_retry_rejection(
         &self,
         app_type: &AppType,
@@ -1383,10 +1375,6 @@ impl RequestForwarder {
             }
         }
 
-        // 应用模型映射（独立于格式转换）
-        // Claude Desktop proxy 模式必须先把 Desktop 可见的 claude-* route
-        // 映射成真实上游模型名，并且未知 route 要直接报错，不能使用默认模型兜底。
-        // 聚合模型的请求已经解出了上游名，不再查映射表（查不到会报错，按档位回落会发错模型）。
         let mapped_body = if self.keeps_resolved_model() {
             body.clone()
         } else {
@@ -1419,9 +1407,6 @@ impl RequestForwarder {
             None
         };
 
-        // Grok Build exposes a stable client-side model profile in config.toml.
-        // Route requests to the provider's real upstream model before applying
-        // the optional Responses -> Chat/Anthropic bridge.
 
         if !codex_responses_to_anthropic {
             // Skip on the Codex→Anthropic path: stripping [1m] here would break both the
@@ -1763,15 +1748,12 @@ impl RequestForwarder {
 
             apply_native_responses_request_compat(provider, &mut request_body);
 
-            // Kimi 会在工具调用后再吐一条空助手消息，下一轮又拒收这段历史；DeepSeek 同样
-            // 拒收，别家留在同一线程里的这种排列续到它就会中（见
-            // `transform_codex_responses_kimi_history`）。只对这几家上游、只在出现这种排列
-            // 时改写。
+            // DeepSeek 要求工具调用及结果相邻，按稳定顺序修复历史。
             if !codex_official_auth_passthrough
-                && super::providers::transform_codex_responses_kimi_history::upstream_rejects_messages_inside_tool_calls(
+                && super::providers::transform_codex_responses_tool_history::upstream_rejects_messages_inside_tool_calls(
                     &base_url,
                 )
-                && super::providers::transform_codex_responses_kimi_history::repair_tool_history(
+                && super::providers::transform_codex_responses_tool_history::repair_tool_history(
                     &mut request_body,
                 )
             {
@@ -1845,27 +1827,6 @@ impl RequestForwarder {
             {
                 log::debug!(
                     "[Codex] Dropped hosted web_search for a stacked model (provider={})",
-                    provider.id
-                );
-            }
-        }
-
-        // Moonshot / Kimi Chat Completions reject `$ref` nodes that carry sibling
-        // keywords, which Codex Desktop's built-in tool schemas do (#6867). Move
-        // each such `$ref` into `allOf` for that upstream only; every other
-        // provider keeps byte-identical tool schemas (prompt-cache prefix intact).
-        if codex_responses_to_chat
-            && super::providers::transform_codex_chat_moonshot_schema::upstream_requires_ref_sibling_all_of(
-                &base_url,
-            )
-        {
-            let rewritten =
-                super::providers::transform_codex_chat_moonshot_schema::wrap_ref_siblings_in_chat_tools(
-                    &mut request_body,
-                );
-            if rewritten > 0 {
-                log::debug!(
-                    "[Codex] Moved `$ref` siblings into allOf for {rewritten} tool schema(s) (Moonshot upstream, provider={})",
                     provider.id
                 );
             }
@@ -2230,24 +2191,10 @@ impl RequestForwarder {
                 continue;
             }
 
-            // --- Codex/OpenAI fingerprint headers — never leak to an Anthropic upstream ---
-            // These are client/session identifiers from the incoming Codex request,
-            // not Anthropic protocol headers. Forwarding them both leaks identity and
-            // can defeat strict gateway fingerprint checks.
-            // The full set lives in `is_codex_client_fingerprint_header` so it stays in one
-            // place. (HeaderName is lowercased by the http crate, so a direct match is safe.)
-            // Codex Stack 请求发往第三方时同样剥掉：官方做路由时 Codex 每个请求都带着 ChatGPT
-            // 身份（`chatgpt-account-id` 等），它们只能发往官方上游。Stack 目标不会是官方账号，
-            // 这里仍按上游判断，防止以后放宽。只限 Codex：Claude Code 自己的 `x-stainless-*`
-            // 是 Anthropic SDK 的正常请求头，Stack 请求照常转发。
-            // 路由那家是第三方时 Codex 也可能以内置 openai 身份、带着 ChatGPT 登录发请求
-            // （`codex_direct` 的 `openai_route`），身份头同样只能发往官方或 ChatGPT 托管账号。
+            // Preserve session headers for cache routing; strip ChatGPT account identity.
             if should_strip_codex_client_fingerprint_header(
                 key_str,
-                &effective_endpoint,
                 codex_responses_to_anthropic,
-                codex_responses_to_chat,
-                codex_stack_request,
                 codex_official_auth_passthrough,
                 matches!(app_type, AppType::Codex) && !provider.is_codex_oauth(),
             ) {
@@ -4872,11 +4819,19 @@ mod tests {
                 ("chatgpt-account-id", "acct-workspace"),
                 ("originator", "codex_cli_rs"),
                 ("session_id", "session-1"),
+                ("session-id", "session-1"),
+                ("thread-id", "thread-1"),
+                ("conversation_id", "conversation-1"),
+                ("x-client-request-id", "request-1"),
                 ("x-codex-beta-features", "remote_compaction_v2"),
                 ("x-codex-turn-state", "state"),
                 ("openai-beta", "responses=experimental"),
                 ("x-oai-attestation", "device-proof"),
                 ("x-openai-fedramp", "true"),
+                ("openai-organization", "org-1"),
+                ("openai-project", "project-1"),
+                ("version", "codex-version"),
+                ("x-responsesapi-include-timing-metrics", "true"),
             ] {
                 headers.insert(
                     http::HeaderName::from_static(name),
@@ -4919,102 +4874,101 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn stacked_requests_drop_chatgpt_identity_but_keep_native_responses_beta_marker() {
+        async fn routing_and_stack_preserve_codex_session_headers_for_third_parties() {
             let upstream = upstream().await;
-            for api_format in ["openai_responses", "openai_chat", "anthropic"] {
-                let seen = send(
-                    &forwarder(true),
-                    &upstream,
-                    provider(&upstream, api_format),
-                    "/responses",
-                    body("listed", json!([])),
-                )
-                .await;
-                for name in [
-                    "chatgpt-account-id",
-                    "originator",
-                    "session_id",
-                    "x-codex-turn-state",
-                    "openai-beta",
-                    "x-oai-attestation",
-                    "x-openai-fedramp",
-                ] {
-                    assert!(
-                        !seen.headers.contains_key(name),
-                        "{api_format}: {name} reached a third party"
-                    );
-                }
-                assert_eq!(
-                    seen.headers.contains_key("x-codex-beta-features"),
-                    api_format == "openai_responses",
-                    "{api_format}: protocol marker handling"
-                );
-                let auth = seen
-                    .headers
-                    .get("authorization")
-                    .or_else(|| seen.headers.get("x-api-key"))
-                    .and_then(|value| value.to_str().ok())
-                    .unwrap_or_default()
-                    .to_string();
-                assert!(auth.contains("sk-third-party"), "{api_format}: {auth}");
-                assert!(!auth.contains("chatgpt"), "{api_format}: {auth}");
-            }
-
-            // Routing requests to a third party keep the session and client headers
-            // (cache keys, protocol marker) but never the ChatGPT account identity:
-            // the client may be the built-in `openai` provider carrying the login.
+            let incoming = chatgpt_headers();
             for api_format in ["openai_responses", "openai_chat"] {
+                for stack in [false, true] {
+                    let mut target = provider(&upstream, api_format);
+                    // Unknown Chat gateways require an explicit opt-in for this body field.
+                    target.meta.as_mut().unwrap().prompt_cache_routing = Some("enabled".into());
+                    let mut request = body("listed", json!([]));
+                    request["prompt_cache_key"] = json!("cache-session-1");
+                    let seen =
+                        send(&forwarder(stack), &upstream, target, "/responses", request).await;
+                    for name in [
+                        "session_id",
+                        "session-id",
+                        "thread-id",
+                        "conversation_id",
+                        "x-client-request-id",
+                        "originator",
+                        "x-codex-turn-state",
+                        "x-codex-beta-features",
+                        "openai-beta",
+                    ] {
+                        assert_eq!(
+                            seen.headers.get(name),
+                            Some(&incoming[name]),
+                            "{api_format}, stack={stack}: {name} must retain its client value"
+                        );
+                    }
+                    for name in [
+                        "chatgpt-account-id",
+                        "openai-organization",
+                        "openai-project",
+                        "version",
+                        "x-oai-attestation",
+                        "x-openai-fedramp",
+                        "x-responsesapi-include-timing-metrics",
+                    ] {
+                        assert!(
+                            !seen.headers.contains_key(name),
+                            "{api_format}, stack={stack}: {name} reached a third party"
+                        );
+                    }
+                    assert_eq!(
+                        seen.headers["authorization"], "Bearer sk-third-party",
+                        "{api_format}, stack={stack}: use the target provider's credential"
+                    );
+                    assert_eq!(seen.body["prompt_cache_key"], "cache-session-1");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn routing_and_stack_still_strip_codex_fingerprint_for_anthropic() {
+            let upstream = upstream().await;
+            for stack in [false, true] {
                 let seen = send(
-                    &forwarder(false),
+                    &forwarder(stack),
                     &upstream,
-                    provider(&upstream, api_format),
+                    provider(&upstream, "anthropic"),
                     "/responses",
                     body("listed", json!([])),
                 )
                 .await;
-                for name in ["session_id", "originator", "x-codex-turn-state"] {
-                    assert!(seen.headers.contains_key(name), "{api_format}: {name}");
-                }
                 for name in [
+                    "session_id",
+                    "session-id",
+                    "thread-id",
+                    "conversation_id",
+                    "x-client-request-id",
+                    "originator",
+                    "x-codex-turn-state",
+                    "x-codex-beta-features",
+                    "openai-beta",
                     "chatgpt-account-id",
+                    "openai-organization",
+                    "openai-project",
+                    "version",
                     "x-oai-attestation",
                     "x-openai-fedramp",
+                    "x-responsesapi-include-timing-metrics",
                 ] {
                     assert!(
                         !seen.headers.contains_key(name),
-                        "{api_format}: {name} reached a third party"
+                        "stack={stack}: {name} reached an Anthropic upstream"
                     );
                 }
-                let auth = seen
-                    .headers
-                    .get("authorization")
-                    .and_then(|value| value.to_str().ok())
-                    .unwrap_or_default();
-                assert!(auth.contains("sk-third-party"), "{api_format}: {auth}");
+                assert_eq!(seen.headers["authorization"], "Bearer sk-third-party");
             }
-            let seen = send(
-                &forwarder(false),
-                &upstream,
-                provider(&upstream, "openai_responses"),
-                "/responses",
-                body("listed", json!([])),
-            )
-            .await;
-            assert!(seen.headers.contains_key("x-codex-beta-features"));
         }
 
         #[test]
         fn chatgpt_identity_reaches_only_official_or_managed_account_upstreams() {
             let strip = |key: &str, passthrough: bool, unmanaged: bool| {
-                should_strip_codex_client_fingerprint_header(
-                    key,
-                    "/responses",
-                    false,
-                    false,
-                    false,
-                    passthrough,
-                    unmanaged,
-                )
+                should_strip_codex_client_fingerprint_header(key, false, passthrough, unmanaged)
             };
             for key in ["chatgpt-account-id", "x-oai-attestation", "version"] {
                 assert!(strip(key, false, true), "{key} to a third party");

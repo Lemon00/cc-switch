@@ -8,6 +8,75 @@ fn repo_skill(directory: &str) -> InstalledSkill {
     skill
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_archive_waiter_keeps_directory_and_slot_until_worker_finishes() {
+    use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+    struct PausedReader {
+        inner: Cursor<Vec<u8>>,
+        entered: Option<tokio::sync::oneshot::Sender<()>>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+    impl Read for PausedReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+                self.release
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .map_err(std::io::Error::other)?;
+            }
+            self.inner.read(buffer)
+        }
+    }
+    impl Seek for PausedReader {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+    let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    archive
+        .start_file(
+            "repo/skill/SKILL.md",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+    archive.write_all(b"# skill").unwrap();
+    let bytes = archive.finish().unwrap().into_inner();
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let reader = PausedReader {
+        inner: Cursor::new(bytes),
+        entered: Some(entered),
+        release: wait,
+    };
+    let directory = Arc::new(tempdir().unwrap());
+    let path = directory.path().to_path_buf();
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let permit = slots.clone().acquire_owned().await.unwrap();
+    let task = tokio::spawn(SkillService::extract_downloaded_archive(
+        reader, directory, permit,
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(5), started)
+        .await
+        .unwrap()
+        .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(path.is_dir());
+    assert!(slots.try_acquire().is_err());
+    release.send(()).unwrap();
+    let _released = tokio::time::timeout(std::time::Duration::from_secs(5), slots.acquire())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while path.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn metadata_reads_only_bounded_front_matter() {
     let dir = tempdir().unwrap();
@@ -447,9 +516,7 @@ fn update_rejects_ambiguous_same_name_directories() {
         enabled: true,
     };
     let mut remote = Vec::new();
-    SkillService::new()
-        .scan_dir_recursive(root.path(), root.path(), &repo, &mut remote)
-        .unwrap();
+    SkillService::scan_dir_recursive(root.path(), root.path(), &repo, &mut remote).unwrap();
     assert!(SkillService::find_remote_skill_for_install(&remote, "skill", None).is_none());
     assert_eq!(
         SkillService::find_remote_skill_for_install(

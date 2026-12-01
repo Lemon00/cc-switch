@@ -64,7 +64,7 @@ impl McpService {
         mcp::validation::validate_server_spec(&server.server)?;
         // 读取旧状态：用于处理“编辑时取消勾选某个应用”的场景（需要从对应 live 配置中移除）。
         // 别的服务器读不出来不影响；这个 id 本身读不出来就在写任何 live 之前拒绝。
-        let previous = state.db.get_mcp_server_rows()?.get(&server.id)?.cloned();
+        let previous = state.db.get_mcp_server(&server.id)?;
         McpWritePlan::upsert(&server, previous.as_ref())
             .execute(state, || state.db.save_mcp_server(&server))
     }
@@ -86,13 +86,29 @@ impl McpService {
         let result = crate::sync_utils::write_and_commit(
             &path,
             || {
+                // The native file is the compensated resource. Account mirroring
+                // belongs to the commit phase: it can fail after this file changed.
+                if app == &AppType::Claude {
+                    return if enabled {
+                        mcp::sync_single_server_to_claude(&server.id, &server.server)
+                    } else {
+                        mcp::remove_server_from_claude(&server.id)
+                    };
+                }
                 if enabled {
                     Self::sync_server_to_app(server, app)
                 } else {
                     Self::remove_server_from_app(&server.id, app)
                 }
             },
-            commit,
+            || {
+                if app == &AppType::Claude {
+                    crate::services::claude_account::sync_all_shared_checked(
+                        &crate::config::get_app_config_dir(),
+                    )?;
+                }
+                commit()
+            },
         );
         if result.is_err() && app == &AppType::Claude {
             crate::services::claude_account::sync_all_shared(&crate::config::get_app_config_dir());
@@ -113,7 +129,7 @@ impl McpService {
             state.db.delete_mcp_server(id)?;
             return Ok(true);
         }
-        let server = state.db.get_mcp_server_rows()?.readable.shift_remove(id);
+        let server = state.db.get_mcp_server(id)?;
 
         if let Some(server) = server {
             McpWritePlan::delete(&server).execute(state, || state.db.delete_mcp_server(id))?;
@@ -151,13 +167,12 @@ impl McpService {
                 app.as_str()
             )));
         }
-        let rows = state.db.get_mcp_server_rows()?;
-        let Some(server) = rows.get(server_id)? else {
+        let Some(server) = state.db.get_mcp_server(server_id)? else {
             return Err(AppError::Message(format!(
                 "MCP 服务器 '{server_id}' 不存在"
             )));
         };
-        McpWritePlan::toggle(server, app.clone(), enabled).execute(state, || {
+        McpWritePlan::toggle(&server, app.clone(), enabled).execute(state, || {
             state
                 .db
                 .update_mcp_server_app_enabled(server_id, &app, enabled)
@@ -251,7 +266,6 @@ impl McpService {
         Self::project_servers_to_app(&servers, app)
     }
 
-    /// 由 CC Switch 管理 MCP 的应用（Claude Desktop、OpenClaw 不支持）
     pub fn live_sync_apps() -> Vec<AppType> {
         AppType::all().filter(AppType::supports_mcp).collect()
     }
@@ -313,8 +327,6 @@ impl McpService {
             } else if !commits_with_db(app) {
                 Self::remove_server_from_app(&server.id, app)
             } else {
-                // MCode / Pi's false flag also covers pre-existing, unmanaged servers.
-                // Only explicit disable/delete operations may remove those entries.
                 Ok(())
             };
             if let Err(err) = result {
@@ -544,6 +556,71 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn claude_mirror_failure_restores_native_file_and_preserves_database() {
+        let _settings = TestSettings::new();
+        let data_dir = crate::config::get_app_config_dir();
+        let account_dir = data_dir
+            .join("claude-accounts")
+            .join("a".repeat(32))
+            .join("config");
+        std::fs::create_dir_all(&account_dir).unwrap();
+        std::fs::write(account_dir.join(".claude.json"), "{broken account").unwrap();
+        crate::config::write_json_file(
+            &data_dir.join("claude_accounts.json"),
+            &serde_json::json!({
+                "version": 1, "accounts": {"account": {"localId": "a".repeat(32), "addedAt": 1}}
+            }),
+        )
+        .unwrap();
+        let path = crate::config::get_claude_mcp_path();
+        let original =
+            b"{\n  \"mcpServers\": {\"example\": {\"command\": \"old\"}}, \"keep\": true\n}\n";
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for enabled in [false, true] {
+            std::fs::write(&path, original).unwrap();
+            let state = AppState::new(Arc::new(Database::memory().unwrap()));
+            let mut saved = server(false);
+            saved.apps.claude = !enabled;
+            state.db.save_mcp_server(&saved).unwrap();
+            assert!(McpService::toggle_app(&state, "example", AppType::Claude, enabled).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert_eq!(
+                state
+                    .db
+                    .get_mcp_server("example")
+                    .unwrap()
+                    .unwrap()
+                    .apps
+                    .claude,
+                !enabled
+            );
+            assert_eq!(
+                std::fs::read_to_string(account_dir.join(".claude.json")).unwrap(),
+                "{broken account"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn corrupt_claude_account_index_does_not_silently_skip_mcp_mirrors() {
+        let _settings = TestSettings::new();
+        let data_dir = crate::config::get_app_config_dir();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(data_dir.join("claude_accounts.json"), "{broken").unwrap();
+        let path = crate::config::get_claude_mcp_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{\"keep\": true}").unwrap();
+        let state = AppState::new(Arc::new(Database::memory().unwrap()));
+        let mut requested = server(false);
+        requested.apps.claude = true;
+        assert!(McpService::upsert_server(&state, requested).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "{\"keep\": true}");
+        assert!(state.db.get_mcp_server("example").unwrap().is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn removing_absent_claude_server_does_not_rewrite_config() {
         let _settings = TestSettings::new();
         let path = crate::config::get_claude_mcp_path();
@@ -552,6 +629,45 @@ mod tests {
         std::fs::write(&path, original).unwrap();
         mcp::remove_server_from_claude("absent").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn single_server_mutations_isolate_unreadable_rows_before_live_writes() {
+        let _settings = TestSettings::new();
+        let state = AppState::new(Arc::new(Database::memory().unwrap()));
+        let mut broken = server(false);
+        broken.id = "broken".into();
+        state.db.save_mcp_server(&broken).unwrap();
+        state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE mcp_servers SET server_config = '{' WHERE id = 'broken'",
+                [],
+            )
+            .unwrap();
+
+        McpService::upsert_server(&state, server(true)).unwrap();
+        McpService::toggle_app(&state, "example", AppType::Codex, false).unwrap();
+        let path = crate::codex_config::get_codex_config_path();
+        let original = std::fs::read(&path).unwrap();
+        broken.apps.codex = true;
+        assert!(McpService::upsert_server(&state, broken).is_err());
+        assert!(McpService::toggle_app(&state, "broken", AppType::Codex, true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(McpService::delete_server(&state, "example").unwrap());
+        assert!(!McpService::delete_server(&state, "missing").unwrap());
+        assert!(state
+            .db
+            .get_unreadable_mcp_server("broken")
+            .unwrap()
+            .is_some());
+        assert!(McpService::delete_server(&state, "broken").unwrap());
+        assert_eq!(std::fs::read(path).unwrap(), original);
+        assert!(state.db.get_all_mcp_servers().unwrap().is_empty());
     }
 
     #[test]

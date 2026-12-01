@@ -11,6 +11,10 @@ use std::collections::HashSet;
 #[path = "providers_tests.rs"]
 mod tests;
 
+#[path = "providers_row.rs"]
+mod row;
+use row::ProviderRow;
+
 type OmoProviderRow = (
     String,
     String,
@@ -27,22 +31,7 @@ pub(super) const PROVIDER_SELECT: &str = "SELECT id, name, settings_config, webs
 /// 按 [`PROVIDER_SELECT`] 的列序（`id, name, settings_config, website_url, category, created_at, sort_index, notes, icon,
 /// icon_color, meta, in_failover_queue`）读一行供应商。
 pub(super) fn row_to_provider(row: &rusqlite::Row<'_>) -> rusqlite::Result<Provider> {
-    let id: String = row.get(0)?;
-    let entry = format!("供应商 {id}");
-    Ok(Provider {
-        settings_config: super::json_column(row, 2, &entry)?,
-        meta: Some(super::json_column::<ProviderMeta>(row, 10, &entry)?),
-        id,
-        name: row.get(1)?,
-        website_url: row.get(3)?,
-        category: row.get(4)?,
-        created_at: row.get(5)?,
-        sort_index: row.get(6)?,
-        notes: row.get(7)?,
-        icon: row.get(8)?,
-        icon_color: row.get(9)?,
-        in_failover_queue: row.get(11)?,
-    })
+    ProviderRow::read(row)?.decode()
 }
 
 impl Database {
@@ -57,6 +46,7 @@ impl Database {
         if account_ids.is_empty() {
             return Ok(Vec::new());
         }
+        let account_ids: HashSet<_> = account_ids.iter().map(|id| id.trim()).collect();
         let mut conn = lock_conn!(self.conn);
         let tx = conn
             .transaction()
@@ -92,7 +82,7 @@ impl Database {
                 continue;
             };
             let bound = meta.managed_account_id_for("codex_oauth");
-            if !bound.is_some_and(|bound| account_ids.iter().any(|id| id.trim() == bound)) {
+            if !bound.is_some_and(|bound| account_ids.contains(bound.as_str())) {
                 continue;
             }
             let mut settings: serde_json::Value =
@@ -165,16 +155,18 @@ impl Database {
         id: &str,
     ) -> Result<Option<Result<Provider, UnreadableEntry>>, AppError> {
         let conn = lock_conn!(self.conn);
-        conn.query_row(
-            &format!("{PROVIDER_SELECT} WHERE id = ?1 AND app_type = ?2"),
-            params![id, app_type],
-            |row| super::read_row(row, row_to_provider),
-        )
-        .optional()
-        .map(|row| {
-            row.filter(|entry| !matches!(entry, Ok(provider) if provider.is_retired_service()))
-        })
-        .map_err(|e| AppError::Database(e.to_string()))
+        let row = conn
+            .query_row(
+                &format!("{PROVIDER_SELECT} WHERE id = ?1 AND app_type = ?2"),
+                params![id, app_type],
+                |row| super::read_row(row, ProviderRow::read),
+            )
+            .optional()
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        drop(conn);
+        Ok(row
+            .map(|row| row.and_then(ProviderRow::into_entry))
+            .filter(|entry| !matches!(entry, Ok(provider) if provider.is_retired_service())))
     }
 
     /// 库里有没有这一行，不解析它存的 JSON：只问「在不在」的地方（指针校验、种子、
@@ -195,7 +187,10 @@ impl Database {
         app_type: &AppType,
         failover_only: bool,
     ) -> Result<Rows<Provider>, AppError> {
-        let conn = lock_conn!(self.conn);
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::Database(e.to_string()))?;
         let query = if failover_only {
             format!(
                 "{PROVIDER_SELECT} WHERE app_type = ?1 AND in_failover_queue = 1
@@ -207,44 +202,21 @@ impl Database {
                  ORDER BY COALESCE(sort_index, 999999), created_at ASC, id ASC"
             )
         };
-        let mut stmt = conn
+        let mut stmt = tx
             .prepare_cached(&query)
             .map_err(|e| AppError::Database(e.to_string()))?;
 
         let provider_iter = stmt
             .query_map(params![app_type], |row| {
-                super::read_row(row, row_to_provider)
+                super::read_row(row, ProviderRow::read)
             })
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let mut providers = IndexMap::new();
-        let mut unreadable = Vec::new();
-        for provider_res in provider_iter {
-            let mut provider = match provider_res.map_err(|e| AppError::Database(e.to_string()))? {
-                Ok(provider) => provider,
-                Err(entry) => {
-                    unreadable.push(entry);
-                    continue;
-                }
-            };
-            if provider.is_retired_service() {
-                continue;
-            }
-            if let Some(meta) = &mut provider.meta {
-                // The endpoint table is authoritative, including when it is empty.
-                meta.custom_endpoints.clear();
-            }
-            providers.insert(provider.id.clone(), provider);
-        }
-
-        if providers.is_empty() {
-            return Ok(Rows {
-                readable: providers,
-                unreadable,
-            });
-        }
-
-        let mut stmt_endpoints = conn
+        let rows = provider_iter
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        drop(stmt);
+        let mut stmt_endpoints = tx
             .prepare_cached(
                 "SELECT e.provider_id, e.url, e.added_at
              FROM provider_endpoints e
@@ -263,9 +235,35 @@ impl Database {
             })
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-        for endpoint in endpoints {
-            let (provider_id, url, added_at) =
-                endpoint.map_err(|e| AppError::Database(e.to_string()))?;
+        let endpoints = endpoints
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        drop(stmt_endpoints);
+        tx.commit().map_err(|e| AppError::Database(e.to_string()))?;
+        drop(conn);
+
+        // Decode after releasing the shared connection, from the same read snapshot
+        // as the endpoint rows. Consume raw strings instead of cloning large JSON.
+        let mut providers = IndexMap::new();
+        let mut unreadable = Vec::new();
+        for row in rows {
+            let mut provider = match row.and_then(ProviderRow::into_entry) {
+                Ok(provider) => provider,
+                Err(entry) => {
+                    unreadable.push(entry);
+                    continue;
+                }
+            };
+            if provider.is_retired_service() {
+                continue;
+            }
+            if let Some(meta) = &mut provider.meta {
+                meta.custom_endpoints.clear();
+            }
+            providers.insert(provider.id.clone(), provider);
+        }
+
+        for (provider_id, url, added_at) in endpoints {
             if let Some(meta) = providers
                 .get_mut(&provider_id)
                 .and_then(|provider| provider.meta.as_mut())
@@ -315,11 +313,16 @@ impl Database {
         let result = conn.query_row(
             &format!("{PROVIDER_SELECT} WHERE id = ?1 AND app_type = ?2"),
             params![id, app_type],
-            row_to_provider,
+            ProviderRow::read,
         );
-
+        drop(conn);
         match result {
-            Ok(provider) => Ok((!provider.is_retired_service()).then_some(provider)),
+            Ok(row) => {
+                let provider = row
+                    .decode()
+                    .map_err(|e| AppError::Database(e.to_string()))?;
+                Ok((!provider.is_retired_service()).then_some(provider))
+            }
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(AppError::Database(e.to_string())),
         }
@@ -347,12 +350,36 @@ impl Database {
     }
 
     pub fn save_provider(&self, app_type: &AppType, provider: &Provider) -> Result<(), AppError> {
-        provider.validate_service_support()?;
+        self.save_providers(app_type, std::slice::from_ref(provider))
+    }
+
+    /// Commit a reconciled catalog together, retaining ordinary save semantics.
+    pub fn save_providers(
+        &self,
+        app_type: &AppType,
+        providers: &[Provider],
+    ) -> Result<(), AppError> {
+        if providers.is_empty() {
+            return Ok(());
+        }
+        for provider in providers {
+            provider.validate_service_support()?;
+        }
         let mut conn = lock_conn!(self.conn);
         let tx = conn
             .transaction()
             .map_err(|e| AppError::Database(e.to_string()))?;
+        for provider in providers {
+            Self::save_provider_in_transaction(&tx, app_type, provider)?;
+        }
+        tx.commit().map_err(|e| AppError::Database(e.to_string()))
+    }
 
+    fn save_provider_in_transaction(
+        tx: &rusqlite::Transaction<'_>,
+        app_type: &AppType,
+        provider: &Provider,
+    ) -> Result<(), AppError> {
         let mut meta_clone = provider.meta.clone().unwrap_or_default();
         let endpoints = std::mem::take(&mut meta_clone.custom_endpoints);
         let mut meta_json = serde_json::to_string(&meta_clone)
@@ -474,7 +501,6 @@ impl Database {
             }
         }
 
-        tx.commit().map_err(|e| AppError::Database(e.to_string()))?;
         Ok(())
     }
 

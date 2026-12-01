@@ -13,14 +13,74 @@ use crate::skill_model::SkillRepo;
 use indexmap::IndexMap;
 use rusqlite::params;
 
+fn row_to_skill(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstalledSkill> {
+    Ok(InstalledSkill {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        description: row.get(2)?,
+        directory: row.get(3)?,
+        repo_owner: row.get(4)?,
+        repo_name: row.get(5)?,
+        repo_branch: row.get(6)?,
+        readme_url: row.get(7)?,
+        apps: SkillApps {
+            claude: row.get(8)?,
+            codex: row.get(9)?,
+            opencode: row.get(10)?,
+            agy: row.get(14)?,
+            dsh: row.get(15)?,
+        },
+        installed_at: row.get(11)?,
+        content_hash: row.get(12)?,
+        updated_at: row.get(13)?,
+    })
+}
+
 impl Database {
+    /// Read a bounded set of download-time identities in one read transaction.
+    /// Chunk bind parameters, not full table snapshots, as repository counts grow.
+    pub fn get_installed_skills_by_ids(
+        &self,
+        ids: &[&str],
+    ) -> Result<IndexMap<String, InstalledSkill>, AppError> {
+        let mut skills = IndexMap::new();
+        if ids.is_empty() {
+            return Ok(skills);
+        }
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        for chunk in ids.chunks(128) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT id, name, description, directory, repo_owner, repo_name, repo_branch,
+                readme_url, enabled_claude, enabled_codex, enabled_opencode,
+                installed_at, content_hash, updated_at, enabled_agy, enabled_dsh
+                FROM skills WHERE id IN ({placeholders})"
+            );
+            let mut stmt = tx
+                .prepare(&sql)
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(chunk.iter()), row_to_skill)
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            for row in rows {
+                let skill = row.map_err(|e| AppError::Database(e.to_string()))?;
+                skills.insert(skill.id.clone(), skill);
+            }
+        }
+        tx.commit().map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(skills)
+    }
+
     // ========== InstalledSkill CRUD ==========
 
     /// 获取所有已安装的 Skills
     pub fn get_all_installed_skills(&self) -> Result<IndexMap<String, InstalledSkill>, AppError> {
         let conn = lock_conn!(self.conn);
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, name, description, directory, repo_owner, repo_name, repo_branch,
                         readme_url, enabled_claude, enabled_codex, enabled_opencode,
                         installed_at, content_hash, updated_at, enabled_agy, enabled_dsh
@@ -29,28 +89,7 @@ impl Database {
             .map_err(|e| AppError::Database(e.to_string()))?;
 
         let skill_iter = stmt
-            .query_map([], |row| {
-                Ok(InstalledSkill {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    description: row.get(2)?,
-                    directory: row.get(3)?,
-                    repo_owner: row.get(4)?,
-                    repo_name: row.get(5)?,
-                    repo_branch: row.get(6)?,
-                    readme_url: row.get(7)?,
-                    apps: SkillApps {
-                        claude: row.get(8)?,
-                        codex: row.get(9)?,
-                        opencode: row.get(10)?,
-                        agy: row.get(14)?,
-                        dsh: row.get(15)?,
-                    },
-                    installed_at: row.get(11)?,
-                    content_hash: row.get(12)?,
-                    updated_at: row.get(13)?,
-                })
-            })
+            .query_map([], row_to_skill)
             .map_err(|e| AppError::Database(e.to_string()))?;
 
         let mut skills = IndexMap::new();
@@ -65,7 +104,7 @@ impl Database {
     pub fn get_installed_skill(&self, id: &str) -> Result<Option<InstalledSkill>, AppError> {
         let conn = lock_conn!(self.conn);
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, name, description, directory, repo_owner, repo_name, repo_branch,
                         readme_url, enabled_claude, enabled_codex, enabled_opencode,
                         installed_at, content_hash, updated_at, enabled_agy, enabled_dsh
@@ -73,28 +112,7 @@ impl Database {
             )
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let result = stmt.query_row([id], |row| {
-            Ok(InstalledSkill {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                description: row.get(2)?,
-                directory: row.get(3)?,
-                repo_owner: row.get(4)?,
-                repo_name: row.get(5)?,
-                repo_branch: row.get(6)?,
-                readme_url: row.get(7)?,
-                apps: SkillApps {
-                    claude: row.get(8)?,
-                    codex: row.get(9)?,
-                    opencode: row.get(10)?,
-                    agy: row.get(14)?,
-                    dsh: row.get(15)?,
-                },
-                installed_at: row.get(11)?,
-                content_hash: row.get(12)?,
-                updated_at: row.get(13)?,
-            })
-        });
+        let result = stmt.query_row([id], row_to_skill);
 
         match result {
             Ok(skill) => Ok(Some(skill)),
@@ -327,6 +345,25 @@ impl Database {
 mod tests {
     use super::*;
     use crate::app_config::AppType;
+
+    #[test]
+    fn selected_skill_reads_cross_chunk_boundaries_without_loading_unrequested_rows() {
+        let db = Database::memory().unwrap();
+        let ids: Vec<_> = (0..260).map(|index| format!("skill-{index}")).collect();
+        for id in &ids {
+            db.save_skill(&skill(id, id, SkillApps::default())).unwrap();
+        }
+        let mut requested: Vec<_> = ids.iter().take(259).map(String::as_str).collect();
+        requested.extend([ids[0].as_str(), "missing"]);
+        let result = db.get_installed_skills_by_ids(&requested).unwrap();
+        assert_eq!(result.len(), 259);
+        for id in ids.iter().take(259) {
+            assert!(result.contains_key(id));
+        }
+        assert!(!result.contains_key(&ids[259]));
+        assert!(!result.contains_key("missing"));
+        assert!(db.get_installed_skills_by_ids(&[]).unwrap().is_empty());
+    }
 
     fn skill(id: &str, name: &str, apps: SkillApps) -> InstalledSkill {
         InstalledSkill {

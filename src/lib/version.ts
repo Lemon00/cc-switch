@@ -7,7 +7,7 @@
  * (永远提示可更新,点了升级又触发"版本未变"警告,提示消不掉)。
  *
  * 带 `+local` 后缀的要分两种:PEP 440 local version / git describe 形态(如
- * Hermes main/canary 通道自报的 `0.22.1+238.g<sha>`,或含 canary/nightly/dev
+ * 开发通道自报的 `0.22.1+238.g<sha>`,或含 canary/nightly/dev
  * 等标识)是开发构建 —— 版本号可能低于最新 release,内容反而更新,与 release
  * 不可比,按"无法判定"处理,不提示更新;普通 semver build metadata(如
  * `1.0.0+linux.1`)按 semver 规范忽略后照常比较。
@@ -97,8 +97,7 @@ export function compareVersions(a: string, b: string): number {
 /**
  * 是否有可用更新:仅当 `latest` 严格高于 `current` 时为 true。
  * 本地版本 ≥ latest(含抢先/预发布版反超 latest 的情况)一律返回 false;
- * 本地为开发构建(git describe / 开发通道 local version,如 Hermes
- * main/canary 通道自报的 `0.22.1+238.g<sha>`)时与 release 不可比,同样返回 false。
+ * 本地为开发构建(git describe / 开发通道 local version,如开发通道自报的 `0.22.1+238.g<sha>`)时与 release 不可比,同样返回 false。
  */
 export function isUpdateAvailable(
   current: string | null | undefined,

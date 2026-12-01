@@ -6,8 +6,8 @@ import {
   DialogDescription,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { promptsApi, type AppId, type Prompt } from "@/lib/api";
-import { promptKeys } from "@/lib/query/prompts";
+import { type AppId, type Prompt } from "@/lib/api";
+import { promptSummaryQueryOptions } from "@/lib/query/prompts";
 import { cn } from "@/lib/utils";
 import { useQueries } from "@tanstack/react-query";
 import { useEffect, useId, useState } from "react";
@@ -21,10 +21,6 @@ interface PromptCopyDialogProps {
   onCancel: () => void;
   onConfirm: (apps: AppId[]) => void;
 }
-/**
- * 复制到其他应用（Prompts.dc.html 第 446–480 行）：各自存成独立的一条、不启用。
- * 默认勾选没有同名条目的应用；Hermes 的 SOUL.md 是人设，编码规范之类复制过去多半不对，默认不勾。
- */
 export function PromptCopyDialog({
   prompt,
   targets,
@@ -35,10 +31,7 @@ export function PromptCopyDialog({
   const { t } = useTranslation();
   const baseId = useId();
   const lists = useQueries({
-    queries: targets.map((app) => ({
-      queryKey: promptKeys.list(app),
-      queryFn: () => promptsApi.getPrompts(app),
-    })),
+    queries: targets.map(promptSummaryQueryOptions),
   });
   const sameName = (index: number) =>
     Object.values(lists[index]?.data ?? {}).some(

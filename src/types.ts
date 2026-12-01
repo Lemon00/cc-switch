@@ -68,7 +68,7 @@ export interface UsageScript {
   secretAccessKey?: string; // 火山方舟 SecretAccessKey
   teamOrganizationId?: string; // 智谱团队套餐组织 ID（请求头 bigmodel-organization）
   teamProjectId?: string; // 智谱团队套餐项目 ID（请求头 bigmodel-project）
-  codingPlanProvider?: string; // Coding Plan 供应商标识（如 "kimi", "zhipu", "minimax"）
+  codingPlanProvider?: string; // Coding Plan 供应商标识（如 "zhipu", "minimax"）
   autoQueryInterval?: number; // 自动查询间隔（单位：分钟，0 表示禁用）
   autoIntervalMinutes?: number; // 自动查询间隔（分钟）- 别名字段
   request?: {
@@ -460,8 +460,6 @@ export interface Settings {
   currentProviderClaude?: string;
   // 当前 Codex 供应商 ID（优先于数据库 is_current）
   currentProviderCodex?: string;
-  // 当前 Gemini 供应商 ID（优先于数据库 is_current）
-  currentProviderGemini?: string;
   // ===== Skill 同步设置 =====
   // Skill 同步方式：auto（默认，优先 symlink）、symlink、copy
   skillSyncMethod?: SkillSyncMethod;
@@ -776,8 +774,6 @@ export interface McpConfigResponse {
 export interface UniversalProviderApps {
   claude: boolean;
   codex: boolean;
-  /** Historical preference retained when editing old shared providers. */
-  gemini?: boolean;
 }
 // Claude 模型配置
 export interface ClaudeModelConfig {
@@ -791,16 +787,10 @@ export interface CodexModelConfig {
   model?: string;
   reasoningEffort?: string;
 }
-// Gemini 模型配置
-export interface GeminiModelConfig {
-  model?: string;
-}
 // 各应用的模型配置
 export interface UniversalProviderModels {
   claude?: ClaudeModelConfig;
   codex?: CodexModelConfig;
-  /** Historical model retained for configuration compatibility. */
-  gemini?: GeminiModelConfig;
 }
 // 统一供应商（跨应用共享配置）
 export interface UniversalProvider {

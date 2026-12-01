@@ -584,7 +584,7 @@ pub(super) fn sibling_bin_with_ext(
 }
 
 /// 返回 `<bin_path 同目录>/<exe>` 的绝对路径。bin_path 是命令行命中的入口
-/// (如 `/opt/homebrew/bin/gemini`、`~/.volta/bin/codex`),`exe` 是与之共处一个
+/// (如 `/opt/homebrew/bin/codex`、`~/.volta/bin/codex`),`exe` 是与之共处一个
 /// bin 目录的另一个可执行(`brew` / `volta` / `bun` / `npm`)——这些包管理器
 /// 都把自己的 cli 跟它们安装的命令并列放在同一个 bin 目录,所以"同目录推导"
 /// 是可靠的绝对路径来源。

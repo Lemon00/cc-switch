@@ -314,7 +314,7 @@ mod tests {
     #[test]
     fn vendors_without_effort_get_nothing() {
         for (name, model) in [
-            ("Nvidia", "moonshotai/kimi-k2.6"),
+            ("Nvidia", "zai-org/GLM-5.3"),
             ("Nebius", "zai-org/GLM-5.3"),
             ("Bailian", "qwen3-max"),
             ("Relay", "MiniMax-M3"),

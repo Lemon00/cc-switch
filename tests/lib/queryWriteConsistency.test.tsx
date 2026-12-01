@@ -394,6 +394,32 @@ describe("persisted writes racing the initial query", () => {
     });
     expect(client.getQueryData(key)).toBe("after-write");
   });
+  it.each(
+    cases.filter(({ name }) =>
+      ["takeover", "global proxy save"].includes(name),
+    ),
+  )(
+    "$name reconciles partial writes and rejects late snapshots on failure",
+    async ({ useOperation, keys }) => {
+      const failure = new Error("client rewrite failed after publishing");
+      ipc.mockRejectedValue(failure);
+      const { client, wrapper } = setup();
+      const reads = keys.map((key) => coldRead(client, key));
+      const unrelated = ["providers", "codex", "mode"];
+      client.setQueryData(unrelated, "unchanged");
+      const { result } = renderHook(useOperation, { wrapper });
+      await act(async () => {
+        await expect(result.current()).rejects.toBe(failure);
+        reads.forEach(({ finish }) => finish());
+      });
+      keys.forEach((key) =>
+        expect(client.getQueryData(key)).toBe("after-write"),
+      );
+      reads.forEach(({ read }) => expect(read).toHaveBeenCalledTimes(2));
+      expect(client.getQueryData(unrelated)).toBe("unchanged");
+      expect(client.getQueryState(unrelated)?.isInvalidated).toBe(false);
+    },
+  );
   it("does not resurrect a deleted session when an inactive list read finishes", async () => {
     ipc.mockResolvedValue(true);
     const { client, wrapper } = setup();

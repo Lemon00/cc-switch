@@ -343,6 +343,7 @@ pub async fn auth_list_accounts(
             .0
             .list()
             .await
+            .map_err(|e| e.to_string())?
             .into_iter()
             .map(map_claude_account)
             .collect()),
@@ -397,7 +398,7 @@ pub async fn auth_get_status(
             })
         }
         AUTH_PROVIDER_CLAUDE_OFFICIAL => {
-            let accounts = claude_state.0.list().await;
+            let accounts = claude_state.0.list().await.map_err(|e| e.to_string())?;
             Ok(ManagedAuthStatus {
                 provider: auth_provider.to_string(),
                 authenticated: !accounts.is_empty(),

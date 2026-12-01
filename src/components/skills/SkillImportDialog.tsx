@@ -10,11 +10,6 @@ import type { AppId } from "@/lib/api/types";
 import { cn } from "@/lib/utils";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-/** Pi 与 Oh My Pi 的启用状态由各自原生 skills 目录里有没有这个目录决定，导入时不勾选 */
-const NATIVE_DIR_APPS: AppId[] = [];
-const IMPORT_APP_IDS = SKILLS_APP_IDS.filter(
-  (app) => !NATIVE_DIR_APPS.includes(app),
-);
 interface SkillImportDialogProps {
   skills: UnmanagedSkill[];
   visibleAppIds: AppId[];
@@ -37,7 +32,7 @@ export function SkillImportDialog({
   const [selected, setSelected] = useState<Set<string>>(
     () => new Set(skills.map((skill) => skill.directory)),
   );
-  const appChoices = IMPORT_APP_IDS.filter((app) =>
+  const appChoices = SKILLS_APP_IDS.filter((app) =>
     visibleAppIds.includes(app),
   );
   // 默认勾「发现于」里出现过的应用
@@ -45,7 +40,7 @@ export function SkillImportDialog({
     const set = new Set<AppId>();
     for (const skill of skills) {
       for (const found of skill.foundIn) {
-        if (isAppId(found) && !NATIVE_DIR_APPS.includes(found)) set.add(found);
+        if (isAppId(found)) set.add(found);
       }
     }
     return set;

@@ -70,7 +70,7 @@ describe("Common config modals", () => {
       screen.getByRole("button", { name: "mcp_servers.legacy" }),
     ).toBeInTheDocument();
   });
-  it("shows no Gemini common config snippet and adds inactive fields to the global settings", () => {
+  it("adds inactive Antigravity fields to the global settings", () => {
     const onEnvChange = vi.fn();
     const onConfigChange = vi.fn();
     render(
@@ -90,7 +90,7 @@ describe("Common config modals", () => {
     );
     expect(
       screen.queryByRole("button", {
-        name: /geminiConfig.editCommonConfig|编辑通用配置/,
+        name: /agyConfig.editCommonConfig|编辑通用配置/,
       }),
     ).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "+ env.DEBUG" }));
@@ -109,7 +109,6 @@ describe("Common config modals", () => {
 it("describes the Antigravity launcher instead of Gemini CLI global files", () => {
   render(
     <AgyConfigEditor
-      isAgy
       envValue=""
       configValue="{}"
       onEnvChange={vi.fn()}

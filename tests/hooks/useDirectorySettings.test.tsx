@@ -55,14 +55,7 @@ describe("useDirectorySettings", () => {
     );
     getAppConfigDirOverrideMock.mockResolvedValue(null);
     getConfigDirMock.mockImplementation(async (app: string) => {
-      if (app === "claude") return "/remote/claude";
-      if (app === "codex") return "/remote/codex";
-      if (app === "gemini") return "/remote/gemini";
-      if (app === "grokbuild") return "/remote/grok";
-      if (app === "opencode") return "/remote/opencode";
-      if (app === "pi") return "/remote/pi";
-      if (app === "omp") return "/remote/omp";
-      return "/remote/hermes";
+      return `/remote/${app}`;
     });
     selectConfigDirectoryMock.mockReset();
   });

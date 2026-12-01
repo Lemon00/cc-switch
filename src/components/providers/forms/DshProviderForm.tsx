@@ -1,3 +1,4 @@
+import { findPreset } from "@/config/presetIdentity";
 import JsonEditor from "@/components/JsonEditor";
 import { Button } from "@/components/ui/button";
 import { Form } from "@/components/ui/form";
@@ -23,7 +24,6 @@ import {
   toOpencodeExtraOptions,
 } from "./helpers/opencodeFormUtils";
 import { normalizeRequestHeaders } from "./helpers/requestHeaders";
-import { type YamlNodeError } from "./helpers/yamlNode";
 import { OpenCodeFormFields } from "./OpenCodeFormFields";
 import { usePresetStep } from "./presetStep";
 import type { ProviderFormProps } from "./ProviderForm";
@@ -88,8 +88,8 @@ export function DshProviderForm({
     ...(appId === "dsh"
       ? [{ id: DSH_ACCOUNT_PRESET_ID, preset: dshAccountPreset }]
       : []),
-    ...presets.map((preset, index) => ({
-      id: String(index),
+    ...presets.map((preset) => ({
+      id: preset.id,
       preset,
     })),
   ];
@@ -111,13 +111,6 @@ export function DshProviderForm({
     renderText(config, providerId ?? ""),
   );
   const [jsonValid, setJsonValid] = useState(true);
-  const [, setNativeError] = useState<
-    | YamlNodeError
-    | {
-        kind: "schema";
-      }
-    | null
-  >(null);
   const [presetId, setPresetId] = useState("custom");
   const step = usePresetStep();
   const isAccountLogin = !initialData && presetId === DSH_ACCOUNT_PRESET_ID;
@@ -129,15 +122,13 @@ export function DshProviderForm({
   const preset =
     presetId === "custom" || isAccountLogin
       ? undefined
-      : presets[Number(presetId)];
+      : findPreset(presets, presetId);
   const category = initialData?.category ?? preset?.category ?? "custom";
   const [extraOptions, setExtraOptions] = useState(
     toOpencodeExtraOptions(config.options ?? {}),
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  // The key becomes `custom_provider.<key>` and MCode's default-model
-  // references embed it, so it is fixed once the provider exists.
   const isEdit = Boolean(initialData);
   const [providerKey, setProviderKey] = useState(providerId ?? "");
   const { data: existing } = useProvidersQuery(appId);
@@ -177,7 +168,6 @@ export function DshProviderForm({
     setConfig(next);
     setJsonText(renderText(next, key));
     setJsonValid(true);
-    setNativeError(null);
   };
   const updateOptions = (next: Partial<OpenCodeProviderOptions>) =>
     update({ ...config, options: { ...config.options, ...next } });
@@ -297,14 +287,14 @@ export function DshProviderForm({
             form={form}
             beforeNameSlot={
               <div className="space-y-2">
-                <Label htmlFor="mcode-provider-key">
+                <Label htmlFor="dsh-provider-key">
                   {t("opencode.providerKey")}
                   <span aria-hidden="true" className="text-destructive ml-1">
                     *
                   </span>
                 </Label>
                 <ImeSafeInput
-                  id="mcode-provider-key"
+                  id="dsh-provider-key"
                   value={providerKey}
                   onValueChange={(next) => {
                     setProviderKey(next);
@@ -365,11 +355,11 @@ export function DshProviderForm({
         </fieldset>
         {
           <div className="space-y-2">
-            <Label htmlFor="mcode-settings-config">
+            <Label htmlFor="dsh-settings-config">
               {t("provider.configJson")}
             </Label>
             <JsonEditor
-              id="mcode-settings-config"
+              id="dsh-settings-config"
               ariaLabel={t("provider.configJson")}
               value={jsonText}
               darkMode={isDarkMode}

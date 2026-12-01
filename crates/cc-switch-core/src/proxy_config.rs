@@ -95,7 +95,7 @@ pub struct ProxyStatus {
 /// 活跃的代理目标信息
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveTarget {
-    pub app_type: String, // "Claude" | "Codex" | "Gemini"
+    pub app_type: String,
     pub provider_name: String,
     pub provider_id: String,
 }

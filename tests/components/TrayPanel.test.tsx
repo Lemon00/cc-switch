@@ -129,6 +129,26 @@ async function openPanel(placement: PanelPlacement) {
   return view;
 }
 describe("TrayPanel window layout", () => {
+  it("discards an outstanding change and its queued refresh after hiding", async () => {
+    await openPanel(windows);
+    let finish!: (value: TrayPanelState) => void;
+    vi.mocked(trayPanelApi.state).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const reads = vi.mocked(trayPanelApi.state).mock.calls.length;
+    await act(async () => {
+      emitTauriEvent(CHANGED_EVENT, null);
+      emitTauriEvent(CHANGED_EVENT, null);
+      emitTauriEvent(HIDE_EVENT, 1);
+      finish({ ...state, feedback: "Hidden stale feedback" });
+    });
+    expect(trayPanelApi.state).toHaveBeenCalledTimes(reads + 1);
+    expect(screen.queryByText("Hidden stale feedback")).not.toBeInTheDocument();
+    await act(async () => emitTauriEvent(SHOW_EVENT, { ...windows, seq: 2 }));
+    expect(trayPanelApi.state).toHaveBeenCalledTimes(reads + 2);
+  });
   it("stops hidden-panel reads and usage polling, then refreshes on reopening", async () => {
     await openPanel(windows);
     fireEvent.click(screen.getByRole("tab", { name: "Usage" }));

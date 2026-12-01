@@ -1,23 +1,23 @@
 import { useCallback, useEffect, useState } from "react";
-interface UseGeminiConfigStateProps {
+interface UseAgyConfigStateProps {
   preferConfigModel?: boolean;
   initialData?: {
     settingsConfig?: Record<string, unknown>;
   };
 }
 /**
- * 管理 Gemini 配置状态
- * Gemini 配置包含两部分：env (环境变量) 和 config (扩展配置 JSON)
+ * 管理 Agy 配置状态
+ * Agy 配置包含两部分：env (环境变量) 和 config (扩展配置 JSON)
  */
 export function useAgyConfigState({
   initialData,
   preferConfigModel = false,
-}: UseGeminiConfigStateProps) {
-  const [geminiEnv, setGeminiEnvState] = useState("");
-  const [geminiConfig, setGeminiConfigState] = useState("");
-  const [geminiApiKey, setGeminiApiKey] = useState("");
-  const [geminiBaseUrl, setGeminiBaseUrl] = useState("");
-  const [geminiModel, setGeminiModel] = useState("");
+}: UseAgyConfigStateProps) {
+  const [agyEnv, setAgyEnvState] = useState("");
+  const [agyConfig, setAgyConfigState] = useState("");
+  const [agyApiKey, setAgyApiKey] = useState("");
+  const [agyBaseUrl, setAgyBaseUrl] = useState("");
+  const [agyModel, setAgyModel] = useState("");
   const [envError, setEnvError] = useState("");
   const [configError, setConfigError] = useState("");
   // 将 JSON env 对象转换为 .env 格式字符串
@@ -67,66 +67,66 @@ export function useAgyConfigState({
     },
     [],
   );
-  // 初始化 Gemini 配置（编辑模式）
+  // 初始化 Agy 配置（编辑模式）
   useEffect(() => {
     if (!initialData) return;
     const config = initialData.settingsConfig;
     if (typeof config === "object" && config !== null) {
       // 设置 env
       const env = (config as any).env || {};
-      setGeminiEnvState(envObjToString(env));
+      setAgyEnvState(envObjToString(env));
       // 设置 config
       const configObj = (config as any).config || {};
-      setGeminiConfigState(JSON.stringify(configObj, null, 2));
+      setAgyConfigState(JSON.stringify(configObj, null, 2));
       // 提取 API Key、Base URL 和 Model
       if (typeof env.GEMINI_API_KEY === "string") {
-        setGeminiApiKey(env.GEMINI_API_KEY);
+        setAgyApiKey(env.GEMINI_API_KEY);
       }
       if (typeof env.GOOGLE_GEMINI_BASE_URL === "string") {
-        setGeminiBaseUrl(env.GOOGLE_GEMINI_BASE_URL);
+        setAgyBaseUrl(env.GOOGLE_GEMINI_BASE_URL);
       }
       if (typeof env.GEMINI_MODEL === "string") {
-        setGeminiModel(env.GEMINI_MODEL);
+        setAgyModel(env.GEMINI_MODEL);
       }
     }
   }, [initialData, envObjToString]);
-  // 从 geminiEnv 中提取并同步 API Key、Base URL 和 Model
+  // 从 agyEnv 中提取并同步 API Key、Base URL 和 Model
   useEffect(() => {
-    const envObj = envStringToObj(geminiEnv);
+    const envObj = envStringToObj(agyEnv);
     const extractedKey = envObj.GEMINI_API_KEY || "";
     const extractedBaseUrl = envObj.GOOGLE_GEMINI_BASE_URL || "";
     let extractedModel = envObj.GEMINI_MODEL || "";
     if (preferConfigModel) {
       try {
-        const config = JSON.parse(geminiConfig || "{}");
+        const config = JSON.parse(agyConfig || "{}");
         if (typeof config.model?.name === "string") {
           extractedModel = config.model.name;
         }
       } catch {
         // Keep the last valid model while the JSON editor contains an incomplete draft.
-        extractedModel = geminiModel;
+        extractedModel = agyModel;
       }
     }
-    if (extractedKey !== geminiApiKey) {
-      setGeminiApiKey(extractedKey);
+    if (extractedKey !== agyApiKey) {
+      setAgyApiKey(extractedKey);
     }
-    if (extractedBaseUrl !== geminiBaseUrl) {
-      setGeminiBaseUrl(extractedBaseUrl);
+    if (extractedBaseUrl !== agyBaseUrl) {
+      setAgyBaseUrl(extractedBaseUrl);
     }
-    if (extractedModel !== geminiModel) {
-      setGeminiModel(extractedModel);
+    if (extractedModel !== agyModel) {
+      setAgyModel(extractedModel);
     }
   }, [
-    geminiEnv,
-    geminiConfig,
+    agyEnv,
+    agyConfig,
     preferConfigModel,
     envStringToObj,
-    geminiApiKey,
-    geminiBaseUrl,
-    geminiModel,
+    agyApiKey,
+    agyBaseUrl,
+    agyModel,
   ]);
-  // 验证 Gemini Config JSON
-  const validateGeminiConfig = useCallback((value: string): string => {
+  // 验证 Agy Config JSON
+  const validateAgyConfig = useCallback((value: string): string => {
     if (!value.trim()) return ""; // 空值允许
     try {
       const parsed = JSON.parse(value);
@@ -139,130 +139,129 @@ export function useAgyConfigState({
     }
   }, []);
   // 设置 env
-  const setGeminiEnv = useCallback((value: string) => {
-    setGeminiEnvState(value);
+  const setAgyEnv = useCallback((value: string) => {
+    setAgyEnvState(value);
     // .env 格式较宽松，不做严格校验
     setEnvError("");
   }, []);
   // 设置 config (支持函数更新)
-  const setGeminiConfig = useCallback(
+  const setAgyConfig = useCallback(
     (value: string | ((prev: string) => string)) => {
-      const newValue =
-        typeof value === "function" ? value(geminiConfig) : value;
-      setGeminiConfigState(newValue);
-      setConfigError(validateGeminiConfig(newValue));
+      const newValue = typeof value === "function" ? value(agyConfig) : value;
+      setAgyConfigState(newValue);
+      setConfigError(validateAgyConfig(newValue));
     },
-    [geminiConfig, validateGeminiConfig],
+    [agyConfig, validateAgyConfig],
   );
-  // 处理 Gemini API Key 输入并写回 env
-  const handleGeminiApiKeyChange = useCallback(
+  // 处理 Agy API Key 输入并写回 env
+  const handleAgyApiKeyChange = useCallback(
     (key: string) => {
       const trimmed = key.trim();
-      setGeminiApiKey(trimmed);
-      const envObj = envStringToObj(geminiEnv);
+      setAgyApiKey(trimmed);
+      const envObj = envStringToObj(agyEnv);
       envObj.GEMINI_API_KEY = trimmed;
       const newEnv = envObjToString(envObj);
-      setGeminiEnv(newEnv);
+      setAgyEnv(newEnv);
     },
-    [geminiEnv, envStringToObj, envObjToString, setGeminiEnv],
+    [agyEnv, envStringToObj, envObjToString, setAgyEnv],
   );
-  // 处理 Gemini Base URL 变化
-  const handleGeminiBaseUrlChange = useCallback(
+  // 处理 Agy Base URL 变化
+  const handleAgyBaseUrlChange = useCallback(
     (url: string) => {
       const sanitized = url.trim().replace(/\/+$/, "");
-      setGeminiBaseUrl(sanitized);
-      const envObj = envStringToObj(geminiEnv);
+      setAgyBaseUrl(sanitized);
+      const envObj = envStringToObj(agyEnv);
       envObj.GOOGLE_GEMINI_BASE_URL = sanitized;
       const newEnv = envObjToString(envObj);
-      setGeminiEnv(newEnv);
+      setAgyEnv(newEnv);
     },
-    [geminiEnv, envStringToObj, envObjToString, setGeminiEnv],
+    [agyEnv, envStringToObj, envObjToString, setAgyEnv],
   );
-  // 处理 Gemini Model 变化
-  const handleGeminiModelChange = useCallback(
+  // 处理 Agy Model 变化
+  const handleAgyModelChange = useCallback(
     (model: string) => {
       const trimmed = model.trim();
-      setGeminiModel(trimmed);
-      const envObj = envStringToObj(geminiEnv);
+      setAgyModel(trimmed);
+      const envObj = envStringToObj(agyEnv);
       envObj.GEMINI_MODEL = trimmed;
       const newEnv = envObjToString(envObj);
-      setGeminiEnv(newEnv);
+      setAgyEnv(newEnv);
       if (preferConfigModel) {
         try {
-          const config = JSON.parse(geminiConfig || "{}");
+          const config = JSON.parse(agyConfig || "{}");
           config.model = { ...config.model, name: trimmed };
-          setGeminiConfig(JSON.stringify(config, null, 2));
+          setAgyConfig(JSON.stringify(config, null, 2));
         } catch {
           // Do not discard an invalid user JSON draft; submission remains blocked.
         }
       }
     },
     [
-      geminiEnv,
-      geminiConfig,
+      agyEnv,
+      agyConfig,
       preferConfigModel,
       envStringToObj,
       envObjToString,
-      setGeminiEnv,
-      setGeminiConfig,
+      setAgyEnv,
+      setAgyConfig,
     ],
   );
   // 处理 env 变化
-  const handleGeminiEnvChange = useCallback(
+  const handleAgyEnvChange = useCallback(
     (value: string) => {
-      setGeminiEnv(value);
+      setAgyEnv(value);
     },
-    [setGeminiEnv],
+    [setAgyEnv],
   );
   // 处理 config 变化
-  const handleGeminiConfigChange = useCallback(
+  const handleAgyConfigChange = useCallback(
     (value: string) => {
-      setGeminiConfig(value);
+      setAgyConfig(value);
     },
-    [setGeminiConfig],
+    [setAgyConfig],
   );
   // 重置配置（用于预设切换）
-  const resetGeminiConfig = useCallback(
+  const resetAgyConfig = useCallback(
     (env: Record<string, unknown>, config: Record<string, unknown>) => {
       const envString = envObjToString(env);
       const configString = JSON.stringify(config, null, 2);
-      setGeminiEnv(envString);
-      setGeminiConfig(configString);
+      setAgyEnv(envString);
+      setAgyConfig(configString);
       // 提取 API Key、Base URL 和 Model
       if (typeof env.GEMINI_API_KEY === "string") {
-        setGeminiApiKey(env.GEMINI_API_KEY);
+        setAgyApiKey(env.GEMINI_API_KEY);
       } else {
-        setGeminiApiKey("");
+        setAgyApiKey("");
       }
       if (typeof env.GOOGLE_GEMINI_BASE_URL === "string") {
-        setGeminiBaseUrl(env.GOOGLE_GEMINI_BASE_URL);
+        setAgyBaseUrl(env.GOOGLE_GEMINI_BASE_URL);
       } else {
-        setGeminiBaseUrl("");
+        setAgyBaseUrl("");
       }
       if (typeof env.GEMINI_MODEL === "string") {
-        setGeminiModel(env.GEMINI_MODEL);
+        setAgyModel(env.GEMINI_MODEL);
       } else {
-        setGeminiModel("");
+        setAgyModel("");
       }
     },
-    [envObjToString, setGeminiEnv, setGeminiConfig],
+    [envObjToString, setAgyEnv, setAgyConfig],
   );
   return {
-    geminiEnv,
-    geminiConfig,
-    geminiApiKey,
-    geminiBaseUrl,
-    geminiModel,
+    agyEnv,
+    agyConfig,
+    agyApiKey,
+    agyBaseUrl,
+    agyModel,
     envError,
     configError,
-    setGeminiEnv,
-    setGeminiConfig,
-    handleGeminiApiKeyChange,
-    handleGeminiBaseUrlChange,
-    handleGeminiModelChange,
-    handleGeminiEnvChange,
-    handleGeminiConfigChange,
-    resetGeminiConfig,
+    setAgyEnv,
+    setAgyConfig,
+    handleAgyApiKeyChange,
+    handleAgyBaseUrlChange,
+    handleAgyModelChange,
+    handleAgyEnvChange,
+    handleAgyConfigChange,
+    resetAgyConfig,
     envStringToObj,
     envObjToString,
   };

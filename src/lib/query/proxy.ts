@@ -222,8 +222,9 @@ export function useSetProxyTakeoverForApp() {
       enabled: boolean;
       stack?: boolean;
     }) => proxyApi.setProxyTakeoverForApp(appType, enabled, stack),
-    onSuccess: (_data, variables) => {
+    onSettled: (_data, _error, variables) => {
       // 进出路由模式会改「当前」显示的供应商（路由模式下是路由到的那家）。
+      // 文件发布失败也可能留下已改变的模式或 pending，仍需取消旧读取再刷新。
       return Promise.all([
         invalidateQueriesAfterChange(queryClient, {
           queryKey: proxyKeys.status,
@@ -259,6 +260,9 @@ export function useUpdateGlobalProxyConfig() {
       proxyApi.updateGlobalProxyConfig(config),
     onSuccess: () => {
       toast.success(t("proxy.settings.toast.saved"), { closeButton: true });
+    },
+    // 监听配置已保存、服务已重启后，客户端重写仍可能失败。
+    onSettled: () => {
       return Promise.all([
         invalidateQueriesAfterChange(queryClient, {
           queryKey: proxyKeys.globalConfig,

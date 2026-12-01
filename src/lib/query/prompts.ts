@@ -7,9 +7,13 @@ import { useQuery } from "@tanstack/react-query";
 export const promptKeys = {
   all: ["prompts"] as const,
   list: (app: AppId) => ["prompts", "list", app] as const,
+  summaries: (app: AppId) => ["prompts", "summaries", app] as const,
   location: (app: AppId) => ["prompts", "location", app] as const,
 };
-/** 支持提示词的应用，按侧栏顺序。Claude Desktop 用 Claude Code 的；OpenClaw 在自己的「工作区」里管理。 */
+export const promptSummaryQueryOptions = (app: AppId) => ({
+  queryKey: promptKeys.summaries(app),
+  queryFn: () => promptsApi.getSummaries(app),
+});
 export const PROMPT_APP_IDS: AppId[] = [
   "claude",
   "codex",

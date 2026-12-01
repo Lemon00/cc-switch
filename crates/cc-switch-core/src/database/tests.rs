@@ -230,7 +230,6 @@ fn schema_migration_adds_missing_columns_for_providers() {
         ("providers", "meta"),
         ("providers", "is_current"),
         ("provider_endpoints", "added_at"),
-        ("mcp_servers", "enabled_gemini"),
         ("prompts", "updated_at"),
         ("skills", "installed_at"),
         ("skill_repos", "enabled"),
@@ -549,7 +548,11 @@ fn schema_create_tables_repairs_legacy_proxy_config_singleton_to_per_app() {
     let count: i32 = conn
         .query_row("SELECT COUNT(*) FROM proxy_config", [], |r| r.get(0))
         .expect("count rows");
-    assert_eq!(count, 4, "per-app proxy_config should have 4 rows");
+    assert_eq!(
+        count as usize,
+        AppType::all().filter(AppType::supports_local_proxy).count(),
+        "proxy_config contains only applications supporting the local proxy"
+    );
 
     // 新结构下应能按 app_type 查询
     let _: i32 = conn
@@ -1481,6 +1484,8 @@ fn migration_v23_to_v24_adds_dsh_flags_without_changing_omp_or_skill_state() {
     conn.execute_batch(
         "ALTER TABLE mcp_servers DROP COLUMN enabled_dsh;
          ALTER TABLE skills DROP COLUMN enabled_dsh;
+         ALTER TABLE mcp_servers ADD COLUMN enabled_omp BOOLEAN NOT NULL DEFAULT 0;
+         ALTER TABLE skills ADD COLUMN enabled_kimi BOOLEAN NOT NULL DEFAULT 0;
          INSERT INTO mcp_servers (id, name, server_config, enabled_omp)
          VALUES ('shared', 'Shared MCP', '{}', 1);
          INSERT INTO skills (id, name, directory, enabled_kimi)
@@ -1618,4 +1623,28 @@ async fn proxy_dao_calls_survive_a_poisoned_lock() {
             .expect("read pricing source"),
         "request"
     );
+}
+
+#[test]
+fn fresh_database_only_has_supported_client_flags() {
+    let db = Database::memory().unwrap();
+    let conn = db.conn.lock().unwrap();
+    for table in ["mcp_servers", "skills"] {
+        let mut query = conn.prepare(&format!("SELECT name FROM pragma_table_info('{table}') WHERE name LIKE 'enabled_%' ORDER BY name")).unwrap();
+        let flags = query
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            flags,
+            [
+                "enabled_agy",
+                "enabled_claude",
+                "enabled_codex",
+                "enabled_dsh",
+                "enabled_opencode"
+            ]
+        );
+    }
 }

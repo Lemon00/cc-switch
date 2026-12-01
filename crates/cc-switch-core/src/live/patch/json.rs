@@ -1,12 +1,3 @@
-//! JSON 补丁器（Claude Code `settings.json`、Claude Desktop 的 profile 等）。
-//!
-//! `serde_json` 开了 `preserve_order`，键保持文件里的顺序。但 `Map::remove` 在
-//! `preserve_order` 下等于 `swap_remove`，会把最后一个键挪到被删键的位置，所以这里
-//! 删除一律用 `shift_remove`，替换一律原位改值，新增的键追加到所在对象末尾。
-//!
-//! 重新序列化不保留原始排版：缩进沿用文件原有的（空格或 Tab），换行符和末尾换行
-//! 照原样，但 `é` 这类转义会变成原字符、数字可能换写法。所以承诺的是：键、值、
-//! 顺序不变；第一次写入可能规范化空白和转义，之后的写入字节稳定。
 
 use std::collections::HashSet;
 use std::path::Path;

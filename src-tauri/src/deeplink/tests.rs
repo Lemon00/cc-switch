@@ -1553,7 +1553,7 @@ fn test_deeplink_coding_plan_respects_explicit_opt_out() {
 fn test_deeplink_coding_plan_never_replaces_a_carried_script() {
     let code = "export async function query() { return { cost: 0 }; }";
     let mut request = usage_script_request(code, None);
-    request.endpoint = Some("https://api.kimi.com/coding/v1".to_string());
+    request.endpoint = Some("https://open.bigmodel.cn/api/anthropic".to_string());
     let script = imported_usage_script(AppType::Claude, &request).unwrap();
     assert_eq!(script.code, code);
     assert_eq!(script.template_type, None);

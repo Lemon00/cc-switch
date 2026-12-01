@@ -54,6 +54,33 @@ impl AppType {
     pub fn all() -> impl Iterator<Item = Self> {
         Self::SUPPORTED.into_iter()
     }
+
+    /// 按设置里的 `appOrder` 排好的全部应用（与前端 `orderAppIds` 同一规则）：保存的 ID
+    /// 依次在前，不认识的和重复的忽略；没保存的应用插在默认顺序里它前一个应用之后，
+    /// 前面都没有就放最前。
+    pub fn ordered(saved: Option<&[String]>) -> Vec<AppType> {
+        let mut ordered: Vec<AppType> = Vec::with_capacity(Self::SUPPORTED.len());
+        for id in saved.unwrap_or_default() {
+            if let Some(app) = Self::SUPPORTED.iter().find(|app| app.as_str() == id) {
+                if !ordered.contains(app) {
+                    ordered.push(app.clone());
+                }
+            }
+        }
+        for (index, app) in Self::SUPPORTED.iter().enumerate() {
+            if ordered.contains(app) {
+                continue;
+            }
+            let at = Self::SUPPORTED[..index]
+                .iter()
+                .rev()
+                .find_map(|prev| ordered.iter().position(|o| o == prev))
+                .map_or(0, |pos| pos + 1);
+            ordered.insert(at, app.clone());
+        }
+        ordered
+    }
+
     pub fn persisted() -> impl Iterator<Item = Self> {
         Self::all()
     }
@@ -109,6 +136,30 @@ impl FromStr for AppType {
             other => Err(AppError::Message(format!(
                 "不支持的应用标识: '{other}'。可选值: claude, codex, opencode, dsh, agy。"
             ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_order_ignores_retired_and_duplicate_apps_and_inserts_missing_apps() {
+        let saved = ["codex", "kimi", "codex", "claude", "unknown"].map(str::to_owned);
+        assert_eq!(
+            AppType::ordered(Some(&saved)),
+            vec![
+                AppType::Codex,
+                AppType::OpenCode,
+                AppType::Dsh,
+                AppType::Agy,
+                AppType::Claude
+            ]
+        );
+        assert_eq!(AppType::ordered(None), AppType::SUPPORTED);
+        for retired in ["kimi", "gemini", "copilot", "openclaw", "claude-desktop"] {
+            assert!(retired.parse::<AppType>().is_err());
         }
     }
 }

@@ -395,7 +395,6 @@ function ExitBody({
   const targetId = state.useProviderId ?? directId;
   const provider =
     providers.find((p) => p.id === targetId)?.name ?? t("mode.noProvider");
-  // Claude Desktop 没有单个配置文件可指，也没有故障转移队列和路由设置
   const notes = [
     t("mode.dialog.exitNoteFile", {
       file: CLIENT_FILE[app] ?? "",
@@ -544,7 +543,6 @@ function NeedsRouteBody({
         >
           {t("common.cancel")}
         </Button>
-        {/* Claude Desktop 直连写不进要经路由的卡，后端会拒绝 */}
         {
           <Button
             variant="neutral"

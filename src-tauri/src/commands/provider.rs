@@ -102,18 +102,20 @@ pub async fn update_provider(
     provider: Provider,
     #[allow(non_snake_case)] originalId: Option<String>,
     #[allow(non_snake_case)] editorSave: Option<EditorSave>,
+    #[allow(non_snake_case)] expectedProvider: Option<Provider>,
 ) -> Result<bool, String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_handle
             .try_state::<AppState>()
             .ok_or_else(|| "应用状态不可用".to_string())?;
-        ProviderService::update_from_editor(
+        ProviderService::update_from_editor_checked(
             state.inner(),
             app_type,
             originalId.as_deref(),
             provider,
             editorSave,
+            expectedProvider.as_ref(),
         )
         .map_err(|e| e.to_string())
     })
@@ -588,9 +590,13 @@ pub async fn testUsageScript(
 }
 
 #[tauri::command]
-pub fn read_live_provider_settings(app: String) -> Result<serde_json::Value, String> {
+pub async fn read_live_provider_settings(app: String) -> Result<serde_json::Value, String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
-    ProviderService::read_live_settings(app_type).map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        ProviderService::read_live_settings(app_type).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -678,15 +684,19 @@ pub async fn update_providers_sort_order(
 ) -> Result<bool, String> {
     static SORT_ORDER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
-    let _serial = SORT_ORDER_LOCK.lock().await;
-    let changed = ProviderService::update_sort_order(state.inner(), app_type.clone(), updates)
-        .map_err(|e| e.to_string())?;
-    let synced = crate::mode::controller::sync_stack_order(state.inner(), &app_type).await;
-    crate::tray::refresh_tray_menu(&app_handle);
-    synced.map_err(|error| {
-        format!("排序已保存，但聚合模型顺序没能更新: {error} (Sort order saved, but the aggregated model order could not be updated)")
-    })?;
-    Ok(changed)
+    let serial = SORT_ORDER_LOCK.lock().await;
+    run_db_task(&state, move |state| {
+        let _serial = serial;
+        let changed = ProviderService::update_sort_order(state, app_type.clone(), updates)
+            .map_err(|e| e.to_string())?;
+        let synced = cc_switch_core::block_on(crate::mode::controller::sync_stack_order(state, &app_type));
+        crate::tray::refresh_tray_menu(&app_handle);
+        synced.map_err(|error| {
+            format!("排序已保存，但聚合模型顺序没能更新: {error} (Sort order saved, but the aggregated model order could not be updated)")
+        })?;
+        Ok(changed)
+    })
+    .await
 }
 
 use crate::provider::UniversalProvider;
@@ -742,8 +752,12 @@ where
     T: Send + 'static,
     F: FnOnce(&AppState) -> Result<T, String> + Send + 'static,
 {
-    let _serial = UNIVERSAL_LOCK.lock().await;
-    run_db_task(state, task).await
+    let serial = UNIVERSAL_LOCK.lock().await;
+    run_db_task(state, move |state| {
+        let _serial = serial;
+        task(state)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -811,26 +825,34 @@ pub async fn import_opencode_providers_from_live(
 }
 
 #[tauri::command]
-pub fn get_opencode_live_provider_ids() -> Result<Vec<String>, String> {
-    crate::opencode_config::get_providers()
-        .map(|providers| providers.keys().cloned().collect())
-        .map_err(|e| e.to_string())
+pub async fn get_opencode_live_provider_ids() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        crate::opencode_config::get_providers()
+            .map(|providers| providers.keys().cloned().collect())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// OpenCode 顶层 `model`（`<provider>/<model>`）
 #[tauri::command]
-pub fn get_opencode_default_model() -> Result<Option<String>, String> {
-    crate::opencode_config::get_default_model().map_err(|e| e.to_string())
+pub async fn get_opencode_default_model() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        crate::opencode_config::get_default_model().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-pub fn set_opencode_default_model(model: String) -> Result<(), String> {
-    crate::opencode_config::set_default_model(&model).map_err(|e| e.to_string())
+pub async fn set_opencode_default_model(model: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::opencode_config::set_default_model(&model).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
-
-// ============================================================================
-// OpenClaw 专属命令 → 已迁移至 commands/openclaw.rs
-// ============================================================================
 
 #[cfg(test)]
 mod native_query_credentials_tests {

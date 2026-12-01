@@ -45,8 +45,6 @@ use super::operation;
 use super::stack::{self, StackModel, StackView};
 use super::state::{op, Contract, Mode, ModeState, PendingTarget, StackState};
 
-/// 有路由模式的应用（[`AppType::has_route_mode`]）。Claude Desktop 也在内：它经同一个路由
-/// 服务转发，只是没有故障转移。
 pub const PROXY_APPS: [AppType; 2] = [AppType::Claude, AppType::Codex];
 
 fn err(error: impl std::fmt::Display) -> String {
@@ -928,7 +926,6 @@ fn write_direct_for_exit(
     )
 }
 
-/// 没有应用在代理模式（含 Claude Desktop 的路由模式）时，停掉代理服务。
 async fn stop_server_if_unused(state: &AppState) {
     if let Err(error) = stop_if_unused(state).await {
         log::warn!("停止代理服务失败: {error}");
@@ -986,12 +983,6 @@ pub async fn exit_all(state: &AppState) -> Result<(), String> {
     }
 }
 
-/// 退出 CC Switch 时：把接上代理的客户端都指回直连（模式不变，下次启动再接上），再停掉
-/// 代理服务。
-///
-/// Claude Desktop 不分离：它只在启动时读配置，运行中的 Desktop 改了文件也照样连着路由；
-/// 分离反而会在 CC Switch 关着时把 Desktop 换成直连那家（映射卡写不进去时是官方登录），
-/// 下次打开 CC Switch 又换回来，每次都要重启 Desktop。
 pub async fn detach_all(state: &AppState) {
     let _ = detach_all_checked(state).await;
 }
@@ -5386,7 +5377,6 @@ model_provider = "c"
         let _home = Home::new();
         seed_settings(USER_SETTINGS);
         let state = state_with(AppType::Claude, &stack_rows(), "a").await;
-        // 各应用都直连，服务是用户手动开的（或者 Claude Desktop 的模型映射在用）。
         state.proxy_service.start().await.expect("start");
 
         assert!(exit_apps_in_mode(&state, true).await.unwrap().is_empty());

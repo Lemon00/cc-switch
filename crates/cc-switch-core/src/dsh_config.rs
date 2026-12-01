@@ -320,31 +320,45 @@ impl Drop for FileLock {
 }
 
 /// 崩溃残留的 `<file>.lock` 会把之后的写入永久卡住（DSH 原生协议只做 create_new）。
-/// 只有在能证明锁的主人已经不在时才删除：Unix 用 `kill(pid, 0)`、Windows 用 `OpenProcess` 判活，都用修改
-/// 时间兜底（一次写入的锁不可能留 10 分钟）。
+/// 有有效 PID 时只有能证明进程已经退出才删除；权限不足或进程暂停不代表退出。
+/// 只有未写完/损坏、无法识别主人的锁才使用修改时间兜底。
 const STALE_LOCK_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 fn clear_stale_lock(lock: &Path) -> bool {
-    let owner_gone = fs::read_to_string(lock)
-        .ok()
-        .and_then(|text| text.trim().parse::<u32>().ok())
-        .is_some_and(|pid| !process_is_alive(pid));
-    let too_old = fs::metadata(lock)
-        .and_then(|metadata| metadata.modified())
-        .ok()
-        .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age > STALE_LOCK_AGE);
-    (owner_gone || too_old) && fs::remove_file(lock).is_ok()
+    // A read failure does not establish that the PID record is missing/broken.
+    let Ok(record) = fs::read_to_string(lock) else {
+        return false;
+    };
+    let owner = record.trim().parse::<u32>().ok();
+    let stale = match owner {
+        Some(pid) => !process_is_alive(pid),
+        None => fs::metadata(lock)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > STALE_LOCK_AGE),
+    };
+    stale && fs::remove_file(lock).is_ok()
 }
 
 #[cfg(unix)]
 fn process_is_alive(pid: u32) -> bool {
-    // SAFETY: kill(2) 只读内核状态；pid 0 代表进程组，已排除。
-    pid > 0 && unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return true;
+    };
+    if pid == 0 {
+        return true;
+    }
+    // SAFETY: signal 0 only probes the positive PID. Only ESRCH proves absence;
+    // EPERM and unknown failures must preserve another writer's lock.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 /// Windows：按 pid 打开进程；只有系统明确回答“没有这个进程”（`ERROR_INVALID_PARAMETER`）
-/// 或进程已退出才算不在，拒绝访问等其它失败一律按活着处理，交给 mtime 兜底。
+/// 或进程已退出才算不在，拒绝访问等其它失败一律按活着处理。
 #[cfg(windows)]
 fn process_is_alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{
@@ -1717,6 +1731,61 @@ fn mcp_edit(text: &str, id: &str, spec: Option<&Value>) -> Result<String, AppErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn age_lock(path: &Path) {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - STALE_LOCK_AGE * 2)
+            .unwrap();
+    }
+
+    #[test]
+    fn an_old_lock_with_a_live_owner_is_never_stolen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.yml");
+        let held = FileLock::acquire(&path).unwrap();
+        age_lock(&held.0);
+        assert!(!clear_stale_lock(&held.0));
+        assert!(matches!(
+            FileLock::acquire(&path),
+            Err(AppError::Conflict(_))
+        ));
+        assert!(held.0.exists());
+        drop(held);
+        assert!(FileLock::acquire(&path).is_ok());
+    }
+
+    #[test]
+    fn only_expired_unidentified_locks_use_the_age_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.yml.lock");
+        for record in ["", "incomplete-pid"] {
+            fs::write(&path, record).unwrap();
+            assert!(!clear_stale_lock(&path));
+            age_lock(&path);
+            assert!(clear_stale_lock(&path));
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn pid_zero_does_not_prove_a_lock_owner_has_exited() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.yml.lock");
+        fs::write(&path, "0\n").unwrap();
+        age_lock(&path);
+        assert!(!clear_stale_lock(&path));
+        assert!(path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_unix_pid_is_not_probed_as_a_process_group() {
+        assert!(process_is_alive(u32::MAX));
+        assert!(process_is_alive(std::process::id()));
+    }
 
     #[test]
     fn external_edits_during_planning_are_preserved() {

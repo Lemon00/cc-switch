@@ -40,6 +40,7 @@ export type EnvConflictCheckResult =
       ok: false;
       error: string;
     };
+export const ENV_CONFLICT_APP_IDS = ["claude", "codex"] as const;
 function envCheckErrorMessage(error: unknown): string {
   return extractErrorMessage(error) || String(error);
 }
@@ -50,9 +51,8 @@ function envCheckErrorMessage(error: unknown): string {
 export async function checkAllEnvConflicts(): Promise<
   Record<string, EnvConflictCheckResult>
 > {
-  const apps = ["claude", "codex"];
   const entries = await Promise.all(
-    apps.map(async (app) => {
+    ENV_CONFLICT_APP_IDS.map(async (app) => {
       try {
         const conflicts = await checkEnvConflicts(app);
         return [app, { ok: true as const, conflicts }] as const;

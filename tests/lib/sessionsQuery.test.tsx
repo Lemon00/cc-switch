@@ -22,6 +22,7 @@ import {
   EMPTY_TRANSCRIPT,
   loadTranscript,
   SESSION_IMAGE_CACHE_SIZE,
+  SESSION_IMAGE_CACHE_BYTES,
   sessionKeys,
   stableKey,
   TRANSCRIPT_DONE_GRACE_MS,
@@ -346,6 +347,33 @@ describe("loadTranscript", () => {
   });
 });
 describe("useSessionTranscript", () => {
+  it("releases transcript, full messages and expanded blocks after their last reader leaves", async () => {
+    const client = newClient();
+    api.streamMessages.mockImplementation(streamOf([
+      { ...header, total: 1 },
+      { type: "messages", start: 0, messages: [message("large transcript")] },
+      { type: "done", payloadBytes: 10 },
+    ]));
+    api.getMessages.mockResolvedValue([message("full copy")]);
+    api.getBlockContent.mockResolvedValue({ text: "expanded output", totalLen: 15, truncated: false });
+    const ref: ContentRef = { kind: "sidecar", relPath: "tool-results/a.txt" };
+    const reader = renderHook(() => ({
+      transcript: useSessionTranscript("claude", "/a"),
+      messages: useSessionMessagesQuery("claude", "/a"),
+      content: useBlockContent("claude", "/a", ref),
+    }), { wrapper: wrapperWith(client) });
+    await waitFor(() => expect(reader.result.current.content.text).toBe("expanded output"));
+    await waitFor(() => expect(reader.result.current.messages.data).toHaveLength(1));
+    await waitFor(() => expect(reader.result.current.transcript.messages).toHaveLength(1));
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    reader.unmount();
+    await waitFor(() => {
+      for (const key of [sessionKeys.transcript("claude", "/a"), sessionKeys.messages("claude", "/a"), sessionKeys.blockContent("claude", "/a", ref)]) {
+        expect(client.getQueryData(key)).toBeUndefined();
+      }
+    });
+    client.clear();
+  });
   it("首包到达即有数据，Done 后结束流式状态", async () => {
     let push: (chunk: TranscriptChunk) => void = () => {};
     let finish: () => void = () => {};
@@ -710,6 +738,19 @@ describe("useSessionImage", () => {
     });
     expect(ok.result.current).toMatchObject({ url: null, isLoading: true });
     expect(bad.result.current.error).toBeNull();
+    expect(createObjectURL).not.toHaveBeenCalled();
+  });
+  it("evicts unused image bytes while keeping visible images valid", async () => {
+    api.getImage.mockImplementation(async () => new ArrayBuffer(SESSION_IMAGE_CACHE_BYTES));
+    const first = renderHook(() => useSessionImage("codex", "/a", image("/large-a.png")));
+    await waitFor(() => expect(first.result.current.url).toBe("blob:1"));
+    const second = renderHook(() => useSessionImage("codex", "/a", image("/large-b.png")));
+    await waitFor(() => expect(second.result.current.url).toBe("blob:2"));
+    expect(revokeObjectURL).not.toHaveBeenCalled();
+    first.unmount();
+    expect(revokeObjectURL).toHaveBeenCalledWith("blob:1");
+    expect(revokeObjectURL).not.toHaveBeenCalledWith("blob:2");
+    second.unmount();
   });
   it("clearSessionImageCache 后在途请求返回不会创建孤儿 Blob URL", async () => {
     let resolveStale: (value: ArrayBuffer) => void = () => {};

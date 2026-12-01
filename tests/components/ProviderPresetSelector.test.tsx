@@ -98,42 +98,52 @@ const entries: PresetEntry[] = [
   },
 ];
 // 同一家的四个版本：套餐 × 地区成完整网格（文件顺序故意打乱；显示时按 planOrder 排）
-const kimiEntries: PresetEntry[] = [
+const tencentEntries: PresetEntry[] = [
   {
-    id: "kimi-cn",
-    preset: preset("Kimi", "cn_official", "https://platform.kimi.com", {
-      family: "kimi",
-      planKey: "payg",
+    id: "tencent-cn",
+    preset: preset("Tencent", "cn_official", "https://platform.tencent.com", {
+      family: "tencent",
+      planKey: "tokenPlan",
       regionKey: "cn",
     }),
   },
   {
-    id: "kimi-coding",
-    preset: preset("Kimi For Coding", "cn_official", "https://www.kimi.com", {
-      family: "kimi",
-      planKey: "coding",
-      regionKey: "cn",
-    }),
-  },
-  {
-    id: "kimi-intl",
-    preset: preset("Kimi Global", "cn_official", "https://platform.kimi.ai", {
-      family: "kimi",
-      planKey: "payg",
-      regionKey: "intl",
-    }),
-  },
-  {
-    id: "kimi-coding-intl",
+    id: "tencent-coding",
     preset: preset(
-      "Kimi For Coding Global",
+      "Tencent Enterprise Lite",
       "cn_official",
-      "https://www.kimi.com",
-      { family: "kimi", planKey: "coding", regionKey: "intl" },
+      "https://www.tencent.com",
+      {
+        family: "tencent",
+        planKey: "enterpriseLite",
+        regionKey: "cn",
+      },
+    ),
+  },
+  {
+    id: "tencent-intl",
+    preset: preset(
+      "Tencent Global",
+      "cn_official",
+      "https://platform.tencent.ai",
+      {
+        family: "tencent",
+        planKey: "tokenPlan",
+        regionKey: "intl",
+      },
+    ),
+  },
+  {
+    id: "tencent-coding-intl",
+    preset: preset(
+      "Tencent Enterprise Lite Global",
+      "cn_official",
+      "https://www.tencent.com",
+      { family: "tencent", planKey: "enterpriseLite", regionKey: "intl" },
     ),
   },
 ];
-const familyEntries: PresetEntry[] = [...entries, ...kimiEntries];
+const familyEntries: PresetEntry[] = [...entries, ...tencentEntries];
 // 只在一个维度上变化的一家（智谱：国内 / 海外）
 const zhipuFamily: PresetEntry[] = [
   {
@@ -207,13 +217,13 @@ describe("preset families", () => {
   it("merges the versions of one vendor into a single row", () => {
     const rows = groupPresetRows(familyEntries);
     expect(rows).toHaveLength(entries.length + 1);
-    const kimi = rows.find((row) => row.family === "kimi");
+    const family = rows.find((row) => row.family === "tencent");
     // 先按套餐（planOrder），同一套餐里先国内后海外
-    expect(kimi?.versions.map((entry) => entry.id)).toEqual([
-      "kimi-cn",
-      "kimi-intl",
-      "kimi-coding",
-      "kimi-coding-intl",
+    expect(family?.versions.map((entry) => entry.id)).toEqual([
+      "tencent-cn",
+      "tencent-intl",
+      "tencent-coding",
+      "tencent-coding-intl",
     ]);
   });
   it("matches the whole vendor by name, or the versions a query names", () => {
@@ -222,22 +232,22 @@ describe("preset families", () => {
         row.key,
         hits,
       ]);
-    expect(hits("kimi")).toEqual([["family:kimi", []]]);
-    expect(hits("coding")).toEqual([["family:kimi", [2, 3]]]);
+    expect(hits("tencent")).toEqual([["family:tencent", []]]);
+    expect(hits("enterprise")).toEqual([["family:tencent", [2, 3]]]);
     // 带点的词可以命中某个版本自己的完整域名
-    expect(hits("kimi.ai")).toEqual([["family:kimi", [1]]]);
+    expect(hits("tencent.ai")).toEqual([["family:tencent", [1]]]);
     // 别名算整家命中
-    expect(hits("moonshot")).toEqual([["family:kimi", []]]);
+    expect(hits("tencent")).toEqual([["family:tencent", []]]);
   });
-  it("merges Claude's visible presets into 109 rows", () => {
+  it("merges Claude's visible presets into 108 rows", () => {
     const claudeEntries = providerPresets
-      .map((item, index) => ({ id: `claude-${index}`, preset: item }))
+      .map((item) => ({ id: item.id, preset: item }))
       .filter((entry) => !entry.preset.hidden);
-    expect(groupPresetRows(claudeEntries)).toHaveLength(109);
+    expect(groupPresetRows(claudeEntries)).toHaveLength(108);
   });
   it("orders plans and regions as the design does where a family says so", () => {
     const claudeEntries = providerPresets
-      .map((item, index) => ({ id: `claude-${index}`, preset: item }))
+      .map((item) => ({ id: item.id, preset: item }))
       .filter((entry) => !entry.preset.hidden);
     const versionsOf = (family: string) =>
       groupPresetRows(claudeEntries)
@@ -247,12 +257,6 @@ describe("preset families", () => {
             .filter(Boolean)
             .join("|"),
         );
-    expect(versionsOf("kimi")).toEqual([
-      "payg|cn",
-      "payg|intl",
-      "coding|cn",
-      "coding|intl",
-    ]);
     expect(versionsOf("tencent")).toEqual([
       "tokenPlan|cn",
       "tokenPlan|intl",
@@ -279,11 +283,6 @@ describe("preset families", () => {
       return row ? presetVersionLayout(row.versions) : undefined;
     };
     const claude = providerPresets.filter((item) => !item.hidden);
-    expect(layoutOf(claude, "kimi")).toEqual({
-      kind: "grid",
-      plans: ["payg", "coding"],
-      regions: ["cn", "intl"],
-    });
     expect(layoutOf(claude, "tencent")).toEqual({
       kind: "grid",
       plans: ["tokenPlan", "enterpriseLite", "enterprisePro"],
@@ -315,7 +314,7 @@ describe("preset families", () => {
       );
     expect(sections("")).toEqual([
       ["login", ["alpha", "chatgpt"]],
-      ["vendor", ["huoshan", "family:kimi", "zhipu"]],
+      ["vendor", ["huoshan", "family:tencent", "zhipu"]],
       ["thirdparty", ["gamma"]],
       ["cloud", ["bedrock"]],
       ["local", ["ollama-local"]],
@@ -521,12 +520,18 @@ describe("ProviderPresetSelector", () => {
       />,
     );
     const host = await screen.findByTestId("host");
-    expect(within(host).getAllByText("Kimi")).toHaveLength(1);
+    expect(
+      within(host).getAllByText("providerPreset.family.tencent"),
+    ).toHaveLength(1);
     expect(
       within(host).getByText("providerPreset.versionCount"),
     ).toBeInTheDocument();
-    await user.click(within(host).getByRole("button", { name: "Kimi" }));
-    expect(onPresetChange).toHaveBeenLastCalledWith("kimi-cn");
+    await user.click(
+      within(host).getByRole("button", {
+        name: "providerPreset.family.tencent",
+      }),
+    );
+    expect(onPresetChange).toHaveBeenLastCalledWith("tencent-cn");
     // 完整网格：套餐一组、地区一组
     const plans = () =>
       within(
@@ -537,8 +542,8 @@ describe("ProviderPresetSelector", () => {
         screen.getByRole("group", { name: "providerPreset.regionLabel" }),
       ).getAllByRole("button");
     expect(plans().map((button) => button.textContent)).toEqual([
-      "providerPreset.plan.payg",
-      "providerPreset.plan.coding",
+      "providerPreset.plan.tokenPlan",
+      "providerPreset.plan.enterpriseLite",
     ]);
     expect(regions().map((button) => button.textContent)).toEqual([
       "providerPreset.region.cn",
@@ -554,13 +559,13 @@ describe("ProviderPresetSelector", () => {
     expect(
       screen.queryByText("providerPreset.switchVersionTitle"),
     ).not.toBeInTheDocument();
-    expect(onPresetChange).toHaveBeenLastCalledWith("kimi-intl");
+    expect(onPresetChange).toHaveBeenLastCalledWith("tencent-intl");
     // 换版本留在第 2 步
     expect(screen.queryByTestId("host")).not.toBeInTheDocument();
     expect(regions()[1]).toHaveAttribute("aria-pressed", "true");
     // 切套餐时地区保持海外
     await user.click(plans()[1]);
-    expect(onPresetChange).toHaveBeenLastCalledWith("kimi-coding-intl");
+    expect(onPresetChange).toHaveBeenLastCalledWith("tencent-coding-intl");
     expect(plans()[1]).toHaveAttribute("aria-pressed", "true");
     expect(regions()[1]).toHaveAttribute("aria-pressed", "true");
   });
@@ -637,8 +642,12 @@ describe("ProviderPresetSelector", () => {
       />,
     );
     const host = await screen.findByTestId("host");
-    await user.click(within(host).getByRole("button", { name: "Kimi" }));
-    expect(onPresetChange).toHaveBeenLastCalledWith("kimi-cn");
+    await user.click(
+      within(host).getByRole("button", {
+        name: "providerPreset.family.tencent",
+      }),
+    );
+    expect(onPresetChange).toHaveBeenLastCalledWith("tencent-cn");
     onPresetChange.mockClear();
     const plans = () =>
       within(
@@ -671,13 +680,13 @@ describe("ProviderPresetSelector", () => {
         name: "providerPreset.switchVersionConfirm",
       }),
     );
-    expect(onPresetChange).toHaveBeenLastCalledWith("kimi-coding");
+    expect(onPresetChange).toHaveBeenLastCalledWith("tencent-coding");
     expect(screen.getByLabelText("api-key")).toHaveValue("");
     await user.click(regions()[1]);
     expect(
       screen.queryByText("providerPreset.switchVersionTitle"),
     ).not.toBeInTheDocument();
-    expect(onPresetChange).toHaveBeenLastCalledWith("kimi-coding-intl");
+    expect(onPresetChange).toHaveBeenLastCalledWith("tencent-coding-intl");
   });
   it("selects the version a search matched", async () => {
     const user = userEvent.setup();
@@ -693,14 +702,18 @@ describe("ProviderPresetSelector", () => {
       within(host).getByRole("textbox", {
         name: "providerPreset.searchAriaLabel",
       }),
-      "coding",
+      "enterprise",
     );
     // 命中两个编程订阅版本，选中第一个
     expect(
       within(host).getByText("providerPreset.matchedVersions"),
     ).toBeInTheDocument();
-    await user.click(within(host).getByRole("button", { name: "Kimi" }));
-    expect(onPresetChange).toHaveBeenLastCalledWith("kimi-coding");
+    await user.click(
+      within(host).getByRole("button", {
+        name: "providerPreset.family.tencent",
+      }),
+    );
+    expect(onPresetChange).toHaveBeenLastCalledWith("tencent-coding");
   });
   it("offers the custom config when nothing matches", async () => {
     const user = userEvent.setup();

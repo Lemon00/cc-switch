@@ -53,6 +53,7 @@ pub struct CurrentProfileIds {
 pub struct ProfilesResponse {
     pub profiles: Vec<ProfileDto>,
     pub current_ids: CurrentProfileIds,
+    pub pending_ids: CurrentProfileIds,
 }
 
 /// Profile 应用结束后的统一收尾：成功或部分失败都刷新实际状态。
@@ -119,6 +120,16 @@ fn list_profiles_blocking(state: &AppState) -> Result<ProfilesResponse, String> 
     Ok(ProfilesResponse {
         profiles: profiles.into_iter().map(ProfileDto::from).collect(),
         current_ids,
+        pending_ids: CurrentProfileIds {
+            claude: state
+                .db
+                .get_pending_profile_id("claude")
+                .map_err(|e| e.to_string())?,
+            codex: state
+                .db
+                .get_pending_profile_id("codex")
+                .map_err(|e| e.to_string())?,
+        },
     })
 }
 
@@ -132,8 +143,13 @@ where
     T: Send + 'static,
     F: FnOnce(&AppState) -> Result<T, String> + Send + 'static,
 {
-    let _serial = PROFILE_LOCK.lock().await;
-    run_db_task(state, task).await
+    let serial = PROFILE_LOCK.lock().await;
+    run_db_task(state, move |state| {
+        // The worker owns the guard even if its IPC waiter is dropped.
+        let _serial = serial;
+        task(state)
+    })
+    .await
 }
 
 #[tauri::command]

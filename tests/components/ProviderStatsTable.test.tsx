@@ -157,7 +157,7 @@ describe("ProviderStatsTable", () => {
       const claudeStats = [
         stat({
           providerId: "shared-provider",
-          appType: "claude-desktop",
+          appType: "opencode",
           providerName: "Shared Provider",
           requestCount: 42,
         }),

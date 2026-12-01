@@ -48,6 +48,22 @@ fn row_to_mcp_server(row: &Row<'_>) -> rusqlite::Result<(String, McpServer)> {
 }
 
 impl Database {
+    /// Read only the requested row. Missing and unreadable are distinct: callers
+    /// must never replace an unreadable row as if it did not exist.
+    pub fn get_mcp_server(&self, id: &str) -> Result<Option<McpServer>, AppError> {
+        let conn = lock_conn!(self.conn);
+        let mut stmt = conn
+            .prepare_cached(&format!("{MCP_SERVER_SELECT} WHERE id = ?1"))
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        stmt.query_row(params![id], |row| {
+            super::read_row(row, |row| row_to_mcp_server(row).map(|(_, server)| server))
+        })
+        .optional()
+        .map_err(|e| AppError::Database(e.to_string()))?
+        .map(|result| result.map_err(|entry| AppError::Database(entry.error)))
+        .transpose()
+    }
+
     /// 获取所有 MCP 服务器。一行读不出来就整体报错（见 [`super::Rows::into_strict`]）；
     /// 只展示、不写的地方用 [`Self::get_mcp_server_rows`]。
     pub fn get_all_mcp_servers(&self) -> Result<IndexMap<String, McpServer>, AppError> {
@@ -318,6 +334,26 @@ mod tests {
             .get_unreadable_mcp_server("shared-server")
             .unwrap()
             .is_some());
+        assert_eq!(read_raw_server(&db), stored);
+    }
+
+    #[test]
+    fn single_server_lookup_distinguishes_missing_and_unreadable_rows() {
+        let db = Database::memory().unwrap();
+        db.save_mcp_server(&test_server()).unwrap();
+        let mut healthy = test_server();
+        healthy.id = "healthy".into();
+        db.save_mcp_server(&healthy).unwrap();
+        break_server_config(&db);
+        let stored = read_raw_server(&db);
+
+        let found = db.get_mcp_server("healthy").unwrap().unwrap();
+        assert_eq!(found.server, healthy.server);
+        assert_eq!(found.apps, healthy.apps);
+        assert_eq!(found.tags, healthy.tags);
+        assert!(db.get_mcp_server("missing").unwrap().is_none());
+        let error = db.get_mcp_server("shared-server").unwrap_err().to_string();
+        assert!(error.contains("shared-server") && error.contains("server_config"));
         assert_eq!(read_raw_server(&db), stored);
     }
 

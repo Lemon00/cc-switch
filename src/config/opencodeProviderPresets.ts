@@ -1,3 +1,4 @@
+import type { PresetIdentity } from "./presetIdentity";
 import type { OpenCodeProviderConfig, ProviderCategory } from "../types";
 import type { PresetTheme, TemplateValueConfig } from "./claudeProviderPresets";
 import type { PresetFamilyFields } from "./presetFamilies";
@@ -73,20 +74,6 @@ export const OPENCODE_PRESET_MODEL_VARIANTS: Record<
       contextLimit: 204800,
       outputLimit: 131072,
       modalities: { input: ["text"], output: ["text"] },
-    },
-    {
-      id: "kimi-k2.6",
-      name: "Kimi K2.6",
-      contextLimit: 262144,
-      outputLimit: 262144,
-      modalities: { input: ["text", "image", "video"], output: ["text"] },
-    },
-    {
-      id: "kimi-k3",
-      name: "Kimi K3",
-      contextLimit: 1048576,
-      outputLimit: 131072,
-      modalities: { input: ["text", "image", "video"], output: ["text"] },
     },
     {
       id: "step-3.5-flash-2603",
@@ -325,30 +312,6 @@ export const OPENCODE_PRESET_MODEL_VARIANTS: Record<
     },
   ],
 };
-// Model lists that several presets share, each named after the first preset
-// that uses it. Every call builds fresh objects, so presets never share state.
-const kimiModels = (): OpenCodeProviderConfig["models"] => ({
-  // 2026-11-03 盘点：K2 系列 2026-10-31 起对新用户停售、2026-12 月底
-  // 退役；默认改 K 系旗舰 kimi-k3.1-pro（1M 上下文）
-  "kimi-k3.1-pro": { name: "Kimi K3.1 Pro", reasoning: true },
-  "kimi-k2.7-code": { name: "Kimi K2.7 Code", reasoning: true },
-  "kimi-k3": { name: "Kimi K3", reasoning: true },
-  "kimi-k2.7-code-highspeed": {
-    name: "Kimi K2.7 Code HighSpeed",
-    reasoning: true,
-    limit: { context: 262144, output: 262144 },
-    modalities: { input: ["text", "image"], output: ["text"] },
-  },
-  "kimi-k2.6": {
-    name: "Kimi K2.6",
-    reasoning: true,
-    limit: { context: 262144, output: 262144 },
-    modalities: { input: ["text", "image"], output: ["text"] },
-  },
-});
-const kimiForCodingModels = (): OpenCodeProviderConfig["models"] => ({
-  "kimi-for-coding": { name: "Kimi For Coding", reasoning: true },
-});
 const apiNebulaModels = (): OpenCodeProviderConfig["models"] => ({
   "gpt-6.1-sol": { name: "GPT-6.1 Sol", reasoning: true },
   "gpt-6-astra": {
@@ -606,153 +569,10 @@ const miniMaxModels = (): OpenCodeProviderConfig["models"] => ({
     modalities: { input: ["text", "image"], output: ["text"] },
   },
 });
-export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
-  // ===== 赞助商预设：文件顺序与 README 赞助商表对齐（仅维护约定；应用内一律按显示名排序，不置顶）=====
+export const opencodeProviderPresets: (OpenCodeProviderPreset &
+  PresetIdentity)[] = [
   {
-    name: "Kimi",
-    family: "kimi",
-    planKey: "payg",
-    regionKey: "cn",
-    primePartner: true,
-    websiteUrl:
-      "https://platform.kimi.com?track_id=track-7cf2b91dcde043eda6ef9a95951a042c&aff=cc-switch",
-    apiKeyUrl: "https://platform.kimi.com/console/api-keys?aff=cc-switch",
-    settingsConfig: {
-      npm: "@ai-sdk/openai-compatible",
-      name: "Kimi",
-      options: {
-        baseURL: "https://api.moonshot.cn/v1",
-        apiKey: "",
-        setCacheKey: true,
-      },
-      models: kimiModels(),
-    },
-    category: "cn_official",
-    partnerPromotionKey: "kimi",
-    icon: "kimi",
-    iconColor: "#6366F1",
-    templateValues: {
-      baseURL: {
-        label: "Base URL",
-        placeholder: "https://api.moonshot.cn/v1",
-        defaultValue: "https://api.moonshot.cn/v1",
-        editorValue: "",
-      },
-      apiKey: {
-        label: "API Key",
-        placeholder: "sk-...",
-        editorValue: "",
-      },
-    },
-  },
-  // API 开放平台海外/Global 变体：platform.kimi.ai + api.moonshot.ai 端点
-  {
-    name: "Kimi Global",
-    family: "kimi",
-    planKey: "payg",
-    regionKey: "intl",
-    websiteUrl:
-      "https://platform.kimi.ai?track_id=track-674ed6e2af924a5682a87421f7cf753a&aff=cc-switch",
-    apiKeyUrl: "https://platform.kimi.ai/console/api-keys?aff=cc-switch",
-    settingsConfig: {
-      npm: "@ai-sdk/openai-compatible",
-      name: "Kimi",
-      options: {
-        baseURL: "https://api.moonshot.ai/v1",
-        apiKey: "",
-        setCacheKey: true,
-      },
-      models: kimiModels(),
-    },
-    category: "cn_official",
-    partnerPromotionKey: "kimi",
-    icon: "kimi",
-    iconColor: "#6366F1",
-    templateValues: {
-      baseURL: {
-        label: "Base URL",
-        placeholder: "https://api.moonshot.ai/v1",
-        defaultValue: "https://api.moonshot.ai/v1",
-        editorValue: "",
-      },
-      apiKey: {
-        label: "API Key",
-        placeholder: "sk-...",
-        editorValue: "",
-      },
-    },
-  },
-  {
-    name: "Kimi For Coding",
-    family: "kimi",
-    planKey: "coding",
-    regionKey: "cn",
-    primePartner: true,
-    websiteUrl: "https://www.kimi.com/code/?aff=cc-switch",
-    apiKeyUrl: "https://platform.kimi.com/console/api-keys?aff=cc-switch",
-    settingsConfig: {
-      npm: "@ai-sdk/anthropic",
-      name: "Kimi For Coding",
-      options: {
-        baseURL: "https://api.kimi.com/coding/v1",
-        apiKey: "",
-        setCacheKey: true,
-      },
-      models: kimiForCodingModels(),
-    },
-    category: "cn_official",
-    icon: "kimi",
-    iconColor: "#6366F1",
-    templateValues: {
-      baseURL: {
-        label: "Base URL",
-        placeholder: "https://api.kimi.com/coding/v1",
-        defaultValue: "https://api.kimi.com/coding/v1",
-        editorValue: "",
-      },
-      apiKey: {
-        label: "API Key",
-        placeholder: "sk-...",
-        editorValue: "",
-      },
-    },
-  },
-  // 海外/Global 变体：kimi.ai/code + api.kimi.ai 端点，其余与国内版一致
-  {
-    name: "Kimi For Coding Global",
-    family: "kimi",
-    planKey: "coding",
-    regionKey: "intl",
-    websiteUrl: "https://www.kimi.ai/code?aff=cc-switch",
-    apiKeyUrl: "https://www.kimi.ai/code?aff=cc-switch",
-    settingsConfig: {
-      npm: "@ai-sdk/anthropic",
-      name: "Kimi For Coding",
-      options: {
-        baseURL: "https://api.kimi.ai/coding/v1",
-        apiKey: "",
-        setCacheKey: true,
-      },
-      models: kimiForCodingModels(),
-    },
-    category: "cn_official",
-    icon: "kimi",
-    iconColor: "#6366F1",
-    templateValues: {
-      baseURL: {
-        label: "Base URL",
-        placeholder: "https://api.kimi.ai/coding/v1",
-        defaultValue: "https://api.kimi.ai/coding/v1",
-        editorValue: "",
-      },
-      apiKey: {
-        label: "API Key",
-        placeholder: "sk-...",
-        editorValue: "",
-      },
-    },
-  },
-  {
+    id: "opencode-packycode",
     name: "PackyCode",
     websiteUrl: "https://www.packyapi.ai",
     apiKeyUrl: "https://www.packyapi.ai/register?aff=cc-switch",
@@ -798,6 +618,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-apinebula",
     name: "APINebula",
     websiteUrl: "https://apinebula.ai",
     apiKeyUrl: "https://apinebula.ai/VjM74M",
@@ -824,6 +645,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-aicodemirror",
     name: "AICodeMirror",
     websiteUrl: "https://www.aicodemirror.ai",
     apiKeyUrl: "https://www.aicodemirror.ai/register?invitecode=9915W3",
@@ -851,6 +673,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-hao-ai",
     name: "hao.ai",
     websiteUrl: "https://hao.ai",
     apiKeyUrl: "https://hao.ai/invite/DTBZS3OR",
@@ -890,6 +713,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     icon: "haoai",
   },
   {
+    id: "opencode-fennoai",
     name: "FennoAI",
     websiteUrl: "https://api.fenno.ai",
     apiKeyUrl:
@@ -917,6 +741,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-runapi",
     name: "RunAPI",
     websiteUrl: "https://runapi.host",
     apiKeyUrl: "https://runapi.host/register?aff=iOKB",
@@ -943,6 +768,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-openmodel",
     name: "OpenModel",
     websiteUrl: "https://www.openmodel.ai",
     apiKeyUrl: "https://www.openmodel.ai?ref=cc-switch",
@@ -969,6 +795,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     icon: "openmodel",
   },
   {
+    id: "opencode-grooroute-pro",
     name: "GrooRoute Pro",
     websiteUrl: "https://grooroute.pro",
     apiKeyUrl: "https://grooroute.pro/sign-up?aff=qqm9",
@@ -995,6 +822,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     icon: "grooroute",
   },
   {
+    id: "opencode-buytoken",
     name: "BuyToken",
     websiteUrl: "https://buytoken.work",
     apiKeyUrl: "https://buytoken.work/sign-up?aff=cc-switch",
@@ -1021,6 +849,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     icon: "buytoken",
   },
   {
+    id: "opencode-v-api",
     name: "V-API",
     websiteUrl: "https://gpt.ge",
     apiKeyUrl: "https://gpt.ge/signup?aff=URNP",
@@ -1047,6 +876,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     icon: "vapi",
   },
   {
+    id: "opencode-tokenfactory",
     name: "TokenFactory",
     nameKey: "providerForm.presets.tokenfactory",
     websiteUrl: "https://tokenfactory.cn",
@@ -1111,6 +941,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     icon: "tokenfactory",
   },
   {
+    id: "opencode-fluxa-token-plan",
     // FluxA AgentMarket 以合作价转售的百度智能云 TokenPlan：产品页写明
     // "purchase it through AgentMarket, then use Baidu AI Cloud's endpoint and
     // API key directly"，端点取其所链的百度国际站 Token Plan Enterprise 文档
@@ -1158,6 +989,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-aigocode",
     name: "AIGoCode",
     websiteUrl: "https://aigocode.net",
     apiKeyUrl: "https://aigocode.net/invite/CC-SWITCH",
@@ -1194,6 +1026,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-qiniu",
     name: "Qiniu",
     nameKey: "providerForm.presets.qiniu",
     websiteUrl: "https://s.qiniu.com/nMvAvy",
@@ -1246,6 +1079,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-aicoding",
     name: "AICoding",
     websiteUrl: "https://aicoding.inc",
     apiKeyUrl: "https://aicoding.inc/i/CCSWITCH",
@@ -1273,6 +1107,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-subrouter",
     name: "SubRouter",
     websiteUrl: "https://subrouter.ai",
     apiKeyUrl: "https://subrouter.ai/register?aff=l3ri",
@@ -1299,6 +1134,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-ospreyai",
     name: "OspreyAI",
     websiteUrl: "https://open.ospreyai.cn",
     apiKeyUrl: "https://open.ospreyai.cn",
@@ -1325,6 +1161,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     icon: "ospreyai",
   },
   {
+    id: "opencode-shengsuanyun",
     name: "Shengsuanyun",
     nameKey: "providerForm.presets.shengsuanyun",
     websiteUrl: "https://www.shengsuanyun.com/?from=CH_4HHXMRYF",
@@ -1371,6 +1208,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-88api",
     name: "88API",
     websiteUrl: "https://88api.ai",
     apiKeyUrl: "https://88api.ai/sign-up?aff=HSGY",
@@ -1397,6 +1235,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-apikey-fun",
     name: "APIKEY.FUN",
     websiteUrl: "https://apikey.fan",
     apiKeyUrl: "https://apikey.fan/register?aff=CCSwitch",
@@ -1423,6 +1262,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-9527code",
     name: "9527CODE",
     websiteUrl: "https://9527.codes",
     apiKeyUrl: "https://9527.codes/register?aff=e5zI",
@@ -1449,6 +1289,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-code0",
     name: "Code0",
     websiteUrl: "https://code0.ai",
     apiKeyUrl: "https://code0.ai/agent/register/B2XHxGjGmRvqgznY",
@@ -1473,6 +1314,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-teamorouter",
     name: "TeamoRouter",
     websiteUrl: "https://teamorouter.com",
     apiKeyUrl:
@@ -1509,6 +1351,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-teamorouter-claude",
     name: "TeamoRouter Claude",
     websiteUrl: "https://teamorouter.com",
     apiKeyUrl:
@@ -1555,6 +1398,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-ppio",
     name: "PPIO",
     websiteUrl: "https://ppio.com",
     apiKeyUrl: "https://ppio.com/activity/ccswitch",
@@ -1599,6 +1443,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-claudecn",
     name: "ClaudeCN",
     websiteUrl: "https://claudecn.top",
     apiKeyUrl: "https://claudecn.ai/register?aff=HEL9",
@@ -1625,6 +1470,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-火山-agent-plan",
     name: "火山 Agent Plan",
     family: "volcengine",
     planKey: "agentPlan",
@@ -1656,6 +1502,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-火山-coding-plan",
     name: "火山 Coding Plan",
     family: "volcengine",
     planKey: "codingPlan",
@@ -1687,6 +1534,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-byteplus",
     name: "BytePlus",
     websiteUrl:
       "https://www.byteplus.com/en/product/modelark?utm_campaign=hw&utm_content=ccswitch&utm_medium=devrel_tool_web&utm_source=OWO&utm_term=ccswitch",
@@ -1716,6 +1564,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-volcengine-doubao",
     name: "Volcengine Doubao",
     family: "volcengine",
     planKey: "payg",
@@ -1753,6 +1602,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-a6api",
     name: "A6API",
     websiteUrl: "https://www.a6api.vip",
     apiKeyUrl: "https://a6api.vip/register?aff=AqNr",
@@ -1779,6 +1629,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-ccsub",
     name: "CCSub",
     websiteUrl: "https://www.ccsub.net",
     apiKeyUrl: "https://www.ccsub.net/register?ref=Y6Z8DXEA",
@@ -1816,6 +1667,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-sssaicode",
     name: "SSSAiCode",
     websiteUrl: "https://sssaicodeapi.com",
     apiKeyUrl: "https://sssaicodeapi.com/register?ref=DCP0SM",
@@ -1843,6 +1695,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-soleapi",
     name: "SoleAPI",
     websiteUrl: "https://soleapi.com",
     apiKeyUrl: "https://soleapi.com/r/ccswitch",
@@ -1873,6 +1726,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-micu",
     name: "Micu",
     websiteUrl: "https://www.micuapi.ai",
     apiKeyUrl: "https://www.micuapi.ai/register?aff=aOYQ",
@@ -1909,6 +1763,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-openai-api",
     // OpenAI 平台 API Key 直连 Responses（按量计费）
     name: "OpenAI API",
     websiteUrl: "https://platform.openai.com",
@@ -1938,6 +1793,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-rightcode",
     name: "RightCode",
     websiteUrl: "https://www.rightapi.ai",
     apiKeyUrl: "https://www.rightapi.ai/register?aff=CCSWITCH",
@@ -1965,6 +1821,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-cubence",
     name: "Cubence",
     websiteUrl: "https://cubence.com",
     apiKeyUrl: "https://cubence.com/signup?code=CCSWITCH&source=ccs",
@@ -1992,6 +1849,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-crazyrouter",
     name: "CrazyRouter",
     websiteUrl: "https://www.crazyrouter.com",
     apiKeyUrl: "https://www.crazyrouter.com/register?aff=OZcm&ref=cc-switch",
@@ -2028,6 +1886,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-dmxapi",
     name: "DMXAPI",
     websiteUrl: "https://www.dmxapi.cn",
     apiKeyUrl: "https://www.dmxapi.cn",
@@ -2054,6 +1913,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     icon: "dmxapi",
   },
   {
+    id: "opencode-sudocode-chat",
     name: "SudoCode.chat",
     family: "sudocode",
     websiteUrl: "https://sudocode.chat",
@@ -2107,6 +1967,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-sudocode-us",
     name: "SudoCode.us",
     family: "sudocode",
     websiteUrl: "https://sudocode.us",
@@ -2133,6 +1994,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-xycai",
     name: "XycAi",
     websiteUrl: "https://xycai.us",
     apiKeyUrl: "https://xycai.us/register?aff=Uhu9",
@@ -2159,6 +2021,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-modelflare",
     name: "Modelflare",
     websiteUrl: "https://modelflare.dev",
     apiKeyUrl:
@@ -2188,6 +2051,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     icon: "modelflare",
   },
   {
+    id: "opencode-alltokens",
     name: "AllTokens",
     websiteUrl: "https://alltokens.cc",
     apiKeyUrl: "https://alltokens.cc/register",
@@ -2235,6 +2099,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     icon: "alltokens",
   },
   {
+    id: "opencode-alltokens-si",
     name: "AllTokens SI",
     websiteUrl: "https://alltokens.si",
     // 站点关闭了个人注册（/api/status 的 register_enabled=false），只能企业注册
@@ -2265,6 +2130,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
   },
   // ===== 非赞助商预设：应用内展示按显示名排序，此处文件顺序不影响展示 =====
   {
+    id: "opencode-tu-zi",
     name: "Tu-zi",
     nameKey: "providerForm.presets.tuzi",
     websiteUrl: "https://api.tu-zi.com",
@@ -2290,6 +2156,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-amux",
     name: "Amux",
     websiteUrl: "https://amux.ai",
     apiKeyUrl: "https://amux.ai",
@@ -2314,6 +2181,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-atlascloud",
     name: "AtlasCloud",
     websiteUrl: "https://www.atlascloud.ai/console/coding-plan",
     apiKeyUrl: "https://www.atlascloud.ai/console/coding-plan",
@@ -2342,6 +2210,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-soshow",
     name: "Soshow",
     websiteUrl: "https://aimarket.so-show.com",
     apiKeyUrl: "https://aimarket.so-show.com/workbench/access-key",
@@ -2369,6 +2238,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-deepseek",
     name: "DeepSeek",
     websiteUrl: "https://platform.deepseek.com",
     apiKeyUrl: "https://platform.deepseek.com/api_keys",
@@ -2400,6 +2270,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-zhipu-glm",
     name: "Zhipu GLM",
     family: "zhipu",
     regionKey: "cn",
@@ -2433,6 +2304,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-zhipu-glm-en",
     name: "Zhipu GLM en",
     family: "zhipu",
     regionKey: "intl",
@@ -2466,6 +2338,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-tencent-token-plan",
     // 腾讯云 Token Plan 个人版（1823/130060，2026-08-21 版）：通用 + Hy 两
     // 系列共用同一端点与 API Key，模型合并两系列；Auto 智能路由的调用 ID
     // 是 tc-code-latest。端点 OpenAI 兼容（官方快速入门 1823/130119 未发
@@ -2517,6 +2390,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-tencent-token-plan-intl",
     // 国际站（新加坡地域）个人版（intl 1300/81315，2026-08-20 版）：Auto
     // 调用 ID 是 auto（≠国内个人版 tc-code-latest），阵容与国内不同（无
     // GLM-5/5.1/Hy3，多 GLM-5.2/MiniMax-M3）。端点用国际站文档钦定的
@@ -2563,6 +2437,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-tencent-token-plan-enterprise-pro",
     // Token Plan 企业版专业套餐（1823/130659，2026-08-25 版，广州地域）：
     // kimi-k2.5 官方标注 2026-08-31 下线不收；minimax-m2.5 型号列表已除名
     // 但真 Key 实测仍可用（2026-08-31），照实收录
@@ -2622,6 +2497,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-tencent-token-plan-enterprise-pro-intl",
     // 国际站企业版专业套餐（intl 1300/81489，2026-08-26 版，新加坡地域）：
     // 阵容为广州地域子集（无 GLM-5/5.1/5-Turbo、Kimi-K2.6、MiniMax-M2.7）
     name: "Tencent Token Plan Enterprise Pro (Intl)",
@@ -2676,6 +2552,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-tencent-token-plan-enterprise-lite",
     // Token Plan 企业版轻享套餐（1823/131173，2026-08-28 版）：仅 Auto 模型
     name: "Tencent Token Plan Enterprise Lite",
     family: "tencent",
@@ -2710,6 +2587,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-tencent-token-plan-enterprise-lite-intl",
     // 国际站企业版轻享套餐（intl 1300/81490）：新加坡地域（资源调度范围
     // Global），仅 Auto 模型
     name: "Tencent Token Plan Enterprise Lite (Intl)",
@@ -2745,6 +2623,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-baidu-qianfan-token-plan",
     // 千帆 Token Plan 个人版（2026-07-13 起替代 Coding Plan 发售）：官方
     // OpenCode 接入页确认 /v2/tokenplan/personal + @ai-sdk/openai-compatible；
     // 阵容=Token Plan 主文档 2026-08-14 版六模型（ernie-5.1 8/20 下线不收）
@@ -2787,6 +2666,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-千问ai平台",
     name: "千问AI平台",
     family: "qianwen",
     planKey: "payg",
@@ -2821,6 +2701,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-千问ai平台-token-plan",
     name: "千问AI平台 Token Plan",
     family: "qianwen",
     planKey: "tokenPlan",
@@ -2862,6 +2743,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
   // 按量付费走 OpenAI 兼容层（/compatible-mode/v1）；Token Plan 官方给的是
   // Anthropic 协议地址，且比 Claude Code 的多一段 /v1（AI SDK anthropic 惯例）。
   {
+    id: "opencode-qwencloud",
     name: "QwenCloud",
     family: "qwencloud",
     planKey: "payg",
@@ -2898,6 +2780,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-qwencloud-for-coding",
     name: "QwenCloud For Coding",
     family: "qwencloud",
     planKey: "coding",
@@ -2937,6 +2820,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-qwencloud-token-plan",
     name: "QwenCloud Token Plan",
     family: "qwencloud",
     planKey: "tokenPlan",
@@ -2973,6 +2857,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-stepfun",
     name: "StepFun",
     family: "stepfun",
     regionKey: "cn",
@@ -3006,6 +2891,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-stepfun-en",
     name: "StepFun en",
     family: "stepfun",
     regionKey: "intl",
@@ -3038,6 +2924,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-stepfun-step-plan",
     name: "StepFun Step Plan",
     websiteUrl: "https://platform.stepfun.com/docs/zh/step-plan/overview",
     apiKeyUrl: "https://platform.stepfun.com/interface-key",
@@ -3077,6 +2964,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-modelscope",
     name: "ModelScope",
     websiteUrl: "https://modelscope.cn",
     apiKeyUrl: "https://modelscope.cn/my/myaccesstoken",
@@ -3110,6 +2998,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-streamlake",
     name: "StreamLake",
     family: "streamlake",
     regionKey: "cn",
@@ -3137,6 +3026,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     icon: "streamlake",
   },
   {
+    id: "opencode-streamlake-en",
     name: "StreamLake en",
     family: "streamlake",
     regionKey: "intl",
@@ -3163,6 +3053,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     icon: "streamlake",
   },
   {
+    id: "opencode-longcat",
     name: "Longcat",
     websiteUrl: "https://longcat.chat/platform",
     apiKeyUrl: "https://longcat.chat/platform/api_keys",
@@ -3199,6 +3090,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-minimax",
     name: "MiniMax",
     family: "minimax",
     regionKey: "cn",
@@ -3230,6 +3122,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-minimax-en",
     name: "MiniMax en",
     family: "minimax",
     regionKey: "intl",
@@ -3261,6 +3154,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-bailing",
     name: "BaiLing",
     websiteUrl: "https://developer.ant-ling.com/zh-CN/docs/",
     apiKeyUrl: "https://chat.ant-ling.com/open",
@@ -3287,6 +3181,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     icon: "bailing",
   },
   {
+    id: "opencode-xiaomi-mimo",
     name: "Xiaomi MiMo",
     family: "xiaomi-mimo",
     planKey: "payg",
@@ -3333,6 +3228,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-xiaomi-mimo-token-plan-china",
     name: "Xiaomi MiMo Token Plan (China)",
     family: "xiaomi-mimo",
     planKey: "tokenPlan",
@@ -3373,6 +3269,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-opencode-go",
     name: "OpenCode Go",
     websiteUrl: "https://opencode.ai/go",
     apiKeyUrl: "https://opencode.ai/go",
@@ -3417,6 +3314,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-siliconflow",
     name: "SiliconFlow",
     family: "siliconflow",
     regionKey: "cn",
@@ -3452,6 +3350,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-siliconflow-en",
     name: "SiliconFlow en",
     family: "siliconflow",
     regionKey: "intl",
@@ -3512,6 +3411,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-aihubmix",
     name: "AiHubMix",
     websiteUrl: "https://aihubmix.com",
     apiKeyUrl: "https://aihubmix.com",
@@ -3537,6 +3437,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-cherryin",
     name: "CherryIN",
     websiteUrl: "https://open.cherryin.ai",
     apiKeyUrl: "https://open.cherryin.ai/console/token",
@@ -3576,6 +3477,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-openrouter",
     name: "OpenRouter",
     websiteUrl: "https://openrouter.ai",
     apiKeyUrl: "https://openrouter.ai/keys",
@@ -3626,6 +3528,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-therouter",
     name: "TheRouter",
     websiteUrl: "https://therouter.ai",
     apiKeyUrl: "https://dashboard.therouter.ai",
@@ -3667,6 +3570,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     icon: "therouter",
   },
   {
+    id: "opencode-novita-ai",
     name: "Novita AI",
     websiteUrl: "https://novita.ai",
     apiKeyUrl: "https://novita.ai",
@@ -3711,6 +3615,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-clinepass",
     name: "ClinePass",
     websiteUrl: "https://docs.cline.bot/getting-started/clinepass",
     apiKeyUrl: "https://app.cline.bot",
@@ -3811,6 +3716,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-nvidia",
     name: "Nvidia",
     websiteUrl: "https://build.nvidia.com",
     apiKeyUrl: "https://build.nvidia.com/settings/api-keys",
@@ -3855,6 +3761,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-pipellm",
     name: "PIPELLM",
     websiteUrl: "https://code.pipellm.ai",
     apiKeyUrl: "https://code.pipellm.ai/login?ref=uvw650za",
@@ -3883,6 +3790,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-e-flowcode",
     name: "E-FlowCode",
     websiteUrl: "https://e-flowcode.cc",
     apiKeyUrl: "https://e-flowcode.cc",
@@ -3906,6 +3814,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-aws-bedrock",
     name: "AWS Bedrock",
     websiteUrl: "https://aws.amazon.com/bedrock/",
     settingsConfig: {
@@ -3960,6 +3869,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-ollama",
     name: "Ollama",
     websiteUrl: "https://ollama.com",
     // 本机 OpenAI 兼容端点（docs.ollama.com/integrations/opencode、
@@ -4002,6 +3912,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-llama-cpp",
     name: "llama.cpp",
     websiteUrl: "https://github.com/ggml-org/llama.cpp",
     // 本机 llama-server 的 OpenAI Chat 端点（github.com/ggml-org/llama.cpp/blob/
@@ -4039,6 +3950,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-vllm",
     name: "vLLM",
     websiteUrl: "https://vllm.ai",
     // 本机 vllm serve 的 OpenAI Chat 端点（docs.vllm.ai/en/latest/serving/
@@ -4079,6 +3991,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-oh-my-opencode",
     name: "Oh My OpenCode",
     websiteUrl: "https://github.com/code-yeongyu/oh-my-openagent",
     settingsConfig: {
@@ -4092,6 +4005,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     isCustomTemplate: true,
   },
   {
+    id: "opencode-oh-my-opencode-slim",
     name: "Oh My OpenCode Slim",
     websiteUrl: "https://github.com/alvinunreal/oh-my-opencode-slim",
     settingsConfig: {
@@ -4105,6 +4019,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     isCustomTemplate: true,
   },
   {
+    id: "opencode-jiekou-ai",
     name: "JieKou AI",
     websiteUrl: "https://jiekou.ai/#model-library",
     apiKeyUrl: "https://jiekou.ai/settings/key-management",
@@ -4130,6 +4045,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-aicodewith",
     name: "AICodeWith",
     websiteUrl: "https://aicodewith.ai",
     apiKeyUrl: "https://aicodewith.ai/login?tab=register",
@@ -4169,6 +4085,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-模力方舟",
     name: "模力方舟",
     websiteUrl: "https://moark.com",
     apiKeyUrl: "https://moark.com/dashboard/tokens",
@@ -4221,6 +4138,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     },
   },
   {
+    id: "opencode-soruxgpt",
     name: "SoruxGPT",
     websiteUrl: "https://ai.soruxgpt.com",
     apiKeyUrl: "https://ai.soruxgpt.com/console/token",
@@ -4245,6 +4163,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     icon: "soruxgpt",
   },
   {
+    id: "opencode-ikuncode",
     name: "IKunCode",
     websiteUrl: "https://api.ikuncode.ai",
     apiKeyUrl: "https://api.ikuncode.ai/console/token",
@@ -4269,6 +4188,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     icon: "ikuncode",
   },
   {
+    id: "opencode-runtoken",
     name: "RunToken",
     websiteUrl: "https://www.runtoken.ai",
     apiKeyUrl: "https://www.runtoken.ai/console/token",
@@ -4293,6 +4213,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     icon: "runtoken",
   },
   {
+    id: "opencode-botcf",
     name: "BotCF",
     websiteUrl: "https://botcf.com",
     apiKeyUrl: "https://botcf.com/console/token",
@@ -4317,6 +4238,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     icon: "botcf",
   },
   {
+    id: "opencode-yylx",
     name: "YYLX",
     nameKey: "providerForm.presets.yylx",
     websiteUrl: "https://yylx.io",
@@ -4342,6 +4264,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     icon: "yylx",
   },
   {
+    id: "opencode-tokenflux",
     name: "TokenFlux",
     websiteUrl: "https://tokenflux.com",
     apiKeyUrl: "https://tokenflux.com/keys",
@@ -4366,6 +4289,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     icon: "tokenflux",
   },
   {
+    id: "opencode-nekocode",
     name: "NekoCode",
     websiteUrl: "https://nekoapi.ai",
     apiKeyUrl: "https://nekoapi.ai/token",
@@ -4412,6 +4336,7 @@ export const opencodeProviderPresets: OpenCodeProviderPreset[] = [
     icon: "nekocode",
   },
   {
+    id: "opencode-aicoming",
     name: "AIComing",
     websiteUrl: "https://aicoming.top",
     apiKeyUrl: "https://aicoming.top/console#keys",

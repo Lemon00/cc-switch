@@ -1,73 +1,27 @@
-import { agyProviderPresets } from "@/config/agyProviderPresets";
-import { providerPresets } from "@/config/claudeProviderPresets";
-import { codexProviderPresets } from "@/config/codexProviderPresets";
-import { opencodeProviderPresets } from "@/config/opencodeProviderPresets";
-import type { AppId } from "@/lib/api";
+import type { AppId } from "@/lib/api/types";
 import type { ProviderCategory } from "@/types";
-import { useEffect, useState } from "react";
 interface UseProviderCategoryProps {
   appId: AppId;
   selectedPresetId: string | null;
   isEditMode: boolean;
   initialCategory?: ProviderCategory;
+  preset?: { category?: ProviderCategory; isOfficial?: boolean } | null;
 }
-/**
- * 管理供应商类别状态
- * 根据选择的预设自动更新类别
- */
+/** The selected preset owns its category; no mirrored state or preset imports. */
 export function useProviderCategory({
   appId,
   selectedPresetId,
   isEditMode,
   initialCategory,
+  preset,
 }: UseProviderCategoryProps) {
-  const [category, setCategory] = useState<ProviderCategory | undefined>(
-    // 编辑模式：使用 initialCategory
-    isEditMode ? initialCategory : undefined,
-  );
-  useEffect(() => {
-    // 编辑模式：只在初始化时设置，后续不自动更新
-    if (isEditMode) {
-      setCategory(initialCategory);
-      return;
-    }
-    if (selectedPresetId === "custom") {
-      setCategory("custom");
-      return;
-    }
-    if (!selectedPresetId) return;
-    // 从预设 ID 提取索引
-    const match = selectedPresetId.match(
-      /^(claude|codex|opencode|dsh|agy)-(\d+)$/,
-    );
-    if (!match) return;
-    const [, type, indexStr] = match;
-    const index = parseInt(indexStr, 10);
-    if (type === "codex" && appId === "codex") {
-      const preset = codexProviderPresets[index];
-      if (preset) {
-        setCategory(
-          preset.category || (preset.isOfficial ? "official" : undefined),
-        );
-      }
-    } else if (type === "claude" && appId === "claude") {
-      const preset = providerPresets[index];
-      if (preset) {
-        setCategory(
-          preset.category || (preset.isOfficial ? "official" : undefined),
-        );
-      }
-    } else if (type === "gemini" && appId === "agy") {
-      const preset = agyProviderPresets[index];
-      if (preset) {
-        setCategory(preset.category || undefined);
-      }
-    } else if (type === "opencode" && appId === "opencode") {
-      const preset = opencodeProviderPresets[index];
-      if (preset) {
-        setCategory(preset.category || undefined);
-      }
-    } else;
-  }, [appId, selectedPresetId, isEditMode, initialCategory]);
-  return { category, setCategory };
+  const category = isEditMode
+    ? initialCategory
+    : selectedPresetId === "custom"
+      ? "custom"
+      : preset?.category ||
+        ((appId === "claude" || appId === "codex") && preset?.isOfficial
+          ? "official"
+          : undefined);
+  return { category };
 }

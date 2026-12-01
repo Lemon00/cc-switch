@@ -34,6 +34,7 @@ interface EditProviderDialogProps {
     provider: Provider;
     originalId?: string;
     editorSave?: ProviderEditorSave;
+    expectedProvider?: Provider;
   }) => Promise<void> | void;
   appId: AppId;
   isProxyTakeover?: boolean; // 代理接管模式下不读取 live（避免显示被接管后的代理配置）
@@ -63,7 +64,7 @@ export function EditProviderDialog(props: EditProviderDialogProps) {
 }
 function EditProviderSession({
   open,
-  provider,
+  provider: requestedProvider,
   onOpenChange,
   onSubmit,
   appId,
@@ -71,6 +72,8 @@ function EditProviderSession({
   isCurrent = false,
   modeView,
 }: EditProviderDialogProps) {
+  // The draft and its save precondition must share the opening row snapshot.
+  const [provider] = useState(requestedProvider);
   const { t } = useTranslation();
   const mounted = useRef(false);
   useEffect(() => {
@@ -180,9 +183,6 @@ function EditProviderSession({
         }
         return;
       }
-      // OpenCode uses additive mode, while Pi's (and Oh My Pi's) native models
-      // file is owned by its provider service. Neither has a per-provider generic
-      // live snapshot that may replace the DB aggregate in this form.
       if (appId === "opencode" || appId === "dsh") {
         if (!cancelled) {
           setLiveSettings(null);
@@ -279,6 +279,7 @@ function EditProviderSession({
         await onSubmit({
           provider: updatedProvider,
           originalId: provider.id,
+          expectedProvider: provider,
           ...(editorView
             ? { editorSave: { base: editorView.settings, onConflict } }
             : {}),

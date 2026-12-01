@@ -91,10 +91,7 @@ pub fn prompt_file_path(app: &AppType) -> Result<PathBuf, AppError> {
 
         AppType::Dsh => crate::dsh_config::data_dir(),
 
-        // agy 只从各「定制根目录」读独立的 AGENTS.md；全局那一个是 ~/.gemini/config，Key 模式的
-        // 私有 --gemini_dir 也经软链共享它。别用 ~/.gemini/GEMINI.md：那是 Gemini CLI 的。
         AppType::Agy => crate::agy_config::customizations_dir(),
-        // omp 只读按 profile 切换的 agent 目录里的 AGENTS.md（上游 discovery/builtin.ts）
     };
 
     let filename = match app {
@@ -222,18 +219,18 @@ mod tests {
         let home = Path::new("/Users/me");
         let sep = std::path::MAIN_SEPARATOR;
         assert_eq!(
-            display_path_with_home(&home.join(".hermes").join("SOUL.md"), home),
-            format!("~{sep}.hermes{sep}SOUL.md")
+            display_path_with_home(&home.join(".claude").join("CLAUDE.md"), home),
+            format!("~{sep}.claude{sep}CLAUDE.md")
         );
         assert_eq!(display_path_with_home(home, home), "~");
         assert_eq!(
-            display_path_with_home(Path::new("/opt/hermes/SOUL.md"), home),
-            "/opt/hermes/SOUL.md"
+            display_path_with_home(Path::new("/opt/claude/CLAUDE.md"), home),
+            "/opt/claude/CLAUDE.md"
         );
         // 只认整段目录前缀，不把 /Users/meow 当成 /Users/me 下面
         assert_eq!(
-            display_path_with_home(Path::new("/Users/meow/SOUL.md"), home),
-            "/Users/meow/SOUL.md"
+            display_path_with_home(Path::new("/Users/meow/CLAUDE.md"), home),
+            "/Users/meow/CLAUDE.md"
         );
     }
 }

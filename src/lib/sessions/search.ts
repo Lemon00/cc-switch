@@ -1,6 +1,5 @@
 import { isSupportedAppId } from "@/config/appCapabilities";
 import type { AppId } from "@/lib/api/types";
-/** 会话来源应用（Claude Desktop 没有自己的会话记录，用 Claude Code 的）。 */
 const LEGACY_SESSION_APP_IDS = [
   "claude",
   "codex",

@@ -173,16 +173,31 @@ pub async fn handle_streaming(
         format_headers(response.headers())
     );
     // 检查流式响应是否被压缩（SSE 通常不压缩，如果压缩则 SSE 解析会失败）
-    if let Some(encoding) = get_content_encoding(response.headers()) {
+    let stream_content_encoding = get_content_encoding(response.headers());
+    if let Some(encoding) = stream_content_encoding.as_deref() {
         log::warn!(
             "[{}] 流式响应含 content-encoding={encoding}，SSE 解析可能失败。\
-             上游在 accept-encoding 透传后压缩了 SSE 流。",
+             上游在 accept-encoding 透传后压缩了 SSE 流；model 回写对该流跳过。",
             ctx.tag
         );
     }
 
     let mut response_headers = response.headers().clone();
     strip_hop_by_hop_response_headers(&mut response_headers);
+
+    // Claude /v1/messages 透传：把响应 model 回写为客户端请求 model。rewrite 会改变
+    // SSE 字节数，必须剥掉 Content-Length 等实体头，否则下游按旧长度截断/挂起。
+    // 压缩流的字节不是明文 SSE，按 UTF-8 事件边界重写会产出带 content-encoding 的
+    // 损坏文本；此时退回原样透传，而不是重写。
+    let force_response_model = if status.is_success() && stream_content_encoding.is_none() {
+        super::model_mapper::force_response_model_for_request(&ctx.app_type, &ctx.request_model)
+            .map(str::to_string)
+    } else {
+        None
+    };
+    if force_response_model.is_some() {
+        strip_entity_headers_for_rebuilt_body(&mut response_headers);
+    }
 
     let mut builder = axum::response::Response::builder().status(status);
 
@@ -209,6 +224,7 @@ pub async fn handle_streaming(
         connection_guard,
     );
 
+    let logged_stream = rewrite_claude_response_stream(logged_stream, force_response_model);
     let body = axum::body::Body::from_stream(logged_stream);
     match builder.body(body) {
         Ok(resp) => resp,
@@ -245,11 +261,24 @@ pub async fn handle_non_streaming(
         body_bytes.len()
     );
 
-    // 解析并记录使用量。关闭 usage logging 时直接跳过，避免非流式响应整包 JSON parse。
-    if usage_logging_enabled(state) {
-        if let Ok(json_value) = serde_json::from_slice::<Value>(&body_bytes) {
+    let log_usage = usage_logging_enabled(state);
+    let force_response_model = (status.is_success()
+        && get_content_encoding(&response_headers).is_none())
+    .then(|| {
+        super::model_mapper::force_response_model_for_request(&ctx.app_type, &ctx.request_model)
+    })
+    .flatten();
+    // 用量统计先读取上游模型，再在同一棵 JSON 上回写客户端模型。
+    // 两者都不需要时直接透传；解析失败也不重复尝试或重建原始字节。
+    let mut json_value = if log_usage || force_response_model.is_some() {
+        serde_json::from_slice::<Value>(&body_bytes).ok()
+    } else {
+        None
+    };
+    if log_usage {
+        if let Some(json_value) = json_value.as_ref() {
             // 解析使用量
-            if let Some(usage) = (parser_config.response_parser)(&json_value) {
+            if let Some(usage) = (parser_config.response_parser)(json_value) {
                 // 归因优先级：usage 解析出的模型 → 响应 model 字段 → 映射后的出站
                 // 模型（路由接管真值）→ 客户端请求模型。空字符串视为缺失。
                 let model = usage
@@ -315,6 +344,33 @@ pub async fn handle_non_streaming(
         }
     } else {
         log::debug!("[{}] usage logging 已关闭，跳过非流式 usage 解析", ctx.tag);
+    }
+
+    // Claude /v1/messages 透传：在 usage 解析之后把响应 model 写回客户端请求模型，
+    // 避免 Claude Code 因 message.model 与本轮请求 model 不一致而剥离带 signature 的 thinking。
+    let mut body_bytes = body_bytes;
+    if let Some(client_model) = force_response_model {
+        if let Some(json_value) = json_value.as_mut() {
+            if super::model_mapper::rewrite_anthropic_response_model(json_value, client_model) {
+                match serde_json::to_vec(json_value) {
+                    Ok(rewritten) => {
+                        log::debug!(
+                            "[{}] response model rewritten to client request model={}",
+                            ctx.tag,
+                            client_model
+                        );
+                        body_bytes = Bytes::from(rewritten);
+                        strip_entity_headers_for_rebuilt_body(&mut response_headers);
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "[{}] failed to serialize rewritten response model body: {e}",
+                            ctx.tag
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // 构建响应
@@ -663,9 +719,6 @@ pub fn create_usage_collector(
         .outbound_model
         .clone()
         .unwrap_or_else(|| ctx.request_model.clone());
-    // 用 ctx 的 app_type 而不是 parser_config 的：Claude Desktop 流式透传复用
-    // CLAUDE_PARSER_CONFIG（app_type_str="claude"），按 parser_config 记账会把
-    // claude-desktop 的行错记到 claude 名下，导致供应商计价覆盖解析不到。
     let app_type_str = ctx.app_type_str;
     let tag = ctx.tag;
     let start_time = ctx.start_time;
@@ -870,6 +923,65 @@ async fn log_usage_internal(
     }
 }
 
+/// Rewrite only the initial Claude message event, after the logger has observed the upstream model.
+pub(crate) fn rewrite_claude_response_stream(
+    stream: impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+    client_model: Option<String>,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    async_stream::try_stream! {
+        let client_model = client_model.filter(|m| !m.trim().is_empty() && !m.trim().eq_ignore_ascii_case("unknown"));
+        let mut active = client_model.is_some();
+        let mut sse = SseBuffer::new();
+        tokio::pin!(stream);
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk?;
+            if !active {
+                yield bytes;
+                continue;
+            }
+            sse.push_bytes(&bytes)?;
+            while let Some(block) = sse.next_block() {
+                let lines = super::sse::split_sse_lines(block);
+                let is_start = lines.iter().find_map(|line| strip_sse_field(line, "event")) == Some("message_start")
+                    || serde_json::from_str::<Value>(&lines.iter().filter_map(|line| strip_sse_field(line, "data")).collect::<Vec<_>>().join("\n"))
+                        .is_ok_and(|v| v.get("type").and_then(Value::as_str) == Some("message_start"));
+                let mut out = super::model_mapper::rewrite_anthropic_sse_event_block(block, client_model.as_deref().unwrap_or_default());
+                out.push_str("\n\n");
+                yield Bytes::from(out);
+                if is_start { active = false; break; }
+            }
+            if !active {
+                let tail = sse.take_pending_bytes();
+                if !tail.is_empty() { yield Bytes::from(tail); }
+            }
+        }
+        if active {
+            let tail = sse.take_tail();
+            if !tail.is_empty() {
+                yield Bytes::from(super::model_mapper::rewrite_anthropic_sse_event_block(&tail, client_model.as_deref().unwrap_or_default()));
+            }
+        }
+    }
+}
+
+async fn inspect_usage_event(event: &str, collector: &Option<SseUsageCollector>) {
+    let lines = super::sse::split_sse_lines(event);
+    let name = lines.iter().find_map(|line| strip_sse_field(line, "event"));
+    let data = lines
+        .iter()
+        .filter_map(|line| strip_sse_field(line, "data"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some(c) = collector {
+        c.observe_data(name, &data);
+        if c.should_collect(&data) {
+            if let Ok(value) = serde_json::from_str::<Value>(&data) {
+                c.push(value).await;
+            }
+        }
+    }
+}
+
 /// 创建带日志记录和超时控制的透传流
 pub fn create_logged_passthrough_stream(
     stream: impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
@@ -945,39 +1057,7 @@ pub fn create_logged_passthrough_stream(
                             let Some(event_text) = sse.next_block() else {
                                 break;
                             };
-                            if !event_text.trim().is_empty() {
-                                let event_name = event_text
-                                    .lines()
-                                    .find_map(|line| strip_sse_field(line, "event"));
-                                // 提取 data 部分；只有 usage collector 存在时才解析 JSON。
-                                for line in event_text.lines() {
-                                    if let Some(data) = strip_sse_field(line, "data") {
-                                        if let Some(c) = &collector {
-                                            c.observe_data(event_name, data);
-                                        }
-                                        if data.trim() != "[DONE]" {
-                                            let collected = match &collector {
-                                                Some(c) if c.should_collect(data) => {
-                                                    match serde_json::from_str::<Value>(data) {
-                                                        Ok(json_value) => {
-                                                            c.push(json_value).await;
-                                                            true
-                                                        }
-                                                        Err(_) => false,
-                                                    }
-                                                }
-                                                _ => false,
-                                            };
-                                            log::trace!(
-                                                "[{tag}] <<< SSE data: bytes={}, usage_collected={collected} (content omitted)",
-                                                data.len()
-                                            );
-                                        } else {
-                                            log::debug!("[{tag}] <<< SSE: [DONE]");
-                                        }
-                                    }
-                                }
-                            }
+                            inspect_usage_event(event_text, &collector).await;
                         }
                     }
 
@@ -1055,6 +1135,230 @@ fn format_headers(headers: &HeaderMap) -> String {
 
 #[cfg(test)]
 mod tests {
+    async fn non_streaming_fixture(app: AppType, logging: bool) -> (ProxyState, RequestContext) {
+        let db = Arc::new(Database::memory().unwrap());
+        let provider = crate::provider::Provider::with_id(
+            "response-test".into(),
+            "Response test".into(),
+            serde_json::json!({}),
+            None,
+        );
+        db.save_provider(&app, &provider).unwrap();
+        let state = build_state(db);
+        state.config.write().await.enable_logging = logging;
+        let app_str = if app == AppType::Claude {
+            "claude"
+        } else {
+            "codex"
+        };
+        let ctx = RequestContext::new(
+            &state,
+            &serde_json::json!({}),
+            &HeaderMap::new(),
+            app,
+            "test",
+            app_str,
+            Some(crate::mode::stack::StackTarget {
+                provider,
+                original_model: "client-alias".into(),
+                upstream_model: "upstream-model".into(),
+                candidates: Vec::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        (state, ctx)
+    }
+
+    #[tokio::test]
+    async fn non_streaming_rewrite_keeps_usage_on_the_upstream_model() {
+        for logging in [true, false] {
+            let (state, ctx) = non_streaming_fixture(AppType::Claude, logging).await;
+            let original = serde_json::to_vec(&serde_json::json!({
+                "id": "message-test", "type": "message", "model": "upstream-model",
+                "content": [{"type": "text", "text": "中文"}],
+                "usage": {"input_tokens": 10, "output_tokens": 2}
+            }))
+            .unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "content-length",
+                original.len().to_string().parse().unwrap(),
+            );
+            let response = handle_non_streaming(
+                ProxyResponse::buffered(http::StatusCode::OK, headers, Bytes::from(original)),
+                &ctx,
+                &state,
+                &super::super::handler_config::CLAUDE_PARSER_CONFIG,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(!response.headers().contains_key("content-length"));
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let response: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(response["model"], "client-alias");
+            assert_eq!(response["content"][0]["text"], "中文");
+            assert_eq!(response["usage"]["input_tokens"], 10);
+            if logging {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        let record = state.db.conn.lock().unwrap().query_row(
+                            "SELECT model, request_model, input_tokens, output_tokens FROM proxy_request_logs WHERE provider_id = 'response-test'",
+                            [], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?, row.get::<_, i64>(3)?)),
+                        );
+                        if let Ok(record) = record {
+                            assert_eq!(record, ("upstream-model".into(), "client-alias".into(), 10, 2));
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }).await.expect("usage must be recorded");
+            } else {
+                let count: i64 = state
+                    .db
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .query_row("SELECT COUNT(*) FROM proxy_request_logs", [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(count, 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn non_streaming_noop_keeps_original_bytes_and_entity_headers() {
+        for (app, status, body, encoding) in [
+            (AppType::Claude, 200, "not-json", None),
+            (
+                AppType::Claude,
+                400,
+                "{ \"model\": \"upstream-model\" }",
+                None,
+            ),
+            (
+                AppType::Codex,
+                200,
+                "{ \"model\": \"upstream-model\" }",
+                None,
+            ),
+            (
+                AppType::Claude,
+                200,
+                "{ \"model\": \"client-alias\" }",
+                None,
+            ),
+            (AppType::Claude, 200, "opaque", Some("unknown-codec")),
+        ] {
+            let (state, ctx) = non_streaming_fixture(app, false).await;
+            let mut headers = HeaderMap::new();
+            let length = body.len().to_string();
+            headers.insert("content-length", length.parse().unwrap());
+            if let Some(encoding) = encoding {
+                headers.insert("content-encoding", encoding.parse().unwrap());
+            }
+            let response = handle_non_streaming(
+                ProxyResponse::buffered(
+                    http::StatusCode::from_u16(status).unwrap(),
+                    headers,
+                    Bytes::from_static(body.as_bytes()),
+                ),
+                &ctx,
+                &state,
+                &super::super::handler_config::CLAUDE_PARSER_CONFIG,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status().as_u16(), status);
+            assert_eq!(
+                response.headers()["content-length"].to_str().unwrap(),
+                length
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get("content-encoding")
+                    .and_then(|value| value.to_str().ok()),
+                encoding
+            );
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                body.as_bytes()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_model_rewrite_preserves_upstream_usage_and_utf8_handoff() {
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = recorded.clone();
+        let collector =
+            SseUsageCollector::new(std::time::Instant::now(), None, move |events, _| {
+                *captured.lock().unwrap() = events;
+            });
+        let text = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"upstream-model\",\"usage\":{\"input_tokens\":10}}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"中文\"}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":2}}\n\n"
+        );
+        let split = text.find('中').unwrap() + 1;
+        let input = futures::stream::iter([
+            Ok(Bytes::copy_from_slice(&text.as_bytes()[..split])),
+            Ok(Bytes::copy_from_slice(&text.as_bytes()[split..])),
+        ]);
+        let logged = create_logged_passthrough_stream(
+            input,
+            "test",
+            Some(collector),
+            StreamingTimeoutConfig {
+                first_byte_timeout: 0,
+                idle_timeout: 0,
+            },
+            None,
+        );
+        let rewritten = rewrite_claude_response_stream(logged, Some("client-alias".into()));
+        futures::pin_mut!(rewritten);
+        let mut bytes = Vec::new();
+        while let Some(chunk) = rewritten.next().await {
+            bytes.extend_from_slice(&chunk.unwrap());
+        }
+        let output = String::from_utf8(bytes).unwrap();
+        assert!(output.contains("client-alias"));
+        assert!(!output.contains("upstream-model"));
+        assert!(output.contains("中文"));
+        let events = recorded.lock().unwrap();
+        assert_eq!(events[0]["message"]["model"], "upstream-model");
+        assert_eq!(events[0]["message"]["usage"]["input_tokens"], 10);
+    }
+
+    #[tokio::test]
+    async fn claude_model_rewrite_releases_heartbeat_without_waiting_for_a_delimiter() {
+        let prefix = Bytes::from_static(b"event: message_start\rdata: {\"type\":\"message_start\",\"message\":{\"model\":\"upstream\"}}\r\r:heartbeat\n");
+        let input = futures::stream::once(async { Ok(prefix) }).chain(futures::stream::pending());
+        let rewritten = rewrite_claude_response_stream(input, Some("client".into()));
+        futures::pin_mut!(rewritten);
+        assert!(
+            String::from_utf8(rewritten.next().await.unwrap().unwrap().to_vec())
+                .unwrap()
+                .contains("client")
+        );
+        let heartbeat = tokio::time::timeout(Duration::from_millis(200), rewritten.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(&heartbeat[..], b":heartbeat\n");
+    }
+
     use super::*;
     use crate::app_config::AppType;
     use crate::database::Database;

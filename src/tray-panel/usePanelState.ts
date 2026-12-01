@@ -7,6 +7,7 @@ export function usePanelState() {
   const generation = useRef(0);
   const flight = useRef<Promise<void> | null>(null);
   const requested = useRef(0);
+  const paused = useRef(false);
   useEffect(
     () => () => {
       generation.current++;
@@ -15,6 +16,7 @@ export function usePanelState() {
     [],
   );
   const load = useCallback(() => {
+    paused.current = false;
     requested.current++;
     if (flight.current) return flight.current;
     const currentGeneration = generation.current;
@@ -24,7 +26,8 @@ export function usePanelState() {
         revision = requested.current;
         try {
           const next = await trayPanelApi.state();
-          if (currentGeneration !== generation.current) return;
+          if (currentGeneration !== generation.current || paused.current)
+            return;
           // A notification arrived while reading. Do not flash the older snapshot.
           if (revision !== requested.current) continue;
           const key = JSON.stringify(next);
@@ -33,7 +36,8 @@ export function usePanelState() {
             setState(next);
           }
         } catch (error) {
-          if (currentGeneration !== generation.current) return;
+          if (currentGeneration !== generation.current || paused.current)
+            return;
           console.error("[TrayPanel] 读取托盘面板数据失败", error);
         }
       } while (revision !== requested.current);
@@ -43,6 +47,10 @@ export function usePanelState() {
     });
     return flight.current;
   }, []);
+  // Keep the in-flight slot until IPC settles so reopening cannot overlap reads.
+  const pause = useCallback(() => {
+    paused.current = true;
+  }, []);
   const clearFeedback = useCallback(() => {
     if (!lastState.current) return;
     const previous = JSON.parse(lastState.current) as TrayPanelState;
@@ -51,5 +59,5 @@ export function usePanelState() {
     lastState.current = JSON.stringify(next);
     setState(next);
   }, []);
-  return { state, load, clearFeedback, hasSnapshot: lastState };
+  return { state, load, pause, clearFeedback, hasSnapshot: lastState };
 }

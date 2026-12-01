@@ -484,6 +484,7 @@ fn run_tool_lifecycle_silently(command_line: &str, _label: &str) -> Result<(), S
         }
         apply_login_shell_vars(&mut cmd, &login_env.vars);
     }
+    crate::services::claude_account::login::apply_global_proxy_env(&mut cmd);
     let output = output_with_timeout(&mut cmd, TOOL_LIFECYCLE_TIMEOUT)?;
     finish_lifecycle_output(&output)
 }
@@ -500,10 +501,9 @@ fn run_tool_lifecycle_silently(command_line: &str, label: &str) -> Result<(), St
     let bat_file = script_dir.path().join(format!("{label}.bat"));
     std::fs::write(&bat_file, command_line).map_err(|e| format!("写入批处理文件失败: {e}"))?;
 
-    let output = output_with_timeout(
-        &mut windows_lifecycle_command(&bat_file, &effective_path_string()),
-        TOOL_LIFECYCLE_TIMEOUT,
-    )?;
+    let mut command = windows_lifecycle_command(&bat_file, &effective_path_string());
+    crate::services::claude_account::login::apply_global_proxy_env(&mut command);
+    let output = output_with_timeout(&mut command, TOOL_LIFECYCLE_TIMEOUT)?;
     finish_lifecycle_output(&output)
 }
 
@@ -511,8 +511,12 @@ fn run_tool_lifecycle_silently(command_line: &str, label: &str) -> Result<(), St
 fn windows_lifecycle_command(bat_file: &Path, effective_path: &str) -> std::process::Command {
     let mut command = std::process::Command::new("cmd");
     command
-        .args(["/D", "/V:OFF", "/C"])
-        .arg(bat_file)
+        .args(["/D", "/V:OFF", "/S", "/C"])
+        .raw_arg("\"\"%CC_SWITCH_LIFECYCLE_SCRIPT%\"\"")
+        .env(
+            "CC_SWITCH_LIFECYCLE_SCRIPT",
+            windows_shell_compatible_path(bat_file),
+        )
         // MSI 自动重启可能丢失用户 PATH（#8171）。执行与探测共用补全后的 PATH，
         // 让裸 npm 兜底及工具内部启动的 node/npm 都能找到；仅设置子进程环境。
         .env("PATH", effective_path)
@@ -678,9 +682,6 @@ fn tool_display_name(tool: &str) -> &'static str {
 
 // The npm distribution needs Node >=22.19. The native installer bundles its runtime.
 
-// Oh My Pi 的 npm 包只能由 bun 运行（入口是 `#!/usr/bin/env bun` 的 TypeScript）。官方
-// installer 有匹配架构的 bun 时走 bun，否则下载并校验预编译二进制到 `~/.local/bin`，
-// 所以新装不要求本机先有 bun。
 
 fn npm_install_command_for(tool: &str) -> Option<&'static str> {
     match tool {
@@ -702,20 +703,6 @@ fn npm_install_command_for(tool: &str) -> Option<&'static str> {
     }
 }
 
-/// `npm i -g` 时须追加的参数（前导空格已含），与 `npm_install_command_for` 的静态命令
-/// 保持一致，供锚定到某处 npm 的升级命令复用。
-///
-/// Claude Code / OpenCode 的 postinstall 把平台 optional dependency 中的原生程序放到
-/// bin/claude.exe / bin/opencode.exe。npm 12 拦截该脚本时会留下文本占位文件，
-/// Windows 执行后报“与 Windows 版本不兼容”。
-/// Grok Build 的 bin/grok 是 node launcher，postinstall 才把 optional dependency 里的
-/// 平台二进制解到 `~/.grok/bin/grok-<version>` 并 relink `grok`；被拦后 launcher 只要见到
-/// `~/.grok/bin/grok` 就直接运行它、不比对版本，于是 npm 升级 exit 0 却仍跑旧版。
-/// MiniMax Code 依赖 better-sqlite3 的安装脚本：npm 12 默认拦截依赖的 install 脚本，
-/// 只放行 `--allow-scripts` 列出的包（按注册表包名匹配），被拦后 SQLite 不可用；
-/// `--ignore-scripts=false` / `--include=optional` 抵消用户 npmrc 里的相反设置。
-/// npm 10/11 上这串参数无副作用（实测 exit 0、脚本照常执行）。整段 `--allow-scripts=…`
-/// 加双引号：逗号在 PowerShell 里会被当成数组分隔符，bash/cmd 都会剥掉这层引号。
 fn npm_install_extra_args(tool: &str) -> &'static str {
     match tool {
         "dsh" => " --engine-strict",
@@ -729,12 +716,6 @@ fn npm_install_extra_args(tool: &str) -> &'static str {
     }
 }
 
-// `omp update` 自己识别 brew / mise / nix / bun / npm / 预编译二进制并照原渠道升级，
-// 非 TTY 下不询问，失败退出码非 0；Nix 安装它只打印提示就 exit 0，见
-// `anchored_command_from_paths` 的 Nix 门控。
-// MiniMax Code 虽有 `mcode update`，却刻意不列在这里：它在 stdin/stdout 非 TTY 时只打印
-// "No interactive confirmation is available" 就 exit 0、并不安装。静默 lifecycle 的
-// `cmd.output()` 正是非 TTY，放进来会让 `mcode update || <fallback>` 的兜底永不触发。
 fn official_update_args(tool: &str) -> Option<&'static str> {
     match tool {
         "claude" | "codex" | "agy" => Some("update"),
@@ -760,16 +741,6 @@ fn windows_cmd_double_quote_arg(value: &str) -> String {
     win_double_quote(value)
 }
 
-/// 该工具在 npm 上的预发布通道 tag(靠前者优先)。仅当本地版本已**严格领先**
-/// `latest` 时才会被补查 —— 让主动在抢先通道的用户(如走 Claude Code 的 `next`)
-/// 看到与所在通道对齐的"最新版本",同时绝不把稳定通道用户暴露给预发布版。
-/// 返回空切片表示该工具只看 `latest`、不补查。
-///
-/// 为何不通用覆盖所有工具:各家预发布 tag 命名互不统一(codex=alpha/beta/native、
-/// gemini=nightly/preview、openclaw=alpha/beta),且 codex 的 beta/native 是
-/// `0.1.x` 时间戳式版本、gemini 有误发的 `false` tag —— 这些脏值虽会被
-/// `pick_latest_version` 的版本比较挡掉,但维护成本与误报风险不值当,故暂只为
-/// Claude Code 启用。
 fn npm_prerelease_tags(tool: &str) -> &'static [&'static str] {
     match tool {
         "claude" => &["next"],
@@ -1037,8 +1008,6 @@ fn windows_shell_compatible_path(path: &Path) -> std::path::PathBuf {
     }
 }
 
-/// 工具对应的 npm 包名（hermes 走自己的 CLI/installer，不在此表）。锚定升级据此拼 `npm i -g`。
-/// 全平台共用一张表——Windows 锚定层(`anchored_command_from_paths` 的 windows 版)也读这里。
 fn npm_package_for(tool: &str) -> Option<&'static str> {
     match tool {
         "claude" => Some("@anthropic-ai/claude-code"),
@@ -1229,6 +1198,12 @@ pub async fn open_provider_terminal(
         }
         _ => unreachable!("terminal application checked above"),
     };
+    add_global_proxy_env(
+        &mut launch,
+        &app_type,
+        card_env_keys(provider),
+        crate::proxy::http_client::get_current_proxy_url().as_deref(),
+    );
     if skipPermissions == Some(true) {
         launch.skip_permissions();
     }
@@ -1339,6 +1314,11 @@ struct ProviderLaunch {
     batch_vars: Vec<(&'static str, String)>,
     /// 退出时删除的临时文件，都在系统临时目录里
     cleanup: Vec<PathBuf>,
+    /// 设置里的全局代理（`add_global_proxy_env` 填）。和 `env` 不同，macOS / Linux 上不经
+    /// `env` 前缀，而是导出给运行命令的用户 shell：`env` 直接执行程序，会跳过用户给
+    /// `claude` 这类命令定义的 alias / 函数；代价是用户 rc 里自己 export 的代理优先。
+    /// Windows 和 `env` 一样写进 `setlocal` 段。
+    proxy_env: Vec<(&'static str, String)>,
 }
 
 impl ProviderLaunch {
@@ -1538,6 +1518,7 @@ fn codex_launch(
         env,
         batch_vars,
         cleanup,
+        proxy_env: Vec::new(),
     })
 }
 
@@ -1573,6 +1554,7 @@ fn claude_terminal_launch(
         env: Vec::new(),
         batch_vars: Vec::new(),
         cleanup: vec![config_file],
+        proxy_env: Vec::new(),
     })
 }
 
@@ -1606,6 +1588,7 @@ fn claude_account_terminal_launch(config_dir: Option<PathBuf>) -> ProviderLaunch
         env,
         batch_vars: Vec::new(),
         cleanup: Vec::new(),
+        proxy_env: Vec::new(),
     }
 }
 
@@ -1678,6 +1661,7 @@ fn agy_terminal_launch(provider: &crate::provider::Provider) -> Result<ProviderL
             env: launch.env,
             batch_vars,
             cleanup: Vec::new(),
+            proxy_env: Vec::new(),
         });
     };
     Ok(ProviderLaunch {
@@ -1689,7 +1673,60 @@ fn agy_terminal_launch(provider: &crate::provider::Provider) -> Result<ProviderL
         env: launch.env,
         batch_vars: vec![(AGY_DIR_BATCH_VAR, dir.to_string_lossy().into_owned())],
         cleanup: Vec::new(),
+        proxy_env: Vec::new(),
     })
+}
+
+/// 把设置里的全局代理交给终端里启动的这一个客户端（#10119）。
+///
+/// 全局代理只作用于 CC Switch 进程内的请求；终端里的 CLI 只认 `HTTPS_PROXY` 这类变量、
+/// 不读系统代理，用户 shell 里没 export 时会直连出去。变量只给这一次启动（见
+/// `ProviderLaunch::proxy_env`），用户 rc 里自己 export 的代理优先。
+/// - 卡片自己配了代理（任一代理变量，不分大小写；Claude 的在临时 settings 的 `env` 里）
+///   就整组不加，免得大小写两套变量指向不同代理；卡片设了 NO_PROXY 也以卡片为准。
+/// - agy（Go）也传 SOCKS5，不补 NO_PROXY：Go 本来就不代理 localhost 和回环地址。
+/// - 其余客户端只传 http(s)：Node 写的 CLI 不支持 SOCKS，传了反而整个连不上；
+///   NO_PROXY 设成本机地址，连本地路由的请求不绕进代理。
+fn add_global_proxy_env<'a>(
+    launch: &mut ProviderLaunch,
+    app_type: &AppType,
+    card_env: impl IntoIterator<Item = &'a str>,
+    proxy_url: Option<&str>,
+) {
+    let Some(url) = proxy_url else {
+        return;
+    };
+    let card_keys: Vec<&str> = launch
+        .env
+        .iter()
+        .map(|(name, _)| *name)
+        .chain(card_env)
+        .collect();
+    let card_has = |key: &str| card_keys.iter().any(|name| name.eq_ignore_ascii_case(key));
+    if ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]
+        .iter()
+        .any(|key| card_has(key))
+    {
+        return;
+    }
+    let go_client = *app_type == AppType::Agy;
+    let vars =
+        crate::services::claude_account::login::global_proxy_env(url, go_client, |_| go_client);
+    for (key, value) in vars {
+        if !card_has(key) {
+            launch.proxy_env.push((key, value));
+        }
+    }
+}
+
+/// 卡片配置里 `env` 的变量名（Claude 等应用的环境变量写在这里，不在 `ProviderLaunch.env`）。
+fn card_env_keys(provider: &crate::provider::Provider) -> impl Iterator<Item = &str> {
+    provider
+        .settings_config
+        .get("env")
+        .and_then(|env| env.as_object())
+        .into_iter()
+        .flat_map(|env| env.keys().map(String::as_str))
 }
 
 /// 恢复 Antigravity 第三方 Key 模式的会话：和「打开终端」同样带私有目录和 Key，再接上
@@ -1700,6 +1737,12 @@ pub(crate) fn open_agy_resume_terminal(
     cwd: Option<String>,
 ) -> Result<(), String> {
     let mut launch = agy_terminal_launch(provider)?;
+    add_global_proxy_env(
+        &mut launch,
+        &AppType::Agy,
+        card_env_keys(provider),
+        crate::proxy::http_client::get_current_proxy_url().as_deref(),
+    );
     // 只有 Key 卡有私有目录（启动前打印的那行路径）；官方卡的参数可能只有 `--model`。
     if launch.detail.is_none() {
         return Err(format!(
@@ -1838,6 +1881,12 @@ fn unix_launch_env_file(launch: &ProviderLaunch) -> String {
                 .as_ref()
                 .map(|value| format!("{LAUNCH_ENV_PREFIX}{index}={}\n", shell_single_quote(value)))
         })
+        .chain(
+            launch
+                .proxy_env
+                .iter()
+                .map(|(name, value)| format!("{name}={}\n", shell_single_quote(value))),
+        )
         .collect()
 }
 
@@ -1885,8 +1934,10 @@ fn build_unix_launcher_script(
     // exec 不会触发 EXIT trap，所以在换成交互 shell 之前自己删。
     script.push_str(&remove_temp_files);
     script.push('\n');
+    // 代理只给这一次启动，不留给之后的交互 shell（它自己会按 rc 重新设置）。
     let launch_vars: Vec<String> = (0..launch.env.len())
         .map(|index| format!("{LAUNCH_ENV_PREFIX}{index}"))
+        .chain(launch.proxy_env.iter().map(|(name, _)| name.to_string()))
         .collect();
     if !launch_vars.is_empty() {
         script.push_str(&format!("unset {}\n", launch_vars.join(" ")));
@@ -2571,6 +2622,7 @@ fn build_windows_launch_env(launch: &ProviderLaunch) -> (String, Vec<(String, St
             launch
                 .batch_vars
                 .iter()
+                .chain(&launch.proxy_env)
                 .map(|(name, value)| (*name, Some(value.clone()))),
         );
     for (index, (name, value)) in entries.enumerate() {
@@ -3140,6 +3192,27 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
+    fn windows_lifecycle_runs_script_under_path_with_spaces_and_special_chars() {
+        // %TEMP% 继承用户目录名，空格 + 括号会让 `cmd /C "<路径>"` 剥掉引号（#10067）。
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("Name With (Space) & 100% ^caret!");
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("tool_install.bat");
+        std::fs::write(&script, "@echo off\r\necho lifecycle-ran\r\nexit /b 0\r\n").unwrap();
+
+        let output = windows_lifecycle_command(&script, &effective_path_string())
+            .current_dir(std::env::var_os("SystemRoot").unwrap())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            decode_command_output(&output.stdout).trim(),
+            "lifecycle-ran"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
     fn windows_lifecycle_preserves_process_path_priority_and_failure() {
         let root = tempfile::tempdir().unwrap();
         let preferred = root.path().join("process tools");
@@ -3179,24 +3252,24 @@ mod tests {
     #[test]
     fn npm_bin_collision_appends_actionable_hint() {
         let raw = "npm error code EEXIST\n\
-                   npm error path /home/user/.local/bin/pi\n\
+                   npm error path /home/user/.local/bin/codex\n\
                    npm error EEXIST: file already exists\n\
-                   npm error File exists: /home/user/.local/bin/pi\n\
+                   npm error File exists: /home/user/.local/bin/codex\n\
                    npm error Remove the existing file and try again, or run npm\n\
                    npm error with --force to overwrite files recklessly.";
         let detail = append_npm_bin_collision_hint("npm error code EEXIST".to_string(), raw);
-        assert!(detail.contains("/home/user/.local/bin/pi"));
-        assert!(detail.contains("/home/user/.local/bin/pi.bak"));
+        assert!(detail.contains("/home/user/.local/bin/codex"));
+        assert!(detail.contains("/home/user/.local/bin/codex.bak"));
         assert!(detail.contains("Do not use npm --force"));
     }
 
     /// Windows 的 npm 输出同样带 `File exists:` 行（含盘符路径），应能提取。
     #[test]
     fn npm_bin_collision_extracts_windows_path() {
-        let raw = "npm error code EEXIST\nnpm error File exists: C:\\Users\\me\\AppData\\Roaming\\npm\\pi.cmd";
+        let raw = "npm error code EEXIST\nnpm error File exists: C:\\Users\\me\\AppData\\Roaming\\npm\\codex.cmd";
         assert_eq!(
             npm_bin_collision_path(raw),
-            Some("C:\\Users\\me\\AppData\\Roaming\\npm\\pi.cmd")
+            Some("C:\\Users\\me\\AppData\\Roaming\\npm\\codex.cmd")
         );
     }
 
@@ -3213,9 +3286,9 @@ mod tests {
     fn npm_bin_collision_detail_survives_trailing_noise() {
         let raw = [
             "npm error code EEXIST",
-            "npm error path /home/me/.local/bin/pi",
+            "npm error path /home/me/.local/bin/codex",
             "npm error EEXIST: file already exists",
-            "npm error File exists: /home/me/.local/bin/pi",
+            "npm error File exists: /home/me/.local/bin/codex",
             "npm error Remove the existing file and try again, or run npm",
             "npm error with --force to overwrite files recklessly.",
             "npm notice",
@@ -3228,7 +3301,7 @@ mod tests {
         .join("\n");
         assert_eq!(
             npm_bin_collision_detail(&raw).as_deref(),
-            Some("npm error code EEXIST\nnpm error File exists: /home/me/.local/bin/pi")
+            Some("npm error code EEXIST\nnpm error File exists: /home/me/.local/bin/codex")
         );
         assert_eq!(npm_bin_collision_detail("npm error code E404"), None);
         assert_eq!(npm_bin_collision_detail("EEXIST without a path"), None);
@@ -3361,6 +3434,112 @@ mod tests {
         );
     }
 
+    #[test]
+    fn global_proxy_reaches_terminal_clients() {
+        let proxy_keys = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"];
+        let launch = |env: Vec<(&'static str, Option<String>)>| ProviderLaunch {
+            title: "",
+            detail: None,
+            program: "claude",
+            args: Vec::new(),
+            batch_command: String::new(),
+            env,
+            batch_vars: Vec::new(),
+            cleanup: Vec::new(),
+            proxy_env: Vec::new(),
+        };
+        let with_proxy = |app: AppType, url: Option<&str>| {
+            let mut launch = launch(Vec::new());
+            add_global_proxy_env(&mut launch, &app, std::iter::empty(), url);
+            launch.proxy_env
+        };
+
+        // agy (Go): SOCKS5 too, socks5h becomes socks5, NO_PROXY left to the user (#10119)
+        assert_eq!(
+            with_proxy(AppType::Agy, Some("socks5h://127.0.0.1:1080")),
+            proxy_keys
+                .map(|key| (key, "socks5://127.0.0.1:1080".to_string()))
+                .to_vec()
+        );
+
+        // Other clients: http(s) only, and the local router stays off the proxy
+        let mut expected: Vec<_> = proxy_keys
+            .map(|key| (key, "http://127.0.0.1:7890".to_string()))
+            .to_vec();
+        expected.extend(
+            ["NO_PROXY", "no_proxy"].map(|key| (key, "localhost,127.0.0.1,::1".to_string())),
+        );
+        for app in [AppType::Claude, AppType::Codex] {
+            assert_eq!(with_proxy(app, Some("http://127.0.0.1:7890")), expected);
+        }
+        assert!(with_proxy(AppType::Claude, Some("socks5://127.0.0.1:1080")).is_empty());
+
+        // No proxy configured, or an unusable one: nothing added
+        assert!(with_proxy(AppType::Agy, None).is_empty());
+        assert!(with_proxy(AppType::Codex, Some("not a url")).is_empty());
+
+        // A card that configures any proxy keeps it whole: no mixed-case pair pointing elsewhere
+        let mut card = launch(vec![("HTTPS_PROXY", Some("http://card:1".to_string()))]);
+        add_global_proxy_env(
+            &mut card,
+            &AppType::Codex,
+            std::iter::empty(),
+            Some("http://127.0.0.1:7890"),
+        );
+        assert!(card.proxy_env.is_empty());
+
+        // Claude keeps its card env in the temporary settings file, not in `launch.env`
+        let mut claude = launch(Vec::new());
+        add_global_proxy_env(
+            &mut claude,
+            &AppType::Claude,
+            ["ANTHROPIC_BASE_URL", "https_proxy"],
+            Some("http://127.0.0.1:7890"),
+        );
+        assert!(claude.proxy_env.is_empty());
+
+        // A card NO_PROXY (either case) wins; the proxy itself still applies
+        let mut no_proxy = launch(Vec::new());
+        add_global_proxy_env(
+            &mut no_proxy,
+            &AppType::Claude,
+            ["no_proxy"],
+            Some("http://127.0.0.1:7890"),
+        );
+        assert_eq!(
+            no_proxy.proxy_env,
+            proxy_keys
+                .map(|key| (key, "http://127.0.0.1:7890".to_string()))
+                .to_vec()
+        );
+
+        // The proxy is exported to the user's shell, not put behind an `env` prefix (which would
+        // skip a `claude` alias or function), and is dropped before the interactive shell takes over.
+        let mut proxied = launch(Vec::new());
+        add_global_proxy_env(
+            &mut proxied,
+            &AppType::Agy,
+            std::iter::empty(),
+            Some("http://user:pa'ss@127.0.0.1:7890"),
+        );
+        assert_eq!(unix_launch_command(&proxied), "claude");
+        let env_file = unix_launch_env_file(&proxied);
+        assert!(env_file.starts_with("HTTPS_PROXY='http://user:pa'\"'\"'ss@127.0.0.1:7890'\n"));
+        let script = build_unix_launcher_script(
+            &proxied,
+            "/bin/bash",
+            None,
+            Path::new("/tmp/launcher.sh"),
+            Some(Path::new("/tmp/env.sh")),
+        );
+        assert!(!script.contains("7890"));
+        let run = script.find("'/bin/bash' -ic 'claude'").unwrap();
+        let unset = script
+            .find("unset HTTPS_PROXY https_proxy HTTP_PROXY http_proxy\n")
+            .unwrap();
+        assert!(script.find(". '/tmp/env.sh'").unwrap() < run && run < unset);
+    }
+
     fn agy_key_launch() -> ProviderLaunch {
         ProviderLaunch {
             title: "Using a private Antigravity profile for this provider:",
@@ -3377,6 +3556,7 @@ mod tests {
                 r"C:\Users\张三\.cc-switch\agy\relay".to_string(),
             )],
             cleanup: Vec::new(),
+            proxy_env: Vec::new(),
         }
     }
 
@@ -3905,9 +4085,8 @@ mod tests {
     fn test_extract_version() {
         assert_eq!(extract_version("claude 1.0.20"), "1.0.20");
         assert_eq!(extract_version("v2.3.4-beta.1"), "2.3.4-beta.1");
-        // Hermes main/canary 开发构建:保留 local version 段,前端据此识别、不误报升级
         assert_eq!(
-            extract_version("Hermes Agent v0.22.1+238.g8211bb9 (2026.9.24) · upstream 8211bb96"),
+            extract_version("OpenCode v0.22.1+238.g8211bb9 (2026.9.24) · upstream 8211bb96"),
             "0.22.1+238.g8211bb9"
         );
         assert_eq!(extract_version("no version here"), "no version here");
@@ -4080,8 +4259,8 @@ mod tests {
             // Windows 上 `Path::join` 与字符串拼接可能产出混合分隔符;取**两种之中最右
             // 出现**的位置,而非"优先 `\`"——后者在混合时会取错父目录。
             assert_eq!(
-                parent_dir("C:\\Users\\me/Code/openclaw\\codex.cmd"),
-                "C:\\Users\\me/Code/openclaw"
+                parent_dir("C:\\Users\\me/Code/opencode\\codex.cmd"),
+                "C:\\Users\\me/Code/opencode"
             );
         }
 
@@ -4261,9 +4440,9 @@ mod tests {
                 resolve_update_command("codex", &[codex]),
                 UpdateCommand::Unmanaged
             );
-            let pi = installed(&dir, "bin/pi", b"\x7fELF\x02\x01\x01", true);
+            let native = installed(&dir, "bin/codex", b"\x7fELF\x02\x01\x01", true);
             assert_eq!(
-                resolve_update_command("pi", &[pi]),
+                resolve_update_command("codex", &[native]),
                 UpdateCommand::Unmanaged
             );
         }
@@ -5347,13 +5526,13 @@ mod tests {
         fn brew_path_with_space_is_quoted() {
             // brew 分支用 `<bin_path 同目录>/brew`,目录含空格时同样要引号包裹。
             let cmd = anchored_command_from_paths(
-                "gemini",
-                "/opt/my brew/bin/gemini",
-                "/opt/my brew/Cellar/gemini-cli/0.13.0/libexec/lib/node_modules/@google/gemini-cli/dist/index.js",
+                "opencode",
+                "/opt/my brew/bin/opencode",
+                "/opt/my brew/Cellar/opencode/1.0.0/bin/opencode",
             );
             assert_eq!(
                 cmd.as_deref(),
-                Some("'/opt/my brew/bin/brew' upgrade gemini-cli")
+                Some("'/opt/my brew/bin/brew' upgrade opencode")
             );
         }
 
@@ -5373,13 +5552,13 @@ mod tests {
         #[test]
         fn brew_formula_extraction() {
             assert_eq!(
-                brew_formula_from_path("/opt/homebrew/Cellar/gemini-cli/0.13.0/bin/gemini")
+                brew_formula_from_path("/opt/homebrew/Cellar/opencode/1.0.0/bin/opencode")
                     .as_deref(),
-                Some("gemini-cli")
+                Some("opencode")
             );
             // node 全局包不在 Cellar 下 → 不是 formula。
             assert_eq!(
-                brew_formula_from_path("/opt/homebrew/lib/node_modules/openclaw/openclaw.mjs"),
+                brew_formula_from_path("/opt/homebrew/lib/node_modules/opencode/opencode.mjs"),
                 None
             );
             assert_eq!(
@@ -5434,12 +5613,12 @@ mod tests {
         #[test]
         fn default_install_prefers_path_default() {
             let installs = vec![
-                inst("/opt/homebrew/bin/openclaw", false),
-                inst("/Users/me/.nvm/versions/node/v22/bin/openclaw", true),
+                inst("/opt/homebrew/bin/opencode", false),
+                inst("/Users/me/.nvm/versions/node/v22/bin/opencode", true),
             ];
             assert_eq!(
                 default_install(&installs).map(|i| i.path.as_str()),
-                Some("/Users/me/.nvm/versions/node/v22/bin/openclaw")
+                Some("/Users/me/.nvm/versions/node/v22/bin/opencode")
             );
         }
 
@@ -5455,8 +5634,8 @@ mod tests {
         #[test]
         fn default_install_none_when_ambiguous() {
             let installs = vec![
-                inst("/opt/homebrew/bin/openclaw", false),
-                inst("/Users/me/.nvm/versions/node/v22/bin/openclaw", false),
+                inst("/opt/homebrew/bin/opencode", false),
+                inst("/Users/me/.nvm/versions/node/v22/bin/opencode", false),
             ];
             assert!(default_install(&installs).is_none());
         }

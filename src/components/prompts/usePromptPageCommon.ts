@@ -52,7 +52,6 @@ export function usePromptPageCommon(appId: AppId) {
   ];
   return { location, fileName, displayPath, invalidate, moreItems };
 }
-/** 启用 / 停用后 toast 的第二行：Hermes 写会话何时生效，Pi 写 /reload。 */
 export function toggleEffectText(
   _t: (key: string) => string,
   _appId: AppId,

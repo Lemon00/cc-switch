@@ -1,10 +1,9 @@
 import type { ProviderEditorInactiveField } from "@/lib/api/providers";
 import React, { useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { GeminiConfigSection, GeminiEnvSection } from "./AgyConfigSections";
+import { AgyConfigSection, AgyEnvSection } from "./AgyConfigSections";
 import { InactiveFieldsPanel } from "./InactiveFieldsPanel";
 interface AgyConfigEditorProps {
-  isAgy?: boolean;
   envValue: string;
   configValue: string;
   onEnvChange: (value: string) => void;
@@ -53,7 +52,6 @@ const parseConfig = (configText: string): Record<string, unknown> | null => {
   }
 };
 const AgyConfigEditor: React.FC<AgyConfigEditorProps> = ({
-  isAgy = false,
   envValue,
   configValue,
   onEnvChange,
@@ -94,24 +92,17 @@ const AgyConfigEditor: React.FC<AgyConfigEditorProps> = ({
   return (
     <div className="space-y-6">
       <p className="text-xs text-fg-2">
-        {isAgy
-          ? t("provider.form.agy.keyFieldsHint")
-          : t("geminiConfig.keyFieldsHint", {
-              defaultValue:
-                "地址、Key、模型名和认证方式随供应商切换；其余环境变量和 settings.json 是 Gemini CLI 全局设置，保存后对所有供应商生效。",
-            })}
+        {t("provider.form.agy.keyFieldsHint")}
       </p>
 
-      <GeminiEnvSection
-        isAgy={isAgy}
+      <AgyEnvSection
         value={envValue}
         onChange={onEnvChange}
         onBlur={onEnvBlur}
         error={envError}
       />
 
-      <GeminiConfigSection
-        isAgy={isAgy}
+      <AgyConfigSection
         value={configValue}
         onChange={onConfigChange}
         configError={configError}
@@ -119,13 +110,13 @@ const AgyConfigEditor: React.FC<AgyConfigEditorProps> = ({
 
       <InactiveFieldsPanel
         fields={pendingInactiveFields}
-        hint={t("geminiConfig.inactiveFieldsHint", {
+        hint={t("agyConfig.inactiveFieldsHint", {
           defaultValue:
             "这些是旧版存进卡里的设置，现在切换不会写出去。点一下加入上方，保存后对所有供应商生效。",
         })}
         action={{
           kind: "add",
-          title: t("geminiConfig.addToGlobalSettings", {
+          title: t("agyConfig.addToGlobalSettings", {
             defaultValue: "加入全局设置",
           }),
           onAdd: handleAddInactiveField,

@@ -447,16 +447,10 @@ fn provider_name_coalesce(log_alias: &str, provider_alias: &str) -> String {
         "COALESCE({provider_alias}.name, CASE {log_alias}.provider_id \
          WHEN '_session' THEN 'Claude (Session)' \
          WHEN '_codex_session' THEN 'Codex (Session)' \
-         WHEN '_gemini_session' THEN 'Gemini (Session)' \
          WHEN '_opencode_session' THEN 'OpenCode (Session)' \
-         WHEN '_grok_session' THEN 'Grok Build (Session)' \
          WHEN '_agy_session' THEN 'Antigravity (Session)' \
-         WHEN '_kimi_session' THEN 'Kimi Code (Session)' \
          WHEN '_dsh_session' THEN 'DeepSeek Harness (Session)' \
          WHEN '_dsh_account_session' THEN 'DeepSeek Harness (OAuth)' \
-         WHEN '_mcode_session' THEN 'MiniMax Code (Session)' \
-         WHEN '_pi_session' THEN 'Pi (Session)' \
-         WHEN '_omp_session' THEN 'Oh My Pi (Session)' \
          ELSE {log_alias}.provider_id END)"
     )
 }
@@ -473,28 +467,15 @@ fn data_source_expr(log_alias: &str) -> String {
 }
 
 fn dedup_app_type_match_sql(left: &str, right: &str) -> String {
-    format!(
-        "{left} IN ({right}, CASE WHEN {right} = 'claude' THEN 'claude-desktop' ELSE {right} END)"
-    )
+    format!("{left} = {right}")
 }
 
-/// SQL 标量表达式：把 Claude Desktop 网关的 `claude-desktop` app_type 在“展示口径”
-/// 上折叠进 `claude`，其余 app_type 原样返回。
-///
-/// 背景：Desktop 网关流量在记账层按各自入口写为 `app_type='claude-desktop'`，
-/// 以保留路由接管的账单审计精度（不要回退这一点）。但 Dashboard 把它当作
-/// Claude Code 呈现——它本质就是跑在 Desktop 壳里的内嵌 Claude Code 运行时，
-/// 且 Desktop 聊天用量永远不经过本软件，单列只会让用户误以为是“桌面版全部用量”。
-///
-/// 用法：把任一参与“按应用筛选/分组”的 `app_type` 列包进此表达式即可，
-/// 这样 `= 'claude'` 过滤会同时命中 `claude-desktop`、`GROUP BY` 会把两者合并，
-/// 而不改动任何已存储的行（详情面板仍读原始 `app_type`）。
-///
-/// 注意：包裹后该列上的索引在此比较中失效，但这些都是已带时间过滤的聚合扫描，
-/// app_type 本就不是主访问路径，可接受。仅用于读侧；跨源去重使用更窄的
-/// [`dedup_app_type_match_sql`]，额度检查（`check_provider_limits`）仍保留原始精确比较。
-fn folded_app_type_sql(column: &str) -> String {
-    format!("CASE WHEN {column} = 'claude-desktop' THEN 'claude' ELSE {column} END")
+pub(crate) fn supported_usage_apps_sql(column: &str) -> String {
+    let apps = crate::app::AppType::all()
+        .map(|app| format!("'{}'", app.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{column} IN ({apps})")
 }
 
 /// SQL 片段：把日志/汇总行 LEFT JOIN 到 providers 表以取得供应商名称。
@@ -554,11 +535,6 @@ impl SqlWhere {
     }
 }
 
-/// Dashboard 顶部的筛选：应用、Provider、模型。
-///
-/// 应用按 [`folded_app_type_sql`] 匹配（claude-desktop 算 claude）；Provider 按展示名
-/// 精确匹配（复用 [`provider_name_coalesce`]，会话占位行的可读名如 "Claude (Session)"
-/// 也能选中）；模型按 [`effective_model_sql`] 匹配。
 struct UsageFilter<'a> {
     app_type: Option<&'a str>,
     provider_name: Option<&'a str>,
@@ -583,17 +559,10 @@ impl UsageFilter<'_> {
         log_alias: &str,
         provider_alias: &str,
     ) -> Result<(), AppError> {
+        let column = format!("{log_alias}.app_type");
+        conditions.push_condition(supported_usage_apps_sql(&column));
         if let Some(app_type) = self.app_type {
-            let column = format!("{log_alias}.app_type");
-            // Keep the indexed column bare; CASE remains only in grouping.
-            if app_type == "claude" {
-                conditions.push_condition(format!("{column} IN ('claude', 'claude-desktop')"));
-            } else if app_type == "claude-desktop" {
-                // This UI filter names folded apps; Desktop is part of Claude.
-                conditions.push_condition("0");
-            } else {
-                conditions.push(format!("{column} = ?"), app_type.to_string());
-            }
+            conditions.push(format!("{column} = ?"), app_type.to_string());
         }
         if let Some(name) = self.provider_name {
             conditions.push(
@@ -730,10 +699,16 @@ fn strip_model_prefix_sql(expr: &str) -> String {
 /// 跨来源去重的模型匹配条件。
 ///
 /// 常规路径按上游回显模型匹配（支持剥离 `provider/` 等命名空间前缀，如 `antigravity/`）。
-/// 仅 Codex 会话允许再匹配代理记录的请求模型：
-/// Codex rollout 保留客户端别名，而代理 `model` 可能已被映射为实际上游模型。
+/// Codex 和 Claude 会话还允许匹配代理记录的请求模型（`request_model`）：
+/// - Codex rollout 保留客户端别名，而代理 `model` 可能已被映射为实际上游模型；
+/// - Claude 代理会把响应里的 `model` 回写为客户端请求模型（避免客户端丢弃带 signature 的
+///   thinking 块），会话 jsonl 随之记录客户端模型名，而代理日志的 `model` 仍记录上游真实模型。
+///   若 Claude 代理行本身已带 `session:{message_id}` 主键，则同一请求会直接命中主键去重，
+///   此时不再放宽别名启发式匹配，避免把不同 `message_id` 的独立请求误判为重复。
+///
 /// 空白或 `unknown` 请求模型不能放宽匹配，避免无有效别名时扩大启发式去重范围。
 fn session_proxy_model_match_sql(
+    proxy_request_id: &str,
     proxy_model: &str,
     proxy_request_model: &str,
     session_model: &str,
@@ -753,8 +728,14 @@ fn session_proxy_model_match_sql(
             OR LOWER(TRIM({proxy_model})) = 'unknown'
             OR LOWER(TRIM({session_model})) = 'unknown'
             OR (
-                {session_app_type} = 'codex'
-                AND {session_data_source} = 'codex_session'
+                (
+                    ({session_app_type} = 'codex' AND {session_data_source} = 'codex_session')
+                    OR (
+                        {session_app_type} = 'claude'
+                        AND {session_data_source} = 'session_log'
+                        AND {proxy_request_id} NOT LIKE 'session:%'
+                    )
+                )
                 AND NULLIF({p_req_model}, '') IS NOT NULL
                 AND LOWER({p_req_model}) <> 'unknown'
                 AND NULLIF({s_model}, '') IS NOT NULL
@@ -770,6 +751,7 @@ pub fn effective_usage_log_filter(log_alias: &str) -> String {
     let app_type_match =
         dedup_app_type_match_sql("proxy_dedup.app_type", &format!("{log_alias}.app_type"));
     let model_match = session_proxy_model_match_sql(
+        "proxy_dedup.request_id",
         "proxy_dedup.model",
         "proxy_dedup.request_model",
         &format!("{log_alias}.model"),
@@ -778,7 +760,7 @@ pub fn effective_usage_log_filter(log_alias: &str) -> String {
     );
     format!(
         "NOT (
-            {data_source} IN ('session_log', 'codex_session', 'gemini_session', 'opencode_session')
+            {data_source} IN ('session_log', 'codex_session', 'opencode_session')
             AND EXISTS (
                 SELECT 1
                 FROM proxy_request_logs proxy_dedup
@@ -793,7 +775,7 @@ pub fn effective_usage_log_filter(log_alias: &str) -> String {
                       proxy_dedup.cache_creation_tokens = {log_alias}.cache_creation_tokens
                       OR (
                           {log_alias}.cache_creation_tokens = 0
-                          AND {data_source} IN ('codex_session', 'gemini_session', 'opencode_session')
+                          AND {data_source} IN ('codex_session', 'opencode_session')
                       )
                       OR (
                           proxy_dedup.cache_creation_tokens = 0
@@ -811,8 +793,7 @@ pub fn effective_usage_log_filter(log_alias: &str) -> String {
 }
 
 /// 参与跨源去重的会话日志来源（和 [`effective_usage_log_filter`] 同口径）。
-const DEDUP_SESSION_SOURCES_SQL: &str =
-    "'session_log', 'codex_session', 'gemini_session', 'opencode_session'";
+const DEDUP_SESSION_SOURCES_SQL: &str = "'session_log', 'codex_session', 'opencode_session'";
 
 /// Dashboard 读路径用的去重条件：语义和 [`effective_usage_log_filter`] 完全一致，
 /// 只是先看时间窗口里两类日志各有多少，再挑便宜的写法。
@@ -861,6 +842,7 @@ pub fn effective_usage_log_filter_for_range(
     let dp_source = data_source_expr("dedup_p");
     let ds_source = data_source_expr("dedup_s");
     let model_match = session_proxy_model_match_sql(
+        "dedup_p.request_id",
         "dedup_p.model",
         "dedup_p.request_model",
         "dedup_s.model",
@@ -872,10 +854,7 @@ pub fn effective_usage_log_filter_for_range(
             SELECT dedup_s.rowid
             FROM proxy_request_logs dedup_p
             JOIN proxy_request_logs dedup_s
-              ON dedup_s.app_type IN (
-                     dedup_p.app_type,
-                     CASE WHEN dedup_p.app_type = 'claude-desktop' THEN 'claude' ELSE dedup_p.app_type END
-                 )
+              ON dedup_s.app_type = dedup_p.app_type
              AND {ds_source} IN ({DEDUP_SESSION_SOURCES_SQL})
              AND dedup_s.input_tokens = dedup_p.input_tokens
              AND dedup_s.output_tokens = dedup_p.output_tokens
@@ -887,7 +866,7 @@ pub fn effective_usage_log_filter_for_range(
                  dedup_p.cache_creation_tokens = dedup_s.cache_creation_tokens
                  OR (
                      dedup_s.cache_creation_tokens = 0
-                     AND {ds_source} IN ('codex_session', 'gemini_session', 'opencode_session')
+                     AND {ds_source} IN ('codex_session', 'opencode_session')
                  )
                  OR (
                      dedup_p.cache_creation_tokens = 0
@@ -1047,8 +1026,14 @@ fn proxy_request_id_exists(conn: &Connection, request_id: &str) -> Result<bool, 
 static MATCHING_PROXY_USAGE_LOG_SQL: LazyLock<String> = LazyLock::new(|| {
     let l_data_source = data_source_expr("l");
     let app_type_match = dedup_app_type_match_sql("l.app_type", "?1");
-    let model_match =
-        session_proxy_model_match_sql("l.model", "l.request_model", "?2", "?1", "?11");
+    let model_match = session_proxy_model_match_sql(
+        "l.request_id",
+        "l.model",
+        "l.request_model",
+        "?2",
+        "?1",
+        "?11",
+    );
     format!(
         "SELECT EXISTS (
             SELECT 1
@@ -1077,7 +1062,7 @@ static MATCHING_PROXY_USAGE_LOG_SQL: LazyLock<String> = LazyLock::new(|| {
 
 pub fn has_matching_proxy_usage_log(conn: &Connection, key: &DedupKey) -> Result<bool, AppError> {
     let allow_missing_cache_creation =
-        matches!(key.app_type, "codex" | "gemini" | "opencode") && key.cache_creation_tokens == 0;
+        matches!(key.app_type, "codex" | "opencode") && key.cache_creation_tokens == 0;
     let allow_legacy_proxy_cache_creation = key.app_type == "codex";
 
     conn.prepare_cached(&MATCHING_PROXY_USAGE_LOG_SQL)
@@ -1309,7 +1294,8 @@ impl Database {
     ) -> Result<UsageSummary, AppError> {
         let conn = lock_conn!(self.conn);
         let fresh_input = fresh_input_sql("l");
-        let app_type_expr = folded_app_type_sql("l.app_type");
+        let app_type_expr = "l.app_type";
+        let supported_apps = supported_usage_apps_sql(app_type_expr);
         let data_source = data_source_expr("l");
         let sql = format!(
             "SELECT
@@ -1321,7 +1307,7 @@ impl Database {
                 COALESCE(SUM(l.cache_read_tokens), 0),
                 COALESCE(SUM(CASE WHEN l.status_code >= 200 AND l.status_code < 300 THEN 1 ELSE 0 END), 0)
              FROM proxy_request_logs l
-             WHERE l.session_id = ?1 AND {app_type_expr} = ?2 AND {data_source} <> 'proxy'"
+             WHERE {supported_apps} AND l.session_id = ?1 AND {app_type_expr} = ?2 AND {data_source} <> 'proxy'"
         );
 
         let result = conn.query_row(
@@ -1365,9 +1351,8 @@ impl Database {
 
         let fresh_input_detail = fresh_input_sql("l");
         let fresh_input_rollup = fresh_input_sql("r");
-        // 折叠 claude-desktop → claude：内层投影成同一桶名，外层 GROUP BY 自然合并。
-        let detail_app_type = folded_app_type_sql("l.app_type");
-        let rollup_app_type = folded_app_type_sql("r.app_type");
+        let detail_app_type = "l.app_type";
+        let rollup_app_type = "r.app_type";
 
         let sql = format!(
             "SELECT app_type,
@@ -2160,9 +2145,6 @@ impl Database {
             filters.start_date,
             filters.end_date,
         )?);
-        // 应用仅过滤口径折叠 claude-desktop→claude；行投影仍返回原始 app_type，
-        // 详情面板据此展示真实入口（路由接管账单审计需要）。Provider/模型与 Dashboard
-        // 顶部下拉筛选同口径（会话占位行如 "Claude (Session)" 也能命中）。
         filter.push_to(&conn, &mut conditions, "l", "p")?;
         if let Some(status) = filters.status_code {
             conditions.push("l.status_code = ?", status as i64);
@@ -2256,6 +2238,7 @@ impl Database {
         let conn = lock_conn!(self.conn);
 
         let detail_pname = provider_name_coalesce("l", "p");
+        let supported_apps = supported_usage_apps_sql("l.app_type");
         let detail_sql = format!(
             "SELECT l.request_id, l.provider_id, {detail_pname} as provider_name, l.app_type, l.model,
                     l.request_model, l.cost_multiplier,
@@ -2266,7 +2249,7 @@ impl Database {
                     l.input_token_semantics, l.cache_creation_1h_tokens
              FROM proxy_request_logs l
              LEFT JOIN providers p ON l.provider_id = p.id AND l.app_type = p.app_type
-             WHERE l.request_id = ?"
+             WHERE {supported_apps} AND l.request_id = ?"
         );
         let result = conn.query_row(&detail_sql, [request_id], row_to_request_log_detail);
 
@@ -2674,16 +2657,10 @@ fn find_direct_model_pricing_row(
         if let Some(stripped) = strip_known_model_namespace(&candidate) {
             queue.push_back(stripped);
         }
-        if let Some(stripped) = strip_claude_desktop_non_anthropic_prefix(&candidate) {
-            queue.push_back(stripped);
-        }
         if let Some(stripped) = strip_bedrock_model_version_suffix(&candidate) {
             queue.push_back(stripped);
         }
-        if candidate.starts_with("claude-")
-            && candidate.contains('.')
-            && strip_claude_desktop_non_anthropic_prefix(&candidate).is_none()
-        {
+        if candidate.starts_with("claude-") && candidate.contains('.') {
             queue.push_back(candidate.replace('.', "-"));
         }
         if let Some(stripped) = strip_model_date_suffix(&candidate) {
@@ -2921,16 +2898,10 @@ fn model_pricing_candidates(model_id: &str) -> Vec<PricingCandidate> {
         if let Some(stripped) = strip_known_model_namespace(&candidate) {
             push_derived(&mut queue, stripped);
         }
-        if let Some(stripped) = strip_claude_desktop_non_anthropic_prefix(&candidate) {
-            push_derived(&mut queue, stripped);
-        }
         if let Some(stripped) = strip_bedrock_model_version_suffix(&candidate) {
             push_derived(&mut queue, stripped);
         }
-        if candidate.starts_with("claude-")
-            && candidate.contains('.')
-            && strip_claude_desktop_non_anthropic_prefix(&candidate).is_none()
-        {
+        if candidate.starts_with("claude-") && candidate.contains('.') {
             push_derived(&mut queue, candidate.replace('.', "-"));
         }
         if let Some(stripped) = strip_model_date_suffix(&candidate) {
@@ -3116,9 +3087,7 @@ fn reasoning_tier_merge_targets(model_id: &str) -> Vec<&str> {
 }
 
 fn strip_claude_thinking_suffix(model_id: &str) -> Option<String> {
-    if !model_id.starts_with("claude-")
-        || strip_claude_desktop_non_anthropic_prefix(model_id).is_some()
-    {
+    if !model_id.starts_with("claude-") {
         return None;
     }
     let base = model_id.strip_suffix("-thinking")?;
@@ -3422,7 +3391,6 @@ mod tests {
                 1100,
                 Some("session_log"),
             ),
-            // claude-desktop 的代理行也能去掉 claude 会话行
             (
                 "p2",
                 "claude-desktop",
@@ -3589,7 +3557,8 @@ mod tests {
         assert_eq!(ids(&all, 0, 50000)?, ids(&original, 0, 50000)?);
         assert_eq!(
             ids(&all, 0, 50000)?,
-            vec!["p1", "p2", "p3", "p5", "p6", "s4", "s5", "s7", "s8", "s9"]
+            // Retired Claude Desktop rows no longer deduplicate Claude Code.
+            vec!["p1", "p2", "p3", "p5", "p6", "s2", "s4", "s5", "s7", "s8", "s9"]
         );
 
         Ok(())
@@ -3716,6 +3685,153 @@ mod tests {
             params!["gpt-5.6-sol-joybuilder", "codex-proxy-alias"],
         )?;
         assert!(!has_matching_proxy_usage_log(&conn, &key)?);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_matching_proxy_log_matches_claude_request_model_after_response_rewrite(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        insert_usage_log(
+            &conn,
+            "claude-proxy-rewritten",
+            "claude",
+            "provider-cpa",
+            "grok-4.5-build-free",
+            "proxy",
+            1_000,
+            100,
+            20,
+            10,
+            5,
+            200,
+            "0.02",
+        )?;
+        conn.execute(
+            "UPDATE proxy_request_logs SET request_model = ?1 WHERE request_id = ?2",
+            params!["claude-fable-5", "claude-proxy-rewritten"],
+        )?;
+
+        let key = DedupKey {
+            app_type: "claude",
+            data_source: "session_log",
+            model: "claude-fable-5",
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 10,
+            cache_creation_tokens: 5,
+            created_at: 1_005,
+        };
+        assert!(has_matching_proxy_usage_log(&conn, &key)?);
+        assert!(should_skip_session_insert(
+            &conn,
+            "session:msg_rewritten",
+            &key
+        )?);
+
+        // 无效 request_model（空或 unknown）不能放宽匹配
+        for invalid_request_model in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("unknown"),
+            Some(" UNKNOWN "),
+        ] {
+            conn.execute(
+                "UPDATE proxy_request_logs SET request_model = ?1 WHERE request_id = ?2",
+                params![invalid_request_model, "claude-proxy-rewritten"],
+            )?;
+            assert!(!has_matching_proxy_usage_log(&conn, &key)?);
+        }
+
+        // 恢复后验证读路径去重过滤（effective_usage_log_filter）也同样命中
+        conn.execute(
+            "UPDATE proxy_request_logs SET request_model = ?1 WHERE request_id = ?2",
+            params!["claude-fable-5", "claude-proxy-rewritten"],
+        )?;
+        insert_usage_log(
+            &conn,
+            "session:msg_rewritten",
+            "claude",
+            "session_log",
+            "claude-fable-5",
+            "session_log",
+            1_005,
+            100,
+            20,
+            10,
+            5,
+            200,
+            "0.05",
+        )?;
+        let filter = effective_usage_log_filter("l");
+        let visible_count: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM proxy_request_logs l WHERE {filter}"),
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(visible_count, 1);
+
+        // 若代理行自身已携带 session:{message_id} 主键，则不同 message_id 的独立直连请求不应被别名启发式误去重
+        conn.execute("DELETE FROM proxy_request_logs", [])?;
+        insert_usage_log(
+            &conn,
+            "session:msg_proxied",
+            "claude",
+            "provider-cpa",
+            "grok-4.5-build-free",
+            "proxy",
+            2_000,
+            100,
+            20,
+            10,
+            5,
+            200,
+            "0.02",
+        )?;
+        conn.execute(
+            "UPDATE proxy_request_logs SET request_model = ?1 WHERE request_id = ?2",
+            params!["claude-fable-5", "session:msg_proxied"],
+        )?;
+        let distinct_native = DedupKey {
+            created_at: 2_005,
+            ..key
+        };
+        assert!(!has_matching_proxy_usage_log(&conn, &distinct_native)?);
+        assert!(should_skip_session_insert(
+            &conn,
+            "session:msg_proxied",
+            &distinct_native
+        )?);
+        assert!(!should_skip_session_insert(
+            &conn,
+            "session:msg_native",
+            &distinct_native
+        )?);
+
+        insert_usage_log(
+            &conn,
+            "session:msg_native",
+            "claude",
+            "session_log",
+            "claude-fable-5",
+            "session_log",
+            2_005,
+            100,
+            20,
+            10,
+            5,
+            200,
+            "0.05",
+        )?;
+        let distinct_visible: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM proxy_request_logs l WHERE {filter}"),
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(distinct_visible, 2);
 
         Ok(())
     }
@@ -4658,9 +4774,9 @@ mod tests {
         }
 
         let summary = db.get_session_usage_summary("claude", "sess-a")?;
-        assert_eq!(summary.total_requests, 2);
-        assert_eq!(summary.real_total_tokens, 10 + 200 + 5000 + 20 + 300 + 7000);
-        assert_eq!(summary.total_cost, "0.300000");
+        assert_eq!(summary.total_requests, 1);
+        assert_eq!(summary.real_total_tokens, 10 + 200 + 5000);
+        assert_eq!(summary.total_cost, "0.100000");
 
         let empty = db.get_session_usage_summary("claude", "missing")?;
         assert_eq!(empty.total_requests, 0);
@@ -4668,7 +4784,6 @@ mod tests {
         Ok(())
     }
 
-    /// 最早日期：明细和日聚合取较早的一天，筛选与 Dashboard 同口径（claude 包含 claude-desktop）。
     #[test]
     fn test_get_first_usage_date_spans_rollups_and_logs() -> Result<(), AppError> {
         let db = Database::memory()?;
@@ -4718,12 +4833,12 @@ mod tests {
 
         assert_eq!(
             db.get_first_usage_date(None, None, None)?.as_deref(),
-            Some("2023-12-31")
+            Some("2024-03-05")
         );
         assert_eq!(
             db.get_first_usage_date(Some("claude"), None, None)?
                 .as_deref(),
-            Some("2023-12-31")
+            Some("2024-03-05")
         );
         assert_eq!(
             db.get_first_usage_date(Some("codex"), None, None)?
@@ -4733,7 +4848,7 @@ mod tests {
         assert_eq!(
             db.get_first_usage_date(None, None, Some("claude-3"))?
                 .as_deref(),
-            Some("2023-12-31")
+            Some("2024-03-05")
         );
         assert_eq!(db.get_first_usage_date(Some("gemini"), None, None)?, None);
 
@@ -5227,22 +5342,17 @@ mod tests {
         }
 
         let summary = db.get_usage_summary(None, None, None, None, None)?;
-        assert_eq!(summary.total_requests, 4);
-        // codex-proxy contributes 100-10=90; gemini-proxy contributes 200-30=170
-        // (both cache-inclusive providers). claude-proxy=300, codex-session-only=50.
-        // 90 + 170 + 300 + 50 = 610.
-        assert_eq!(summary.total_input_tokens, 610);
-        assert_eq!(summary.total_output_tokens, 125);
-        assert_eq!(summary.total_cache_read_tokens, 60);
+        assert_eq!(summary.total_requests, 3);
+        assert_eq!(summary.total_input_tokens, 440);
+        assert_eq!(summary.total_output_tokens, 85);
+        assert_eq!(summary.total_cache_read_tokens, 30);
         assert_eq!(summary.total_cache_creation_tokens, 12);
-        // real_total = fresh_input(610) + output(125) + cache_create(12) + cache_read(60) = 807
-        assert_eq!(summary.real_total_tokens, 807);
-        // hit_rate = 60 / (610 + 12 + 60) = 60 / 682
-        let expected_hit_rate = 60.0_f64 / 682.0_f64;
+        assert_eq!(summary.real_total_tokens, 567);
+        let expected_hit_rate = 30.0_f64 / 482.0_f64;
         assert!((summary.cache_hit_rate - expected_hit_rate).abs() < 1e-9);
 
         let trends = db.get_daily_trends(Some(0), Some(40_000), None, None, None)?;
-        assert_eq!(trends.iter().map(|stat| stat.request_count).sum::<u64>(), 4);
+        assert_eq!(trends.iter().map(|stat| stat.request_count).sum::<u64>(), 3);
 
         let provider_stats = db.get_provider_stats(None, None, None, None, None)?;
         assert_eq!(
@@ -5250,7 +5360,7 @@ mod tests {
                 .iter()
                 .map(|stat| stat.request_count)
                 .sum::<u64>(),
-            4
+            3
         );
         assert!(provider_stats
             .iter()
@@ -5268,7 +5378,7 @@ mod tests {
                 .iter()
                 .map(|stat| stat.request_count)
                 .sum::<u64>(),
-            4
+            3
         );
 
         let logs = db.get_request_logs(&LogFilters::default(), 0, 10)?;
@@ -5277,10 +5387,10 @@ mod tests {
             .iter()
             .map(|log| log.request_id.as_str())
             .collect();
-        assert_eq!(logs.total, 4);
+        assert_eq!(logs.total, 3);
         assert!(request_ids.contains(&"codex-proxy"));
         assert!(request_ids.contains(&"claude-proxy"));
-        assert!(request_ids.contains(&"gemini-proxy"));
+        assert!(!request_ids.contains(&"gemini-proxy"));
         assert!(request_ids.contains(&"codex-session-only"));
         assert!(!request_ids.contains(&"codex-session-dup"));
         assert!(!request_ids.contains(&"claude-session-dup"));
@@ -5303,7 +5413,7 @@ mod tests {
             .iter()
             .find(|item| item.data_source == "session_log")
             .map(|item| item.request_count);
-        assert_eq!(proxy_count, Some(3));
+        assert_eq!(proxy_count, Some(2));
         assert_eq!(codex_session_count, Some(1));
         assert_eq!(gemini_session_count, None);
         assert_eq!(session_log_count, None);
@@ -5365,10 +5475,10 @@ mod tests {
             insert_usage_log(
                 &conn,
                 "session-app-mismatch",
-                "gemini",
-                "_gemini_session",
+                "opencode",
+                "_opencode_session",
                 "gpt-5.4",
-                "gemini_session",
+                "opencode_session",
                 10_060,
                 100,
                 20,
@@ -5787,7 +5897,6 @@ mod tests {
                 ],
             )?;
 
-            // Rollup under claude-desktop
             conn.execute(
                 "INSERT INTO usage_daily_rollups (
                     date, app_type, provider_id, model,
@@ -5812,9 +5921,8 @@ mod tests {
             )?;
         }
 
-        // Folded query for "claude" matches both claude and claude-desktop
         let stats = db.get_provider_stats(None, None, Some("claude"), None, None)?;
-        assert_eq!(stats.len(), 2);
+        assert_eq!(stats.len(), 1);
 
         let claude_stat = stats
             .iter()
@@ -5824,13 +5932,15 @@ mod tests {
         assert_eq!(claude_stat.provider_name, "Shared Provider");
         assert_eq!(claude_stat.request_count, 1);
 
-        let desktop_stat = stats
-            .iter()
-            .find(|s| s.app_type == "claude-desktop")
-            .expect("claude-desktop stat");
-        assert_eq!(desktop_stat.provider_id, "shared-p1");
-        assert_eq!(desktop_stat.provider_name, "Shared Provider");
-        assert_eq!(desktop_stat.request_count, 10);
+        assert!(db
+            .get_provider_stats(None, None, Some("claude-desktop"), None, None)?
+            .is_empty());
+        assert_eq!(
+            db.get_usage_summary(None, None, None, None, None)?
+                .total_requests,
+            1
+        );
+        assert!(db.get_request_detail("retired-request")?.is_none());
 
         Ok(())
     }
@@ -6606,17 +6716,13 @@ mod tests {
         let kimi_thinking = query_model_pricing_exact(&conn, "kimi-k2-thinking")?;
         assert!(kimi_thinking.is_some());
         assert_ne!(kimi_thinking, query_model_pricing_exact(&conn, "kimi-k2")?);
-        for model in ["kimi-k2-thinking", "claude-kimi-k2-thinking"] {
-            assert_eq!(
-                find_model_pricing_row(&conn, model)?,
-                kimi_thinking,
-                "{model}"
-            );
-        }
         assert_eq!(
-            strip_claude_thinking_suffix("claude-kimi-k2-thinking"),
-            None
+            find_model_pricing_row(&conn, "kimi-k2-thinking")?,
+            kimi_thinking
         );
+        // The retired Claude-to-Kimi alias is no longer a supported namespace.
+        assert!(find_model_pricing_row(&conn, "claude-kimi-k2-thinking")?.is_none());
+        assert_eq!(strip_claude_thinking_suffix("kimi-k2-thinking"), None);
         assert_eq!(strip_claude_thinking_suffix("claude-thinking"), None);
 
         // An exact custom thinking price still wins over the base estimate.
@@ -6755,7 +6861,6 @@ mod tests {
             "Gemini 日期后缀模型应能回退到 gemini-3-pro-preview 基础定价"
         );
 
-        // Claude Desktop route 短 ID：应通过前缀匹配到带日期的定价
         let result = find_model_pricing_row(&conn, "claude-haiku-4-5")?;
         assert!(
             result.is_some(),
@@ -6765,13 +6870,6 @@ mod tests {
         assert!(
             result.is_some(),
             "聚合商点号格式 anthropic/claude-opus-4.8 应能匹配到 claude-opus-4-8"
-        );
-
-        // Claude Desktop 旧版/异常包装的非 Anthropic route：claude-gpt-5.5 → gpt-5.5
-        let result = find_model_pricing_row(&conn, "claude-gpt-5.5")?;
-        assert!(
-            result.is_some(),
-            "带 claude- 包装的非 Anthropic 模型应能剥离后匹配到真实模型定价"
         );
 
         // Bedrock/Vertex 常见形态：provider 前缀 + -vN 后缀 + :0 修饰
@@ -7282,52 +7380,6 @@ mod tests {
     }
 }
 
-fn strip_claude_desktop_non_anthropic_prefix(model_id: &str) -> Option<String> {
-    const NON_ANTHROPIC_MARKERS: &[&str] = &[
-        "abab",
-        "ark-code",
-        "arctic",
-        "astron",
-        "codex",
-        "command-r",
-        "deepseek",
-        "doubao",
-        "ernie",
-        "gemini",
-        "gemma",
-        "glm",
-        "gpt",
-        "grok",
-        "hermes",
-        "hy3",
-        "hunyuan",
-        "jamba",
-        "kimi",
-        "lfm",
-        "llama",
-        "longcat",
-        "mercury",
-        "mimo",
-        "minimax",
-        "mistral",
-        "mixtral",
-        "moonshot",
-        "nemotron",
-        "nova-",
-        "openai",
-        "qianfan",
-        "qwen",
-        "seed-",
-        "solar",
-        "stepfun",
-    ];
-
-    let rest = model_id.strip_prefix("claude-")?;
-    NON_ANTHROPIC_MARKERS
-        .iter()
-        .any(|marker| rest.starts_with(marker))
-        .then(|| rest.to_string())
-}
 fn strip_gemini_flash_tiered_suffix(model_id: &str) -> Option<String> {
     let version = model_id
         .strip_prefix("gemini-")?

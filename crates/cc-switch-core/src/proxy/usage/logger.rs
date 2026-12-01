@@ -33,9 +33,6 @@ pub fn cli_usage_recording_enabled() -> bool {
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 
-/// `proxy_request_logs.error_message` 的字符数上限。上游错误体（中转站整页
-/// HTML、长 JSON）原样入库时，高频报错能把库撑到数 GB（#6706）。按字符而非
-/// 字节截断，不会切坏 UTF-8；取值与 Pi 会话导入的 errorMessage 上限一致。
 pub const MAX_ERROR_MESSAGE_CHARS: usize = 4096;
 
 /// 保留错误信息的前 `MAX_ERROR_MESSAGE_CHARS` 个字符：状态行、错误码和
@@ -701,7 +698,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_desktop_proxy_replaces_matching_session_log_row() -> Result<(), AppError> {
+    fn claude_proxy_replaces_matching_session_log_row() -> Result<(), AppError> {
         let db = Database::memory()?;
         {
             let conn = crate::database::lock_conn!(db.conn);
@@ -710,7 +707,7 @@ mod tests {
                     request_id, provider_id, app_type, model, input_tokens,
                     output_tokens, cache_read_tokens, cache_creation_tokens,
                     latency_ms, status_code, created_at, data_source
-                 ) VALUES ('session:msg_desktop', '_session', 'claude',
+                 ) VALUES ('session:msg_claude', '_session', 'claude',
                     'claude-sonnet-4-5', 10, 5, 2, 1, 0, 200, 1, 'session_log')",
                 [],
             )?;
@@ -723,15 +720,15 @@ mod tests {
             cache_creation_tokens: 1,
             cache_creation_1h_tokens: 0,
             model: Some("claude-sonnet-4-5".to_string()),
-            message_id: Some("msg_desktop".to_string()),
+            message_id: Some("msg_claude".to_string()),
         };
         let request_id = usage.dedup_request_id(crate::proxy::usage::parser::dedup_scope_for_app(
-            "claude-desktop",
-            "desktop-provider",
+            "claude",
+            "claude-provider",
         ));
         let mut proxy_log = request_log(&request_id, 10);
-        proxy_log.provider_id = "desktop-provider".to_string();
-        proxy_log.app_type = "claude-desktop".to_string();
+        proxy_log.provider_id = "claude-provider".to_string();
+        proxy_log.app_type = "claude".to_string();
         proxy_log.model = "claude-sonnet-4-5".to_string();
         proxy_log.request_model = "claude-sonnet-4-5".to_string();
         proxy_log.pricing_model = "claude-sonnet-4-5".to_string();
@@ -742,13 +739,13 @@ mod tests {
         let conn = crate::database::lock_conn!(db.conn);
         let (count, source, app_type): (i64, String, String) = conn.query_row(
             "SELECT COUNT(*), data_source, app_type FROM proxy_request_logs
-             WHERE request_id = 'session:msg_desktop'",
+             WHERE request_id = 'session:msg_claude'",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         assert_eq!(count, 1);
         assert_eq!(source, "proxy");
-        assert_eq!(app_type, "claude-desktop");
+        assert_eq!(app_type, "claude");
         Ok(())
     }
 
@@ -828,13 +825,13 @@ mod tests {
     }
 
     #[test]
-    fn grokbuild_logs_total_input_token_semantics() -> Result<(), AppError> {
+    fn codex_logs_total_input_token_semantics() -> Result<(), AppError> {
         let db = Database::memory()?;
         let logger = UsageLogger::new(&db);
         let log = RequestLog {
-            request_id: "grok-semantics".to_string(),
-            provider_id: "grok-provider".to_string(),
-            app_type: "grokbuild".to_string(),
+            request_id: "codex-semantics".to_string(),
+            provider_id: "codex-provider".to_string(),
+            app_type: "codex".to_string(),
             model: "grok-4.5".to_string(),
             request_model: "grok-4.5".to_string(),
             pricing_model: String::new(),
@@ -845,7 +842,7 @@ mod tests {
             status_code: 200,
             error_message: None,
             session_id: None,
-            provider_type: Some("grokbuild".to_string()),
+            provider_type: Some("codex".to_string()),
             is_streaming: false,
             cost_multiplier: "1".to_string(),
         };
@@ -854,7 +851,7 @@ mod tests {
 
         let conn = crate::database::lock_conn!(db.conn);
         let semantics: i64 = conn.query_row(
-            "SELECT input_token_semantics FROM proxy_request_logs WHERE request_id = 'grok-semantics'",
+            "SELECT input_token_semantics FROM proxy_request_logs WHERE request_id = 'codex-semantics'",
             [],
             |row| row.get(0),
         )?;

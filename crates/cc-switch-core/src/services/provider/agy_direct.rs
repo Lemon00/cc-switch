@@ -55,9 +55,6 @@ fn live_settings(provider: &Provider) -> Result<Value, AppError> {
             ));
         }
     }
-    // A model-only environment still uses native login. Gemini CLI's generic
-    // validator treats any nonempty env as API authentication, which rejects
-    // GEMINI_MODEL written by the shared editor when no key is needed.
     let has_key = settings["env"]["GEMINI_API_KEY"]
         .as_str()
         .is_some_and(|value| !value.trim().is_empty());

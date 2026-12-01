@@ -15,8 +15,8 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { SearchField } from "@/components/ui/search-field";
-import { promptsApi, type AppId } from "@/lib/api";
-import { promptKeys } from "@/lib/query/prompts";
+import { type AppId } from "@/lib/api";
+import { promptSummaryQueryOptions } from "@/lib/query/prompts";
 import { cn } from "@/lib/utils";
 import { useQueries } from "@tanstack/react-query";
 import {
@@ -58,7 +58,6 @@ interface PromptPageFrameProps {
     disabled?: boolean;
   } | null;
   moreItems: PromptMoreItem[];
-  /** 应用下拉右边的附加控件（Pi 的三段分段） */
   segments?: ReactNode;
   target?: {
     label: string;
@@ -240,8 +239,7 @@ function PromptAppPicker({
   // 弹层里每个应用的条数：打开时才读，读的是和应用页页头入口同一份缓存
   const counts = useQueries({
     queries: apps.map((id) => ({
-      queryKey: promptKeys.list(id),
-      queryFn: () => promptsApi.getPrompts(id),
+      ...promptSummaryQueryOptions(id),
       enabled: open,
     })),
   });
