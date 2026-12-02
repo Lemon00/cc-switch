@@ -154,7 +154,7 @@ pub struct RequestForwarder {
     gemini_shadow: Arc<GeminiShadowStore>,
     codex_chat_history: Arc<CodexChatHistoryStore>,
     /// 前端钩子（OAuth、事件、托盘刷新、故障转移状态）
-    hooks: crate::events::FrontendHooks,
+    hooks: crate::runtime_hooks::FrontendHooks,
     /// 请求开始时的"当前供应商 ID"（用于判断是否需要同步 UI/托盘）
     current_provider_id_at_start: String,
     route_revision: Option<u64>,
@@ -294,7 +294,7 @@ impl RequestForwarder {
         current_providers: Arc<RwLock<std::collections::HashMap<String, (String, String)>>>,
         gemini_shadow: Arc<GeminiShadowStore>,
         codex_chat_history: Arc<CodexChatHistoryStore>,
-        hooks: crate::events::FrontendHooks,
+        hooks: crate::runtime_hooks::FrontendHooks,
         current_provider_id_at_start: String,
         session_id: String,
         session_client_provided: bool,
@@ -1406,7 +1406,6 @@ impl RequestForwarder {
         } else {
             None
         };
-
 
         if !codex_responses_to_anthropic {
             // Skip on the Codex→Anthropic path: stripping [1m] here would break both the
@@ -3129,7 +3128,7 @@ mod tests {
             current_providers: Arc::new(RwLock::new(HashMap::new())),
             gemini_shadow: Arc::new(GeminiShadowStore::new()),
             codex_chat_history: Arc::new(CodexChatHistoryStore::default()),
-            hooks: crate::events::FrontendHooks::default(),
+            hooks: crate::runtime_hooks::FrontendHooks::default(),
             current_provider_id_at_start: String::new(),
             session_id: String::new(),
             session_client_provided: false,

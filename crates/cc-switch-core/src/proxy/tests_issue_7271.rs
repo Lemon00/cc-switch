@@ -147,7 +147,7 @@ mod tests {
                 ..ProxyConfig::default()
             },
             db.clone(),
-            crate::events::FrontendHooks::default(),
+            crate::runtime_hooks::FrontendHooks::default(),
         );
         let info = proxy.start().await.unwrap();
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;

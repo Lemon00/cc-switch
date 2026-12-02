@@ -3053,18 +3053,40 @@ mod mode_tests {
         state.db.update_proxy_config_for_app(config).await.unwrap();
         let before = settled_bytes();
 
-        assert!(record_failover_route(
+        #[derive(Default)]
+        struct Sink(std::sync::Mutex<Vec<(String, serde_json::Value)>>);
+        impl crate::events::EventSink for Sink {
+            fn emit(&self, event: &str, payload: serde_json::Value) {
+                self.0.lock().unwrap().push((event.to_string(), payload));
+            }
+        }
+        let sink = Arc::new(Sink::default());
+        let hooks = crate::runtime_hooks::FrontendHooks::with_state(
+            sink.clone(),
+            Arc::new(crate::auth_state::EmptyOAuthStateProvider),
             &state,
-            &AppType::Claude,
-            "b",
-            state.db.route_revision(&AppType::Claude)
-        )
-        .await
-        .expect("record failover"));
+        );
+        let revision = state.db.route_revision(&AppType::Claude);
+        let request = || crate::runtime_hooks::FailoverRequest {
+            app_type: "claude".into(),
+            provider_id: "b".into(),
+            provider_name: "B".into(),
+            route_revision: revision,
+        };
+        assert!(hooks.failover.execute(request()).await.unwrap());
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            vec![(
+                "provider-switched".into(),
+                json!({"appType":"claude","providerId":"b","source":"failover"})
+            )]
+        );
         assert_eq!(settled_bytes(), before);
         assert_eq!(in_use(&state, &AppType::Claude).as_deref(), Some("b"));
         assert_eq!(direct(&state, &AppType::Claude).as_deref(), Some("a"));
         exit(&state, &AppType::Claude).await.expect("exit");
+        drop(state);
+        assert!(!hooks.failover.execute(request()).await.unwrap());
     }
 
     #[tokio::test]

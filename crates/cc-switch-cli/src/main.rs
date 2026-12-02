@@ -38,9 +38,11 @@ use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cc_switch_core::events::{EventSink, FrontendHooks, OAuthStateProvider};
 use cc_switch_core::process_output::output_with_timeout;
 use cc_switch_core::proxy::providers::codex_oauth_auth::CodexOAuthManager;
+use cc_switch_core::{
+    auth_state::OAuthStateProvider, events::EventSink, runtime_hooks::FrontendHooks,
+};
 
 use cc_switch_core::{config, frontend_apps, AppState, AppType, ProviderService};
 

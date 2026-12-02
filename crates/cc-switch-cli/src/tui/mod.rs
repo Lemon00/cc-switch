@@ -803,7 +803,7 @@ pub(super) fn run(app: AppType) -> Result<(), String> {
     let state = super::try_open_state()?;
     state
         .proxy_service
-        .set_hooks(cc_switch_core::events::FrontendHooks::with_state(
+        .set_hooks(cc_switch_core::runtime_hooks::FrontendHooks::with_state(
             Arc::new(super::QuietEventSink),
             Arc::new(super::CliOAuthStateProvider(Arc::downgrade(&state))),
             &state,

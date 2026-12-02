@@ -15,4 +15,3 @@ impl EventSink for NoOpEventSink {
 
 // Compatibility paths; contracts are defined in their owning modules.
 pub use crate::auth_state::{EmptyOAuthStateProvider, OAuthStateProvider};
-pub use crate::runtime_hooks::FrontendHooks;

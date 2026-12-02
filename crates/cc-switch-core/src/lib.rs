@@ -17,6 +17,7 @@ pub mod claude_mcp;
 pub mod codex_config;
 pub mod codex_rollout_file;
 pub mod codex_state_db;
+mod composition;
 pub mod config;
 pub mod coordination;
 pub mod database;

@@ -3,8 +3,10 @@
 //! 核心（cc-switch-core）不碰 Tauri；这些实现把 Tauri 的 AppHandle
 //! 适配成核心的 EventSink / OAuthStateProvider。
 
-use cc_switch_core::events::{EventSink, FrontendHooks, OAuthStateProvider};
 use cc_switch_core::proxy::providers::codex_oauth_auth::CodexOAuthManager;
+use cc_switch_core::{
+    auth_state::OAuthStateProvider, events::EventSink, runtime_hooks::FrontendHooks,
+};
 
 use cc_switch_core::store::AppState;
 use std::sync::Arc;

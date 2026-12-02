@@ -22,7 +22,7 @@ pub struct ProxyService {
     lifecycle: Arc<tokio::sync::Mutex<()>>,
     /// 前端钩子（事件、OAuth、托盘刷新、故障转移状态），GUI/CLI 在
     /// AppState 建好后注入；默认全部是 no-op/None。
-    hooks: Arc<RwLock<crate::events::FrontendHooks>>,
+    hooks: Arc<RwLock<crate::runtime_hooks::FrontendHooks>>,
 }
 
 /// 重启失败时写回库的那份配置：设置页只动四个全局字段，旧接口是整份七个字段。
@@ -62,12 +62,12 @@ impl ProxyService {
             db,
             server: Arc::new(RwLock::new(None)),
             lifecycle: Arc::new(tokio::sync::Mutex::new(())),
-            hooks: Arc::new(RwLock::new(crate::events::FrontendHooks::default())),
+            hooks: Arc::new(RwLock::new(crate::runtime_hooks::FrontendHooks::default())),
         }
     }
 
     /// 设置前端钩子（在应用初始化、AppState 包进 Arc 之后调用）。
-    pub fn set_hooks(&self, hooks: crate::events::FrontendHooks) {
+    pub fn set_hooks(&self, hooks: crate::runtime_hooks::FrontendHooks) {
         crate::block_on(async {
             *self.hooks.write().await = hooks;
         });

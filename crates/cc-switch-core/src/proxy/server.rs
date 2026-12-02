@@ -47,7 +47,7 @@ pub struct ProxyState {
     /// Codex Chat bridge history，用于恢复 previous_response_id 指向的 tool call
     pub codex_chat_history: Arc<CodexChatHistoryStore>,
     /// 前端钩子（OAuth、事件、托盘刷新、故障转移状态）
-    pub hooks: crate::events::FrontendHooks,
+    pub hooks: crate::runtime_hooks::FrontendHooks,
     /// 故障转移切换管理器
     pub failover_manager: Arc<FailoverSwitchManager>,
 }
@@ -70,7 +70,7 @@ impl ProxyState {
         ProxyServer::new(
             ProxyConfig::default(),
             db,
-            crate::events::FrontendHooks::default(),
+            crate::runtime_hooks::FrontendHooks::default(),
         )
         .state
     }
@@ -80,7 +80,7 @@ impl ProxyServer {
     pub fn new(
         config: ProxyConfig,
         db: Arc<Database>,
-        hooks: crate::events::FrontendHooks,
+        hooks: crate::runtime_hooks::FrontendHooks,
     ) -> Self {
         // 创建共享的 ProviderRouter（熔断器状态将跨所有请求保持）
         let provider_router = Arc::new(ProviderRouter::new(db.clone()));
@@ -574,7 +574,7 @@ mod tests {
                 ..ProxyConfig::default()
             },
             Arc::new(Database::memory().unwrap()),
-            crate::events::FrontendHooks::default(),
+            crate::runtime_hooks::FrontendHooks::default(),
         );
         proxy.apply_runtime_config(&ProxyConfig::default()).await;
         assert_eq!(proxy.state.config.read().await.listen_address, "0.0.0.0");
@@ -612,7 +612,7 @@ mod tests {
                 ..ProxyConfig::default()
             },
             db,
-            crate::events::FrontendHooks::default(),
+            crate::runtime_hooks::FrontendHooks::default(),
         );
         let proxy_info = proxy.start().await.expect("start test proxy");
         let client = reqwest::Client::new();
@@ -646,7 +646,7 @@ mod tests {
                 ..ProxyConfig::default()
             },
             db,
-            crate::events::FrontendHooks::default(),
+            crate::runtime_hooks::FrontendHooks::default(),
         );
         let info = proxy.start().await.expect("start test proxy");
         let base = format!("http://127.0.0.1:{}", info.port);
@@ -699,7 +699,7 @@ mod tests {
                 ..ProxyConfig::default()
             },
             db.clone(),
-            crate::events::FrontendHooks::default(),
+            crate::runtime_hooks::FrontendHooks::default(),
         );
         let info = proxy.start().await.expect("start proxy");
         let client = reqwest::Client::builder()
@@ -823,7 +823,7 @@ mod tests {
                 ..ProxyConfig::default()
             },
             db.clone(),
-            crate::events::FrontendHooks::default(),
+            crate::runtime_hooks::FrontendHooks::default(),
         );
         let proxy_info = proxy.start().await.expect("start test proxy");
         let client = reqwest::Client::new();
@@ -986,7 +986,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\
                 ..ProxyConfig::default()
             },
             db,
-            crate::events::FrontendHooks::default(),
+            crate::runtime_hooks::FrontendHooks::default(),
         );
         let proxy_info = proxy.start().await.expect("start test proxy");
         let client = reqwest::Client::new();
@@ -1115,7 +1115,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\
                 ..ProxyConfig::default()
             },
             db.clone(),
-            crate::events::FrontendHooks::default(),
+            crate::runtime_hooks::FrontendHooks::default(),
         );
         let proxy_info = proxy.start().await.expect("start test proxy");
         let client = reqwest::Client::new();
@@ -1325,7 +1325,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\
                 ..ProxyConfig::default()
             },
             db.clone(),
-            crate::events::FrontendHooks::default(),
+            crate::runtime_hooks::FrontendHooks::default(),
         );
         let proxy_info = proxy.start().await.expect("start test proxy");
         let client = reqwest::Client::new();
@@ -1563,7 +1563,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\
                 ..ProxyConfig::default()
             },
             db.clone(),
-            crate::events::FrontendHooks::default(),
+            crate::runtime_hooks::FrontendHooks::default(),
         );
         let proxy_info = proxy.start().await.expect("start test proxy");
         let client = reqwest::Client::new();
