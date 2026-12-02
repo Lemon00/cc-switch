@@ -482,7 +482,12 @@ fn exercise_management_forms(state: &AppState) {
         .into_iter()
         .find(|r| r.owner == "example")
         .unwrap();
-    actions::execute(Action::DeleteRepo(saved_repo), state, &AppType::Codex).unwrap();
+    let mut updated_repo = saved_repo.clone();
+    updated_repo.branch = "next".into();
+    SkillService::upsert_repo(&state.db, &updated_repo).unwrap();
+    assert!(SkillService::save_repo_checked(&state.db, &saved_repo, Some(&saved_repo)).is_err());
+    assert!(actions::execute(Action::DeleteRepo(saved_repo), state, &AppType::Codex).is_err());
+    actions::execute(Action::DeleteRepo(updated_repo), state, &AppType::Codex).unwrap();
 
     let dir = SkillService::get_installed_skill_dir("test-tui-skill").unwrap();
     std::fs::create_dir_all(&dir).unwrap();

@@ -280,7 +280,10 @@ export interface CodexCatalogModel {
 // Claude 认证字段类型
 export type ClaudeApiKeyField = "ANTHROPIC_AUTH_TOKEN" | "ANTHROPIC_API_KEY";
 // 主页面显示的应用配置
-export type VisibleApps = Record<"claude" | "codex" | "opencode" | "agy", boolean> &
+export type VisibleApps = Record<
+  "claude" | "codex" | "opencode" | "agy",
+  boolean
+> &
   Partial<Record<AppId, boolean>>;
 // WebDAV 同步状态
 export interface WebDavSyncStatus {

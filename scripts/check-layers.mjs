@@ -180,7 +180,9 @@ export function rustEdges(file, text) {
     found = new Set();
   const add = (symbol) => found.add(`${file} -> ${symbol}`);
   if (
-    /^src-tauri\/src\/(?:services\/|tray[/._]|frontend_hooks\.rs)/.test(file)
+    file.startsWith("src-tauri/src/") &&
+    !file.startsWith("src-tauri/src/commands/") &&
+    !["src-tauri/src/lib.rs", "src-tauri/src/startup.rs"].includes(file)
   ) {
     for (const m of code.matchAll(
       /\bcommands\s*::\s*(\w+(?:::\w+)*|\{[^}]*\}|\*)/g,

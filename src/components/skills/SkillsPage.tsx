@@ -26,7 +26,7 @@ import type {
   SkillRepoFailure,
   SkillsShDiscoverableSkill,
 } from "@/lib/api/skills";
-import type { AppId } from "@/lib/api/types";
+import type { SkillAppId } from "@/config/appCapabilities";
 import {
   formatSkillError,
   skillErrorReason,
@@ -55,13 +55,13 @@ type InstallRunner = <
     id: string;
   },
 >(
-  install: (firstApp: AppId) => Promise<T[]>,
-  apps?: AppId[],
+  install: (firstApp: SkillAppId) => Promise<T[]>,
+  apps?: SkillAppId[],
 ) => Promise<{
   installed: T[];
   failures: Array<{
     id: string;
-    app: AppId;
+    app: SkillAppId;
     error: unknown;
   }>;
 }>;
@@ -136,9 +136,9 @@ interface SkillsPageProps {
    * 传入的内容放在页签行右侧（安装到、搜索）。
    */
   renderViewTabs: (trailing: React.ReactNode) => React.ReactNode;
-  visibleAppIds: AppId[];
-  installTargets: AppId[];
-  onInstallTargetsChange: (apps: AppId[]) => void;
+  visibleAppIds: SkillAppId[];
+  installTargets: SkillAppId[];
+  onInstallTargetsChange: (apps: SkillAppId[]) => void;
   installTo: InstallRunner;
   /** 与已安装段共用写锁：发现安装期间拦住矩阵写入与导航 */
   tryBeginWrite: () => boolean;
@@ -150,7 +150,7 @@ interface SkillsPageProps {
   onEnableFailures: (
     failures: Array<{
       id: string;
-      app: AppId;
+      app: SkillAppId;
       error: unknown;
     }>,
   ) => void;
@@ -380,7 +380,7 @@ export function SkillsPage({
     overscan: 8,
   });
   // ─── 安装 ───────────────────────────────────────────────────────────
-  const names = (apps: AppId[]) =>
+  const names = (apps: SkillAppId[]) =>
     apps.map((app) => APP_DISPLAY_NAME[app]).join(t("mcpPage.listSeparator"));
   const handleInstall = async (row: DiscoverRow) => {
     if (installing.has(row.key)) return;
@@ -903,9 +903,9 @@ function InstallToPopover({
 }: {
   label: string;
   fullLabel: string;
-  visibleAppIds: AppId[];
-  targets: AppId[];
-  onChange: (apps: AppId[]) => void;
+  visibleAppIds: SkillAppId[];
+  targets: SkillAppId[];
+  onChange: (apps: SkillAppId[]) => void;
 }) {
   const { t } = useTranslation();
   const apps = SKILLS_APP_IDS.filter((app) => visibleAppIds.includes(app));
