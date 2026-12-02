@@ -197,7 +197,7 @@ impl PromptService {
     /// Best-effort projection for every Prompt-capable application.
     pub fn sync_all_to_live(state: &AppState) -> Result<(), AppError> {
         let mut failures = Vec::new();
-        for app in AppType::all() {
+        for app in AppType::all().filter(|app| app.capabilities().prompts) {
             if let Err(error) = Self::sync_to_live(state, app.clone()) {
                 log::warn!("同步 Prompt 到 {app:?} 失败: {error}");
                 failures.push(format!("{}: {error}", app.as_str()));

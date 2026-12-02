@@ -13,6 +13,18 @@ pub enum AppType {
     Agy,
 }
 
+/// Native integrations are opt-in. A SQLite-only catalog needs none of these projections.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AppCapabilities {
+    pub live_providers: bool,
+    pub mcp: bool,
+    pub skills: bool,
+    pub prompts: bool,
+    pub local_proxy: bool,
+    pub additive: bool,
+    pub native_catalog: bool,
+}
+
 impl AppType {
     pub const SUPPORTED: [Self; 5] = [
         Self::Claude,
@@ -30,11 +42,36 @@ impl AppType {
             Self::Agy => "agy",
         }
     }
+    pub fn capabilities(&self) -> AppCapabilities {
+        let native = AppCapabilities {
+            live_providers: true,
+            mcp: true,
+            skills: true,
+            prompts: true,
+            ..Default::default()
+        };
+        match self {
+            Self::Claude | Self::Codex => AppCapabilities {
+                local_proxy: true,
+                ..native
+            },
+            Self::OpenCode => AppCapabilities {
+                additive: true,
+                ..native
+            },
+            Self::Dsh => AppCapabilities {
+                additive: true,
+                native_catalog: true,
+                ..native
+            },
+            Self::Agy => native,
+        }
+    }
     pub fn is_additive_mode(&self) -> bool {
-        matches!(self, Self::OpenCode | Self::Dsh)
+        self.capabilities().additive
     }
     pub fn supports_local_proxy(&self) -> bool {
-        matches!(self, Self::Claude | Self::Codex)
+        self.capabilities().local_proxy
     }
     pub fn has_route_mode(&self) -> bool {
         self.supports_local_proxy()
@@ -43,10 +80,13 @@ impl AppType {
         self.supports_local_proxy()
     }
     pub fn supports_mcp(&self) -> bool {
-        true
+        self.capabilities().mcp
+    }
+    pub fn supports_skills(&self) -> bool {
+        self.capabilities().skills
     }
     pub fn has_native_provider_catalog(&self) -> bool {
-        matches!(self, Self::Dsh)
+        self.capabilities().native_catalog
     }
     pub fn is_supported(&self) -> bool {
         true

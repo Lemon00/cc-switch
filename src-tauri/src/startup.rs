@@ -302,7 +302,9 @@ fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> 
         .unwrap_or(false);
     let fresh_install_at_startup = app_state.db.is_providers_empty().unwrap_or(false);
 
-    for app_type in crate::app_config::AppType::all().filter(|t| !t.is_additive_mode()) {
+    for app_type in crate::app_config::AppType::all()
+        .filter(|t| t.capabilities().live_providers && !t.is_additive_mode())
+    {
         if !crate::services::provider::should_import_default_config_on_startup(
             &app_state, &app_type,
         )
@@ -521,7 +523,7 @@ fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> 
     if let Err(error) = cc_switch_core::startup::run_startup_imports(
         &state.db,
         "startup_mcp_import_pending_v1",
-        cc_switch_core::startup::STARTUP_MCP_APPS,
+        &cc_switch_core::startup::startup_mcp_apps(),
         || state.db.is_mcp_table_empty(),
         |app| crate::services::mcp::McpService::import_from_app(state, app),
     ) {
@@ -530,7 +532,7 @@ fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> 
     if let Err(error) = cc_switch_core::startup::run_startup_imports(
         &state.db,
         "startup_prompt_import_pending_v1",
-        cc_switch_core::startup::STARTUP_PROMPT_APPS,
+        &cc_switch_core::startup::startup_prompt_apps(),
         || state.db.is_prompts_table_empty(),
         |app| {
             crate::services::prompt::PromptService::import_from_file_on_first_launch(

@@ -2174,7 +2174,7 @@ impl SkillService {
 
         // 收集所有待扫描的目录及其来源标签
         let mut scan_sources: Vec<(PathBuf, String)> = Vec::new();
-        for app in AppType::all() {
+        for app in AppType::all().filter(AppType::supports_skills) {
             if let Ok(d) = Self::get_app_skills_dir(&app) {
                 scan_sources.push((d, app.as_str().to_string()));
             }
@@ -2592,6 +2592,9 @@ impl SkillService {
 
     /// 同步所有已启用的 Skills 到指定应用
     pub fn sync_to_app(db: &Arc<Database>, app: &AppType) -> Result<()> {
+        if !app.supports_skills() {
+            return Ok(());
+        }
         let _state_guard = skill_state_write_guard();
         let failures = Self::sync_to_app_unlocked(db, app)?;
         if failures.is_empty() {
@@ -2615,6 +2618,7 @@ impl SkillService {
         let _state_guard = skill_state_write_guard();
         let snapshot = db.get_all_installed_skills();
         AppType::all()
+            .filter(AppType::supports_skills)
             .map(|app| {
                 let result = match &snapshot {
                     Ok(skills) => Self::sync_snapshot_to_app(skills, &app),
@@ -4419,7 +4423,7 @@ pub fn migrate_skills_to_ssot(db: &Arc<Database>) -> Result<usize> {
     }
 
     // 扫描各应用目录
-    for app in AppType::all() {
+    for app in AppType::all().filter(AppType::supports_skills) {
         let app_dir = match SkillService::get_app_skills_dir(&app) {
             Ok(d) => d,
             Err(_) => continue,

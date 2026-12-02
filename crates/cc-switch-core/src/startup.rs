@@ -26,9 +26,15 @@ pub fn init_outbound_http(db: &Database) -> Result<(), String> {
     Ok(())
 }
 
-pub const STARTUP_MCP_APPS: &[AppType] = &AppType::SUPPORTED;
+pub fn startup_mcp_apps() -> Vec<AppType> {
+    AppType::all().filter(AppType::supports_mcp).collect()
+}
 
-pub const STARTUP_PROMPT_APPS: &[AppType] = &AppType::SUPPORTED;
+pub fn startup_prompt_apps() -> Vec<AppType> {
+    AppType::all()
+        .filter(|app| app.capabilities().prompts)
+        .collect()
+}
 
 /// A failed JSON migration rolls back its rows and completion marker together.
 /// Provider deletion after a successful migration must never replay an
@@ -134,7 +140,7 @@ pub fn initialize_common_config_snippets(state: &crate::store::AppState) {
     // This must run before proxy mode is re-attached on startup, otherwise we'd read
     // proxy-placeholder configs instead of the user's actual live settings. A client
     // still attached from an update restart (no detach on the way out) is skipped too.
-    for app_type in crate::app_config::AppType::all() {
+    for app_type in AppType::all().filter(|app| app.capabilities().live_providers) {
         if !state
             .db
             .should_auto_extract_config_snippet(app_type.as_str())
@@ -467,7 +473,7 @@ mod tests {
         run_startup_imports(
             &db,
             KEY,
-            STARTUP_MCP_APPS,
+            &startup_mcp_apps(),
             || Ok(false),
             |app| {
                 imported.push(app.clone());
@@ -481,7 +487,7 @@ mod tests {
         run_startup_imports(
             &db,
             KEY,
-            STARTUP_MCP_APPS,
+            &startup_mcp_apps(),
             || Ok(false),
             |_| panic!("retired app imported"),
         )
@@ -494,7 +500,7 @@ mod tests {
         let supported: std::collections::HashSet<_> =
             AppType::all().filter(AppType::supports_mcp).collect();
         assert_eq!(
-            STARTUP_MCP_APPS
+            startup_mcp_apps()
                 .iter()
                 .cloned()
                 .collect::<std::collections::HashSet<_>>(),

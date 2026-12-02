@@ -1,4 +1,3 @@
-
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -733,7 +732,7 @@ pub fn sync_current_to_live(state: &AppState) -> Result<(), AppError> {
     }
 
     // Sync providers based on mode
-    for app_type in AppType::all() {
+    for app_type in AppType::all().filter(|app| app.capabilities().live_providers) {
         if matches!(app_type, AppType::Dsh) {
             continue;
         }
@@ -760,7 +759,7 @@ pub fn sync_current_to_live(state: &AppState) -> Result<(), AppError> {
     }
 
     // Skill sync
-    for app_type in AppType::all() {
+    for app_type in AppType::all().filter(AppType::supports_skills) {
         if let Err(e) = crate::services::skill::SkillService::sync_to_app(&state.db, &app_type) {
             log::warn!("同步 Skill 到 {app_type:?} 失败: {e}");
             failures.push(format!("skill/{}: {e}", app_type.as_str()));
@@ -940,7 +939,6 @@ pub fn import_default_config(state: &AppState, app_type: AppType) -> Result<bool
     state.db.save_provider(&app_type, &provider)?;
     state.db.set_current_provider(&app_type, &provider.id)?;
     crate::settings::set_current_provider(&app_type, Some(provider.id.as_str()))?;
-
 
     Ok(true) // 真正导入了
 }

@@ -18,6 +18,7 @@ fn capabilities_match_the_frontend_fixture() {
             ("stack", app.supports_stack()),
             ("additive", app.is_additive_mode()),
             ("mcp", app.supports_mcp()),
+            ("skills", app.supports_skills()),
             ("nativeCatalog", app.has_native_provider_catalog()),
         ] {
             assert_eq!(expected[key], json!(actual), "{} {key}", app.as_str());
