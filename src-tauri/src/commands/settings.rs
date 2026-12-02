@@ -865,10 +865,9 @@ pub async fn set_log_config(
     config: crate::proxy::types::LogConfig,
 ) -> Result<bool, String> {
     state
-        .db
-        .set_log_config(&config)
+        .proxy_service
+        .configure_logging(&config)
         .map_err(|e| e.to_string())?;
-    log::set_max_level(config.to_level_filter());
     log::info!(
         "日志配置已更新: enabled={}, level={}",
         config.enabled,

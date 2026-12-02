@@ -67,6 +67,15 @@ impl ProxyService {
     }
 
     /// 设置前端钩子（在应用初始化、AppState 包进 Arc 之后调用）。
+    pub fn configure_logging(
+        &self,
+        config: &crate::proxy_config::LogConfig,
+    ) -> Result<(), crate::error::AppError> {
+        self.db.set_log_config(config)?;
+        log::set_max_level(config.to_level_filter());
+        Ok(())
+    }
+
     pub fn set_hooks(&self, hooks: crate::runtime_hooks::FrontendHooks) {
         crate::block_on(async {
             *self.hooks.write().await = hooks;
