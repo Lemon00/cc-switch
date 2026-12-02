@@ -214,7 +214,7 @@ export function rustEdges(file, text) {
   }
   if (file.startsWith("src-tauri/src/commands/")) {
     for (const m of code.matchAll(
-      /\.\s*db\s*\.\s*(add_to_failover_queue|update_proxy_config_for_app)\s*\(/g,
+      /\.\s*db\s*\.\s*(add_to_failover_queue|update_proxy_config_for_app|set_config_snippet|set_config_snippet_cleared)\s*\(/g,
     ))
       add("db." + m[1]);
   }

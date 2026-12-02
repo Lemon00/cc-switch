@@ -21,6 +21,7 @@ pub mod live;
 #[cfg(test)]
 pub mod opencode_tests;
 pub mod reasoning;
+pub mod snippet;
 mod universal;
 pub mod usage;
 
