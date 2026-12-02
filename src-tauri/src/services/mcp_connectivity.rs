@@ -46,9 +46,11 @@ static BATCHES: LazyLock<std::sync::Mutex<HashMap<String, AbortHandle>>> =
 const LOGIN_SHELL_PATH_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(not(target_os = "windows"))]
 static LOGIN_SHELL_PATH: LazyLock<Option<String>> = LazyLock::new(|| {
-    crate::login_shell::login_shell_path(cc_switch_core::process_output::CommandDeadline::from_timeout(Some(
-        LOGIN_SHELL_PATH_TIMEOUT,
-    )))
+    crate::login_shell::login_shell_path(
+        cc_switch_core::process_output::CommandDeadline::from_timeout(Some(
+            LOGIN_SHELL_PATH_TIMEOUT,
+        )),
+    )
 });
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

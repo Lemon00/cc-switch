@@ -88,14 +88,9 @@ pub(crate) async fn refresh_all_usage_in_tray(app: &tauri::AppHandle) {
             let result = match source {
                 TrayUsageSource::ManagedCodex(account_id) => {
                     let codex_state = app.state::<crate::account_state::CodexOAuthState>();
-                    quota::codex_quota(
-                        &app_clone,
-                        &state,
-                        Some(account_id),
-                        &codex_state.0,
-                    )
-                    .await
-                    .map(|_| ())
+                    quota::codex_quota(&app_clone, &state, Some(account_id), &codex_state.0)
+                        .await
+                        .map(|_| ())
                 }
                 TrayUsageSource::ClaudeAccount(account_id) => {
                     quota::claude_quota(&app_clone, &state, account_id)
@@ -107,14 +102,11 @@ pub(crate) async fn refresh_all_usage_in_tray(app: &tauri::AppHandle) {
                         .await
                         .map(|_| ())
                 }
-                TrayUsageSource::Script => quota::provider_usage(
-                    &app_clone,
-                    &state,
-                    provider_id.clone(),
-                    app_str,
-                )
-                .await
-                .map(|_| ()),
+                TrayUsageSource::Script => {
+                    quota::provider_usage(&app_clone, &state, provider_id.clone(), app_str)
+                        .await
+                        .map(|_| ())
+                }
             };
             if let Err(e) = result {
                 log::debug!("[Tray] 刷新{log_name}供应商 {provider_id} 用量失败: {e}");

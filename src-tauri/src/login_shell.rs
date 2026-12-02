@@ -1,7 +1,9 @@
 //! Parse login-shell environment records without treating multiline values as new variables.
 
 #[cfg(not(windows))]
-use cc_switch_core::process_output::{isolate_child_process_group, wait_child_output, CommandDeadline};
+use cc_switch_core::process_output::{
+    isolate_child_process_group, wait_child_output, CommandDeadline,
+};
 
 /// Validate that the given shell name is one of the allowed shells.
 pub(crate) fn is_valid_shell(shell: &str) -> bool {

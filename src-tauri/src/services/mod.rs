@@ -5,7 +5,6 @@
 pub mod agy_account;
 pub mod backup_storage;
 pub mod balance;
-pub(crate) mod usage_refresh;
 pub mod codex_session_compression;
 pub mod config;
 pub mod dsh_account;
@@ -13,8 +12,10 @@ pub mod env_checker;
 pub mod env_manager;
 pub mod mcp_connectivity;
 pub mod profile;
+pub(crate) mod profile_events;
 pub mod speedtest;
 pub mod stream_check;
+pub(crate) mod usage_refresh;
 
 // 后端服务（核心）
 pub use cc_switch_core::services::auto_sync;

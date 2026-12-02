@@ -1,6 +1,16 @@
 //! Desktop quota queries shared by IPC and tray refresh. Each source owns its cache write-through.
-use crate::{app_config::AppType, provider::Provider, services::{ProviderService, agy_account::{AccountQuotaError, AgyAccountManager}, subscription::{query_codex_quota, CredentialStatus, SubscriptionQuota}}, store::AppState, proxy::providers::codex_oauth_auth::{CodexOAuthError, CodexOAuthManager}};
 use crate::account_state::AgyAccountState;
+use crate::{
+    app_config::AppType,
+    provider::Provider,
+    proxy::providers::codex_oauth_auth::{CodexOAuthError, CodexOAuthManager},
+    services::{
+        agy_account::{AccountQuotaError, AgyAccountManager},
+        subscription::{query_codex_quota, CredentialStatus, SubscriptionQuota},
+        ProviderService,
+    },
+    store::AppState,
+};
 use std::str::FromStr;
 use tauri::{Emitter, Manager};
 
@@ -8,7 +18,12 @@ const TEMPLATE_TYPE_TOKEN_PLAN: &str = "token_plan";
 const TEMPLATE_TYPE_BALANCE: &str = "balance";
 const TEMPLATE_TYPE_OFFICIAL_SUBSCRIPTION: &str = "official_subscription";
 
-pub(crate) async fn provider_usage(app_handle: &tauri::AppHandle, state: &AppState, provider_id: String, app: String) -> Result<crate::provider::UsageResult, String> {
+pub(crate) async fn provider_usage(
+    app_handle: &tauri::AppHandle,
+    state: &AppState,
+    provider_id: String,
+    app: String,
+) -> Result<crate::provider::UsageResult, String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
 
     //      不写失败快照、不 emit：保留上一份托盘快照，与前端 react-query reject
@@ -267,7 +282,6 @@ async fn query_provider_usage_inner(
         .map_err(|e| e.to_string())
 }
 
-
 #[cfg(test)]
 mod native_query_credentials_tests {
     use super::{resolve_coding_plan_credentials, resolve_native_credentials};
@@ -372,8 +386,12 @@ mod native_query_credentials_tests {
         assert_eq!(api_key, "sk-provider");
     }
 }
-pub(crate) async fn codex_quota(app: &tauri::AppHandle, app_state: &AppState, account_id: Option<String>, manager: &CodexOAuthManager) -> Result<SubscriptionQuota, String> {
-
+pub(crate) async fn codex_quota(
+    app: &tauri::AppHandle,
+    app_state: &AppState,
+    account_id: Option<String>,
+    manager: &CodexOAuthManager,
+) -> Result<SubscriptionQuota, String> {
     // 解析最终使用的账号 ID：显式 > 默认账号 > 无账号 (not_found)
     let resolved = match account_id {
         Some(id) => Some(id.trim().to_string()),
@@ -438,8 +456,11 @@ fn is_transient_token_error(error: &CodexOAuthError) -> bool {
     )
 }
 
-
-pub(crate) async fn claude_quota(app: &tauri::AppHandle, app_state: &AppState, account_id: String) -> Result<crate::services::subscription::ClaudeAccountQuota, String> {
+pub(crate) async fn claude_quota(
+    app: &tauri::AppHandle,
+    app_state: &AppState,
+    account_id: String,
+) -> Result<crate::services::subscription::ClaudeAccountQuota, String> {
     let account_id = account_id.trim().to_string();
     let result = crate::services::subscription::get_claude_account_quota(
         crate::config::get_app_config_dir(),
@@ -455,8 +476,11 @@ pub(crate) async fn claude_quota(app: &tauri::AppHandle, app_state: &AppState, a
     result
 }
 
-
-pub(crate) async fn subscription_quota(app: &tauri::AppHandle, state: &AppState, tool: String) -> Result<SubscriptionQuota, String> {
+pub(crate) async fn subscription_quota(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    tool: String,
+) -> Result<SubscriptionQuota, String> {
     let inner = match app.try_state::<AgyAccountState>() {
         Some(agy) if tool == "agy" => agy_quota(&agy.0, None).await,
         _ => crate::services::subscription::get_subscription_quota(&tool).await,

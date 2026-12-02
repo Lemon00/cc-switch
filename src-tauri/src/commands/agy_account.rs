@@ -1,6 +1,9 @@
 //! Antigravity 官方账号的状态与专用命令（加号、切号走授权中心的通用 `auth_*` 命令）。
 
-use crate::{account_state::AgyAccountState, services::{subscription::SubscriptionQuota, usage_refresh::agy_quota}};
+use crate::{
+    account_state::AgyAccountState,
+    services::{subscription::SubscriptionQuota, usage_refresh::agy_quota},
+};
 
 /// 切号后提醒用：在跑的 agy 还用旧账号，续期时可能把旧登录写回钥匙串。
 #[tauri::command]

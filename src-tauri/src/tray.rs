@@ -2867,7 +2867,7 @@ pub fn handle_profile_tray_event(app: &tauri::AppHandle, event_id: &str) -> bool
         // 与窗口里的项目命令同一把锁，否则窗口里 apply 收尾写指针会把这里的清除盖掉。
         let app_handle = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            let _serial = crate::commands::PROFILE_LOCK.blocking_lock();
+            let _serial = crate::services::profile_events::PROFILE_LOCK.blocking_lock();
             if let Some(app_state) = app_handle.try_state::<AppState>() {
                 if let Err(e) =
                     crate::services::profile::ProfileService::clear_current(&app_state, scope)
@@ -2902,7 +2902,7 @@ pub fn handle_profile_tray_event(app: &tauri::AppHandle, event_id: &str) -> bool
     let app_handle = app.clone();
     let profile_id = profile_id.to_string();
     tauri::async_runtime::spawn_blocking(move || {
-        let _serial = crate::commands::PROFILE_LOCK.blocking_lock();
+        let _serial = crate::services::profile_events::PROFILE_LOCK.blocking_lock();
         let Some(app_state) = app_handle.try_state::<AppState>() else {
             return;
         };
@@ -2945,7 +2945,7 @@ pub fn handle_profile_tray_event(app: &tauri::AppHandle, event_id: &str) -> bool
             .get_current_profile_id(scope.as_str())
             .ok()
             .flatten();
-        crate::commands::emit_profile_apply_events(
+        crate::services::profile_events::emit_profile_apply_events(
             &app_handle,
             app_state.inner(),
             current_id.as_deref(),

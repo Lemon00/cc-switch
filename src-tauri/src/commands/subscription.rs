@@ -21,4 +21,3 @@ pub async fn get_subscription_quota(
 ) -> Result<SubscriptionQuota, String> {
     crate::services::usage_refresh::subscription_quota(&app, &state, tool).await
 }
-

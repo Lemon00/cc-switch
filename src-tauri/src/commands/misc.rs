@@ -26,7 +26,9 @@ use crate::login_shell::{default_flag_for_shell, is_valid_shell, INSTALL_PROBE_T
 #[path = "tool_uninstall.rs"]
 mod tool_uninstall;
 #[cfg(not(target_os = "windows"))]
-use crate::login_shell::{apply_login_shell_vars, cached_login_shell_env, login_shell_env, merge_path_segments};
+use crate::login_shell::{
+    apply_login_shell_vars, cached_login_shell_env, login_shell_env, merge_path_segments,
+};
 #[path = "tool_version.rs"]
 pub(super) mod tool_version;
 use tool_discovery::*;
@@ -679,7 +681,6 @@ fn tool_display_name(tool: &str) -> &'static str {
 }
 
 // The npm distribution needs Node >=22.19. The native installer bundles its runtime.
-
 
 fn npm_install_command_for(tool: &str) -> Option<&'static str> {
     match tool {

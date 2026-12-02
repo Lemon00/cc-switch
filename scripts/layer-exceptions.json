@@ -6,8 +6,6 @@
   "crates/cc-switch-cli/src/tui/form.rs -> skill_state_write_guard": "R7: host coordinates the business write",
   "src-tauri/src/commands/failover.rs -> db.add_to_failover_queue": "R6: desktop coordinates failover",
   "src-tauri/src/commands/failover.rs -> db.update_proxy_config_for_app": "R6: desktop coordinates failover",
-  "src-tauri/src/tray.rs -> commands::PROFILE_LOCK": "R4: desktop shares a command implementation",
-  "src-tauri/src/tray.rs -> commands::emit_profile_apply_events": "R4: desktop shares a command implementation",
   "src/App.tsx -> @tauri-apps/api/core": "R5: UI imports desktop SDK directly",
   "src/App.tsx -> @tauri-apps/api/window": "R5: UI imports desktop SDK directly",
   "src/components/DatabaseUpgrade.tsx -> @tauri-apps/api/core": "R5: UI imports desktop SDK directly",

@@ -239,19 +239,19 @@ fn profile_and_universal_mutations_wait_for_their_serial_locks() {
     }
 
     while_serialized(
-        &super::profile::PROFILE_LOCK,
+        &crate::services::profile_events::PROFILE_LOCK,
         "clear_current_profile",
         super::clear_current_profile(app.state(), "claude".into()),
     )
     .unwrap();
     let profile = while_serialized(
-        &super::profile::PROFILE_LOCK,
+        &crate::services::profile_events::PROFILE_LOCK,
         "create_profile",
         super::create_profile(app.state(), "Serialized".into(), "claude".into()),
     )
     .unwrap();
     while_serialized(
-        &super::profile::PROFILE_LOCK,
+        &crate::services::profile_events::PROFILE_LOCK,
         "delete_profile",
         super::delete_profile(app.state(), profile.id),
     )
