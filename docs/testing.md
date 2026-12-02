@@ -2,6 +2,10 @@
 
 以下命令在仓库根目录执行，依据当前 `package.json`、各 crate 的 `Cargo.toml` 和测试目录核对。按修改范围选择测试；文档中的命令不构成当前工作树已全部通过的声明。
 
+## 分层检查
+
+在仓库根目录执行 `pnpm check:layers`。该命令先跑依赖规则的正反例，再核对生产代码中的具体依赖边。新增违规会报告调用文件与目标，已经消除的例外也必须从清单移除。检查包含非 Windows 条件编译的 Rust 源码，真实登录 shell、桌面窗口和托盘交互另做平台测试。[规则](../scripts/check-layers.mjs) · [例外](../scripts/layer-exceptions.json)
+
 ## 前端
 
 ```bash

@@ -1,6 +1,6 @@
 # 当前架构与模块边界
 
-核对日期：2026-11-28。对应当前工作树，功能模块编号见[模块划分](../PROJECT_MODULE_REVIEW_PLAN.md)，验证方法见[测试指南](testing.md)。
+核对日期：2026-11-28，分层边界更新于 2026-12-02。对应当前工作树，功能模块编号见[模块划分](../PROJECT_MODULE_REVIEW_PLAN.md)，验证方法见[测试指南](testing.md)。
 
 ## 运行入口与依赖
 
@@ -32,7 +32,7 @@ flowchart TD
 
 - 核心应用身份在 [app.rs](../crates/cc-switch-core/src/app.rs)，`AppType::SUPPORTED` 收敛为 5 个客户端（`claude`、`codex`、`opencode`、`dsh`、`agy`）；`AppType::persisted()` 与 `all()` 均只列出这五个变体；`is_retired` 识别历史字符串，以跳过旧记录。共享供应商身份、图标、模型、定价等规则分别有独立模块。
 - 前端 [appCapabilities.ts](../src/config/appCapabilities.ts) 提供不依赖 React 的受管应用列表（`APP_IDS`）、路由与聚合能力（`MODE_APP_IDS` / `PROXY_APP_IDS` / `STACK_APP_IDS` 面向 Claude Code 和 Codex）、MCP/Skills 能力；[appConfig.tsx](../src/config/appConfig.tsx) 负责展示配置。
-- [runtime_hooks.rs](../crates/cc-switch-core/src/runtime_hooks.rs) 组合宿主注入能力；[events.rs](../crates/cc-switch-core/src/events.rs) 表达业务事件，桌面通过 [frontend_hooks.rs](../src-tauri/src/frontend_hooks.rs) 适配 Tauri。
+- `runtime_hooks` 定义宿主端口。core 的私有装配模块用 `WeakAppState` 建立故障转移执行器。GUI 与 CLI 各自注入事件接收器、认证与可选托盘通知。[端口定义](../crates/cc-switch-core/src/runtime_hooks.rs) · [装配实现](../crates/cc-switch-core/src/composition.rs)
 - [startup.rs](../crates/cc-switch-core/src/startup.rs) 装配数据库变更观察者及本地定价同步。数据库通过 [changes.rs](../crates/cc-switch-core/src/database/changes.rs) 通知外部，不在 DAO 内直接绑定某个云同步实现。
 
 ## 读取、显式同步与缓存
@@ -60,6 +60,14 @@ SQLite 保存供应商档案、MCP、提示库、Skills 元数据、项目、用
 - 深链接先解析，再通过带 ID 的待处理项交给确认框；确认框显示后才确认消费。URL 和 Base64 字段有 256 KiB 上限，参数最多 64 个，拒绝重复参数和非法类型，合并后的地址再次校验。
 - 导入提交与导入后的缓存刷新分别处理失败，防止已落盘后因刷新报错引导重复导入。协议和资源支持范围见[深链接手册](user-manual/zh/5-faq/5.3-deeplink.md)。
 - 轻量模式销毁主窗口并持久化偏好；重新打开时恢复窗口的平台装饰和工作区尺寸。Linux AppImage 自启使用持久的启动文件路径。
+
+## 四层依赖检查与写入入口
+
+主窗口通过 `src/lib/api/` 使用 IPC，托盘面板保留独立的 `src/tray-panel/api.ts`。桌面命令和托盘共享配额查询与缓存写回、profile 写锁与通知。命令注册和启动装配集中在 `src-tauri/src/lib.rs`、`startup.rs`。CLI 直接装配 core。`pnpm check:layers` 在每个 PR 检查本地 crate 依赖、前端静态值导入环、原生 SDK 入口、桌面服务反向引用命令以及已迁移的写路径。当前 8 条 SDK 导入按文件和目标逐条登记。[例外清单](../scripts/layer-exceptions.json)
+
+core 拥有故障转移队列与开关、reasoning 元数据与备份、Skill 仓库旧值比较与写入、配置片段校验与保存。宿主可读取投影、调用已有的数据库备份接口，或把数据库交给已有 core 服务。桌面的 rectifier/optimizer 设置各调用一个配置 setter。测试可以直接用 DAO 构造夹具。桌面 crate 的兼容导出继续服务于现有调用方和集成测试。[实施记录](analysis/layer-boundaries-2026-12-results.md)
+
+新增应用时，在 core 声明原生供应商、MCP、Skills、提示词等能力。启动导入和全量同步按能力选择目标。只提供目录的应用将供应商增删改写入 SQLite。前端根据界面能力表提供操作，CLI 依据自己的应用白名单处理 `*`，用户可见性只进一步收窄这些范围。[核心能力](../crates/cc-switch-core/src/app.rs) · [CLI 白名单](../crates/cc-switch-core/src/frontend_apps.rs)
 
 ## 仍需保留的边界
 
