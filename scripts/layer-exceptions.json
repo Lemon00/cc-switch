@@ -31,8 +31,6 @@
   "src/components/DeepLinkImportHost.tsx -> @tauri-apps/api/event": "R5: UI imports desktop SDK directly",
   "src/components/FirstRunNoticeDialog.tsx -> @tauri-apps/api/app": "R5: UI imports desktop SDK directly",
   "src/components/WhatsNewNotice.tsx -> @tauri-apps/api/app": "R5: UI imports desktop SDK directly",
-  "src/components/quota/QuotaBreakdown.tsx -> src/components/quota/QuotaLines.tsx": "R2: shared quota tones live in a component",
-  "src/components/quota/QuotaLines.tsx -> src/components/quota/QuotaBreakdown.tsx": "R2: shared quota tones live in a component",
   "src/components/sessions/reader/PathChip.tsx -> @tauri-apps/api/core": "R5: UI imports desktop SDK directly",
   "src/components/sessions/reader/SessionMarkdown.tsx -> @tauri-apps/api/core": "R5: UI imports desktop SDK directly",
   "src/components/settings/AboutSection.tsx -> @tauri-apps/api/app": "R5: UI imports desktop SDK directly",

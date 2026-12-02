@@ -6,7 +6,7 @@ import {
 import { cn } from "@/lib/utils";
 import { ChevronDown } from "lucide-react";
 import type { ReactNode } from "react";
-import { TONE_TEXT } from "./QuotaLines";
+import { TONE_TEXT } from "./quotaTones";
 import type {
   QuotaBreakdown,
   QuotaBreakdownItem,

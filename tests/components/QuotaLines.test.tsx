@@ -154,7 +154,9 @@ describe("quota column refresh", () => {
         breakdown: {
           title: "存下的限额重置",
           openLabel: "查看到期时间",
-          items: [],
+          items: [
+            { key: "soon", label: "即将到期", value: "1 次", tone: "warning" },
+          ],
         },
       },
     ];
@@ -169,6 +171,7 @@ describe("quota column refresh", () => {
     fireEvent.click(weekly);
     expect(onRefresh).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole("button", { name: "查看到期时间" }));
+    expect(screen.getByText("即将到期")).toHaveClass("text-orange-500");
     expect(onRefresh).toHaveBeenCalledTimes(1);
   });
 });

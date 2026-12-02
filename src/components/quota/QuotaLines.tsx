@@ -1,3 +1,4 @@
+import { TONE_FILL, TONE_TEXT } from "./quotaTones";
 import { HoverTip } from "@/components/ui/hover-tip";
 import { cn } from "@/lib/utils";
 import { Check, Clock, RefreshCw, X } from "lucide-react";
@@ -14,23 +15,7 @@ import {
   resetText,
   type QuotaBreakdown,
   type QuotaLine,
-  type QuotaTone,
 } from "./quotaRules";
-/** 沿用 v3 的绿 / 橙 / 红：全灰时几档额度看不出差别（用户反馈） */
-export const TONE_TEXT: Record<QuotaTone, string> = {
-  normal: "text-green-600 dark:text-green-400",
-  muted: "text-fg-3",
-  warning: "text-orange-500 dark:text-orange-400",
-  danger: "text-red-500 dark:text-red-400",
-  plain: "",
-};
-export const TONE_FILL: Record<QuotaTone, string> = {
-  normal: "bg-chart-1",
-  muted: "bg-chart-1",
-  warning: "bg-warning",
-  danger: "bg-danger",
-  plain: "bg-chart-1",
-};
 /**
  * 只给数值上色（「5 小时剩余 88%」里的「88%」），档名和「剩余」跟外层的灰字；
  * 句子里没有单独的数值（用完、过期、没查到）时整句上色。className 不传时不上色
