@@ -3,13 +3,7 @@ import type { AppId } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { Terminal } from "lucide-react";
 /** 应用名：品牌名不翻译，四种语言都写原文。 */
-export const APP_DISPLAY_NAME: Record<AppId, string> = {
-  claude: "Claude Code",
-  codex: "Codex",
-  opencode: "OpenCode",
-  dsh: "DeepSeek Harness",
-  agy: "Antigravity",
-};
+export { APP_LABELS as APP_DISPLAY_NAME } from "@/config/appCapabilities";
 const APP_ICON_NAME: Record<AppId, string> = {
   claude: "claude",
   codex: "openai",

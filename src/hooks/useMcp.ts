@@ -1,5 +1,5 @@
 import { mcpApi } from "@/lib/api/mcp";
-import type { AppId } from "@/lib/api/types";
+import type { McpAppId } from "@/config/appCapabilities";
 import { invalidateQueriesAfterChange } from "@/lib/query/invalidation";
 import { runSequentialBulkAction } from "@/lib/utils/sequentialBulkAction";
 import type { McpServer, McpServersMap } from "@/types";
@@ -38,7 +38,7 @@ export function useBulkToggleMcpApp() {
       enabled,
     }: {
       serverIds: string[];
-      app: AppId;
+      app: McpAppId;
       enabled: boolean;
     }) =>
       runSequentialBulkAction(serverIds, (serverId) =>
@@ -60,7 +60,7 @@ export function useToggleMcpApp() {
       enabled,
     }: {
       serverId: string;
-      app: AppId;
+      app: McpAppId;
       enabled: boolean;
     }) => mcpApi.toggleApp(serverId, app, enabled),
     // 乐观更新：点了格子立刻翻过来，不等写完再刷新；失败时回滚
@@ -115,7 +115,7 @@ export function useDeleteMcpServer() {
 export function useResyncMcpToApps() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (apps?: AppId[]) => mcpApi.resyncToApps(apps),
+    mutationFn: (apps?: McpAppId[]) => mcpApi.resyncToApps(apps),
     onSettled: () =>
       invalidateQueriesAfterChange(queryClient, { queryKey: ["mcp", "all"] }),
   });

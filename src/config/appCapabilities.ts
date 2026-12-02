@@ -103,6 +103,7 @@ export function orderAppIds(saved: readonly string[] | undefined): AppId[] {
   return ordered;
 }
 /** App IDs shown in Skills panels. */
+export type SkillAppId = AppWithCapability<"skills">;
 export const SKILLS_APP_IDS = appsWithCapability("skills");
 export type ProxyAppId = AppWithCapability<"proxy">;
 /** Apps with a complete local gateway + failover data plane. */

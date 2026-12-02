@@ -1,25 +1,25 @@
 import { SKILLS_APP_IDS } from "@/config/appConfig";
 import { skillsApi } from "@/lib/api/skills";
-import type { AppId } from "@/lib/api/types";
+import type { SkillAppId } from "@/config/appCapabilities";
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useState } from "react";
 const STORAGE_KEY = "cc-switch:skills:install-to";
-const DEFAULT_TARGETS: AppId[] = ["claude", "codex"];
-function readStored(): AppId[] | null {
+const DEFAULT_TARGETS: SkillAppId[] = ["claude", "codex"];
+function readStored(): SkillAppId[] | null {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return null;
-    const apps = parsed.filter((app): app is AppId =>
-      SKILLS_APP_IDS.includes(app as AppId),
+    const apps = parsed.filter((app): app is SkillAppId =>
+      SKILLS_APP_IDS.includes(app as SkillAppId),
     );
     return apps.length ? apps : null;
   } catch {
     return null;
   }
 }
-function writeStored(apps: AppId[]) {
+function writeStored(apps: SkillAppId[]) {
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(apps));
   } catch {
@@ -33,9 +33,9 @@ function writeStored(apps: AppId[]) {
  * 其余应用的启用走 skillsApi.toggleApp（不用第二份 useToggleSkillApp），
  * 避免与面板 mutation 的整表乐观回滚互相踩（M06-02）。
  */
-export function useSkillInstallTargets(visibleAppIds: readonly AppId[]) {
+export function useSkillInstallTargets(visibleAppIds: readonly SkillAppId[]) {
   const queryClient = useQueryClient();
-  const [stored, setStored] = useState<AppId[]>(
+  const [stored, setStored] = useState<SkillAppId[]>(
     () => readStored() ?? DEFAULT_TARGETS,
   );
   // 只算看得见的应用；一个都不剩时退回第一个可见应用
@@ -44,7 +44,7 @@ export function useSkillInstallTargets(visibleAppIds: readonly AppId[]) {
   );
   const effective =
     targets.length > 0 ? targets : visibleAppIds.slice(0, 1).map((app) => app);
-  const setTargets = useCallback((apps: AppId[]) => {
+  const setTargets = useCallback((apps: SkillAppId[]) => {
     setStored(apps);
     writeStored(apps);
   }, []);
@@ -57,14 +57,14 @@ export function useSkillInstallTargets(visibleAppIds: readonly AppId[]) {
       id: string;
     },
   >(
-    install: (firstApp: AppId) => Promise<T[]>,
-    apps: AppId[] = effective,
+    install: (firstApp: SkillAppId) => Promise<T[]>,
+    apps: SkillAppId[] = effective,
   ) => {
     const [first, ...rest] = apps;
     const installed = await install(first ?? "claude");
     const failures: Array<{
       id: string;
-      app: AppId;
+      app: SkillAppId;
       error: unknown;
     }> = [];
     for (const skill of installed) {
