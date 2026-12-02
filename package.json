@@ -14,7 +14,8 @@
     "format:check": "prettier --check \"src/**/*.{js,jsx,ts,tsx,css,json}\"",
     "test:unit": "vitest run",
     "test:scripts": "node --test scripts/tests/release-manifests.test.mjs",
-    "test:unit:watch": "vitest watch"
+    "test:unit:watch": "vitest watch",
+    "check:layers": "node --test scripts/tests/check-layers.test.mjs && node scripts/check-layers.mjs"
   },
   "keywords": [],
   "author": "Jason Young",
