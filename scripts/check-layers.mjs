@@ -206,6 +206,12 @@ export function rustEdges(file, text) {
     ))
       add(m[1]);
   }
+  if (file.startsWith("src-tauri/src/")) {
+    for (const m of code.matchAll(
+      /\b(save_skill_repo|delete_skill_repo)\s*\(/g,
+    ))
+      add(m[1]);
+  }
   if (file.startsWith("src-tauri/src/commands/")) {
     for (const m of code.matchAll(
       /\.\s*db\s*\.\s*(add_to_failover_queue|update_proxy_config_for_app)\s*\(/g,

@@ -1,3 +1,6 @@
+// Keep the desktop library façade used by integration tests and external Rust callers.
+// New host-independent use cases belong in cc_switch_core.
+pub use account_state::{AgyAccountState, CodexOAuthState};
 pub use cc_switch_core::agy_config;
 #[cfg(all(test, unix, feature = "session-monitor"))]
 mod agy_smoke_tests;

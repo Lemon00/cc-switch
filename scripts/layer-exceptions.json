@@ -1,10 +1,10 @@
 {
-  "src/lib/clipboard.ts -> @tauri-apps/api/core": "R8: domain-specific native adapter",
-  "src/lib/frontendLogger.ts -> @tauri-apps/plugin-log": "R8: domain-specific native adapter",
-  "src/lib/modelsDev.ts -> @tauri-apps/api/core": "R8: domain-specific native adapter",
-  "src/lib/modelsDevAutoSync.ts -> @tauri-apps/api/core": "R8: domain-specific native adapter",
-  "src/lib/updater.ts -> @tauri-apps/api/app": "R8: domain-specific native adapter",
-  "src/lib/updater.ts -> @tauri-apps/plugin-updater": "R8: domain-specific native adapter",
-  "src/lib/windowActivity.ts -> @tauri-apps/api/core": "R8: domain-specific native adapter",
-  "src/lib/windowActivity.ts -> @tauri-apps/api/window": "R8: domain-specific native adapter"
+  "src/lib/clipboard.ts -> @tauri-apps/api/core": "R8 retained adapter: clipboard platform fallback",
+  "src/lib/frontendLogger.ts -> @tauri-apps/plugin-log": "R8 retained adapter: native log transport",
+  "src/lib/modelsDev.ts -> @tauri-apps/api/core": "R8 retained adapter: model catalog transport",
+  "src/lib/modelsDevAutoSync.ts -> @tauri-apps/api/core": "R8 retained adapter: background catalog update",
+  "src/lib/updater.ts -> @tauri-apps/api/app": "R8 retained adapter: native updater adapter",
+  "src/lib/updater.ts -> @tauri-apps/plugin-updater": "R8 retained adapter: native updater adapter",
+  "src/lib/windowActivity.ts -> @tauri-apps/api/core": "R8 retained adapter: window focus subscription",
+  "src/lib/windowActivity.ts -> @tauri-apps/api/window": "R8 retained adapter: window focus subscription"
 }

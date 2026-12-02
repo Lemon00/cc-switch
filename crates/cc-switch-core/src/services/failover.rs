@@ -8,13 +8,13 @@ use crate::{
 };
 use std::sync::Arc;
 
-pub struct StateFailoverExecutor {
+pub(crate) struct StateFailoverExecutor {
     state: WeakAppState,
     sink: Arc<dyn EventSink>,
     tray_refresh: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 impl StateFailoverExecutor {
-    pub fn new(
+    pub(crate) fn new(
         state: &AppState,
         sink: Arc<dyn EventSink>,
         tray_refresh: Option<Arc<dyn Fn() + Send + Sync>>,

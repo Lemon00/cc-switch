@@ -527,6 +527,20 @@ impl Default for SkillService {
 }
 
 impl SkillService {
+    /// Desktop upserts carry no expected revision. Serialize them with checked TUI edits.
+    pub fn upsert_repo(db: &Database, repo: &SkillRepo) -> Result<()> {
+        Self::validate_repo_ref(&repo.owner, &repo.name, &repo.branch)?;
+        let _guard = skill_state_write_guard();
+        db.save_skill_repo(repo)?;
+        Ok(())
+    }
+
+    pub fn delete_repo(db: &Database, owner: &str, name: &str) -> Result<()> {
+        let _guard = skill_state_write_guard();
+        db.delete_skill_repo(owner, name)?;
+        Ok(())
+    }
+
     /// Compare the catalog entry and write under the existing process-local skill lock.
     pub fn save_repo_checked(
         db: &Database,
