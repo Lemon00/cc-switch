@@ -12,6 +12,7 @@ mod codex_history_migration;
 pub use cc_switch_core::codex_rollout_file;
 pub use cc_switch_core::codex_state_db;
 mod commands;
+mod account_state;
 mod frontend_hooks;
 mod login_shell;
 pub use cc_switch_core::config;

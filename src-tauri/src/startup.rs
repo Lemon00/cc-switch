@@ -550,7 +550,7 @@ fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> 
 
     // 初始化 CodexOAuthManager (ChatGPT Plus/Pro 反代)
     {
-        use commands::CodexOAuthState;
+        use crate::account_state::CodexOAuthState;
 
         let codex_oauth_manager = app.state::<AppState>().codex_oauth_manager.clone();
         app.manage(CodexOAuthState(codex_oauth_manager));
@@ -561,7 +561,7 @@ fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> 
     {
         use crate::services::agy_account::AgyAccountManager;
         let manager = AgyAccountManager::new(crate::config::get_app_config_dir());
-        app.manage(commands::AgyAccountState(Arc::new(manager)));
+        app.manage(crate::account_state::AgyAccountState(Arc::new(manager)));
     }
 
     // Claude Code 官方订阅账号（授权中心加号；每个账号一个 CLAUDE_CONFIG_DIR）

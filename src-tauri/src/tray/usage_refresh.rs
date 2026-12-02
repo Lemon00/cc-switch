@@ -6,6 +6,7 @@ use super::{
 };
 use crate::app_config::AppType;
 use crate::provider::Provider;
+use crate::services::usage_refresh as quota;
 use crate::store::AppState;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -86,29 +87,29 @@ pub(crate) async fn refresh_all_usage_in_tray(app: &tauri::AppHandle) {
         usage_futures.push(async move {
             let result = match source {
                 TrayUsageSource::ManagedCodex(account_id) => {
-                    let codex_state = app.state::<crate::commands::CodexOAuthState>();
-                    crate::commands::get_codex_oauth_quota(
-                        app_clone,
-                        state,
+                    let codex_state = app.state::<crate::account_state::CodexOAuthState>();
+                    quota::codex_quota(
+                        &app_clone,
+                        &state,
                         Some(account_id),
-                        codex_state,
+                        &codex_state.0,
                     )
                     .await
                     .map(|_| ())
                 }
                 TrayUsageSource::ClaudeAccount(account_id) => {
-                    crate::commands::get_claude_account_quota(app_clone, state, account_id)
+                    quota::claude_quota(&app_clone, &state, account_id)
                         .await
                         .map(|_| ())
                 }
                 TrayUsageSource::Subscription => {
-                    crate::commands::get_subscription_quota(app_clone, state, app_str)
+                    quota::subscription_quota(&app_clone, &state, app_str)
                         .await
                         .map(|_| ())
                 }
-                TrayUsageSource::Script => crate::commands::queryProviderUsage(
-                    app_clone,
-                    state,
+                TrayUsageSource::Script => quota::provider_usage(
+                    &app_clone,
+                    &state,
                     provider_id.clone(),
                     app_str,
                 )
@@ -199,9 +200,9 @@ pub(crate) async fn refresh_panel_provider_usage(app: &tauri::AppHandle) {
     let queries = due.into_iter().map(|(app_type, provider_id)| {
         let app = app.clone();
         async move {
-            let result = crate::commands::queryProviderUsage(
-                app.clone(),
-                app.state::<AppState>(),
+            let result = quota::provider_usage(
+                &app,
+                &app.state::<AppState>(),
                 provider_id.clone(),
                 app_type.as_str().to_string(),
             )

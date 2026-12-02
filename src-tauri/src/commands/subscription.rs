@@ -1,7 +1,5 @@
-use std::str::FromStr;
-use tauri::{Emitter, Manager, State};
+use tauri::State;
 
-use crate::app_config::AppType;
 use crate::services::subscription::SubscriptionQuota;
 use crate::store::AppState;
 
@@ -21,25 +19,6 @@ pub async fn get_subscription_quota(
     state: State<'_, AppState>,
     tool: String,
 ) -> Result<SubscriptionQuota, String> {
-    let inner = match app.try_state::<crate::commands::AgyAccountState>() {
-        Some(agy) if tool == "agy" => crate::commands::agy_account::agy_quota(&agy.0, None).await,
-        _ => crate::services::subscription::get_subscription_quota(&tool).await,
-    };
-    if let Ok(snapshot) = &inner {
-        if let Ok(app_type) = AppType::from_str(&tool) {
-            let payload = serde_json::json!({
-                "kind": "subscription",
-                "appType": app_type.as_str(),
-                "data": snapshot,
-            });
-            if let Err(e) = app.emit("usage-cache-updated", payload) {
-                log::error!("emit usage-cache-updated (subscription) 失败: {e}");
-            }
-            state
-                .usage_cache
-                .put_subscription(app_type, snapshot.clone());
-            crate::tray::schedule_tray_refresh(&app);
-        }
-    }
-    inner
+    crate::services::usage_refresh::subscription_quota(&app, &state, tool).await
 }
+

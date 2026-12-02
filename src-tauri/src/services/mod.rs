@@ -5,6 +5,7 @@
 pub mod agy_account;
 pub mod backup_storage;
 pub mod balance;
+pub(crate) mod usage_refresh;
 pub mod codex_session_compression;
 pub mod config;
 pub mod dsh_account;

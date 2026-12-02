@@ -27,7 +27,7 @@ pub struct TauriOAuthStateProvider(pub tauri::AppHandle);
 impl OAuthStateProvider for TauriOAuthStateProvider {
     fn codex_oauth(&self) -> Option<Arc<CodexOAuthManager>> {
         self.0
-            .try_state::<crate::commands::codex_oauth::CodexOAuthState>()
+            .try_state::<crate::account_state::CodexOAuthState>()
             .map(|s| s.0.clone())
     }
 }

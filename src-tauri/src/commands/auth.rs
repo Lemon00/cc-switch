@@ -1,9 +1,9 @@
 use tauri::State;
 
 use crate::app_config::AppType;
-use crate::commands::agy_account::AgyAccountState;
+use crate::account_state::AgyAccountState;
 use crate::commands::claude_account::ClaudeAccountState;
-use crate::commands::codex_oauth::CodexOAuthState;
+use crate::account_state::CodexOAuthState;
 
 use crate::proxy::providers::codex_oauth_auth::{
     CodexAccountSummary, CodexDeviceCodeResponse, CodexOAuthError,

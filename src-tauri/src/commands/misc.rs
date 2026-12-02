@@ -1119,7 +1119,7 @@ fn wsl_distro_from_path(path: &Path) -> Option<String> {
 #[tauri::command]
 pub async fn open_provider_terminal(
     state: State<'_, crate::store::AppState>,
-    agy_accounts: State<'_, crate::commands::AgyAccountState>,
+    agy_accounts: State<'_, crate::account_state::AgyAccountState>,
     app: String,
     #[allow(non_snake_case)] providerId: String,
     cwd: Option<String>,
