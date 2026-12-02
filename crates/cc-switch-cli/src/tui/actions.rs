@@ -329,12 +329,7 @@ pub(super) fn execute(action: Action, state: &AppState, app: &AppType) -> Result
             "技能已更新".into()
         }
         Action::DeleteRepo(repo) => {
-            let _guard = cc_switch_core::services::skill::skill_state_write_guard();
-            let current = call!(state.db.get_skill_repos())
-                .into_iter()
-                .find(|r| r.owner == repo.owner && r.name == repo.name);
-            same(&current, &repo)?;
-            call!(state.db.delete_skill_repo(&repo.owner, &repo.name));
+            call!(SkillService::delete_repo_checked(&state.db, &repo));
             "仓库已移除，已安装的技能保留".into()
         }
         Action::Backup => match call!(state.db.backup_database_file()) {

@@ -1,8 +1,4 @@
 {
-  "crates/cc-switch-cli/src/tui/actions.rs -> delete_skill_repo": "R7: host coordinates the business write",
-  "crates/cc-switch-cli/src/tui/actions.rs -> skill_state_write_guard": "R7: host coordinates the business write",
-  "crates/cc-switch-cli/src/tui/form.rs -> save_skill_repo": "R7: host coordinates the business write",
-  "crates/cc-switch-cli/src/tui/form.rs -> skill_state_write_guard": "R7: host coordinates the business write",
   "src/lib/clipboard.ts -> @tauri-apps/api/core": "R8: domain-specific native adapter",
   "src/lib/frontendLogger.ts -> @tauri-apps/plugin-log": "R8: domain-specific native adapter",
   "src/lib/modelsDev.ts -> @tauri-apps/api/core": "R8: domain-specific native adapter",

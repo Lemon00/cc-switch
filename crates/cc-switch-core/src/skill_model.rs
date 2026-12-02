@@ -28,7 +28,7 @@ pub enum SkillStorageLocation {
 }
 
 /// 仓库配置
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillRepo {
     /// GitHub 用户/组织名
     pub owner: String,

@@ -302,21 +302,8 @@ impl Form {
                     branch: self.fields[2].value.trim().into(),
                     enabled: self.fields[3].value == "true",
                 };
-                SkillService::validate_repo_ref(&repo.owner, &repo.name, &repo.branch)
+                SkillService::save_repo_checked(&state.db, &repo, original.as_ref())
                     .map_err(|e| e.to_string())?;
-                let _guard = cc_switch_core::services::skill::skill_state_write_guard();
-                let current = state
-                    .db
-                    .get_skill_repos()
-                    .map_err(|e| e.to_string())?
-                    .into_iter()
-                    .find(|r| r.owner == repo.owner && r.name == repo.name);
-                if serde_json::to_value(&current).unwrap()
-                    != serde_json::to_value(original).unwrap()
-                {
-                    return Err("仓库已存在或被其他窗口修改，请刷新".into());
-                }
-                state.db.save_skill_repo(&repo).map_err(|e| e.to_string())?;
             }
             Kind::Zip => return Err("ZIP 安装需要指定应用".into()),
         }

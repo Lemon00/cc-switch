@@ -527,6 +527,37 @@ impl Default for SkillService {
 }
 
 impl SkillService {
+    /// Compare the catalog entry and write under the existing process-local skill lock.
+    pub fn save_repo_checked(
+        db: &Database,
+        repo: &SkillRepo,
+        expected: Option<&SkillRepo>,
+    ) -> Result<()> {
+        Self::validate_repo_ref(&repo.owner, &repo.name, &repo.branch)?;
+        let _guard = skill_state_write_guard();
+        if Self::current_repo(db, repo)?.as_ref() != expected {
+            anyhow::bail!("仓库已存在或被其他窗口修改，请刷新");
+        }
+        db.save_skill_repo(repo)?;
+        Ok(())
+    }
+
+    pub fn delete_repo_checked(db: &Database, expected: &SkillRepo) -> Result<()> {
+        let _guard = skill_state_write_guard();
+        if Self::current_repo(db, expected)?.as_ref() != Some(expected) {
+            anyhow::bail!("此项目已被其他窗口修改或删除，请刷新后重试");
+        }
+        db.delete_skill_repo(&expected.owner, &expected.name)?;
+        Ok(())
+    }
+
+    fn current_repo(db: &Database, key: &SkillRepo) -> Result<Option<SkillRepo>> {
+        Ok(db
+            .get_skill_repos()?
+            .into_iter()
+            .find(|repo| repo.owner == key.owner && repo.name == key.name))
+    }
+
     fn inspect_skill_destination(
         source: &Path,
         destination: &Path,
