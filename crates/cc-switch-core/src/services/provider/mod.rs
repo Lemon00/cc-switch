@@ -4940,6 +4940,9 @@ impl ProviderService {
 
     pub fn current(state: &AppState, app_type: AppType) -> Result<String, AppError> {
         // Additive mode apps have no "current" provider concept
+        if !app_type.capabilities().live_providers {
+            return Ok(String::new());
+        }
         if app_type.is_additive_mode() {
             return Ok(String::new());
         }
@@ -5022,6 +5025,9 @@ impl ProviderService {
         provider: Provider,
         add_to_live: bool,
     ) -> Result<bool, AppError> {
+        if !app_type.capabilities().live_providers {
+            return Self::add_without_switching(state, app_type, provider);
+        }
         let _native_guard = lock_native_provider_operations(state, &app_type);
 
         let mut provider = provider;
@@ -5557,6 +5563,16 @@ impl ProviderService {
         if !provider_id_changed {
             EditorSaveKind::Update.validate_target(state, &app_type, &original_id)?;
         }
+        if !app_type.capabilities().live_providers {
+            if provider_id_changed {
+                return Err(AppError::InvalidInput(
+                    "Catalog provider IDs cannot be changed".into(),
+                ));
+            }
+            Self::prepare_new_provider(&app_type, &mut provider)?;
+            state.db.save_provider(&app_type, &provider)?;
+            return Ok(true);
+        }
         // Normalize Claude model keys
         Self::normalize_provider_if_claude(&app_type, &mut provider);
         Self::validate_provider_settings(&app_type, &provider)?;
@@ -5833,6 +5849,10 @@ impl ProviderService {
 
     pub fn delete(state: &AppState, app_type: AppType, id: &str) -> Result<(), AppError> {
         let _native_guard = lock_native_provider_operations(state, &app_type);
+        if !app_type.capabilities().live_providers {
+            let _guard = crate::mode::controller::lock_settled_blocking(state, &app_type)?;
+            return state.db.delete_provider(&app_type, id);
+        }
         if state.db.get_unreadable_provider(&app_type, id)?.is_some() {
             return Self::delete_unreadable(state, &app_type, id);
         }
@@ -6027,6 +6047,12 @@ impl ProviderService {
     /// - 直连模式：切换式应用只替换客户端文件里的关键字段（不回填），文件和指针在同一个
     ///   操作里提交；累加式应用按各自的规则写入。
     pub fn switch(state: &AppState, app_type: AppType, id: &str) -> Result<SwitchResult, AppError> {
+        if !app_type.capabilities().live_providers {
+            return Err(AppError::InvalidInput(format!(
+                "{} only supports the provider catalog",
+                app_type.as_str()
+            )));
+        }
         let app = app_type.as_str().to_string();
         let result = Self::switch_inner(state, app_type, id);
         match &result {
