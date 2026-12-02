@@ -1,4 +1,6 @@
 //! A shared failover use case for every host, with weak state ownership.
+pub mod queue;
+
 use crate::{
     events::EventSink,
     runtime_hooks::{FailoverExecutor, FailoverFuture, FailoverRequest},

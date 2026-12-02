@@ -1169,7 +1169,7 @@ async fn switch_route_checked(
 }
 
 /// Caller holds lock_settled until the failover toggle has been persisted.
-pub async fn switch_route_for_failover_locked(
+pub(crate) async fn switch_route_for_failover_locked(
     state: &AppState,
     app: &AppType,
     provider_id: &str,
@@ -3023,6 +3023,93 @@ mod mode_tests {
         crate::mode::operation::recover_on_startup(&state.db);
         assert_eq!(direct(&state, &AppType::Claude).as_deref(), Some("b"));
         assert_eq!(settings()["env"]["ANTHROPIC_AUTH_TOKEN"], b_token(&state));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn failover_toggle_seeds_p1_and_retains_queue_when_disabled() {
+        use crate::services::failover::queue;
+        let _home = Home::new();
+        seed_settings(USER_SETTINGS);
+        let app = AppType::Claude;
+        let state = state_with(app.clone(), &stack_rows(), "a").await;
+        assert!(queue::set_enabled(&state, "claude", true, |_| panic!(
+            "unexpected notification"
+        ))
+        .await
+        .is_err());
+        assert!(state.db.get_failover_queue(&app).unwrap().is_empty());
+        enter(&state, &app, false).await.unwrap();
+        let mut notifications = Vec::new();
+        for enabled in [true, false] {
+            queue::set_enabled(&state, "claude", enabled, |p1| {
+                notifications.push(p1.map(str::to_owned))
+            })
+            .await
+            .unwrap();
+            assert_eq!(queue::enabled(&state, "claude").await.unwrap(), enabled);
+            assert_eq!(
+                state.db.get_failover_queue(&app).unwrap()[0].provider_id,
+                "a"
+            );
+        }
+        assert_eq!(notifications, vec![Some("a".into()), None]);
+        exit(&state, &app).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn failover_toggle_switch_failure_compensates_only_the_new_queue_item() {
+        use crate::services::failover::queue;
+        let _home = Home::new();
+        seed_settings(USER_SETTINGS);
+        let app = AppType::Claude;
+        let state = state_with(app.clone(), &stack_rows(), "a").await;
+        enter(&state, &app, true).await.unwrap();
+        for reject_undo in [false, true] {
+            if reject_undo {
+                state.db.conn.lock().unwrap().execute_batch("CREATE TRIGGER reject_undo BEFORE UPDATE OF in_failover_queue ON providers WHEN NEW.in_failover_queue = 0 BEGIN SELECT RAISE(ABORT, 'undo failed'); END;").unwrap();
+            }
+            let error = queue::set_enabled(&state, "claude", true, |_| {
+                panic!("unexpected notification")
+            })
+            .await
+            .unwrap_err();
+            assert!(error.contains("聚合模式"), "{error}");
+            assert_eq!(
+                state.db.get_failover_queue(&app).unwrap().len(),
+                usize::from(reject_undo)
+            );
+            assert!(!queue::enabled(&state, "claude").await.unwrap());
+            assert_eq!(in_use(&state, &app).as_deref(), Some("a"));
+        }
+        exit(&state, &app).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn failover_toggle_save_failure_leaves_switched_route_and_queue() {
+        use crate::services::failover::queue;
+        let _home = Home::new();
+        seed_settings(USER_SETTINGS);
+        let app = AppType::Claude;
+        let state = state_with(app.clone(), &stack_rows(), "a").await;
+        enter(&state, &app, false).await.unwrap();
+        queue::add(&state, "claude", "kimi").unwrap();
+        state.db.conn.lock().unwrap().execute_batch("CREATE TRIGGER reject_enable BEFORE UPDATE OF auto_failover_enabled ON proxy_config WHEN NEW.auto_failover_enabled = 1 BEGIN SELECT RAISE(ABORT, 'save failed'); END;").unwrap();
+        let error = queue::set_enabled(&state, "claude", true, |_| {
+            panic!("unexpected notification")
+        })
+        .await
+        .unwrap_err();
+        assert!(error.contains("save failed"), "{error}");
+        assert!(!queue::enabled(&state, "claude").await.unwrap());
+        assert_eq!(in_use(&state, &app).as_deref(), Some("kimi"));
+        assert_eq!(
+            state.db.get_failover_queue(&app).unwrap()[0].provider_id,
+            "kimi"
+        );
+        exit(&state, &app).await.unwrap();
     }
 
     #[tokio::test]
