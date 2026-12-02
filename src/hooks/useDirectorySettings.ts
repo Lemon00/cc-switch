@@ -6,7 +6,7 @@ import {
 } from "@/config/directoryApps";
 import { settingsApi } from "@/lib/api";
 import { toast } from "@/lib/toast";
-import { homeDir, join } from "@tauri-apps/api/path";
+import { homeDir, join } from "@/lib/api/desktopPaths";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { SettingsFormState } from "./useSettingsForm";

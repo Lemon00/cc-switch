@@ -94,8 +94,8 @@ import { deepClone } from "@/utils/deepClone";
 import { isTextEditableTarget } from "@/utils/domUtils";
 import { extractErrorMessage } from "@/utils/errorUtils";
 import { useQueryClient } from "@tanstack/react-query";
-import { invoke } from "@tauri-apps/api/core";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { startupApi } from "@/lib/api/startup";
+import { getCurrentWindow } from "@/lib/api/desktopWindow";
 import { KeyRound, MoreHorizontal, Plus, Search } from "lucide-react";
 import {
   lazy,
@@ -568,7 +568,7 @@ function App() {
   useEffect(() => {
     const checkMigration = async () => {
       try {
-        const migrated = await invoke<boolean>("get_migration_result");
+        const migrated = await startupApi.migrationResult();
         if (migrated) {
           toast.success(
             t("migration.success", { defaultValue: "配置迁移成功" }),
@@ -584,10 +584,7 @@ function App() {
   useEffect(() => {
     const checkSkillsMigration = async () => {
       try {
-        const result = await invoke<{
-          count: number;
-          error?: string;
-        } | null>("get_skills_migration_result");
+        const result = await startupApi.skillsMigrationResult();
         if (result?.error) {
           toast.error(t("migration.skillsFailed"), {
             description: t("migration.skillsFailedDescription"),

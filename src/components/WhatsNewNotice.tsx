@@ -9,7 +9,7 @@ import {
   type WhatsNewEntry,
 } from "@/lib/whatsNew";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { getVersion } from "@tauri-apps/api/app";
+import { getVersion } from "@/lib/api/desktopApp";
 import {
   lazy,
   Suspense,

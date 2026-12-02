@@ -15,10 +15,10 @@ import { queryClient } from "@/lib/query";
 import { localUsageQueryFilters } from "@/lib/query/usage";
 import { initializeWindowActivity } from "@/lib/windowActivity";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import { message } from "@tauri-apps/plugin-dialog";
-import { exit } from "@tauri-apps/plugin-process";
+import { startupApi, type ConfigLoadErrorPayload } from "@/lib/api/startup";
+import { listen } from "@/lib/api/desktopEvents";
+import { message } from "@/lib/api/startupDialog";
+import { exit } from "@/lib/api/startupDialog";
 import { MotionConfig } from "framer-motion";
 import { FrontendErrorBoundary } from "./components/FrontendErrorBoundary";
 import i18n, { syncLanguageFromSettings } from "./i18n";
@@ -45,13 +45,6 @@ try {
 }
 const root = ReactDOM.createRoot(document.getElementById("root")!);
 let fatalStartupError = false;
-// 配置加载错误payload类型
-interface ConfigLoadErrorPayload {
-  path?: string;
-  error?: string;
-  /** "db_version_too_new" 表示数据库版本过新，渲染应用内升级恢复界面 */
-  kind?: string;
-}
 /**
  * 处理配置加载失败：显示错误消息并强制退出应用
  * 不给用户"取消"选项，因为配置损坏时应用无法正常运行
@@ -120,7 +113,7 @@ async function bootstrap() {
   root.render(<div role="status">{i18n.t("common.loading")}</div>);
   let initError: ConfigLoadErrorPayload | null;
   try {
-    initError = await invoke<ConfigLoadErrorPayload | null>("get_init_error");
+    initError = await startupApi.initError();
   } catch (error) {
     reportFrontendError("get_init_error", error);
     // 无法确认后端状态时也不挂载会调用业务 IPC 的组件。

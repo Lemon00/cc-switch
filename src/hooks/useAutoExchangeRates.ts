@@ -4,7 +4,7 @@ import {
 } from "@/components/usage/format";
 import { usageApi } from "@/lib/api";
 import type { UsageDisplaySettings } from "@/types";
-import { isTauri } from "@tauri-apps/api/core";
+import { isTauri } from "@/lib/api/desktopApp";
 import { useEffect, useRef } from "react";
 /**
  * 自动模式的汇率：缓存过期时取一次并写回设置。

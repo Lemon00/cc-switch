@@ -3,7 +3,7 @@ import { cleanupTauriListener } from "@/lib/tauriEventCleanup";
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import { extractErrorMessage } from "@/utils/errorUtils";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWindow } from "@/lib/api/desktopWindow";
 import { Maximize2, Minimize2, Minus, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";

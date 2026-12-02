@@ -7,7 +7,7 @@ import { settingsApi } from "@/lib/api";
 import { toast } from "@/lib/toast";
 import { WHATS_NEW_ENTRIES, entriesUpTo } from "@/lib/whatsNew";
 import { extractErrorMessage } from "@/utils/errorUtils";
-import { getVersion } from "@tauri-apps/api/app";
+import { getVersion } from "@/lib/api/desktopApp";
 import {
   Download,
   ExternalLink,

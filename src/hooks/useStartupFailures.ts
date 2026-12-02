@@ -1,7 +1,7 @@
 import { proxyApi } from "@/lib/api/proxy";
 import { cleanupTauriListener } from "@/lib/tauriEventCleanup";
 import type { StartupAttachFailure } from "@/types/proxy";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { listen, type UnlistenFn } from "@/lib/api/desktopEvents";
 import { useEffect, useState } from "react";
 /** 先订阅、再读持久快照，覆盖后台恢复晚于界面挂载和事件早到的情况。 */
 export function useStartupFailures() {

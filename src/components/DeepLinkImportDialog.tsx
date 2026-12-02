@@ -37,7 +37,7 @@ import {
   riskI18nKey,
 } from "@/utils/deeplinkRisk";
 import { useQueryClient } from "@tanstack/react-query";
-import { listen } from "@tauri-apps/api/event";
+import { listen } from "@/lib/api/desktopEvents";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {

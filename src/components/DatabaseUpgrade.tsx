@@ -1,8 +1,9 @@
 import { Button } from "@/components/ui/button";
 import { cleanupTauriListener } from "@/lib/tauriEventCleanup";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import { exit } from "@tauri-apps/plugin-process";
+import { startupApi } from "@/lib/api/startup";
+import { settingsApi } from "@/lib/api/settings";
+import { listen } from "@/lib/api/desktopEvents";
+import { exit } from "@/lib/api/startupDialog";
 import {
   AlertTriangle,
   Database,
@@ -63,9 +64,7 @@ export function DatabaseUpgrade({ payload }: DatabaseUpgradeProps) {
     let cancelled = false;
     (async () => {
       try {
-        const version = await invoke<string | null>(
-          "check_app_update_available",
-        );
+        const version = await startupApi.availableUpdate();
         if (cancelled) return;
         if (version) {
           setAvailableVersion(version);
@@ -115,7 +114,7 @@ export function DatabaseUpgrade({ payload }: DatabaseUpgradeProps) {
       }
       unlistenRef.current = stop;
       // 成功时后端会下载+安装+重启，不会返回；返回 false 表示无可用更新。
-      const updating = await invoke<boolean>("install_update_and_restart");
+      const updating = await settingsApi.installUpdateAndRestart();
       if (!updating && mountedRef.current) {
         // 竞态：检查时有更新、安装时已无 → 按不兼容处理
         setPhase("incompatible");
@@ -291,7 +290,7 @@ export function DatabaseUpgrade({ payload }: DatabaseUpgradeProps) {
               className="gap-2"
               onClick={() =>
                 void runRecoveryAction(() =>
-                  invoke("open_external", { url: RELEASES_URL }),
+                  settingsApi.openExternal(RELEASES_URL),
                 )
               }
             >
@@ -304,7 +303,7 @@ export function DatabaseUpgrade({ payload }: DatabaseUpgradeProps) {
             variant="outline"
             className="gap-2"
             onClick={() =>
-              void runRecoveryAction(() => invoke("open_app_config_folder"))
+              void runRecoveryAction(() => settingsApi.openAppConfigFolder())
             }
             disabled={phase === "updating"}
           >

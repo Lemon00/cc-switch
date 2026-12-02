@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { setWindowTheme } from "@/lib/api/desktopWindow";
 import React, {
   createContext,
   useContext,
@@ -109,7 +109,7 @@ export function ThemeProvider({
     const updateNativeTheme = async (nativeTheme: string) => {
       if (isCancelled) return;
       try {
-        await invoke("set_window_theme", { theme: nativeTheme });
+        await setWindowTheme(nativeTheme);
       } catch (e) {
         // Ignore errors (e.g., when not running in Tauri)
         console.debug("Failed to set native window theme:", e);

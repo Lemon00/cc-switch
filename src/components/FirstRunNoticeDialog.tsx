@@ -11,7 +11,7 @@ import { settingsApi } from "@/lib/api";
 import { useSettingsQuery } from "@/lib/query";
 import { markSeen } from "@/lib/whatsNew";
 import { useQueryClient } from "@tanstack/react-query";
-import { getVersion } from "@tauri-apps/api/app";
+import { getVersion } from "@/lib/api/desktopApp";
 import { Sparkles } from "lucide-react";
 import { useTranslation } from "react-i18next";
 /** 首次运行欢迎提示：仅当后端启动阶段保留 firstRunNoticeConfirmed 为空时弹出。 */

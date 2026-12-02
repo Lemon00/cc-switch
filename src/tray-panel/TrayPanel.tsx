@@ -5,7 +5,7 @@ import { cleanupTauriListener } from "@/lib/tauriEventCleanup";
 import { cn } from "@/lib/utils";
 import type { AppMode } from "@/types/proxy";
 import { useQueryClient } from "@tanstack/react-query";
-import { listen } from "@tauri-apps/api/event";
+import { listen } from "@/lib/api/desktopEvents";
 import i18n from "i18next";
 import { supportedLanguage } from "@/i18n/language";
 import {

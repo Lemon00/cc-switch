@@ -2,8 +2,8 @@ import { APP_IDS } from "@/config/appCapabilities";
 import type { AppId } from "@/lib/api/types";
 import { SETTINGS_SECTIONS, type SettingsSection } from "@/lib/navigation";
 import { cleanupTauriListener } from "@/lib/tauriEventCleanup";
-import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { trayNavigationApi, type RawTrayNavigation } from "@/lib/api/trayNavigation";
+import { listen, type UnlistenFn } from "@/lib/api/desktopEvents";
 import { useEffect, useRef } from "react";
 /** 托盘让主界面去的地方（后端 `tray::TrayNavigation`）。 */
 export interface TrayNavigation {
@@ -11,12 +11,6 @@ export interface TrayNavigation {
   section?: SettingsSection;
   /** `needsRoute`：弹「需要路由」对话框；`add`：开始添加供应商 */
   intent?: "needsRoute" | "add";
-  providerId?: string;
-}
-interface RawTrayNavigation {
-  app?: string;
-  section?: string;
-  intent?: string;
   providerId?: string;
 }
 export function parseTrayNavigation(
@@ -57,9 +51,7 @@ export function useTrayNavigation(
         do {
           takeAgain = false;
           try {
-            const raw = await invoke<RawTrayNavigation | null>(
-              "take_tray_navigation",
-            );
+            const raw = await trayNavigationApi.take();
             const navigation = parseTrayNavigation(raw);
             if (navigation && !disposed) handlerRef.current(navigation);
           } catch (error) {
@@ -97,7 +89,7 @@ export function useTrayAppPageSeen(app: AppId | null): void {
   useEffect(() => {
     if (!app) return;
     const report = () => {
-      invoke("tray_app_page_seen", { appType: app }).catch((error) =>
+      trayNavigationApi.pageSeen(app).catch((error) =>
         console.error("Failed to report app page to tray", error),
       );
     };

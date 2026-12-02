@@ -1,7 +1,7 @@
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import { markdownLanguage } from "@codemirror/lang-markdown";
-import { invoke } from "@tauri-apps/api/core";
+import { openNativeLink } from "@/lib/api/desktopWindow";
 import { ArrowUpRight } from "lucide-react";
 import {
   createContext,
@@ -533,7 +533,7 @@ export const hasHighlightableMarkdownMatch = (
 // ---------------------------------------------------------------------------
 /** 默认的外链打开：后端 `open_external` 只放行 http/https/mailto */
 export const openSessionLink = async (url: string) => {
-  await invoke("open_external", { url });
+  await openNativeLink(url);
 };
 interface MarkdownActions {
   openLink: (url: string) => void;

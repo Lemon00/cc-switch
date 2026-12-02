@@ -23,7 +23,7 @@ import { useSettingsQuery } from "@/lib/query";
 import { cn } from "@/lib/utils";
 import type { VisibleApps } from "@/types";
 import { useQuery } from "@tanstack/react-query";
-import { getVersion } from "@tauri-apps/api/app";
+import { getVersion } from "@/lib/api/desktopApp";
 import {
   ArrowLeft,
   BookOpen,

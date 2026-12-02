@@ -5,6 +5,7 @@ import type {
   WebDavSyncSettings,
 } from "@/types";
 import { invoke } from "@tauri-apps/api/core";
+import { openNativeLink } from "./desktopWindow";
 import type { AppId } from "./types";
 export interface ConfigTransferResult {
   success: boolean;
@@ -236,7 +237,7 @@ export const settingsApi = {
     } catch {
       throw new Error("Invalid URL");
     }
-    await invoke("open_external", { url });
+    await openNativeLink(url);
   },
   async setAutoLaunch(enabled: boolean): Promise<boolean> {
     return await invoke("set_auto_launch", { enabled });

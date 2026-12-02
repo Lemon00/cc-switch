@@ -1,6 +1,6 @@
 import { cleanupTauriListener } from "@/lib/tauriEventCleanup";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { deeplinkApi } from "@/lib/api/deeplink";
+import { listen } from "@/lib/api/desktopEvents";
 import { lazy, Suspense, useEffect, useState } from "react";
 
 const Dialog = lazy(() =>
@@ -18,7 +18,7 @@ export function DeepLinkImportHost() {
     };
     const listener = listen("deeplink-pending", activate);
     const checkPending = () =>
-      invoke<unknown>("peek_pending_deeplink")
+      deeplinkApi.peekPendingDeeplink()
         .then((pending) => {
           if (pending) activate();
         })
