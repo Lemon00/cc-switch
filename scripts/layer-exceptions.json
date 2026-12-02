@@ -1,5 +1,4 @@
 {
-  "crates/cc-switch-cli/src/main.rs -> save_provider": "R7: host coordinates the business write",
   "crates/cc-switch-cli/src/tui/actions.rs -> delete_skill_repo": "R7: host coordinates the business write",
   "crates/cc-switch-cli/src/tui/actions.rs -> skill_state_write_guard": "R7: host coordinates the business write",
   "crates/cc-switch-cli/src/tui/form.rs -> save_skill_repo": "R7: host coordinates the business write",

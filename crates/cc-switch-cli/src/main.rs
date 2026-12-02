@@ -40,6 +40,7 @@ use std::time::{Duration, Instant};
 
 use cc_switch_core::process_output::output_with_timeout;
 use cc_switch_core::proxy::providers::codex_oauth_auth::CodexOAuthManager;
+use cc_switch_core::services::provider::reasoning::ReasoningPatch;
 use cc_switch_core::{
     auth_state::OAuthStateProvider, events::EventSink, runtime_hooks::FrontendHooks,
 };
@@ -977,9 +978,7 @@ fn validate_command_args(args: &[String]) -> Result<(), String> {
         {
             Ok(())
         }
-        ["provider", "reasoning", _, ..] => {
-            merge_reasoning_options(&mut serde_json::json!({}), &args[3..])
-        }
+        ["provider", "reasoning", _, ..] => parse_reasoning_options(&args[3..]).map(|_| ()),
         _ => Err(format!(
             "无效命令或多余参数: {}\n{}",
             args.join(" "),
@@ -1179,26 +1178,8 @@ fn ensure_client_live(state: &AppState, app: &AppType) -> Result<(), String> {
     Ok(())
 }
 
-/// 把 `--key value` 选项合进已有的 codexChatReasoning。
-///
-/// 落地规则跟 GUI 表单一致（`ProviderForm.tsx` 里 codexChatReasoning 的归一化）：
-/// - 关思考 → `thinkingParam = "none"`（#8970：别让卡里残留的 thinking 继续注入）；
-/// - 关档位 → `effortParam = "none"`，且不带 `effortValueMode`；
-/// - 开档位 → 缺省补 `reasoning_effort`（已声明 `reasoning.effort` 时保留）/ `passthrough`。
-///
-/// 显式给的 `--thinking-param` / `--effort-param` / `--effort-value-mode` 压过归一化。
-/// 出错返回 Err 而不是直接退出，方便单测。
-fn merge_reasoning_options(
-    reasoning: &mut serde_json::Value,
-    opts: &[String],
-) -> Result<(), String> {
-    let mut supports_thinking: Option<bool> = None;
-    let mut supports_effort: Option<bool> = None;
-    let mut thinking_param: Option<String> = None;
-    let mut effort_param: Option<String> = None;
-    let mut effort_value_mode: Option<String> = None;
-    let mut output_format: Option<String> = None;
-
+fn parse_reasoning_options(opts: &[String]) -> Result<ReasoningPatch, String> {
+    let mut patch = ReasoningPatch::default();
     let mut i = 0;
     while i < opts.len() {
         let (key, value) = match (opts.get(i), opts.get(i + 1)) {
@@ -1212,161 +1193,41 @@ fn merge_reasoning_options(
         };
         // 下面几个枚举和 GUI 的类型逐字对齐（src/types.ts 的 CodexChat* 一组）。
         match key {
-            "--supports-thinking" => supports_thinking = Some(parse_bool(value)?),
-            "--supports-effort" => supports_effort = Some(parse_bool(value)?),
-            "--thinking-param" => {
-                if !["thinking", "enable_thinking", "reasoning_split", "none"].contains(&value) {
-                    return Err(concat!(
-                        "thinking-param 只能是 thinking / enable_thinking / ",
-                        "reasoning_split / none"
-                    )
-                    .to_string());
-                }
-                thinking_param = Some(value.to_string());
-            }
-            "--effort-param" => {
-                if !["reasoning_effort", "reasoning.effort", "none"].contains(&value) {
-                    return Err(
-                        "effort-param 只能是 reasoning_effort / reasoning.effort / none"
-                            .to_string(),
-                    );
-                }
-                effort_param = Some(value.to_string());
-            }
-            "--effort-value-mode" => {
-                if !["passthrough", "low_high", "deepseek", "openrouter", "zen"].contains(&value) {
-                    return Err(concat!(
-                        "effort-value-mode 只能是 passthrough / low_high / deepseek / ",
-                        "openrouter / zen"
-                    )
-                    .to_string());
-                }
-                effort_value_mode = Some(value.to_string());
-            }
-            "--output-format" => {
-                if ![
-                    "auto",
-                    "reasoning_content",
-                    "reasoning",
-                    "reasoning_details",
-                    "think_tags",
-                ]
-                .contains(&value)
-                {
-                    return Err(concat!(
-                        "output-format 只能是 auto / reasoning_content / reasoning / ",
-                        "reasoning_details / think_tags"
-                    )
-                    .to_string());
-                }
-                output_format = Some(value.to_string());
-            }
+            "--supports-thinking" => patch.supports_thinking = Some(parse_bool(value)?),
+            "--supports-effort" => patch.supports_effort = Some(parse_bool(value)?),
+            "--thinking-param" => patch.set_thinking_param(value)?,
+            "--effort-param" => patch.set_effort_param(value)?,
+            "--effort-value-mode" => patch.set_effort_value_mode(value)?,
+            "--output-format" => patch.set_output_format(value)?,
             other => return Err(format!("未知 reasoning 选项: {other}")),
         }
         i += 2;
     }
 
-    // 库里存的不是对象（比如被手改成 null）时，按空对象重新开始，别在下面索引处 panic。
-    if !reasoning.is_object() {
-        *reasoning = serde_json::json!({});
-    }
-    // #8970 解耦：绝不由 effort 派生 thinking；显式 param 优先。
-    if let Some(v) = supports_thinking {
-        reasoning["supportsThinking"] = serde_json::json!(v);
-    }
-    if let Some(v) = supports_effort {
-        reasoning["supportsEffort"] = serde_json::json!(v);
-    }
-    if let Some(v) = thinking_param {
-        reasoning["thinkingParam"] = serde_json::json!(v);
-    } else if supports_thinking == Some(false) {
-        reasoning["thinkingParam"] = serde_json::json!("none");
-    } else if supports_thinking == Some(true) && reasoning.get("thinkingParam").is_none() {
-        reasoning["thinkingParam"] = serde_json::json!("thinking");
-    }
-    if let Some(v) = effort_param {
-        reasoning["effortParam"] = serde_json::json!(v);
-    } else if let Some(enabled) = supports_effort {
-        if enabled {
-            let keep_openrouter =
-                reasoning.get("effortParam").and_then(|v| v.as_str()) == Some("reasoning.effort");
-            reasoning["effortParam"] = serde_json::json!(if keep_openrouter {
-                "reasoning.effort"
-            } else {
-                "reasoning_effort"
-            });
-        } else {
-            reasoning["effortParam"] = serde_json::json!("none");
-        }
-    }
-    if let Some(v) = effort_value_mode {
-        reasoning["effortValueMode"] = serde_json::json!(v);
-    } else if supports_effort == Some(false) {
-        if let Some(obj) = reasoning.as_object_mut() {
-            obj.remove("effortValueMode");
-        }
-    } else if supports_effort == Some(true) && reasoning.get("effortValueMode").is_none() {
-        reasoning["effortValueMode"] = serde_json::json!("passthrough");
-    }
-    if let Some(v) = output_format {
-        reasoning["outputFormat"] = serde_json::json!(v);
-    }
-    Ok(())
+    Ok(patch)
 }
 
 fn cmd_reasoning(state: &AppState, id: &str, opts: &[String]) {
-    let mut provider = match state.db.get_provider_by_id(id, &AppType::Codex) {
-        Ok(Some(p)) => p,
-        Ok(None) => err(&format!("codex 供应商 {id} 不存在")),
-        Err(e) => err(&format!("读供应商失败: {e}")),
-    };
-    // 用 JSON 改 meta，避免 CLI 依赖未公开的 CodexChatReasoningConfig 类型名。
-    let mut meta = serde_json::to_value(provider.meta.clone().unwrap_or_default())
-        .unwrap_or(serde_json::Value::Null);
-    if meta.is_null() {
-        meta = serde_json::json!({});
-    }
-    let mut reasoning = meta
-        .get("codexChatReasoning")
-        .cloned()
-        .unwrap_or(serde_json::json!({}));
-    if opts.is_empty() {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&reasoning).unwrap_or_default()
-        );
-        return;
-    }
-    if let Err(e) = merge_reasoning_options(&mut reasoning, opts) {
-        err(&e);
-    }
-    meta["codexChatReasoning"] = reasoning.clone();
-    // 先反序列化再备份：转换失败时数据库还没动，留着原 meta 直接退出，
-    // 不会出现「备份了、然后写进去一个空 meta」。
-    let parsed_meta = match serde_json::from_value(meta) {
-        Ok(parsed) => parsed,
-        Err(e) => err(&format!(
-            "推理参数无法写回供应商 meta（原配置未修改、数据库未写入）: {e}"
-        )),
-    };
-    // 备份后再写（改 meta 只影响代理转换，不写 live 文件）。
-    // 用 core 的一致性快照备份（sqlite backup API，走 backups/ 目录、带清理），
-    // 不再自己 fs::copy 主库：那会漏掉 WAL 里未 checkpoint 的提交，
-    // 失败时也只是打一行警告就当成功。
-    match state.db.backup_database_file() {
-        Ok(Some(bak)) => println!("已备份数据库到 {}", bak.display()),
-        Ok(None) => {}
-        Err(e) => eprintln!("警告: 数据库备份失败（继续写入）: {e}"),
-    }
-    provider.meta = Some(parsed_meta);
-    if let Err(e) = state.db.save_provider(&AppType::Codex, &provider) {
-        err(&format!("保存推理参数失败: {e}"));
+    let patch = parse_reasoning_options(opts).unwrap_or_else(|e| err(&e));
+    let result = cc_switch_core::services::provider::reasoning::configure(&state.db, id, patch)
+        .unwrap_or_else(|e| err(&e));
+    if let Some(write) = result.write {
+        match write.backup {
+            Ok(Some(bak)) => println!("已备份数据库到 {}", bak.display()),
+            Ok(None) => {}
+            Err(e) => eprintln!("警告: 数据库备份失败（继续写入）: {e}"),
+        }
+        write
+            .saved
+            .unwrap_or_else(|e| err(&format!("保存推理参数失败: {e}")));
     }
     println!(
         "{}",
-        serde_json::to_string_pretty(&reasoning).unwrap_or_default()
+        serde_json::to_string_pretty(&result.value).unwrap_or_default()
     );
-    println!("注意：推理参数只影响代理转换（路由模式），不写 codex 的 live 文件。");
+    if !opts.is_empty() {
+        println!("注意：推理参数只影响代理转换（路由模式），不写 codex 的 live 文件。");
+    }
 }
 
 fn safe_profile_dir_name(provider_id: &str) -> String {
@@ -1868,6 +1729,15 @@ mod tests {
         assert_eq!(pad_display("ab", 6), "ab    ");
         assert_eq!(pad_display("中文", 6), "中文  ");
         assert_eq!(display_width(&pad_display("中文", 6)), 6);
+    }
+
+    fn merge_reasoning_options(
+        reasoning: &mut serde_json::Value,
+        opts: &[String],
+    ) -> Result<(), String> {
+        let patch = parse_reasoning_options(opts)?;
+        patch.apply(reasoning);
+        Ok(())
     }
 
     fn opts(pairs: &[&str]) -> Vec<String> {

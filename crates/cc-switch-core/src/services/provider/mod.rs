@@ -20,6 +20,7 @@ pub mod icon;
 pub mod live;
 #[cfg(test)]
 pub mod opencode_tests;
+pub mod reasoning;
 mod universal;
 pub mod usage;
 
