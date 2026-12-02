@@ -22,13 +22,11 @@ mod tool_lifecycle_command;
 mod tool_node_requirement;
 #[path = "tool_process.rs"]
 pub(super) mod tool_process;
-#[cfg(any(not(target_os = "windows"), test))]
-#[path = "tool_shell_env.rs"]
-mod tool_shell_env;
+use crate::login_shell::{default_flag_for_shell, is_valid_shell, INSTALL_PROBE_TIMEOUT};
 #[path = "tool_uninstall.rs"]
 mod tool_uninstall;
 #[cfg(not(target_os = "windows"))]
-use tool_shell_env::{apply_login_shell_vars, parse_login_shell_env, LoginShellEnv};
+use crate::login_shell::{apply_login_shell_vars, cached_login_shell_env, login_shell_env, merge_path_segments};
 #[path = "tool_version.rs"]
 pub(super) mod tool_version;
 use tool_discovery::*;
@@ -782,27 +780,10 @@ fn is_valid_wsl_distro_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
 }
 
-/// Validate that the given shell name is one of the allowed shells.
-fn is_valid_shell(shell: &str) -> bool {
-    matches!(
-        shell.rsplit('/').next().unwrap_or(shell),
-        "sh" | "bash" | "zsh" | "fish" | "dash"
-    )
-}
-
 /// Validate that the given shell flag is one of the allowed flags.
 #[cfg(target_os = "windows")]
 fn is_valid_shell_flag(flag: &str) -> bool {
     matches!(flag, "-c" | "-lc" | "-lic")
-}
-
-/// Return the default invocation flag for the given shell.
-fn default_flag_for_shell(shell: &str) -> &'static str {
-    match shell.rsplit('/').next().unwrap_or(shell) {
-        "dash" | "sh" => "-c",
-        "fish" => "-lc",
-        _ => "-lic",
-    }
 }
 
 // 以下 shell 解析辅助函数仅被 macOS/Linux 的终端启动逻辑使用；Windows 非 test 编译下为死代码。

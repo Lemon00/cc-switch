@@ -13,6 +13,7 @@ pub use cc_switch_core::codex_rollout_file;
 pub use cc_switch_core::codex_state_db;
 mod commands;
 mod frontend_hooks;
+mod login_shell;
 pub use cc_switch_core::config;
 pub use cc_switch_core::database;
 mod deeplink;

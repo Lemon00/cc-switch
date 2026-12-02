@@ -857,77 +857,6 @@ pub(super) fn first_abs_path_line(raw: &str) -> Option<&str> {
     raw.lines().map(str::trim).find(|l| l.starts_with('/'))
 }
 
-/// 合并两段 PATH：`primary` 全部保留在前，`extra` 中未出现过的段按序追加。
-/// 空段直接丢弃（`a::b` 里的空段在 POSIX 下语义是"当前目录"，注入时不该带上）。
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn merge_path_segments(primary: &str, extra: &str) -> String {
-    let mut seen = std::collections::HashSet::new();
-    let mut merged: Vec<&str> = Vec::new();
-    for segment in primary.split(':').chain(extra.split(':')) {
-        if segment.is_empty() || !seen.insert(segment) {
-            continue;
-        }
-        merged.push(segment);
-    }
-    merged.join(":")
-}
-
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn login_shell_path(deadline: Option<CommandDeadline>) -> Option<String> {
-    login_shell_env(deadline)?.path
-}
-
-#[cfg(not(target_os = "windows"))]
-fn cached_login_shell_env() -> Option<LoginShellEnv> {
-    use std::sync::Mutex;
-    use std::time::{Duration, Instant};
-    static CACHE: Mutex<Option<(Instant, Option<LoginShellEnv>)>> = Mutex::new(None);
-    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some((loaded, env)) = cache.as_ref() {
-        if loaded.elapsed() < Duration::from_secs(30) {
-            return env.clone();
-        }
-    }
-    let env = login_shell_env(None);
-    *cache = Some((Instant::now(), env.clone()));
-    env
-}
-
-#[cfg(not(target_os = "windows"))]
-pub(super) fn login_shell_env(deadline: Option<CommandDeadline>) -> Option<LoginShellEnv> {
-    use std::process::{Command, Stdio};
-    let shell = std::env::var("SHELL")
-        .ok()
-        .filter(|s| is_valid_shell(s))
-        .unwrap_or_else(|| "sh".to_string());
-    let flag = default_flag_for_shell(&shell);
-    let mut cmd = Command::new(shell);
-    cmd.arg(flag)
-        // ENVIRON includes exported variables and preserves fish's colon-separated PATH.
-        // NUL separates records even on macOS versions without env -0.
-        .arg(
-            r#"exec /usr/bin/env awk 'BEGIN {
-            printf "%c__CC_SWITCH_ENV__%c", 0, 0
-            for (key in ENVIRON) printf "%s=%s%c", key, ENVIRON[key], 0
-        }'"#,
-        )
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    isolate_child_process_group(&mut cmd);
-    let child = cmd.spawn().ok()?;
-    let out = wait_child_output(
-        child,
-        deadline.or_else(|| CommandDeadline::from_timeout(Some(INSTALL_PROBE_TIMEOUT))),
-    )
-    .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = decode_command_output(&out.stdout);
-    parse_login_shell_env(&raw)
-}
-
 /// 用与 `try_get_version` 相同的登录 shell 解析 PATH 默认命中的可执行文件路径，
 /// canonicalize 后作为"命令行默认 / 升级目标"的锚点（与升级会作用的那处对齐）。
 #[cfg(not(target_os = "windows"))]
@@ -1048,11 +977,6 @@ pub(super) fn resolve_path_default(
 ) -> Result<Option<std::path::PathBuf>, String> {
     Ok(resolve_path_default_entry(tool, deadline)?.map(|entry| entry.real))
 }
-
-/// 升级预检/冲突诊断的单条子进程探测预算。枚举会对每个工具开一次登录 shell、对每处
-/// 安装跑一次 `--version`，任何一条挂死（.zshrc 阻塞、nvm shim 指向已删除的 node 等）
-/// 都会卡住整个"全部升级"预检——到点整组击杀，该条按探测失败降级，预检继续。
-pub(super) const INSTALL_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// 安装枚举 `--version` 探测的基础 PATH（候选目录再前置在它前面）：登录 shell 的 PATH 在前、
 /// 继承的 PATH 垫底。Finder 启动时继承的是 launchd 的窄 PATH，`#!/usr/bin/env node` 的 npm

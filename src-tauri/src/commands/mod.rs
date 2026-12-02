@@ -93,8 +93,4 @@ where
         .map_err(|error| format!("数据库任务失败: {error}"))?
 }
 
-#[cfg(not(target_os = "windows"))]
-pub(crate) use misc::tool_discovery::{login_shell_path, merge_path_segments};
 pub(crate) use misc::tool_process::run_detected_tool_command_with_timeout;
-#[cfg(not(target_os = "windows"))]
-pub(crate) use misc::tool_process::CommandDeadline;
