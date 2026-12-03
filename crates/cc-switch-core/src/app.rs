@@ -60,6 +60,7 @@ impl AppType {
                 ..native
             },
             Self::Dsh => AppCapabilities {
+                local_proxy: true,
                 additive: true,
                 native_catalog: true,
                 ..native

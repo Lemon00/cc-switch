@@ -207,10 +207,8 @@ impl ProfileService {
                 *slot = Some(
                     state
                         .db
-                        .get_prompts(app)?
-                        .values()
-                        .find(|p| p.enabled)
-                        .map_or_else(|| NO_ACTIVE_PROMPT.to_string(), |p| p.id.clone()),
+                        .active_prompt_id(app)?
+                        .unwrap_or_else(|| NO_ACTIVE_PROMPT.to_string()),
                 );
             }
         }
@@ -342,6 +340,11 @@ impl ProfileService {
             .ok_or_else(|| AppError::InvalidInput(format!("Profile not found: {profile_id}")))?;
         let payload: ProfilePayload = serde_json::from_str(&profile.payload)
             .map_err(|e| AppError::Config(format!("解析 profile payload 失败: {e}")))?;
+        let _identity: Vec<_> = scope
+            .apps()
+            .iter()
+            .map(|app| state.usage_cache.subscription_identity_change(app))
+            .collect();
         // 自动保存旧项目当前状态（仅当前分组），失败不阻塞切换
         // A failed/interrupted apply may have left a mixture of two projects.
         // Never autosave that mixture over either project's intended snapshot.
@@ -445,7 +448,7 @@ impl ProfileService {
             // 4. Prompt（None = 不动；NO_ACTIVE_PROMPT = 停用当前启用项；
             //    已激活则幂等跳过，避免无谓的文件写与备份）
             if let Some(Some(target_prompt)) = payload.prompts.get(app) {
-                let prompts = state.db.get_prompts(app)?;
+                let prompts = state.db.get_prompt_summaries(app)?;
                 match prompts.get(target_prompt) {
                     None if target_prompt == NO_ACTIVE_PROMPT => {
                         if prompts.values().any(|p| p.enabled) {

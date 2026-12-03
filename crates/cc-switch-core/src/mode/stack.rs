@@ -353,6 +353,11 @@ pub use crate::model_names::{model_description, provider_model_description};
 /// 的默认第三方账号也参与；公开名称由模型池统一生成。
 fn model_ids_of(app: &AppType, key: &str, provider: &Provider) -> Vec<String> {
     match app {
+        AppType::Dsh => provider.settings_config["models"]
+            .as_object()
+            .into_iter()
+            .flat_map(|models| models.keys().cloned())
+            .collect(),
         AppType::Claude => claude_models(key, provider)
             .into_iter()
             .map(|model| model.id)
@@ -614,7 +619,7 @@ fn resolve_public(
     app: &AppType,
     model: &str,
 ) -> Result<Resolved, AppError> {
-    if !matches!(app, AppType::Claude | AppType::Codex) {
+    if !supports_stack(app) {
         return Ok(Resolved::Plain);
     }
     let Some((namespace, part)) = model.split_once('/') else {
@@ -757,7 +762,7 @@ pub fn member_views(app: &AppType, members: &[Member]) -> Vec<StackMemberView> {
         .enumerate()
         .map(|(index, member)| StackMemberView {
             provider_id: member.provider.id.clone(),
-            model_ids: if matches!(app, AppType::Claude | AppType::Codex) {
+            model_ids: if supports_stack(app) {
                 pools
                     .iter()
                     .filter(|pool| pool.members.contains(&index))

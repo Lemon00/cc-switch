@@ -284,17 +284,23 @@ pub async fn restart_app(app: AppHandle) -> Result<bool, String> {
     let operation = RESTART_UPDATE_LOCK
         .try_lock()
         .map_err(|_| "应用正在更新或重启，请等待当前操作完成".to_string())?;
+    let permits = crate::prepare_directory_restart(&app).await.map_err(|e| {
+        format!(
+            "重启已取消，当前实例仍使用原目录：{}",
+            crate::error_for_log(&e)
+        )
+    })?;
     crate::save_window_state_before_exit(&app);
 
     // 在后台延迟重启，让函数有时间返回响应
     tauri::async_runtime::spawn(async move {
+        let _permits = permits;
         let _operation = operation;
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
         // 本命令用于 app_config_dir 变更后的重启：新实例会切到新数据库，拿不到
         // 旧库里的 Live 备份，无法恢复被接管的 Live 配置。因此必须趁旧实例的
         // 事件循环仍存活，在这里同步完成恢复（保留代理状态，新实例启动时自动
         // 重新接管）。
-        crate::run_exit_cleanup_once(&app).await;
         crate::wait_for_db_quiescent(&app).await;
         // 与自更新共用 restart_process，而不是 app.restart()：macOS 上经
         // LaunchServices 启动，新窗口才能回到前台。
@@ -313,6 +319,9 @@ pub async fn install_update_and_restart(app: AppHandle) -> Result<bool, String> 
     let operation = RESTART_UPDATE_LOCK
         .try_lock()
         .map_err(|_| "应用正在更新或重启，请等待当前操作完成".to_string())?;
+    if crate::commands::is_portable_mode().await? {
+        return Err("便携版请下载对应架构的更新压缩包".into());
+    }
     let builder = app_updater_builder(&app)?;
     // Windows 上 updater 以 `msiexec /passive /promptrestart` 安装 MSI。passive 没有模态框、
     // 未指定重启选项时，安装目录里有文件被占用，Windows Installer 会不经确认直接重启系统

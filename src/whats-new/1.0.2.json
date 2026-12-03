@@ -1,0 +1,25 @@
+{
+  "version": "1.0.2",
+  "items": [
+    {
+      "type": "new",
+      "zh": "DeepSeek Harness 支持本地路由、模型聚合与故障转移",
+      "en": "DeepSeek Harness now supports local routing, model aggregation and failover"
+    },
+    {
+      "type": "improve",
+      "zh": "扩展 CLI 交互管理，重设计供应商列表与详情，适配宽窄终端",
+      "en": "Expanded CLI management with redesigned provider lists and details for wide and narrow terminals"
+    },
+    {
+      "type": "fix",
+      "zh": "修复账号切换、凭据更新及备份恢复后的旧缓存与重复刷新",
+      "en": "Fixed stale caches and duplicate refreshes after account changes, credential edits and restores"
+    },
+    {
+      "type": "fix",
+      "zh": "加强配置恢复、提示词撤销与云同步快照校验，保护外部编辑",
+      "en": "Hardened configuration recovery, prompt undo and sync snapshot checks to protect external edits"
+    }
+  ]
+}

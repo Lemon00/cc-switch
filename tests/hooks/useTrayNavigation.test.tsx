@@ -34,6 +34,51 @@ describe("parseTrayNavigation", () => {
   });
 });
 describe("useTrayNavigation", () => {
+  it("redelivers an unacknowledged peek to the replacement window exactly once", async () => {
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let peeks = 0;
+    let pending = true;
+    let acks = 0;
+    server.use(
+      http.post(
+        `${TAURI_ENDPOINT}/take_tray_navigation`,
+        async ({ request }) => {
+          const { peek } = (await request.json()) as { peek: boolean };
+          const value = pending
+            ? { id: "test-remount", app: "codex", intent: "add" }
+            : null;
+          if (!peek) pending = false;
+          if (++peeks === 1) await blocked;
+          return HttpResponse.json(value);
+        },
+      ),
+      http.post(
+        `${TAURI_ENDPOINT}/acknowledge_tray_navigation`,
+        async ({ request }) => {
+          const { id } = (await request.json()) as { id: string };
+          if (id === "test-remount") pending = false;
+          acks++;
+          return HttpResponse.json(null);
+        },
+      ),
+    );
+    const old = vi.fn(),
+      next = vi.fn();
+    const first = renderHook(() => useTrayNavigation(old));
+    await waitFor(() => expect(peeks).toBe(1));
+    first.unmount();
+    renderHook(() => useTrayNavigation(next));
+    await waitFor(() => expect(acks).toBe(1));
+    release();
+    emitTauriEvent("tray-navigate", null);
+    await waitFor(() => expect(peeks).toBe(3));
+    expect(old).not.toHaveBeenCalled();
+    expect(next).toHaveBeenCalledOnce();
+    expect(pending).toBe(false);
+  });
   it("serializes takes while another navigation response is pending", async () => {
     let release!: () => void;
     const blocked = new Promise<void>((resolve) => {

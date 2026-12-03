@@ -74,11 +74,14 @@ describe("UnreadableEntriesNotice", () => {
       http.post("http://tauri.local/get_unreadable_mcp_servers", () =>
         HttpResponse.json(entries),
       ),
-      http.post("http://tauri.local/delete_mcp_server", async ({ request }) => {
-        deleted.push(await request.json());
-        entries = [];
-        return HttpResponse.json(true);
-      }),
+      http.post(
+        "http://tauri.local/delete_unreadable_mcp_server",
+        async ({ request }) => {
+          deleted.push(await request.json());
+          entries = [];
+          return HttpResponse.json(true);
+        },
+      ),
     );
     const client = createTestQueryClient();
     render(
@@ -86,7 +89,7 @@ describe("UnreadableEntriesNotice", () => {
         <UnreadableEntriesNotice
           queryKey={["mcp", "unreadable"]}
           load={mcpApi.getUnreadableServers}
-          remove={mcpApi.deleteUnifiedServer}
+          remove={mcpApi.deleteUnreadableServer}
           invalidate={[["mcp", "all"]]}
         />
       </QueryClientProvider>,

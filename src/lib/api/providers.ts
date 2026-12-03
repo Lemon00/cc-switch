@@ -17,6 +17,8 @@ export interface ProviderSortUpdate {
 export interface ProviderSwitchEvent {
   appType: AppId;
   providerId: string;
+  profileScope?: "claude" | "codex";
+  profileChangeId?: string;
 }
 export interface SwitchResult {
   warnings: string[];
@@ -48,14 +50,24 @@ export interface ProviderEditorView {
   settings: Record<string, unknown>;
   inactive: ProviderEditorInactiveField[];
 }
+/** Old consumers receive the full catalog. Query reconciliation only needs acknowledgement. */
+function refreshCatalog(app: AppId): Promise<Record<string, Provider>>;
+function refreshCatalog(app: AppId, includeCatalog: false): Promise<null>;
+function refreshCatalog(
+  app: AppId,
+  includeCatalog = true,
+): Promise<Record<string, Provider> | null> {
+  return invoke(
+    "refresh_providers",
+    includeCatalog ? { app } : { app, includeCatalog },
+  );
+}
 export const providersApi = {
   async getAll(appId: AppId): Promise<Record<string, Provider>> {
     return await invoke("get_providers", { app: appId });
   },
   /** Import native changes explicitly; getAll only reads the saved catalog. */
-  async refresh(appId: AppId): Promise<Record<string, Provider>> {
-    return await invoke("refresh_providers", { app: appId });
-  },
+  refresh: refreshCatalog,
   async getCurrent(appId: AppId): Promise<string> {
     return await invoke("get_current_provider", { app: appId });
   },

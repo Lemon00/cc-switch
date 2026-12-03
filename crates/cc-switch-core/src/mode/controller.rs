@@ -43,9 +43,9 @@ use super::contract;
 use super::current::{self, Purpose};
 use super::operation;
 use super::stack::{self, StackModel, StackView};
-use super::state::{op, Contract, Mode, ModeState, PendingTarget, StackState};
+use super::state::{op, Contract, EnableFailover, Mode, ModeState, PendingTarget, StackState};
 
-pub const PROXY_APPS: [AppType; 2] = [AppType::Claude, AppType::Codex];
+pub const PROXY_APPS: [AppType; 3] = [AppType::Claude, AppType::Codex, AppType::Dsh];
 
 fn err(error: impl std::fmt::Display) -> String {
     error.to_string()
@@ -364,6 +364,13 @@ fn published_members(
 
 /// 只落定状态，不碰客户端文件（未接上时换路由、故障转移记下新路由等）。
 fn commit_state(state: &AppState, app: &AppType, target: &PendingTarget) -> Result<(), String> {
+    if target.enable_failover.is_some() {
+        return operation::AppWrite::begin(&state.db, app.as_str())
+            .map_err(err)?
+            .run(op::ROUTE, &[], target.clone())
+            .map(|_| ())
+            .map_err(err);
+    }
     operation::commit_target(&state.db, &DeviceStore::for_device(), app.as_str(), target)
         .map_err(err)
 }
@@ -380,8 +387,32 @@ async fn write_proxy(
     op_name: &str,
     route: &Provider,
     live_now: &LiveNow,
-    mut target: ModeState,
+    target: ModeState,
     next_stack: Option<StackState>,
+) -> Result<bool, String> {
+    write_proxy_with_effects(
+        state,
+        app,
+        op_name,
+        route,
+        live_now,
+        target,
+        PendingTarget {
+            stack: next_stack,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn write_proxy_with_effects(
+    state: &AppState,
+    app: &AppType,
+    op_name: &str,
+    route: &Provider,
+    live_now: &LiveNow,
+    mut target: ModeState,
+    effects: PendingTarget,
 ) -> Result<bool, String> {
     // Rewriting client files means `route` becomes the file owner (failover
     // that only changes proxy_route must not call write_proxy).
@@ -389,17 +420,45 @@ async fn write_proxy(
     let (proxy_url, codex_base_url) = state.proxy_service.build_proxy_urls().await?;
     // 改用 CC Switch 的目录时契约可能没变（指针只在 live 里），也要重写。
     let force = op_name == op::ATTACH || op_name == op::CATALOG;
-    let stack = match &next_stack {
+    let stack = match &effects.stack {
         Some(next) => next.clone(),
         None => settled_stack(app)?,
     };
     // 各应用把 `contract` 填进 `target` 之后，模式状态和新名单一起落定。
     let pending = |target: ModeState| PendingTarget {
         state: Some(target),
-        stack: next_stack.clone(),
-        ..PendingTarget::default()
+        ..effects.clone()
     };
     let unchanged = match app {
+        AppType::Dsh => {
+            if state
+                .db
+                .provider_exists(crate::dsh_config::ROUTER_ID, app)
+                .map_err(err)?
+            {
+                return Err(format!(
+                    "DeepSeek Harness provider '{}' already exists",
+                    crate::dsh_config::ROUTER_ID
+                ));
+            }
+            let members = published_members(state, app, &stack, route)?;
+            let config = super::dsh::router_config(&proxy_url, route, &members, stack.enabled);
+            let key = crate::live::engine::sha256_hex(&serde_json::to_vec(&config).map_err(err)?);
+            let unchanged = !force && live_now.has_contract(&key);
+            target.contract = Some(Contract {
+                version: super::contract::CONTRACT_VERSION,
+                key,
+                exclusive: Default::default(),
+            });
+            let pending = pending(target);
+            if unchanged {
+                commit_state(state, app, &pending)?;
+            } else {
+                crate::dsh_config::write_router(&state.db, op_name, Some(&config), pending)
+                    .map_err(err)?;
+            }
+            unchanged
+        }
         AppType::Claude => {
             let members = published_members(state, app, &stack, route)?;
             let published = stack::claude_published(&members);
@@ -472,6 +531,11 @@ fn write_direct(
     let pending_target = PendingTarget::mode(target);
     let attached = matches!(live_now, LiveNow::Proxy { .. });
     match app {
+        AppType::Dsh if attached => {
+            crate::dsh_config::write_router(&state.db, op_name, None, pending_target)
+                .map_err(err)?
+        }
+        AppType::Dsh => commit_state(state, app, &pending_target)?,
         AppType::Claude => {
             let empty = ClaudeProjection::default();
             let projection = usable_direct(app, direct.as_ref())
@@ -719,6 +783,7 @@ async fn enter_locked(
     // 只给日志用，读不到不拦着进入。
     let was_stack = settled_stack(app).is_ok_and(|stack| stack.enabled);
     let stack_on = stack_mode.unwrap_or(was_stack);
+    let _identity = state.usage_cache.subscription_identity_change(app);
     let live_now = LiveNow::of(state, app, &mode)?;
     let rewritten = write_proxy(
         state,
@@ -872,6 +937,7 @@ fn exit_locked(state: &AppState, app: &AppType, keep_mode: bool) -> Result<(), S
         log::debug!("[MODE] {} 已经是直连，不用退出", app.as_str());
         return Ok(());
     }
+    let _identity = state.usage_cache.subscription_identity_change(app);
     let op_name = if keep_mode { op::DETACH } else { op::EXIT };
     let was_stack = settled_stack(app).is_ok_and(|stack| stack.enabled);
     let result = write_direct_for_exit(state, app, op_name, keep_mode, &mode);
@@ -999,6 +1065,70 @@ pub async fn detach_app(state: &AppState, app: &AppType) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+/// A directory change loses access to the old database on restart. Unlike an OS
+/// exit it is cancellable: keep the listener running until all live files are
+/// restored. Roll back completed detaches with the original routing selection.
+pub async fn prepare_directory_restart(
+    state: &AppState,
+) -> Result<Vec<OwnedMutexGuard<()>>, String> {
+    // Hold through process restart: a competing attach must not rewrite the live file
+    // between a successful detach and the listener shutting down.
+    let mut guards = Vec::with_capacity(PROXY_APPS.len());
+    for app in PROXY_APPS {
+        guards.push(lock_settled(state, &app).await.map_err(|e| e.to_string())?);
+    }
+    let mut detached = Vec::new();
+    let result = async {
+        let modes = super::state::mode_states(
+            &DeviceStore::for_device(),
+            PROXY_APPS.each_ref().map(AppType::as_str),
+        )
+        .map_err(|e| e.to_string())?;
+        for (app, mode) in PROXY_APPS.into_iter().zip(modes) {
+            if !mode.attached {
+                continue;
+            }
+            let _identity = state.usage_cache.subscription_identity_change(&app);
+            // A failed operation can have published files before its journal settled.
+            // Include this client too; compensate only if settling actually detached it.
+            detached.push(app.clone());
+            write_direct_for_exit(state, &app, op::DETACH, true, &mode)
+                .map_err(|e| format!("{}: {e}", app.as_str()))?;
+        }
+        if state.proxy_service.is_running().await {
+            state
+                .proxy_service
+                .stop()
+                .await
+                .map_err(|e| format!("stop proxy: {e}"))?;
+        }
+        Ok::<(), String>(())
+    }
+    .await;
+    if let Err(error) = result {
+        let mut errors = vec![error];
+        for previous in detached.iter().rev() {
+            let restored_mode = operation::settle(&state.db, previous.as_str()).and_then(|_| {
+                super::state::mode_state(&DeviceStore::for_device(), previous.as_str())
+            });
+            match restored_mode {
+                Ok(mode) if mode.attached => continue,
+                Err(error) => {
+                    errors.push(format!("settle {}: {error}", previous.as_str()));
+                    continue;
+                }
+                _ => (),
+            }
+            if let Err(error) = enter_locked(state, previous, op::ATTACH, None, None).await {
+                errors.push(format!("reattach {}: {error}", previous.as_str()));
+            }
+        }
+        return Err(errors.join("; "));
+    }
+    clear_exit_health(state).await;
+    Ok(guards)
+}
+
 /// 与 [`detach_all`] 相同，但汇总客户端分离失败原因。
 /// 代理服务停止失败也记入错误（不吞掉）。
 pub async fn detach_all_checked(state: &AppState) -> Result<(), String> {
@@ -1019,6 +1149,15 @@ pub async fn detach_all_checked(state: &AppState) -> Result<(), String> {
             errors.push(format!("stop proxy: {error}"));
         }
     }
+    clear_exit_health(state).await;
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("；"))
+    }
+}
+
+async fn clear_exit_health(state: &AppState) {
     // 进程退出：清掉健康度，下次启动不会带着陈旧熔断状态进托盘/UI
     for app in PROXY_APPS {
         if let Err(error) = state
@@ -1028,11 +1167,6 @@ pub async fn detach_all_checked(state: &AppState) -> Result<(), String> {
         {
             log::warn!("退出时重置 {} 健康状态失败: {error}", app.as_str());
         }
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors.join("；"))
     }
 }
 
@@ -1059,6 +1193,15 @@ pub async fn switch_route_locked(
     app: &AppType,
     target: &Provider,
 ) -> Result<RouteSwitchResult, String> {
+    switch_route_with_effects(state, app, target, None).await
+}
+
+async fn switch_route_with_effects(
+    state: &AppState,
+    app: &AppType,
+    target: &Provider,
+    enable_failover: Option<EnableFailover>,
+) -> Result<RouteSwitchResult, String> {
     let mode = current::mode_state(app);
     if !mode.is_proxy() {
         return Err(format!("{} 不在代理模式", app.as_str()));
@@ -1080,29 +1223,25 @@ pub async fn switch_route_locked(
         add_default(app, &mut next, target);
     }
     let next_stack = (next != current).then_some(next);
+    let effects = PendingTarget {
+        stack: next_stack,
+        enable_failover,
+        ..Default::default()
+    };
     let rewritten = if !mode.attached {
         commit_state(
             state,
             app,
             &PendingTarget {
                 state: Some(new_state),
-                stack: next_stack,
-                ..PendingTarget::default()
+                ..effects
             },
         )?;
         false
     } else {
         let live_now = LiveNow::of(state, app, &mode)?;
-        write_proxy(
-            state,
-            app,
-            op::ROUTE,
-            target,
-            &live_now,
-            new_state,
-            next_stack,
-        )
-        .await?
+        write_proxy_with_effects(state, app, op::ROUTE, target, &live_now, new_state, effects)
+            .await?
     };
     // 编辑路由那家之后也走这里重算契约：路由没换、文件也没动的不记。
     if rewritten || !mode.routes_to(&target.id) {
@@ -1156,6 +1295,16 @@ async fn switch_route_checked(
 ) -> Result<(), String> {
     require_proxy_app(app)?;
     let _guard = lock_settled(state, app).await.map_err(|e| e.to_string())?;
+    let target = checked_route_target(state, app, provider_id, reject_stacked)?;
+    switch_route_locked(state, app, &target).await.map(|_| ())
+}
+
+fn checked_route_target(
+    state: &AppState,
+    app: &AppType,
+    provider_id: &str,
+    reject_stacked: bool,
+) -> Result<Provider, String> {
     let target =
         provider(state, app, provider_id)?.ok_or_else(|| format!("供应商不存在: {provider_id}"))?;
     reject_unsupported_official(app, &target)?;
@@ -1165,26 +1314,21 @@ async fn switch_route_checked(
                 .to_string(),
         );
     }
-    switch_route_locked(state, app, &target).await.map(|_| ())
+    Ok(target)
 }
 
 /// Caller holds lock_settled until the failover toggle has been persisted.
-pub(crate) async fn switch_route_for_failover_locked(
+pub(crate) async fn enable_failover_locked(
     state: &AppState,
     app: &AppType,
     provider_id: &str,
+    seed_queue: bool,
 ) -> Result<(), String> {
     require_proxy_app(app)?;
-    let target =
-        provider(state, app, provider_id)?.ok_or_else(|| format!("供应商不存在: {provider_id}"))?;
-    reject_unsupported_official(app, &target)?;
-    if current::is_proxy(app) && settled_stack(app)?.enabled {
-        return Err(
-            "聚合模式已按公共模型自动轮询和故障转移；要使用账号队列，请先换回路由模式 (Aggregation automatically rotates and fails over within each shared model pool; switch to routing mode to use the provider queue)"
-                .to_string(),
-        );
-    }
-    switch_route_locked(state, app, &target).await.map(|_| ())
+    let target = checked_route_target(state, app, provider_id, true)?;
+    switch_route_with_effects(state, app, &target, Some(EnableFailover { seed_queue }))
+        .await
+        .map(|_| ())
 }
 
 /// 指定代理路由（聚合模式下是默认那家），不管现在是什么模式。直连模式下只记下指针，下次进入
@@ -2443,6 +2587,235 @@ mod mode_tests {
         provider
     }
 
+    #[test]
+    #[serial]
+    fn dsh_router_recovers_files_and_state_after_publication_or_commit_failure() {
+        use crate::dsh_config;
+        for failure in ["mirror", "failover", "published:0"] {
+            let mut home = Home::new();
+            home.saved.push(("DSH_HOME", std::env::var_os("DSH_HOME")));
+            std::env::set_var("DSH_HOME", home.dir.path().join("dsh"));
+            let db = Database::memory().unwrap();
+            let route = Provider::with_id("route".into(), "Route".into(), json!({}), None);
+            db.save_provider(&AppType::Dsh, &route).unwrap();
+            let config = json!({"api":"openai-responses", "options":{"baseURL":"http://127.0.0.1:15721/dsh/v1", "apiKey":crate::live::project::claude::PROXY_TOKEN_PLACEHOLDER}, "models":{"model-a":{"name":"A"}}});
+            let target = PendingTarget {
+                state: Some(ModeState {
+                    mode: Some(Mode::Proxy),
+                    attached: true,
+                    proxy_route: Some("route".into()),
+                    file_owner: Some("route".into()),
+                    contract: Some(Contract {
+                        version: super::super::contract::CONTRACT_VERSION,
+                        key: crate::live::engine::sha256_hex(&serde_json::to_vec(&config).unwrap()),
+                        exclusive: Default::default(),
+                    }),
+                }),
+                enable_failover: (failure == "failover")
+                    .then_some(EnableFailover { seed_queue: true }),
+                ..Default::default()
+            };
+            if failure == "published:0" {
+                failpoint::crash_at(Some("published:0"));
+            } else {
+                db.conn.lock().unwrap().execute_batch(
+                    "CREATE TRIGGER reject_router BEFORE UPDATE OF enabled ON proxy_config WHEN NEW.app_type = 'dsh' BEGIN SELECT RAISE(ABORT, 'injected router failure'); END;"
+                ).unwrap();
+            }
+            let result = dsh_config::write_router(&db, op::ENTER, Some(&config), target.clone());
+            failpoint::crash_at(None);
+            assert!(result.is_err(), "{failure}");
+            let store = DeviceStore::for_device();
+            let pending = state::pending(&store, "dsh").unwrap().unwrap();
+            assert!(pending.published);
+            assert_eq!(pending.files.len(), dsh_config::target_paths().len() + 1);
+            db.conn
+                .lock()
+                .unwrap()
+                .execute_batch("DROP TRIGGER IF EXISTS reject_router")
+                .unwrap();
+            operation::settle(&db, "dsh").unwrap();
+            assert!(!operation::has_pending("dsh"));
+            assert_eq!(mode(&AppType::Dsh), target.state.unwrap());
+            assert_eq!(
+                db.get_proxy_flags_sync(&AppType::Dsh),
+                (true, failure == "failover")
+            );
+            for path in dsh_config::target_paths() {
+                let text = fs::read_to_string(path).unwrap();
+                assert!(text.contains(dsh_config::ROUTER_ID));
+                assert!(text.contains("model-a"));
+            }
+            assert!(fs::read_to_string(dsh_config::credentials_path())
+                .unwrap()
+                .contains(crate::live::project::claude::PROXY_TOKEN_PLACEHOLDER));
+
+            // Exiting has the same partial-commit risk: don't restore the
+            // router after the device state has already detached it.
+            db.conn.lock().unwrap().execute_batch(
+                "CREATE TRIGGER reject_exit BEFORE UPDATE OF enabled ON proxy_config WHEN NEW.app_type = 'dsh' AND NEW.enabled = 0 BEGIN SELECT RAISE(ABORT, 'injected exit failure'); END;"
+            ).unwrap();
+            let direct = PendingTarget::mode(ModeState {
+                mode: Some(Mode::Direct),
+                ..Default::default()
+            });
+            assert!(dsh_config::write_router(&db, op::EXIT, None, direct.clone()).is_err());
+            assert!(operation::has_pending("dsh"));
+            assert!(!dsh_config::router_present());
+            db.conn
+                .lock()
+                .unwrap()
+                .execute_batch("DROP TRIGGER reject_exit")
+                .unwrap();
+            operation::settle(&db, "dsh").unwrap();
+            assert_eq!(mode(&AppType::Dsh), direct.state.unwrap());
+            assert!(!db.get_proxy_flags_sync(&AppType::Dsh).0);
+            assert!(!operation::has_pending("dsh"));
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn dsh_unreadable_active_route_cannot_be_deleted() {
+        for pending in [false, true] {
+            let _home = Home::new();
+            let db = Arc::new(Database::memory().unwrap());
+            db.save_provider(
+                &AppType::Dsh,
+                &Provider::with_id("route".into(), "Route".into(), json!({}), None),
+            )
+            .unwrap();
+            db.conn.lock().unwrap().execute_batch(
+            "UPDATE providers SET settings_config = '{invalid' WHERE app_type = 'dsh' AND id = 'route';"
+        ).unwrap();
+            let target = ModeState {
+                mode: Some(Mode::Proxy),
+                proxy_route: Some("route".into()),
+                attached: true,
+                ..Default::default()
+            };
+            let store = DeviceStore::for_device();
+            if pending {
+                state::set_pending(
+                    &store,
+                    "dsh",
+                    Some(state::Pending {
+                        op: op::ENTER.into(),
+                        files: vec![],
+                        target: PendingTarget::mode(target),
+                        published: true,
+                    }),
+                )
+                .unwrap();
+            } else {
+                state::update(&store, |live| {
+                    live.apps
+                        .entry("dsh".into())
+                        .or_default()
+                        .set_mode_state(target);
+                })
+                .unwrap();
+            }
+            let state = AppState::new(db);
+            assert!(ProviderService::delete(&state, AppType::Dsh, "route").is_err());
+            assert!(state.db.provider_exists("route", &AppType::Dsh).unwrap());
+            assert!(mode(&AppType::Dsh).routes_to("route"));
+            assert!(!operation::has_pending("dsh"));
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn dsh_router_pools_failover_and_native_profiles() {
+        use crate::{dsh_config, services::failover::queue};
+        use axum::{
+            extract::Path,
+            http::{HeaderMap, StatusCode},
+            routing::post,
+            Json, Router,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut home = Home::new();
+        home.saved.push(("DSH_HOME", std::env::var_os("DSH_HOME")));
+        std::env::set_var("DSH_HOME", home.dir.path().join("dsh"));
+        let fail_primary = Arc::new(AtomicBool::new(false));
+        let failures = fail_primary.clone();
+        let upstream = Router::new().route("/:account/responses", post(move |Path(account): Path<String>, headers: HeaderMap, Json(body): Json<Value>| {
+            let failures = failures.clone();
+            async move {
+                assert_eq!(body["model"], "shared");
+                assert_eq!(headers["authorization"].to_str().unwrap(), format!("Bearer key-{account}"));
+                if account == "primary" && failures.load(Ordering::Relaxed) {
+                    return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":"unavailable"})));
+                }
+                (StatusCode::OK, Json(json!({"id":account,"model":"shared","object":"response","output":[]})))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let rows = ["primary", "backup"].map(|id| Provider::with_id(id.into(), id.into(), json!({
+            "name":id, "api":"openai-responses", "options":{"baseURL":format!("http://{address}/{id}"), "apiKey":format!("key-{id}")},
+            "models":{"shared":{"name":"Shared"}, (id):{"name":id}}
+        }), None));
+        dsh_config::set_provider("primary", rows[0].settings_config.clone()).unwrap();
+        let native = dsh_config::get_providers().unwrap();
+        let app = AppType::Dsh;
+        let state = state_with(app.clone(), &rows, "primary").await;
+        enter_with_route(&state, &app, true, Some("primary"))
+            .await
+            .unwrap();
+        set_stack_member(&state, &app, "backup", true)
+            .await
+            .unwrap();
+        for path in dsh_config::target_paths() {
+            let catalog = fs::read_to_string(path).unwrap();
+            for name in ["group/shared", "primary/primary", "backup/backup"] {
+                assert!(catalog.contains(name));
+            }
+        }
+        assert_eq!(dsh_config::get_providers().unwrap(), native);
+        let port = state.proxy_service.get_status().await.unwrap().port;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let send = |model: &str| {
+            client
+                .post(format!("http://127.0.0.1:{port}/dsh/v1/responses"))
+                .json(&json!({"model":model,"input":"hello"}))
+                .send()
+        };
+        let mut accounts = Vec::new();
+        for _ in 0..2 {
+            let response = send("group/shared")
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            accounts.push(
+                response.json::<Value>().await.unwrap()["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+        accounts.sort();
+        assert_eq!(accounts, ["backup", "primary"]);
+        enter_with_route(&state, &app, false, Some("primary"))
+            .await
+            .unwrap();
+        queue::set_enabled(&state, "dsh", true, |_| {})
+            .await
+            .unwrap();
+        queue::add(&state, "dsh", "backup").await.unwrap();
+        fail_primary.store(true, Ordering::Relaxed);
+        let response = send("shared").await.unwrap().error_for_status().unwrap();
+        assert_eq!(response.json::<Value>().await.unwrap()["id"], "backup");
+        exit(&state, &app).await.unwrap();
+        assert!(!dsh_config::router_present());
+        assert_eq!(dsh_config::get_providers().unwrap(), native);
+        upstream.abort();
+    }
+
     fn claude(id: &str, url: &str, extra: Value) -> Provider {
         let mut env = json!({
             "ANTHROPIC_BASE_URL": url,
@@ -3059,56 +3432,201 @@ mod mode_tests {
 
     #[tokio::test]
     #[serial]
-    async fn failover_toggle_switch_failure_compensates_only_the_new_queue_item() {
+    async fn failover_toggle_rejects_stack_before_seeding_the_queue() {
         use crate::services::failover::queue;
         let _home = Home::new();
         seed_settings(USER_SETTINGS);
         let app = AppType::Claude;
         let state = state_with(app.clone(), &stack_rows(), "a").await;
         enter(&state, &app, true).await.unwrap();
-        for reject_undo in [false, true] {
-            if reject_undo {
-                state.db.conn.lock().unwrap().execute_batch("CREATE TRIGGER reject_undo BEFORE UPDATE OF in_failover_queue ON providers WHEN NEW.in_failover_queue = 0 BEGIN SELECT RAISE(ABORT, 'undo failed'); END;").unwrap();
-            }
-            let error = queue::set_enabled(&state, "claude", true, |_| {
-                panic!("unexpected notification")
-            })
-            .await
-            .unwrap_err();
-            assert!(error.contains("聚合模式"), "{error}");
-            assert_eq!(
-                state.db.get_failover_queue(&app).unwrap().len(),
-                usize::from(reject_undo)
-            );
-            assert!(!queue::enabled(&state, "claude").await.unwrap());
-            assert_eq!(in_use(&state, &app).as_deref(), Some("a"));
-        }
+        // Failure must not need compensation; reject *any* queue write.
+        state.db.conn.lock().unwrap().execute_batch("CREATE TRIGGER reject_seed BEFORE UPDATE OF in_failover_queue ON providers BEGIN SELECT RAISE(ABORT, 'unexpected queue write'); END;").unwrap();
+        let error = queue::set_enabled(&state, "claude", true, |_| {
+            panic!("unexpected notification")
+        })
+        .await
+        .unwrap_err();
+        assert!(error.contains("聚合模式"), "{error}");
+        assert!(state.db.get_failover_queue(&app).unwrap().is_empty());
+        assert!(!queue::enabled(&state, "claude").await.unwrap());
+        assert_eq!(in_use(&state, &app).as_deref(), Some("a"));
         exit(&state, &app).await.unwrap();
     }
 
     #[tokio::test]
     #[serial]
-    async fn failover_toggle_save_failure_leaves_switched_route_and_queue() {
+    async fn failover_toggle_save_failure_recovers_route_and_flags_together() {
+        use crate::services::failover::queue;
+        for (attached, seed) in [(true, false), (false, false), (true, true)] {
+            let _home = Home::new();
+            seed_settings(USER_SETTINGS);
+            let app = AppType::Claude;
+            let state = state_with(app.clone(), &stack_rows(), "a").await;
+            enter(&state, &app, false).await.unwrap();
+            if !attached {
+                detach_app(&state, &app).await.unwrap();
+            }
+            let p1 = if seed { "a" } else { "kimi" };
+            if !seed {
+                queue::add(&state, "claude", p1).await.unwrap();
+            }
+            state.db.conn.lock().unwrap().execute_batch("CREATE TRIGGER reject_enable BEFORE UPDATE OF auto_failover_enabled ON proxy_config WHEN NEW.auto_failover_enabled = 1 BEGIN SELECT RAISE(ABORT, 'save failed'); END;").unwrap();
+            let error = queue::set_enabled(&state, "claude", true, |_| {
+                panic!("unexpected notification")
+            })
+            .await
+            .unwrap_err();
+            assert!(error.contains("save failed"), "{error}");
+            assert!(operation::has_pending("claude"));
+            assert_eq!(in_use(&state, &app).as_deref(), Some("a"));
+            assert!(!queue::enabled(&state, "claude").await.unwrap());
+            assert_eq!(state.db.is_in_failover_queue(&app, p1).unwrap(), !seed);
+            // A later manual edit must not overtake an unpublished DB commit.
+            assert!(queue::remove(&state, "claude", p1).await.is_err());
+            state
+                .db
+                .conn
+                .lock()
+                .unwrap()
+                .execute_batch("DROP TRIGGER reject_enable")
+                .unwrap();
+            for _ in 0..2 {
+                operation::recover_on_startup(&state.db);
+            }
+            assert!(!operation::has_pending("claude"));
+            assert_eq!(in_use(&state, &app).as_deref(), Some(p1));
+            assert_eq!(mode(&app).attached, attached);
+            assert!(queue::enabled(&state, "claude").await.unwrap());
+            assert!(state.db.is_in_failover_queue(&app, p1).unwrap());
+            assert_eq!(direct(&state, &app).as_deref(), Some("a"));
+            if attached {
+                assert_eq!(settings()["env"]["ANTHROPIC_AUTH_TOKEN"], "PROXY_MANAGED");
+            }
+            exit(&state, &app).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn failover_toggle_codex_replays_without_replacing_client_login() {
+        use crate::services::failover::queue;
+        let _home = Home::new();
+        let login = chatgpt_login("acct");
+        seed_codex("", Some(&login));
+        let app = AppType::Codex;
+        let state = state_with(app.clone(), &codex_a_b(), "a").await;
+        enter(&state, &app, false).await.unwrap();
+        queue::add(&state, "codex", "b").await.unwrap();
+        state.db.conn.lock().unwrap().execute_batch("CREATE TRIGGER reject_enable BEFORE UPDATE OF auto_failover_enabled ON proxy_config WHEN NEW.auto_failover_enabled = 1 BEGIN SELECT RAISE(ABORT, 'save failed'); END;").unwrap();
+        assert!(
+            queue::set_enabled(&state, "codex", true, |_| panic!("unexpected notification"))
+                .await
+                .unwrap_err()
+                .contains("save failed")
+        );
+        assert!(operation::has_pending("codex"));
+        assert!(!queue::enabled(&state, "codex").await.unwrap());
+        state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER reject_enable")
+            .unwrap();
+        operation::settle(&state.db, "codex").unwrap();
+        assert_eq!(in_use(&state, &app).as_deref(), Some("b"));
+        assert_eq!(direct(&state, &app).as_deref(), Some("a"));
+        assert!(queue::enabled(&state, "codex").await.unwrap());
+        assert_eq!(codex_login_file(), Some(login));
+        exit(&state, &app).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn failover_toggle_checks_the_queue_not_unrelated_corrupt_rows() {
         use crate::services::failover::queue;
         let _home = Home::new();
         seed_settings(USER_SETTINGS);
         let app = AppType::Claude;
         let state = state_with(app.clone(), &stack_rows(), "a").await;
         enter(&state, &app, false).await.unwrap();
-        queue::add(&state, "claude", "kimi").unwrap();
-        state.db.conn.lock().unwrap().execute_batch("CREATE TRIGGER reject_enable BEFORE UPDATE OF auto_failover_enabled ON proxy_config WHEN NEW.auto_failover_enabled = 1 BEGIN SELECT RAISE(ABORT, 'save failed'); END;").unwrap();
-        let error = queue::set_enabled(&state, "claude", true, |_| {
-            panic!("unexpected notification")
+        queue::add(&state, "claude", "kimi").await.unwrap();
+        state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE providers SET settings_config='{' WHERE app_type='claude' AND id='zhipu'",
+            )
+            .unwrap();
+        queue::set_enabled(&state, "claude", true, |p| assert_eq!(p, Some("kimi")))
+            .await
+            .unwrap();
+        queue::set_enabled(&state, "claude", false, |_| {})
+            .await
+            .unwrap();
+        state.db.add_to_failover_queue(&app, "zhipu").unwrap();
+        assert!(queue::set_enabled(&state, "claude", true, |_| panic!(
+            "unexpected notification"
+        ))
+        .await
+        .is_err());
+        assert!(!queue::enabled(&state, "claude").await.unwrap());
+        assert!(state.db.is_in_failover_queue(&app, "zhipu").unwrap());
+        exit(&state, &app).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn failover_queue_removal_waits_until_enable_is_published() {
+        use crate::services::failover::queue;
+        use futures::FutureExt;
+        let _home = Home::new();
+        seed_settings(USER_SETTINGS);
+        let app = AppType::Claude;
+        let state = state_with(app.clone(), &stack_rows(), "a").await;
+        enter(&state, &app, false).await.unwrap();
+        queue::add(&state, "claude", "kimi").await.unwrap();
+        let remove = queue::remove(&state, "claude", "kimi");
+        tokio::pin!(remove);
+        queue::set_enabled(&state, "claude", true, |selected| {
+            assert_eq!(selected, Some("kimi"));
+            assert!(remove.as_mut().now_or_never().is_none());
+            assert_eq!(
+                state.db.get_failover_queue(&app).unwrap()[0].provider_id,
+                "kimi"
+            );
         })
         .await
-        .unwrap_err();
-        assert!(error.contains("save failed"), "{error}");
-        assert!(!queue::enabled(&state, "claude").await.unwrap());
-        assert_eq!(in_use(&state, &app).as_deref(), Some("kimi"));
-        assert_eq!(
-            state.db.get_failover_queue(&app).unwrap()[0].provider_id,
-            "kimi"
-        );
+        .unwrap();
+        remove.await.unwrap();
+        assert!(state.db.get_failover_queue(&app).unwrap().is_empty());
+        exit(&state, &app).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn proxy_parameter_save_preserves_mode_and_failover_flags() {
+        use crate::services::{failover::queue, ProxyService};
+        let _home = Home::new();
+        seed_settings(USER_SETTINGS);
+        let app = AppType::Claude;
+        let state = state_with(app.clone(), &stack_rows(), "a").await;
+        let mut stale = state.db.get_proxy_config_for_app(&app).await.unwrap();
+        enter(&state, &app, false).await.unwrap();
+        queue::set_enabled(&state, "claude", true, |_| {})
+            .await
+            .unwrap();
+        stale.enabled = false;
+        stale.auto_failover_enabled = false;
+        stale.max_retries = 3;
+        ProxyService::save_app_parameters(&state, stale)
+            .await
+            .unwrap();
+        let saved = state.db.get_proxy_config_for_app(&app).await.unwrap();
+        assert!(saved.enabled && saved.auto_failover_enabled);
+        assert_eq!(saved.max_retries, 3);
         exit(&state, &app).await.unwrap();
     }
 
@@ -4074,6 +4592,38 @@ model_provider = "c"
             assert!(state.proxy_service.is_running().await);
         }
         detach_all_checked(&state).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn directory_restart_restores_first_client_if_second_detach_fails() {
+        let _home = Home::new();
+        seed_codex("", None);
+        seed_settings(USER_SETTINGS);
+        let state = state_with(AppType::Codex, &codex_a_b(), "a").await;
+        let row = claude("a", "https://a.example", json!({}));
+        state.db.save_provider(&AppType::Claude, &row).unwrap();
+        state
+            .db
+            .set_current_provider(&AppType::Claude, "a")
+            .unwrap();
+        crate::settings::set_current_provider(&AppType::Claude, Some("a")).unwrap();
+        for app in [AppType::Claude, AppType::Codex] {
+            enter(&state, &app, false).await.unwrap();
+        }
+        let original = fs::read(codex_config_path()).unwrap();
+        fs::write(codex_config_path(), "[invalid toml").unwrap();
+        assert!(prepare_directory_restart(&state).await.is_err());
+        assert!(state.proxy_service.is_running().await);
+        for app in [AppType::Claude, AppType::Codex] {
+            assert!(mode(&app).attached);
+        }
+        fs::write(codex_config_path(), original).unwrap();
+        let _permits = prepare_directory_restart(&state).await.unwrap();
+        for app in PROXY_APPS {
+            assert!(!mode(&app).attached);
+        }
+        assert!(!state.proxy_service.is_running().await);
     }
 
     /// 分离态（CC Switch 没运行）下换路由只落定状态：`config.toml` 和模型目录都还是分离

@@ -76,56 +76,31 @@ export function ThemeProvider({
     if (typeof window === "undefined") {
       return;
     }
-    const isDark =
-      theme === "system"
-        ? window.matchMedia &&
-          window.matchMedia("(prefers-color-scheme: dark)").matches
-        : theme === "dark";
-    applyColorScheme(isDark);
-  }, [theme]);
-  useEffect(() => {
-    if (typeof window === "undefined") {
+    if (theme !== "system") {
+      applyColorScheme(theme === "dark");
       return;
     }
-    const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
-    const handleChange = () => {
-      if (theme !== "system") {
-        return;
-      }
-      applyColorScheme(mediaQuery.matches);
-    };
-    if (theme === "system") {
-      handleChange();
+    const media = window.matchMedia?.("(prefers-color-scheme: dark)");
+    const update = () => applyColorScheme(media?.matches ?? false);
+    update();
+    if (!media) return;
+    if (media.addEventListener) {
+      media.addEventListener("change", update);
+      return () => media.removeEventListener("change", update);
     }
-    mediaQuery.addEventListener("change", handleChange);
-    return () => mediaQuery.removeEventListener("change", handleChange);
+    media.addListener?.(update);
+    return () => media.removeListener?.(update);
   }, [theme]);
-  // Sync native window theme (Windows/macOS title bar)
+  // Keep native title-bar choice independent of WebView media-query support.
   useEffect(() => {
-    if (typeof window === "undefined") {
-      return;
-    }
-    let isCancelled = false;
-    const updateNativeTheme = async (nativeTheme: string) => {
-      if (isCancelled) return;
+    async function syncNativeTheme() {
       try {
-        await setWindowTheme(nativeTheme);
-      } catch (e) {
-        // Ignore errors (e.g., when not running in Tauri)
-        console.debug("Failed to set native window theme:", e);
+        await setWindowTheme(theme);
+      } catch (error) {
+        console.debug("Failed to set native window theme:", error);
       }
-    };
-    // When "system", pass "system" so Tauri uses None (follows OS theme natively).
-    // This keeps the WebView's prefers-color-scheme in sync with the real OS theme,
-    // allowing effect #3's media query listener to fire on system theme changes.
-    if (theme === "system") {
-      updateNativeTheme("system");
-    } else {
-      updateNativeTheme(theme);
     }
-    return () => {
-      isCancelled = true;
-    };
+    void syncNativeTheme();
   }, [theme]);
   const value = useMemo<ThemeContextValue>(
     () => ({

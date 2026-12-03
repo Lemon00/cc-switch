@@ -652,6 +652,8 @@ pub fn run() {
             commands::testUsageScript,
             // subscription quota
             commands::get_subscription_quota,
+            commands::read_subscription_snapshot,
+            commands::read_script_usage_snapshot,
             commands::get_codex_oauth_quota,
             commands::get_codex_oauth_models,
             commands::get_coding_plan_quota,
@@ -664,6 +666,7 @@ pub fn run() {
             // Unified MCP management
             commands::get_mcp_servers,
             commands::get_unreadable_mcp_servers,
+            commands::delete_unreadable_mcp_server,
             commands::start_mcp_connectivity_checks,
             commands::cancel_mcp_connectivity_checks,
             commands::upsert_mcp_server,
@@ -679,6 +682,7 @@ pub fn run() {
             commands::delete_prompt,
             commands::enable_prompt,
             commands::import_prompt_from_file,
+            commands::import_prompt_record,
             commands::get_current_prompt_file_content,
             commands::get_prompt_file_location,
             commands::list_profiles,
@@ -786,6 +790,7 @@ pub fn run() {
             commands::set_proxy_route,
             commands::take_startup_attach_failures,
             tray::take_tray_navigation,
+            tray::acknowledge_tray_navigation,
             tray_panel::tray_panel_state,
             tray_panel::tray_panel_placement,
             tray_panel::tray_panel_layout,
@@ -817,6 +822,7 @@ pub fn run() {
             commands::acknowledge_codex_stale_clients,
             // Proxy failover commands
             commands::get_provider_health,
+            commands::get_provider_health_badges,
             commands::reset_circuit_breaker,
             commands::get_circuit_breaker_config,
             commands::update_circuit_breaker_config,
@@ -829,6 +835,7 @@ pub fn run() {
             commands::get_auto_failover_enabled,
             commands::set_auto_failover_enabled,
             // Usage statistics
+            commands::has_usage_records,
             commands::get_usage_summary,
             commands::get_session_usage_summary,
             commands::get_usage_summary_by_app,
@@ -1055,37 +1062,52 @@ static USER_EXIT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 /// 串行、一次性执行退出清理；中断的清理可由下一位调用者重试。
 pub async fn run_exit_cleanup_once(app_handle: &tauri::AppHandle) {
-    // Settings restarts and updater callbacks also enter here, without going
-    // through ExitRequested. Stop new startup/maintenance work on those paths.
     startup::stop_background_jobs();
-    // 包括更新/目录重启在内的每个入口都必须等初始化写入结束。
     crate::init_status::wait_for_startup().await;
-    EXIT_CLEANUP_COORD
+    let result = EXIT_CLEANUP_COORD
         .get_or_init(lifecycle::ExitCleanup::default)
-        .run(cleanup_before_exit(app_handle))
+        .try_run(async {
+            if let Some(state) = app_handle.try_state::<store::AppState>() {
+                let detached = crate::mode::controller::detach_all_checked(state.inner()).await;
+                finish_exit_tombstones().await;
+                detached?;
+            }
+            Ok::<(), String>(())
+        })
         .await;
+    if let Err(error) = result {
+        log::warn!("退出清理未全部完成: {}", error_for_log(&error));
+    }
 }
 
-/// 应用退出前的清理工作
-///
-/// 把接上代理的客户端都指回直连（模式和代理路由保留，下次启动再接上），再停止代理。
-/// 客户端不能一直指着代理：开机自启默认关闭，CC Switch 一关客户端就连不上了。
-pub async fn cleanup_before_exit(app_handle: &tauri::AppHandle) {
-    if let Some(state) = app_handle.try_state::<store::AppState>() {
-        let detached = crate::mode::controller::detach_all_checked(state.inner()).await;
-        // 切换后几秒内退出：给开着的 Claude Code 会话写的空值墓碑现在删掉（刚写的最多等 3 秒），
-        // 不留到下次启动
-        if let Err(error) = tokio::task::spawn_blocking(
-            crate::services::provider::claude_direct::finish_tombstones_before_exit,
-        )
-        .await
-        {
-            log::warn!("退出时清理 Claude 配置任务失败: {error}");
-        }
-        match detached {
-            Ok(()) => log::info!("退出清理完成：客户端已指回直连，代理已停止"),
-            Err(error) => log::warn!("退出清理未全部完成: {}", error_for_log(&error)),
-        }
+/// Unlike an OS exit, a directory restart can fail and must leave the old instance usable.
+/// Only a successful prepare consumes the exit coordinator. Keep the permits until re-exec.
+async fn prepare_directory_restart(
+    app: &tauri::AppHandle,
+) -> Result<Vec<tokio::sync::OwnedMutexGuard<()>>, String> {
+    crate::init_status::wait_for_startup().await;
+    let mut permits = None;
+    EXIT_CLEANUP_COORD
+        .get_or_init(lifecycle::ExitCleanup::default)
+        .try_run(async {
+            let state = app.try_state::<store::AppState>().ok_or("应用状态不可用")?;
+            permits =
+                Some(crate::mode::controller::prepare_directory_restart(state.inner()).await?);
+            startup::stop_background_jobs();
+            finish_exit_tombstones().await;
+            Ok::<(), String>(())
+        })
+        .await?;
+    permits.ok_or_else(|| "应用正在退出".to_string())
+}
+
+async fn finish_exit_tombstones() {
+    if let Err(error) = tokio::task::spawn_blocking(
+        crate::services::provider::claude_direct::finish_tombstones_before_exit,
+    )
+    .await
+    {
+        log::warn!("退出时清理 Claude 配置任务失败: {error}");
     }
 }
 

@@ -5,6 +5,31 @@ import { promptsApi } from "@/lib/api/prompts";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 describe("prompt editor snapshot IPC", () => {
+  it("returns the operation receipt used to guard undo", async () => {
+    const receipt = {
+      prompt: { id: "b", name: "B", content: "next", enabled: true },
+      previousActive: {
+        id: "a",
+        name: "A",
+        content: "backfilled",
+        enabled: false,
+      },
+      fileContent: "next",
+      fileWasBlank: false,
+    };
+    vi.mocked(invoke).mockResolvedValueOnce(receipt);
+    await expect(promptsApi.enablePrompt("codex", "b")).resolves.toEqual(
+      receipt,
+    );
+    expect(invoke).toHaveBeenLastCalledWith("enable_prompt", {
+      app: "codex",
+      id: "b",
+    });
+    vi.mocked(invoke).mockResolvedValueOnce(receipt);
+    await expect(
+      promptsApi.upsertPrompt("codex", "b", receipt.prompt),
+    ).resolves.toEqual(receipt);
+  });
   it("reads names and counts without invoking native reconciliation or loading bodies", async () => {
     const summaries = {
       sample: { id: "sample", name: "Sample", enabled: true },

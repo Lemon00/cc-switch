@@ -2,11 +2,48 @@
 //! newly created SSOT/native copies are rolled back if persistence fails.
 use super::*;
 
+fn import_apps(
+    selections: &[ImportSkillSelection],
+    supports_skills: impl Fn(&AppType) -> bool,
+) -> Result<Vec<AppType>> {
+    let supported: Vec<_> = AppType::all().filter(supports_skills).collect();
+    for selection in selections {
+        for target in selection.apps.enabled_apps() {
+            if !supported.contains(&target) {
+                anyhow::bail!("{} 不支持 Skills", target.as_str());
+            }
+        }
+    }
+    Ok(supported)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skill_import_excludes_unsupported_sources_and_rejects_explicit_targets() {
+        let supports = |app: &AppType| *app != AppType::Agy;
+        let sources = import_apps(&[], supports).unwrap();
+        assert!(sources.contains(&AppType::Claude));
+        assert!(!sources.contains(&AppType::Agy));
+        let selection = ImportSkillSelection {
+            directory: "example".into(),
+            apps: SkillApps::only(&AppType::Agy),
+        };
+        assert!(import_apps(&[selection], supports)
+            .unwrap_err()
+            .to_string()
+            .contains("agy"));
+    }
+}
+
 impl SkillService {
     pub fn import_from_apps(
         db: &Arc<Database>,
         imports: Vec<ImportSkillSelection>,
     ) -> Result<Vec<InstalledSkill>> {
+        let source_apps = import_apps(&imports, AppType::supports_skills)?;
         let _state_guard = skill_state_write_guard();
         let ssot = Self::get_ssot_dir()?;
         let lock = parse_agents_lock();
@@ -15,7 +52,8 @@ impl SkillService {
             &lock,
             imports.iter().map(|item| item.directory.as_str()),
         );
-        let mut sources: Vec<_> = AppType::all()
+        let mut sources: Vec<_> = source_apps
+            .into_iter()
             .filter_map(|app| Self::get_app_skills_dir(&app).ok())
             .collect();
         if let Some(agents) = get_agents_skills_dir() {

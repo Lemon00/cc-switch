@@ -236,7 +236,8 @@ describe("desktop IPC query isolation", () => {
       });
     });
     expect(client.getQueryState(oldKey)).toBeUndefined();
-    expect(client.getQueryState(newKey)?.isInvalidated).toBe(true);
+    expect(client.getQueryData(newKey)).toBeUndefined();
+    expect(client.getQueryState(newKey)?.status).toBe("pending");
     expect(client.getQueryData(otherAppKey)).toBe("cached");
     expect(client.getQueryState(otherAppKey)?.isInvalidated).toBe(false);
   });

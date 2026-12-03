@@ -109,6 +109,7 @@ export function useProxyStatus() {
           proxyKeys.takeoverStatus,
           ["providers"],
           ["providerHealth"],
+          ["providerHealthBadges"],
           ...claudeLoginQueryKeys,
         ].map((queryKey) =>
           invalidateQueriesAfterChange(queryClient, { queryKey }),

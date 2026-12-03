@@ -565,11 +565,38 @@ impl OmoService {
         Value::Object(result)
     }
 
+    /// A failed strict catalog read cannot prove absence; never import on that path.
+    pub fn import_missing_on_startup(state: &AppState) -> Result<(), AppError> {
+        let _guard = futures::executor::block_on(state.operations.lock_for_app("opencode"));
+        let providers = state.db.get_all_providers(&AppType::OpenCode)?;
+        for variant in [&STANDARD, &SLIM] {
+            if providers
+                .values()
+                .any(|p| p.category.as_deref() == Some(variant.category))
+            {
+                continue;
+            }
+            match Self::import_from_local_locked(state, variant) {
+                Ok(_) => log::info!("Imported {} config from local", variant.category),
+                Err(AppError::OmoConfigNotFound) => (),
+                Err(error) => log::warn!("Failed to import {} config: {error}", variant.category),
+            }
+        }
+        Ok(())
+    }
+
     pub fn import_from_local(
         state: &AppState,
         v: &OmoVariant,
     ) -> Result<crate::provider::Provider, AppError> {
         let _guard = futures::executor::block_on(state.operations.lock_for_app("opencode"));
+        Self::import_from_local_locked(state, v)
+    }
+
+    fn import_from_local_locked(
+        state: &AppState,
+        v: &OmoVariant,
+    ) -> Result<crate::provider::Provider, AppError> {
         let location = Self::resolve_local_config_location(v)?;
         let obj = Self::read_config_object(&location)?;
 
@@ -676,24 +703,83 @@ impl OmoService {
 mod tests {
     use super::*;
 
-    #[test]
-    #[serial_test::serial]
-    fn disable_is_atomic_across_files_and_database_for_both_variants() {
-        struct RestoreHome(Option<std::ffi::OsString>, crate::settings::AppSettings);
-        impl Drop for RestoreHome {
-            fn drop(&mut self) {
-                crate::settings::update_settings(self.1.clone()).unwrap();
-                match self.0.take() {
-                    Some(previous) => std::env::set_var("CC_SWITCH_TEST_HOME", previous),
-                    None => std::env::remove_var("CC_SWITCH_TEST_HOME"),
-                }
+    struct RestoreHome(Option<std::ffi::OsString>, crate::settings::AppSettings);
+    impl Drop for RestoreHome {
+        fn drop(&mut self) {
+            crate::settings::update_settings(self.1.clone()).unwrap();
+            match self.0.take() {
+                Some(previous) => std::env::set_var("CC_SWITCH_TEST_HOME", previous),
+                None => std::env::remove_var("CC_SWITCH_TEST_HOME"),
             }
         }
+    }
+    fn isolated_home() -> (tempfile::TempDir, RestoreHome) {
         let home = tempfile::tempdir().unwrap();
         let previous = std::env::var_os("CC_SWITCH_TEST_HOME");
         std::env::set_var("CC_SWITCH_TEST_HOME", home.path());
         let _restore = RestoreHome(previous, crate::settings::get_settings());
         crate::settings::update_settings(Default::default()).unwrap();
+        (home, _restore)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn startup_import_skips_existing_variants_and_unreadable_catalogs() {
+        let (_home, _restore) = isolated_home();
+        let directory = get_opencode_dir();
+        std::fs::create_dir_all(&directory).unwrap();
+        for variant in [&STANDARD, &SLIM] {
+            std::fs::write(
+                directory.join(variant.preferred_filename),
+                r#"{"agents":{}}"#,
+            )
+            .unwrap();
+        }
+        let db = std::sync::Arc::new(crate::database::Database::memory().unwrap());
+        let state = AppState::new(db.clone());
+        let mut row = Provider::with_id(
+            "already".into(),
+            "Existing".into(),
+            serde_json::json!({}),
+            None,
+        );
+        row.category = Some(STANDARD.category.into());
+        db.save_provider(&AppType::OpenCode, &row).unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE providers SET settings_config = '{broken' WHERE id='already'",
+                [],
+            )
+            .unwrap();
+        assert!(OmoService::import_missing_on_startup(&state).is_err());
+        let count: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM providers", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        db.save_provider(&AppType::OpenCode, &row).unwrap();
+        for _ in 0..2 {
+            OmoService::import_missing_on_startup(&state).unwrap();
+        }
+        let rows = db.get_all_providers(&AppType::OpenCode).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.contains_key("already"));
+        assert_eq!(
+            rows.values()
+                .filter(|p| p.category.as_deref() == Some(SLIM.category))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn disable_is_atomic_across_files_and_database_for_both_variants() {
+        let (_home, _restore) = isolated_home();
         let directory = get_opencode_dir();
         std::fs::create_dir_all(&directory).unwrap();
         let plugin_path = directory.join("opencode.json");

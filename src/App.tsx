@@ -1,3 +1,4 @@
+import { hasNativeProviderCatalog } from "@/config/appCapabilities";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { DeepLinkImportHost } from "@/components/DeepLinkImportHost";
 import { WhatsNewNotice } from "@/components/WhatsNewNotice";
@@ -69,7 +70,8 @@ import {
 import { isLinux, isMac, isWindows } from "@/lib/platform";
 import { isNativeOpencodeConfig } from "@/lib/providerConfig";
 import { useProvidersQuery, useSettingsQuery } from "@/lib/query";
-import { invalidateQueriesAfterChange } from "@/lib/query/invalidation";
+import { resetQueriesAfterRestore } from "@/lib/query/invalidation";
+import { invalidateProfileCaches } from "@/lib/query/profiles";
 import {
   useDisableCurrentOmo,
   useDisableCurrentOmoSlim,
@@ -353,6 +355,14 @@ function App() {
     });
   };
   useTauriEvent<ProviderSwitchEvent>("provider-switched", async (event) => {
+    if (event.profileScope && event.profileChangeId) {
+      await invalidateProfileCaches(
+        queryClient,
+        event.profileScope,
+        event.profileChangeId,
+      );
+      return;
+    }
     await settleProviderChange(queryClient, event.appType);
     await invalidateProviderCaches(queryClient, event.appType, "switch");
   });
@@ -1030,7 +1040,11 @@ function App() {
   }, [confirmAction, t]);
   const handleProviderRefresh = async () => {
     try {
-      await refetch();
+      if (hasNativeProviderCatalog(activeApp)) {
+        await refreshProviderLiveState(queryClient, activeApp);
+      } else {
+        await refetch({ throwOnError: true });
+      }
     } catch (error) {
       toast.error(extractErrorMessage(error) || t("common.unknown"), {
         closeButton: true,
@@ -1041,7 +1055,7 @@ function App() {
     try {
       // SQL 恢复会替换 providers / skills / MCP / prompts / settings 等；
       // 不能只刷 providers，否则 staleTime: Infinity 的查询会继续展示导入前数据。
-      await invalidateQueriesAfterChange(queryClient, { refetchType: "all" });
+      await resetQueriesAfterRestore(queryClient);
     } catch (error) {
       console.error("[App] Failed to refresh queries after import", error);
       await handleProviderRefresh();
@@ -1245,6 +1259,16 @@ function App() {
               isLoading={isLoading}
               scrollRef={providerScrollContainerRef}
               onSwitch={switchProvider}
+              onRemoveFromConfig={
+                modeAppId === "dsh"
+                  ? (provider) =>
+                      setConfirmAction({
+                        provider,
+                        action: "remove",
+                        appId: "dsh",
+                      })
+                  : undefined
+              }
               onOpenRoutingSettings={() => openSettings("routing")}
               needsRouteRequest={
                 trayNeedsRoute?.app === modeAppId ? trayNeedsRoute : undefined

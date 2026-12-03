@@ -181,62 +181,65 @@ impl SkillService {
         // 获取可发现的技能
         let discoverable = self.discover_available(repos).await?;
 
-        // 获取已安装的技能
-        let installed = db.get_all_installed_skills()?;
-        let installed_dirs: HashSet<String> =
-            installed.values().map(|s| s.directory.clone()).collect();
+        let db = Arc::clone(db);
+        tokio::task::spawn_blocking(move || {
+            Ok(Self::merge_legacy_list(
+                discoverable,
+                db.get_all_installed_skills()?,
+            ))
+        })
+        .await?
+    }
 
-        // 转换为 Skill 格式
+    fn merge_legacy_list(
+        discoverable: Vec<DiscoverableSkill>,
+        installed: indexmap::IndexMap<String, InstalledSkill>,
+    ) -> Vec<Skill> {
+        fn install_name(directory: &str) -> &str {
+            Path::new(directory)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(directory)
+        }
+        let installed_dirs: HashSet<_> = installed.values().map(|s| s.directory.as_str()).collect();
+        let mut listed_dirs = HashSet::new();
         let mut skills: Vec<Skill> = discoverable
             .into_iter()
             .map(|d| {
-                let install_name = Path::new(&d.directory)
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| d.directory.clone());
-
+                let directory = install_name(&d.directory);
+                let is_installed = installed_dirs.contains(directory);
+                listed_dirs.insert(directory.to_owned());
                 Skill {
                     key: d.key,
                     name: d.name,
                     description: d.description,
                     directory: d.directory,
                     readme_url: d.readme_url,
-                    installed: installed_dirs.contains(&install_name),
+                    installed: is_installed,
                     repo_owner: Some(d.repo_owner),
                     repo_name: Some(d.repo_name),
                     repo_branch: Some(d.repo_branch),
                 }
             })
             .collect();
-
-        // 添加本地已安装但不在仓库中的技能
-        for skill in installed.values() {
-            let already_in_list = skills.iter().any(|s| {
-                let s_install_name = Path::new(&s.directory)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| s.directory.clone());
-                s_install_name == skill.directory
-            });
-
-            if !already_in_list {
+        for skill in installed.into_values() {
+            if !listed_dirs.contains(&skill.directory) {
+                listed_dirs.insert(install_name(&skill.directory).to_owned());
                 skills.push(Skill {
-                    key: skill.id.clone(),
-                    name: skill.name.clone(),
-                    description: skill.description.clone().unwrap_or_default(),
-                    directory: skill.directory.clone(),
-                    readme_url: skill.readme_url.clone(),
+                    key: skill.id,
+                    name: skill.name,
+                    description: skill.description.unwrap_or_default(),
+                    directory: skill.directory,
+                    readme_url: skill.readme_url,
                     installed: true,
-                    repo_owner: skill.repo_owner.clone(),
-                    repo_name: skill.repo_name.clone(),
-                    repo_branch: skill.repo_branch.clone(),
+                    repo_owner: skill.repo_owner,
+                    repo_name: skill.repo_name,
+                    repo_branch: skill.repo_branch,
                 });
             }
         }
-
-        skills.sort_by_key(|skill| skill.name.to_lowercase());
-
-        Ok(skills)
+        skills.sort_by_cached_key(|skill| skill.name.to_lowercase());
+        skills
     }
 
     /// 只发现一个仓库（添加、重新启用仓库时用），不碰其它仓库。
@@ -406,6 +409,35 @@ impl SkillService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_catalog_indexes_basenames_without_collapsing_remote_entries() {
+        let mut remote = vec![skill("first"), skill("second"), skill("other")];
+        remote[0].directory = "a/nested".into();
+        remote[1].directory = "b/nested".into();
+        let installed = ["nested", "LOCAL"]
+            .into_iter()
+            .map(|dir| {
+                let s: InstalledSkill = serde_json::from_value(serde_json::json!({
+                    "id": dir, "directory": dir, "name": dir, "apps": {}, "installedAt": 1
+                }))
+                .unwrap();
+                (s.id.clone(), s)
+            })
+            .collect();
+        let list = SkillService::merge_legacy_list(remote, installed);
+        assert_eq!(
+            list.iter()
+                .map(|s| (s.name.as_str(), s.installed))
+                .collect::<Vec<_>>(),
+            [
+                ("first", true),
+                ("LOCAL", true),
+                ("other", false),
+                ("second", true)
+            ]
+        );
+    }
 
     #[test]
     fn discovery_future_can_cross_the_host_executor_boundary() {

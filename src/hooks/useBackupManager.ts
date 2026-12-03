@@ -1,5 +1,8 @@
 import { backupsApi } from "@/lib/api";
-import { invalidateQueriesAfterChange } from "@/lib/query/invalidation";
+import {
+  invalidateQueriesAfterChange,
+  resetQueriesAfterRestore,
+} from "@/lib/query/invalidation";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 const BACKUP_LOCATIONS_KEY = ["backup-locations"];
 export function useBackupManager() {
@@ -30,8 +33,7 @@ export function useBackupManager() {
   const restoreMutation = useMutation({
     mutationFn: (filename: string) => backupsApi.restoreDbBackup(filename),
     onSuccess: async () => {
-      // Invalidate all queries to refresh data from restored database
-      await invalidateQueriesAfterChange(queryClient);
+      await resetQueriesAfterRestore(queryClient);
     },
   });
   const renameMutation = useMutation({

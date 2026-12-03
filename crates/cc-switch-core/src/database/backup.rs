@@ -7,7 +7,7 @@ use crate::config::get_app_config_dir;
 use crate::error::AppError;
 use chrono::{Local, Utc};
 use rusqlite::backup::{Backup, StepResult};
-use rusqlite::types::ValueRef;
+use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::Connection;
 use std::fs;
 use std::io::Read;
@@ -24,7 +24,7 @@ const CC_SWITCH_SQL_EXPORT_HEADER: &str = "-- CC Switch SQLite 导出";
 /// A row larger than this cap is emitted alone because it cannot be split.
 const INSERT_BATCH_MAX_ROWS: usize = 200;
 const INSERT_BATCH_MAX_BYTES: usize = 1024 * 1024;
-const MAX_IMPORT_SQL_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_IMPORT_SQL_BYTES: usize = 256 * 1024 * 1024;
 
 /// Reject path traversal, NUL, and Windows drive-relative names (`C:evil.db`)
 /// that would make `backup_dir.join(filename)` escape the backups directory.
@@ -166,6 +166,19 @@ const SYNC_PRESERVE_TABLES: &[&str] = &[
     "session_log_sync",
     "session_usage_dedup",
 ];
+
+/// One inventory rule for scheduling, retention and the UI. A directory named
+/// `*.db` is not a recovery point and must never displace a real backup.
+fn backup_files(dir: &Path) -> std::io::Result<impl Iterator<Item = (fs::DirEntry, fs::Metadata)>> {
+    Ok(fs::read_dir(dir)?.filter_map(|entry| {
+        let entry = entry.ok()?;
+        if !entry.path().extension().is_some_and(|ext| ext == "db") {
+            return None;
+        }
+        let metadata = entry.metadata().ok()?;
+        metadata.is_file().then_some((entry, metadata))
+    }))
+}
 
 /// A database backup entry for the UI
 #[derive(Debug, serde::Serialize)]
@@ -437,16 +450,15 @@ impl Database {
                 .map_err(|e| AppError::Database(format!("查询表 {table} 数据失败: {e}")))?;
 
             while let Some(row) = rows.next().map_err(|e| AppError::Database(e.to_string()))? {
-                let mut values = Vec::with_capacity(columns.len());
+                // Copy SQLite storage classes verbatim. Owned Value converts TEXT to a
+                // Rust String (and panics on non-UTF-8); ValueRef also avoids copying
+                // large cells into a Rust buffer while the live DB lock is held.
                 for idx in 0..columns.len() {
-                    values.push(
-                        row.get::<_, rusqlite::types::Value>(idx)
-                            .map_err(|e| AppError::Database(e.to_string()))?,
-                    );
+                    insert_stmt
+                        .raw_bind_parameter(idx + 1, ToSqlOutput::Borrowed(row.get_ref(idx)?))?;
                 }
-
                 insert_stmt
-                    .execute(rusqlite::params_from_iter(values.iter()))
+                    .raw_execute()
                     .map_err(|e| AppError::Database(format!("恢复表 {table} 数据失败: {e}")))?;
             }
         }
@@ -486,9 +498,7 @@ impl Database {
                 .query([*table])
                 .map_err(|e| AppError::Database(format!("查询表 {table} 序列失败: {e}")))?;
             if let Some(row) = rows.next().map_err(|e| AppError::Database(e.to_string()))? {
-                let sequence = row
-                    .get::<_, rusqlite::types::Value>(0)
-                    .map_err(|e| AppError::Database(format!("解析表 {table} 序列失败: {e}")))?;
+                let sequence = ToSqlOutput::Borrowed(row.get_ref(0)?);
                 target_conn
                     .execute(
                         "INSERT INTO sqlite_sequence (name, seq) VALUES (?1, ?2)",
@@ -511,23 +521,14 @@ impl Database {
             if !backup_dir.exists() {
                 self.backup_database_file_locked(&backup_file_guard)?;
             } else {
-                let latest = fs::read_dir(&backup_dir).ok().and_then(|entries| {
-                    entries
-                        .filter_map(|e| e.ok())
-                        .filter(|e| e.path().extension().map(|ext| ext == "db").unwrap_or(false))
-                        .filter_map(|e| e.metadata().ok().and_then(|m| m.modified().ok()))
-                        .max()
-                });
-
-                let interval_secs = u64::from(interval_hours) * 3600;
-                let needs_backup = match latest {
-                    None => true,
-                    Some(last_modified) => {
-                        last_modified.elapsed().unwrap_or_default()
-                            > std::time::Duration::from_secs(interval_secs)
-                    }
-                };
-
+                let now = std::time::SystemTime::now();
+                // A copied file with a future mtime must not disable automatic backups.
+                let age = backup_files(&backup_dir)
+                    .map_err(|e| AppError::io(&backup_dir, e))?
+                    .filter_map(|(_, meta)| now.duration_since(meta.modified().ok()?).ok())
+                    .min();
+                let interval = std::time::Duration::from_secs(u64::from(interval_hours) * 3600);
+                let needs_backup = age.map_or(true, |age| age > interval);
                 if needs_backup {
                     log::info!(
                         "Periodic backup: latest backup is older than {interval_hours} hours, creating new backup"
@@ -741,34 +742,32 @@ impl Database {
     /// 清理旧的数据库备份，保留最新的 N 个
     fn cleanup_db_backups(dir: &Path, protected_paths: &[&Path]) -> Result<(), AppError> {
         let retain = crate::settings::effective_backup_retain_count();
-        let entries = match fs::read_dir(dir) {
-            Ok(iter) => iter
-                .filter_map(|entry| entry.ok())
-                .filter(|entry| {
-                    entry
-                        .path()
-                        .extension()
-                        .map(|ext| ext == "db")
-                        .unwrap_or(false)
-                })
-                .collect::<Vec<_>>(),
-            Err(_) => return Ok(()),
+        // The verified backup is already published. As before, inability to list
+        // older files may defer retention, but must not turn publication into a failure.
+        let files = match backup_files(dir) {
+            Ok(files) => files,
+            Err(err) => {
+                log::warn!(
+                    "Could not enumerate old backups in {}: {err}",
+                    dir.display()
+                );
+                return Ok(());
+            }
         };
-
+        let mut entries: Vec<_> = files
+            .filter_map(|(entry, meta)| Some((meta.modified().ok()?, entry.path())))
+            .collect();
         if entries.len() <= retain {
             return Ok(());
         }
-
-        let remove_count = entries.len().saturating_sub(retain);
-        let mut sorted = entries;
-        sorted.sort_by_key(|entry| entry.metadata().and_then(|m| m.modified()).ok());
+        let remove_count = entries.len() - retain;
+        entries.sort_unstable();
 
         let mut removed = 0;
-        for entry in sorted {
+        for (_, path) in entries {
             if removed >= remove_count {
                 break;
             }
-            let path = entry.path();
             if protected_paths
                 .iter()
                 .any(|protected| Self::same_existing_backup_path(&path, protected))
@@ -1140,32 +1139,21 @@ impl Database {
             return Ok(vec![]);
         }
 
-        let mut entries: Vec<BackupEntry> = fs::read_dir(&backup_dir)
+        let mut entries: Vec<_> = backup_files(&backup_dir)
             .map_err(|e| AppError::io(&backup_dir, e))?
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().map(|ext| ext == "db").unwrap_or(false))
-            .filter_map(|e| {
-                let metadata = e.metadata().ok()?;
-                let filename = e.file_name().to_string_lossy().to_string();
-                let size_bytes = metadata.len();
-                let created_at = metadata
-                    .modified()
-                    .ok()
-                    .map(|t| {
-                        let dt: chrono::DateTime<Utc> = t.into();
-                        dt.to_rfc3339()
-                    })
-                    .unwrap_or_default();
-                Some(BackupEntry {
-                    filename,
-                    size_bytes,
-                    created_at,
-                })
+            .map(|(entry, meta)| (meta.modified().ok(), entry.file_name(), meta.len()))
+            .collect();
+        entries.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let entries = entries
+            .into_iter()
+            .map(|(modified, name, size_bytes)| BackupEntry {
+                filename: name.to_string_lossy().into_owned(),
+                size_bytes,
+                created_at: modified
+                    .map(|t| chrono::DateTime::<Utc>::from(t).to_rfc3339())
+                    .unwrap_or_default(),
             })
             .collect();
-
-        // Sort by created_at descending (newest first)
-        entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         Ok(entries)
     }
 
@@ -2346,6 +2334,21 @@ mod tests {
             [],
         )?;
         assert_eq!(target.last_insert_rowid(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn restore_tables_preserves_raw_text_and_blob_storage_classes() -> Result<(), AppError> {
+        let source = Connection::open_in_memory()?;
+        let target = Connection::open_in_memory()?;
+        for db in [&source, &target] {
+            db.execute_batch("CREATE TABLE cells(t, b, n, r, i)")?;
+        }
+        source.execute_batch(
+            "INSERT INTO cells VALUES (CAST(X'FF0080' AS TEXT), X'FF0080', NULL, 1.25, -7)",
+        )?;
+        Database::restore_tables(&source, &target, &["cells"])?;
+        assert!(target.query_row("SELECT typeof(t) = 'text' AND hex(t) = 'FF0080' AND typeof(b) = 'blob' AND hex(b) = 'FF0080' AND n IS NULL AND r IS 1.25 AND i IS -7 FROM cells", [], |row| row.get::<_, bool>(0))?);
         Ok(())
     }
 
@@ -3612,6 +3615,40 @@ mod tests {
         );
         assert_eq!(rollups, 1, "old request logs should be rolled up");
 
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn backup_inventory_ignores_directories_and_future_times_do_not_defer_backups(
+    ) -> Result<(), AppError> {
+        let _test_home = TestHomeGuard::new();
+        let _settings = SettingsGuard::with_backup_retain_count(1);
+        let mut settings = get_settings();
+        settings.backup_interval_hours = Some(1);
+        update_settings(settings)?;
+        let db = Database::init()?;
+        let dir = crate::config::get_app_config_dir().join("backups");
+        std::fs::create_dir_all(dir.join("not-a-file.db")).unwrap();
+        let original = db.backup_database_file()?.unwrap();
+        Database::cleanup_db_backups(&dir, &[])?;
+        assert!(original.is_file());
+        assert_eq!(Database::list_backups()?.len(), 1);
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(86400 * 10);
+        std::fs::File::options()
+            .write(true)
+            .open(&original)
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+        db.backup_if_needed()?;
+        let entries = Database::list_backups()?;
+        assert_eq!(entries.len(), 1);
+        assert_ne!(
+            entries[0].filename,
+            original.file_name().unwrap().to_string_lossy()
+        );
+        assert!(dir.join("not-a-file.db").is_dir());
         Ok(())
     }
 

@@ -69,3 +69,30 @@ test("core port cannot know the executor or composition root", () => {
   assert.ok(edges("use crate::composition::hooks;").length);
   assert.deepEqual(edges("use crate::events::EventSink;"), []);
 });
+
+test("desktop services cannot call the tray to deliver refreshes", () => {
+  const file = "src-tauri/src/services/usage_refresh.rs";
+  assert.deepEqual(
+    rustEdges(file, "crate::tray::schedule_tray_refresh(app);"),
+    [`${file} -> tray`],
+  );
+  assert.deepEqual(rustEdges(file, "use crate::tray as presenter;"), [
+    `${file} -> tray`,
+  ]);
+  assert.deepEqual(rustEdges(file, "on_cached(app);"), []);
+});
+
+test("IPC cannot write proxy parameters through a local database binding", () => {
+  const file = "src-tauri/src/commands/proxy.rs";
+  assert.deepEqual(
+    rustEdges(
+      file,
+      "let db = &state.db; db.update_proxy_config_for_app(config).await?;",
+    ),
+    [`${file} -> db.update_proxy_config_for_app`],
+  );
+  assert.deepEqual(
+    rustEdges(file, "ProxyService::save_app_parameters(&state, config).await"),
+    [],
+  );
+});

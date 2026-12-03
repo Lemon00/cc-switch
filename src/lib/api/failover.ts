@@ -4,6 +4,7 @@ import type {
   CircuitBreakerStats,
   FailoverQueueItem,
   ProviderHealth,
+  ProviderHealthBadge,
 } from "@/types/proxy";
 import { invoke } from "@tauri-apps/api/core";
 export type { Provider } from "@/types";
@@ -15,6 +16,12 @@ export const failoverApi = {
     appType: string,
   ): Promise<ProviderHealth> {
     return invoke("get_provider_health", { providerId, appType });
+  },
+  getProviderHealthBadges(
+    providerIds: string[],
+    appType: string,
+  ): Promise<ProviderHealthBadge[]> {
+    return invoke("get_provider_health_badges", { providerIds, appType });
   },
   // 重置熔断器
   async resetCircuitBreaker(

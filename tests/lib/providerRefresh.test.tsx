@@ -100,6 +100,21 @@ describe("native provider refresh", () => {
       expect(api.refresh).not.toHaveBeenCalled();
     },
   );
+  it("uses one final snapshot read after manual native reconciliation", async () => {
+    const { client, wrapper } = setup();
+    renderHook(() => useProvidersQuery("dsh"), { wrapper });
+    await act(async () => {});
+    api.refresh.mockClear();
+    api.getAll.mockClear();
+    api.getCurrent.mockClear();
+    await act(async () => {
+      await refreshProviderLiveState(client, "dsh");
+    });
+    expect(api.refresh).toHaveBeenCalledTimes(1);
+    expect(api.refresh).toHaveBeenCalledWith("dsh", false);
+    expect(api.getAll).toHaveBeenCalledTimes(1);
+    expect(api.getCurrent).toHaveBeenCalledTimes(1);
+  });
   it("prefetches only a saved snapshot", async () => {
     const { client } = setup();
     await client.prefetchQuery(providersQueryOptions("dsh"));

@@ -320,32 +320,7 @@ pub async fn update_proxy_config_for_app(
     state: tauri::State<'_, AppState>,
     config: AppProxyConfig,
 ) -> Result<(), String> {
-    let db = &state.db;
-    let app = require_proxy_app(&config.app_type)?;
-    let _guard = crate::mode::controller::lock_settled(&state, &app)
-        .await
-        .map_err(|e| e.to_string())?;
-    let circuit_config = CircuitBreakerConfig::from(&config);
-    // `enabled` / `auto_failover_enabled` 不由本接口改：前者跟模式走，后者只走
-    // set_auto_failover_enabled。面板保存超时/熔断参数时若带上陈旧开关会误关故障转移。
-    let mut config = config;
-    // 前端可能传别名（如 `grok`）；落库必须用规范化 `app.as_str()`，否则 UPDATE 零行。
-    config.app_type = app.as_str().to_string();
-    config.enabled = crate::mode::current::is_proxy(&app);
-    config.auto_failover_enabled = db
-        .get_proxy_config_for_app(&app)
-        .await
-        .map(|existing| existing.auto_failover_enabled)
-        .map_err(|e| e.to_string())?;
-
-    db.update_proxy_config_for_app(config)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    state
-        .proxy_service
-        .update_circuit_breaker_config_for_app(&app, circuit_config)
-        .await
+    crate::services::ProxyService::save_app_parameters(&state, config).await
 }
 
 async fn get_pricing_model_source_internal(
@@ -439,6 +414,22 @@ pub async fn get_provider_health(
     db.get_provider_health(&provider_id, &app)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_provider_health_badges(
+    state: tauri::State<'_, AppState>,
+    provider_ids: Vec<String>,
+    app_type: String,
+) -> Result<Vec<ProviderHealthBadge>, String> {
+    let app = require_proxy_app(&app_type)?;
+    super::run_db_task(&state, move |state| {
+        state
+            .db
+            .provider_health_badges(&app, &provider_ids)
+            .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 /// 重置熔断器

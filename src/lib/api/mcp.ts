@@ -116,6 +116,9 @@ export const mcpApi = {
   async getUnreadableServers(): Promise<UnreadableEntry[]> {
     return await invoke("get_unreadable_mcp_servers");
   },
+  async deleteUnreadableServer(id: string): Promise<boolean> {
+    return await invoke("delete_unreadable_mcp_server", { id });
+  },
   /**
    * 添加或更新 MCP 服务器（统一结构）
    */

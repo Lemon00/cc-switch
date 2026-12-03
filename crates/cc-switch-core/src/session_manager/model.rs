@@ -364,9 +364,13 @@ pub struct ImageRef {
     rename_all_fields = "camelCase"
 )]
 pub enum ImageSource {
-    Inline { content: ContentRef },
+    Inline {
+        content: ContentRef,
+    },
     /// 本地文件（Codex ImageView、Claude tool-results/*.jpg、Markdown 里的 file://）
-    LocalFile { path: String },
+    LocalFile {
+        path: String,
+    },
 }
 
 /// 分块传输（§5）：`stream_session_messages` 通过 Channel 依次发送。

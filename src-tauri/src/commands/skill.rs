@@ -302,7 +302,7 @@ pub async fn get_skills(
     service: State<'_, SkillServiceState>,
     app_state: State<'_, AppState>,
 ) -> Result<Vec<Skill>, String> {
-    let repos = app_state.db.get_skill_repos().map_err(|e| e.to_string())?;
+    let repos = get_skill_repos(app_state.clone()).await?;
     service
         .0
         .list_skills(repos, &app_state.db)
@@ -343,7 +343,7 @@ pub async fn install_skill_for_app(
     let app_type = parse_app_type(&app)?;
 
     // 先获取技能信息
-    let repos = app_state.db.get_skill_repos().map_err(|e| e.to_string())?;
+    let repos = get_skill_repos(app_state.clone()).await?;
     let skills = service
         .0
         .discover_available(repos)

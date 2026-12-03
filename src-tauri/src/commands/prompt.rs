@@ -55,10 +55,10 @@ pub async fn upsert_prompt(
     prompt: Prompt,
     expected: Option<cc_switch_core::prompt::PromptWriteExpectation>,
     state: State<'_, AppState>,
-) -> Result<(), String> {
+) -> Result<cc_switch_core::prompt::PromptMutationReceipt, String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
     run_db_task(&state, move |state| {
-        PromptService::upsert_prompt_checked(state, app_type, &id, prompt, expected.as_ref())
+        PromptService::upsert_prompt_with_receipt(state, app_type, &id, prompt, expected.as_ref())
             .map_err(|e| e.to_string())
     })
     .await
@@ -68,11 +68,13 @@ pub async fn upsert_prompt(
 pub async fn delete_prompt(
     app: String,
     id: String,
+    expected: Option<Prompt>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
     run_db_task(&state, move |state| {
-        PromptService::delete_prompt(state, app_type, &id).map_err(|e| e.to_string())
+        PromptService::delete_prompt_checked(state, app_type, &id, expected.as_ref())
+            .map_err(|e| e.to_string())
     })
     .await
 }
@@ -81,11 +83,13 @@ pub async fn delete_prompt(
 pub async fn enable_prompt(
     app: String,
     id: String,
+    expected: Option<cc_switch_core::prompt::PromptSelectionExpectation>,
     state: State<'_, AppState>,
-) -> Result<(), String> {
+) -> Result<cc_switch_core::prompt::PromptMutationReceipt, String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
     run_db_task(&state, move |state| {
-        PromptService::enable_prompt(state, app_type, &id).map_err(|e| e.to_string())
+        PromptService::enable_prompt_with_receipt(state, app_type, &id, expected.as_ref())
+            .map_err(|e| e.to_string())
     })
     .await
 }
@@ -98,6 +102,18 @@ pub async fn import_prompt_from_file(
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
     run_db_task(&state, move |state| {
         PromptService::import_from_file(state, app_type).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn import_prompt_record(
+    app: String,
+    state: State<'_, AppState>,
+) -> Result<Prompt, String> {
+    let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
+    run_db_task(&state, move |state| {
+        PromptService::import_record_from_file(state, app_type).map_err(|e| e.to_string())
     })
     .await
 }

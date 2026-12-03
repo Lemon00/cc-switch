@@ -292,13 +292,24 @@ describe("WebdavSyncSection", () => {
           finishOld("stale");
         });
         expect(client.getQueryData(["settings"])).toBe("saved");
+        if (operation === "download") {
+          if (backend === "webdav") {
+            expect(settingsApiMock.webdavSyncDownload).toHaveBeenCalledWith(
+              "snapshot-1",
+            );
+          } else {
+            expect(settingsApiMock.s3SyncDownload).toHaveBeenCalledWith(
+              "snapshot",
+            );
+          }
+        }
         expect(readSettings).toHaveBeenCalledTimes(2);
         expect(readProviders).toHaveBeenCalledTimes(
           operation === "download" ? 2 : 1,
         );
-        expect(
-          client.getQueryState(["skills", "installed"])?.isInvalidated,
-        ).toBe(operation === "download");
+        expect(client.getQueryData(["skills", "installed"])).toEqual(
+          operation === "download" ? undefined : "skills",
+        );
       } finally {
         offSettings();
         offProviders();

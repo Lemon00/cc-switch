@@ -2,6 +2,8 @@
 
 核对日期：2026-11-28，分层边界更新于 2026-12-02。对应当前工作树，功能模块编号见[模块划分](../PROJECT_MODULE_REVIEW_PLAN.md)，验证方法见[测试指南](testing.md)。
 
+四层的目标依赖是 **前端 → Tauri 适配层 → core；CLI → core**。前端的箭头表示 IPC 契约，后两条表示 Rust 源码依赖；CLI 与桌面是同级宿主。事件返回前端不构成反向源码依赖。当前仍存在的例外及迁移顺序见[四层依赖与重构清单](analysis/layer-boundaries-2026-12.md)。
+
 ## 运行入口与依赖
 
 ```mermaid
@@ -42,6 +44,10 @@ flowchart TD
 [providerActions.ts](../src/lib/query/providerActions.ts) 组织供应商操作，[providerCache.ts](../src/lib/query/providerCache.ts) 集中应用级失效规则；代理（[proxyKeys.ts](../src/lib/query/proxyKeys.ts)）、用量（[usageKeys.ts](../src/lib/query/usageKeys.ts)）、提示词（[prompts.ts](../src/lib/query/prompts.ts)）、会话（[sessions.ts](../src/lib/query/sessions.ts)）等使用独立 Query Key 模块（保留的历史兼容模块不作为当前界面入口）。跨资源恢复通过 [invalidation.ts](../src/lib/query/invalidation.ts) 先取消旧查询再失效，防止迟到结果盖过恢复后的数据。
 
 [useTauriEvent.ts](../src/hooks/useTauriEvent.ts) 与 [tauriEventCleanup.ts](../src/lib/tauriEventCleanup.ts) 管理订阅生命周期。卸载、订阅失败及重复清理都属于事件适配的错误处理范围。
+
+整库恢复与普通写后刷新使用不同边界：`resetQueriesAfterRestore` 取消旧读、清除旧数据及身份派生的最后成功值，只重取活跃查询。Skills 发现摘要保留失效语义，其验证标记、请求代次和仓库操作序号由 `skillDiscoveryState.ts` 按 QueryClient 管理；恢复会清除持久化摘要，并使恢复前的下载结果不能直接合并进新数据集。没有观察者时不立即请求归档。
+
+原生订阅和供应商脚本余额事件均只携带进程内修订号，前端通过只读快照命令核验，不能直接采用事件中的余额或取消正在读取的新身份。core `UsageCache` 在请求开始、身份写入及发布时校验代次；供应商编辑、删除和数据库恢复使旧请求失效，读取原生凭据的脚本额外绑定原生身份边界。Profile 应用的两种事件及命令兜底共享同一变更 ID，前端按 QueryClient 和 scope 合并刷新，桌面宿主负责刷新托盘。
 
 ## 持久化与原生配置
 

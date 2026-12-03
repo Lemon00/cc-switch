@@ -534,7 +534,7 @@ export function TrayPanel() {
       },
     [nativePlacement, coordinateScale],
   );
-  const { state, load, pause, clearFeedback, hasSnapshot } = usePanelState();
+  const { state, load, pause, clearFeedback, lastSnapshot } = usePanelState();
   const [visible, setVisible] = useState(false);
   const visibleRef = useRef(false);
   const [tab, setTab] = useState<Tab>(readTab);
@@ -594,7 +594,7 @@ export function TrayPanel() {
       syncLanguage();
       setOpenApp(null);
       setQuery("");
-      const cold = !hasSnapshot.current;
+      const cold = !lastSnapshot.current;
       const loading = load();
       void queryClient.invalidateQueries({ queryKey: ["settings"] });
       // 反馈行（切换后的「重启生效」）收起即算看过（后端 `mark_feedback_seen`）：沿用上次
@@ -615,7 +615,7 @@ export function TrayPanel() {
       setPixelRatio(window.devicePixelRatio || 1);
       setPlacement(next);
     },
-    [load, clearFeedback, hasSnapshot, queryClient],
+    [load, clearFeedback, lastSnapshot, queryClient],
   );
   useEffect(() => {
     let disposed = false;

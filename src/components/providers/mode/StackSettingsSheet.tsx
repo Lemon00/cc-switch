@@ -1,4 +1,5 @@
 import { AutoFailoverConfigPanel } from "@/components/proxy/AutoFailoverConfigPanel";
+import type { StackAppId } from "@/config/appCapabilities";
 import { APP_DISPLAY_NAME } from "@/components/shell/AppGlyph";
 import {
   Select,
@@ -34,7 +35,7 @@ const CODEX_DEFAULT_REVIEWER = "__codex_default__";
 const warningClass =
   "rounded-control bg-warning-soft px-3 py-2 text-caption text-warning-text";
 interface StackSettingsSheetProps {
-  app?: "claude" | "codex";
+  app?: StackAppId;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** 能选的模型（后端 `StackView.subagentModels`，包含默认账号）。 */

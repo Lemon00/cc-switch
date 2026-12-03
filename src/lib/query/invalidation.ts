@@ -4,6 +4,10 @@ import type {
   QueryKey,
 } from "@tanstack/react-query";
 import { matchQuery } from "@tanstack/react-query";
+import {
+  DISCOVERABLE_QUERY_KEY,
+  resetSkillDiscoveryState,
+} from "./skillDiscoveryState";
 /** Discard pre-write reads, including initial requests with no cached data. */
 export async function invalidateQueriesAfterChange(
   client: QueryClient,
@@ -11,6 +15,18 @@ export async function invalidateQueriesAfterChange(
 ) {
   await client.cancelQueries(filters);
   await client.invalidateQueries(filters);
+}
+
+export async function resetQueriesAfterRestore(client: QueryClient) {
+  resetSkillDiscoveryState(client);
+  await client.cancelQueries();
+  const discovery = { queryKey: DISCOVERABLE_QUERY_KEY, exact: true };
+  await Promise.all([
+    client.resetQueries({
+      predicate: (query) => !matchQuery(discovery, query),
+    }),
+    client.invalidateQueries(discovery),
+  ]);
 }
 
 /** Drop identity-derived data and last-good values before reading a new identity. */

@@ -422,7 +422,15 @@ pub async fn put_object(
     bytes: Vec<u8>,
     content_type: &str,
 ) -> Result<(), AppError> {
-    put_object_conditional(creds, key, bytes, content_type, &super::sync_protocol::PublishCondition::Overwrite).await.map(|_| ())
+    put_object_conditional(
+        creds,
+        key,
+        bytes,
+        content_type,
+        &super::sync_protocol::PublishCondition::Overwrite,
+    )
+    .await
+    .map(|_| ())
 }
 
 pub async fn put_object_conditional(
@@ -470,7 +478,11 @@ pub async fn put_object_conditional(
         .map_err(|e| s3_transport_error("s3.put_failed", "PUT 请求", "PUT request", e))?;
 
     if resp.status().is_success() {
-        return Ok(resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string));
+        return Ok(resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string));
     }
     if matches!(resp.status().as_u16(), 409 | 412) {
         return Err(super::sync_protocol::publication_conflict());

@@ -242,7 +242,8 @@ impl Database {
                 streaming_first_byte_timeout, streaming_idle_timeout, non_streaming_timeout,
                 circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
                 circuit_error_rate_threshold, circuit_min_requests)
-                VALUES ('codex', 3, 60, 120, 600, 4, 2, 60, 0.6, 10)",
+                VALUES ('codex', 3, 60, 120, 600, 4, 2, 60, 0.6, 10),
+                       ('dsh', 3, 60, 120, 600, 4, 2, 60, 0.6, 10)",
                 [],
             )
             .map_err(|e| AppError::Database(e.to_string()))?;
@@ -3618,6 +3619,14 @@ impl Database {
                 return Ok(());
             }
         }
+
+        // Prune duplicate-sensitive session rows before deleting their proxy counterparts.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_request_logs_prunable_sessions
+                      ON proxy_request_logs(created_at)
+                      WHERE data_source IN ('session_log','codex_session','opencode_session')",
+            [],
+        )?;
 
         conn.execute("DROP INDEX IF EXISTS idx_request_logs_dedup_lookup", [])
             .map_err(|e| AppError::Database(format!("删除旧使用量去重索引失败: {e}")))?;

@@ -57,31 +57,53 @@ pub struct DeleteSessionOutcome {
     pub error: Option<String>,
 }
 
-fn join_scan(
-    label: &str,
-    handle: std::thread::ScopedJoinHandle<'_, Vec<SessionMeta>>,
-) -> Vec<SessionMeta> {
-    match handle.join() {
-        Ok(sessions) => sessions,
-        Err(_) => {
-            log::error!("{label} session scan panicked; treating as empty for this provider");
-            Vec::new()
-        }
-    }
+const PROVIDER_IDS: [&str; 5] = ["claude", "codex", "opencode", "dsh", "agy"];
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceScan {
+    pub sessions: Vec<SessionMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// A legacy OpenCode storage tree can still be readable when its SQLite DB is not.
+pub fn scan_provider(provider: &str) -> Result<SourceScan, String> {
+    let sessions = match provider {
+        "claude" => claude::scan_sessions(),
+        "codex" => codex::scan_sessions(),
+        "opencode" => return opencode::scan_sessions_checked(),
+        "dsh" => dsh::scan_sessions(),
+        "agy" => agy::scan_sessions(),
+        _ => return Err(format!("Unsupported session provider: {provider}")),
+    };
+    Ok(SourceScan {
+        sessions,
+        warning: None,
+    })
 }
 
 pub fn scan_sessions() -> Vec<SessionMeta> {
     let mut sessions = std::thread::scope(|scope| {
-        let handles = [
-            ("claude", scope.spawn(claude::scan_sessions)),
-            ("codex", scope.spawn(codex::scan_sessions)),
-            ("opencode", scope.spawn(opencode::scan_sessions)),
-            ("dsh", scope.spawn(dsh::scan_sessions)),
-            ("agy", scope.spawn(agy::scan_sessions)),
-        ];
-        handles
+        PROVIDER_IDS
+            .map(|id| (id, scope.spawn(move || scan_provider(id))))
             .into_iter()
-            .flat_map(|(label, handle)| join_scan(label, handle))
+            .flat_map(|(id, task)| match task.join() {
+                Ok(Ok(scan)) => {
+                    if let Some(error) = scan.warning {
+                        log::warn!("Session scan for {id}: {error}");
+                    }
+                    scan.sessions
+                }
+                Ok(Err(error)) => {
+                    log::warn!("Session scan for {id}: {error}");
+                    Vec::new()
+                }
+                Err(_) => {
+                    log::warn!("Session scan panicked for {id}");
+                    Vec::new()
+                }
+            })
             .collect::<Vec<_>>()
     });
 

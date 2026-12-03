@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readLocalCache, writeLocalCache } from "@/lib/localCache";
-import { isPromptCache, isSkillDiscoveryCache } from "@/lib/cacheValidation";
+import { isSkillDiscoveryCache } from "@/lib/cacheValidation";
 const isStringList = (value: unknown): value is string[] =>
   Array.isArray(value) && value.every((item) => typeof item === "string");
 afterEach(() => vi.restoreAllMocks());
@@ -18,8 +18,7 @@ describe("local cache boundaries", () => {
       expect(readLocalCache("fixture", isStringList)).toEqual(data);
     }
   });
-  it("validates nested prompt and discovery fields before exposing cached data", () => {
-    const prompt = { id: "one", name: "One", content: "text", enabled: false };
+  it("validates nested discovery fields before exposing cached data", () => {
     const skill = {
       key: "a/b:one",
       name: "One",
@@ -29,10 +28,6 @@ describe("local cache boundaries", () => {
       repoName: "b",
       repoBranch: "main",
     };
-    expect(isPromptCache({ one: prompt })).toBe(true);
-    expect(isPromptCache({ one: { ...prompt, content: 42 } })).toBe(false);
-    expect(isPromptCache({ one: { ...prompt, id: "other" } })).toBe(false);
-    expect(isPromptCache({})).toBe(true);
     expect(isSkillDiscoveryCache({ skills: [skill], failures: [] })).toBe(true);
     expect(
       isSkillDiscoveryCache({

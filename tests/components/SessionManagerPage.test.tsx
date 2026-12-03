@@ -72,8 +72,8 @@ const EXPANDED_KEY = "cc-switch.sessionManager.expandedProjects";
 describe("SessionManagerPage", () => {
   it("shows an initial scan error and lets the user retry", async () => {
     const list = vi
-      .spyOn(sessionsApi, "list")
-      .mockRejectedValueOnce(new Error("scan unavailable"));
+      .spyOn(sessionsApi, "listSource")
+      .mockRejectedValue(new Error("scan unavailable"));
     renderPage();
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "scan unavailable",
@@ -84,6 +84,39 @@ describe("SessionManagerPage", () => {
       await screen.findByRole("region", { name: "会话列表" }),
     ).toBeVisible();
     expect(screen.queryByText("scan unavailable")).not.toBeInTheDocument();
+  });
+  it("keeps healthy sessions visible alongside a pending source and a partially readable source", async () => {
+    const original = sessionsApi.listSource;
+    vi.spyOn(sessionsApi, "listSource").mockImplementation((id) => {
+      if (id === "agy") return new Promise(() => {});
+      if (id === "opencode")
+        return Promise.resolve({
+          sessions: [
+            {
+              providerId: id,
+              sessionId: "legacy",
+              title: "Readable legacy",
+              sourcePath: "/legacy",
+            },
+          ],
+          warning: "SQLite unavailable",
+        });
+      return original(id);
+    });
+    renderPage("codex");
+    expect(await screen.findByText("Alpha Session")).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await openAppMenu();
+    await userEvent.click(
+      within(await screen.findByRole("menu")).getByRole("menuitemradio", {
+        name: /全部应用/,
+      }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "SQLite unavailable",
+    );
+    expect(screen.getByText("Alpha Session")).toBeVisible();
+    expect(screen.getByText("Readable legacy")).toBeVisible();
   });
   afterEach(() => {
     vi.restoreAllMocks();

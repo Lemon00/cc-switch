@@ -16,6 +16,7 @@ pub(crate) fn emit_profile_apply_events(
     state: &AppState,
     profile_id: Option<&str>,
     scope: ProfileScope,
+    change_id: &str,
 ) {
     for app_type in scope.apps().iter() {
         let (_, auto_failover_enabled) = state.db.get_proxy_flags_sync(app_type);
@@ -33,6 +34,8 @@ pub(crate) fn emit_profile_apply_events(
             "proxyEnabled": proxy_enabled,
             "autoFailoverEnabled": auto_failover_enabled,
             "providerId": provider_id,
+            "profileScope": scope.as_str(),
+            "profileChangeId": change_id,
         });
         if let Err(e) = app.emit("provider-switched", event_data) {
             log::error!("发射 provider-switched 事件失败: {e}");
@@ -40,9 +43,8 @@ pub(crate) fn emit_profile_apply_events(
     }
     if let Err(e) = app.emit(
         "profile-applied",
-        serde_json::json!({ "profileId": profile_id, "scope": scope.as_str() }),
+        serde_json::json!({ "profileId": profile_id, "scope": scope.as_str(), "changeId": change_id }),
     ) {
         log::error!("发射 profile-applied 事件失败: {e}");
     }
-    crate::tray::refresh_tray_menu(app);
 }

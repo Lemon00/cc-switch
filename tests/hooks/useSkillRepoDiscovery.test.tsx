@@ -1,8 +1,9 @@
 import type { PropsWithChildren } from "react";
-import { act, renderHook } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { replaceRepoDiscovery } from "@/hooks/useSkills.helpers";
+import { resetQueriesAfterRestore } from "@/lib/query/invalidation";
 import {
   useAddSkillRepo,
   useDiscoverableSkills,
@@ -153,6 +154,78 @@ describe("repo mutation races", () => {
     apiMocks.addRepo.mockResolvedValue(true);
     apiMocks.removeRepo.mockResolvedValue(true);
   });
+  it.each([false, true])(
+    "revalidates after database restore even if the query was collected: %s",
+    async (collected) => {
+      const { queryClient, wrapper } = setup();
+      const before = { skills: [skill("a", "one", "before")], failures: [] };
+      const after = { skills: [skill("b", "two", "after")], failures: [] };
+      apiMocks.discoverAvailable
+        .mockResolvedValueOnce(before)
+        .mockResolvedValue(after);
+      const first = renderHook(() => useDiscoverableSkills(), { wrapper });
+      await waitFor(() =>
+        expect(first.result.current.data).toEqual(before.skills),
+      );
+      first.unmount();
+      if (collected) queryClient.removeQueries({ queryKey: DISCOVERABLE });
+      await act(async () => {
+        await resetQueriesAfterRestore(queryClient);
+      });
+      expect(apiMocks.discoverAvailable).toHaveBeenCalledTimes(1);
+      expect(
+        localStorage.getItem("cc-switch-cache:skills.discoverable.v1"),
+      ).toBeNull();
+      const second = renderHook(() => useDiscoverableSkills(), { wrapper });
+      await waitFor(() =>
+        expect(second.result.current.data).toEqual(after.skills),
+      );
+      expect(apiMocks.discoverAvailable).toHaveBeenCalledTimes(2);
+      second.unmount();
+      queryClient.clear();
+    },
+  );
+  it("rejects an old repo archive that finishes after database restoration", async () => {
+    const { queryClient, wrapper } = setup();
+    queryClient.setQueryData(DISCOVERABLE, { skills: [], failures: [] });
+    let finishArchive!: (result: SkillDiscoveryResult) => void;
+    apiMocks.discoverRepo.mockReturnValue(
+      new Promise<SkillDiscoveryResult>((resolve) => {
+        finishArchive = resolve;
+      }),
+    );
+    const restored = {
+      skills: [skill("restored", "repo", "current")],
+      failures: [],
+    };
+    apiMocks.discoverAvailable.mockResolvedValue(restored);
+    const add = renderHook(() => useAddSkillRepo(), { wrapper });
+    let pending!: Promise<unknown>;
+    await act(async () => {
+      pending = add.result.current.mutateAsync(repoA);
+    });
+    await waitFor(() => expect(apiMocks.discoverRepo).toHaveBeenCalledOnce());
+    await act(async () => {
+      await resetQueriesAfterRestore(queryClient);
+    });
+    const view = renderHook(() => useDiscoverableSkills(), { wrapper });
+    await waitFor(() =>
+      expect(view.result.current.data).toEqual(restored.skills),
+    );
+    await act(async () => {
+      finishArchive({ skills: [skill("a", "one", "obsolete")], failures: [] });
+      await pending;
+    });
+    expect(view.result.current.data).toEqual(restored.skills);
+    expect(
+      JSON.parse(
+        localStorage.getItem("cc-switch-cache:skills.discoverable.v1")!,
+      ),
+    ).toEqual(restored);
+    view.unmount();
+    add.unmount();
+    queryClient.clear();
+  });
   it("external imports cancel the initial discovery and ignore its late result", async () => {
     const { queryClient, wrapper } = setup();
     let resolveOld!: (value: SkillDiscoveryResult) => void;
@@ -182,6 +255,31 @@ describe("repo mutation races", () => {
     });
     expect(queryClient.getQueryData(DISCOVERABLE)).toEqual(fresh);
     view.unmount();
+    queryClient.clear();
+  });
+  it("revalidates on next mount when single-repo IPC fails with no catalog observer", async () => {
+    const { queryClient, wrapper } = setup();
+    const old = { skills: [], failures: [] };
+    const fresh = { skills: [skill("a", "one", "new")], failures: [] };
+    apiMocks.discoverAvailable
+      .mockResolvedValueOnce(old)
+      .mockResolvedValueOnce(fresh);
+    const first = renderHook(() => useDiscoverableSkills(), { wrapper });
+    await vi.waitFor(() => expect(first.result.current.data).toEqual([]));
+    first.unmount();
+    apiMocks.discoverRepo.mockRejectedValue(new Error("IPC unavailable"));
+    const add = renderHook(() => useAddSkillRepo(), { wrapper });
+    await act(async () => {
+      await add.result.current.mutateAsync(repoA);
+    });
+    expect(apiMocks.discoverAvailable).toHaveBeenCalledTimes(1);
+    const next = renderHook(() => useDiscoverableSkills(), { wrapper });
+    await vi.waitFor(() =>
+      expect(next.result.current.data).toEqual(fresh.skills),
+    );
+    expect(apiMocks.discoverAvailable).toHaveBeenCalledTimes(2);
+    next.unmount();
+    add.unmount();
     queryClient.clear();
   });
   it("a cancelled initial discovery cannot overwrite the persisted replacement", async () => {

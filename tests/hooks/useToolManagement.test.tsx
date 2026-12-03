@@ -70,6 +70,37 @@ describe("tool management request ownership", () => {
       );
     mocks.runToolLifecycleAction.mockReset().mockResolvedValue(undefined);
   });
+  it.each(["rejected", "incomplete", "duplicate"])(
+    "does not write after %s upgrade preflight, and unlocks for retry",
+    async (mode) => {
+      const { useToolManagement } = await import(
+        "@/components/apps/useToolManagement"
+      );
+      const { result } = renderHook(useToolManagement);
+      await waitFor(() => expect(result.current.isLoadingTools).toBe(false));
+      if (mode === "rejected")
+        mocks.probeToolInstallations.mockRejectedValueOnce(
+          new Error("unavailable"),
+        );
+      else
+        mocks.probeToolInstallations.mockResolvedValueOnce(
+          mode === "duplicate"
+            ? [report("claude"), report("claude")]
+            : [report("claude")],
+        );
+      await act(() =>
+        result.current.handleRunToolAction(["claude", "codex"], "update", {
+          fromBatchEntry: true,
+        }),
+      );
+      expect(mocks.runToolLifecycleAction).not.toHaveBeenCalled();
+      expect(mocks.error).toHaveBeenCalled();
+      expect(result.current.busyTools.size).toBe(0);
+      expect(result.current.batchAction).toBeNull();
+      await act(() => result.current.handleRunToolAction(["codex"], "update"));
+      expect(mocks.runToolLifecycleAction).toHaveBeenCalledTimes(1);
+    },
+  );
   it("refreshes install locations after installation and discards an older full scan", async () => {
     const pending = deferred<ToolInstallationReport[]>();
     mocks.listToolInstallations.mockReturnValueOnce(pending.promise);

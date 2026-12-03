@@ -205,10 +205,11 @@ export function SessionReader({
     () => buildTurns(messages, { style }),
     [messages, style],
   );
-  const localIndex = useMemo(() => buildTurnIndex(turns), [turns]);
   const headerTurns = transcript.header?.turns;
-  const turnIndex =
-    headerTurns && headerTurns.length > 0 ? headerTurns : localIndex;
+  const turnIndex = useMemo(
+    () => (headerTurns?.length ? headerTurns : buildTurnIndex(turns)),
+    [headerTurns, turns],
+  );
   const model = useMemo(() => latestModel(messages), [messages]);
   const title = readerTitle(session, turnIndex);
   const deferredFind = useDeferredValue(findOpen ? findQuery.trim() : "");
@@ -431,6 +432,7 @@ export function SessionReader({
   };
   const context = useMemo<ReaderContextValue>(
     () => ({
+      imageRevision: transcript.imageRevision,
       providerId: session.providerId,
       sourcePath: session.sourcePath ?? undefined,
       projectDir: session.projectDir ?? undefined,
@@ -442,6 +444,7 @@ export function SessionReader({
     [
       appName,
       highlightQuery,
+      transcript.imageRevision,
       onCopy,
       session.projectDir,
       session.providerId,

@@ -242,7 +242,7 @@ pub async fn sign_out() -> Result<(), String> {
     let (grant, pending) = {
         let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
         let grant = crate::dsh_config::remove_account_grant().map_err(|e| e.to_string())?;
-        (grant, pending.take())
+        (grant, pending.end_all())
     };
     if let Some(pending) = pending {
         abandon(pending);
@@ -254,8 +254,14 @@ pub async fn sign_out() -> Result<(), String> {
         // Local sign-out must still work for an unsupported issuer, without contacting it.
         return Ok(());
     };
-    let request = crate::proxy::http_client::no_redirect()?
-        .post(format!("{origin}/auth-api/v0/users/logout"));
+    let client = match crate::proxy::http_client::no_redirect() {
+        Ok(client) => client,
+        Err(_) => {
+            log::warn!("DeepSeek remote sign-out client unavailable after local sign-out");
+            return Ok(());
+        }
+    };
+    let request = client.post(format!("{origin}/auth-api/v0/users/logout"));
     if let Err(PlatformError::Failed(error)) = platform_request(request, &token).await {
         log::warn!("DeepSeek account remote sign-out failed: {error}");
     }
@@ -281,8 +287,40 @@ struct PendingLogin {
     verifier: String,
 }
 
-/// One sign-in at a time; starting again replaces the previous attempt.
-static PENDING: Mutex<Option<PendingLogin>> = Mutex::new(None);
+/// Platform registration is asynchronous. Only the newest start may publish a
+/// listener, and sign-out invalidates even starts that have no flow ID yet.
+struct LoginSlot<T> {
+    generation: u64,
+    active: Option<T>,
+}
+
+impl<T> LoginSlot<T> {
+    const fn new() -> Self {
+        Self {
+            generation: 0,
+            active: None,
+        }
+    }
+
+    fn begin_start(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    fn publish(&mut self, generation: u64, login: T) -> Result<Option<T>, T> {
+        if self.generation != generation {
+            return Err(login);
+        }
+        Ok(self.active.replace(login))
+    }
+
+    fn end_all(&mut self) -> Option<T> {
+        self.begin_start();
+        self.active.take()
+    }
+}
+
+static PENDING: Mutex<LoginSlot<PendingLogin>> = Mutex::new(LoginSlot::new());
 
 struct Pkce {
     state: String,
@@ -400,6 +438,10 @@ fn os_release() -> String {
 /// Start a sign-in: listen on loopback, register the attempt with Platform, and finish it in the
 /// background once the browser comes back. The UI opens `auth_url` and polls.
 pub async fn start_login() -> Result<DshLoginStart, String> {
+    let generation = PENDING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .begin_start();
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
         .map_err(|error| error.to_string())?;
@@ -465,18 +507,30 @@ pub async fn start_login() -> Result<DshLoginStart, String> {
         let _ = sender.send(outcome);
     });
 
-    let previous = PENDING
+    let published = PENDING
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .replace(PendingLogin {
-            flow_id: pkce.state.clone(),
-            result: receiver,
-            task: task.abort_handle(),
-            authorize_id,
-            verifier: pkce.verifier,
-        });
-    if let Some(previous) = previous {
-        abandon(previous);
+        .publish(
+            generation,
+            PendingLogin {
+                flow_id: pkce.state.clone(),
+                result: receiver,
+                task: task.abort_handle(),
+                authorize_id,
+                verifier: pkce.verifier,
+            },
+        );
+    match published {
+        Ok(Some(previous)) => abandon(previous),
+        Ok(None) => {}
+        Err(obsolete) => {
+            abandon(obsolete);
+            return Err(login_error(
+                "dsh.account.error_flow_ended",
+                "这次 DeepSeek 登录已经结束，请重新开始",
+                "This DeepSeek sign-in has ended; start again",
+            ));
+        }
     }
     Ok(DshLoginStart {
         flow_id: pkce.state,
@@ -552,6 +606,7 @@ async fn finish_login(
 fn commit_login_grant(flow_id: &str, token: &str) -> Result<(), String> {
     let pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
     if pending
+        .active
         .as_ref()
         .is_none_or(|login| login.flow_id != flow_id)
     {
@@ -666,7 +721,11 @@ const PAGE_FAILED: &str = "<!doctype html><meta charset=utf-8><title>CC Switch</
 /// `Ok(false)` while waiting for the browser; `Ok(true)` once the login is stored.
 pub fn poll_login(flow_id: &str) -> Result<bool, String> {
     let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(login) = pending.as_mut().filter(|login| login.flow_id == flow_id) else {
+    let Some(login) = pending
+        .active
+        .as_mut()
+        .filter(|login| login.flow_id == flow_id)
+    else {
         return Err(login_error(
             "dsh.account.error_flow_ended",
             "这次 DeepSeek 登录已经结束，请重新开始",
@@ -676,7 +735,7 @@ pub fn poll_login(flow_id: &str) -> Result<bool, String> {
     match login.result.try_recv() {
         Err(oneshot::error::TryRecvError::Empty) => Ok(false),
         Err(oneshot::error::TryRecvError::Closed) => {
-            pending.take();
+            pending.active.take();
             Err(login_error(
                 "dsh.account.error_flow_interrupted",
                 "DeepSeek 登录被中断",
@@ -684,7 +743,7 @@ pub fn poll_login(flow_id: &str) -> Result<bool, String> {
             ))
         }
         Ok(outcome) => {
-            pending.take();
+            pending.active.take();
             outcome.map(|()| true)
         }
     }
@@ -695,12 +754,13 @@ pub fn cancel_login(flow_id: &str) {
     let login = {
         let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
         if pending
+            .active
             .as_ref()
             .is_none_or(|login| login.flow_id != flow_id)
         {
             return;
         }
-        pending.take()
+        pending.active.take()
     };
     if let Some(login) = login {
         abandon(login);
@@ -720,6 +780,21 @@ fn abandon(login: PendingLogin) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn late_registration_cannot_replace_newer_login_or_survive_sign_out() {
+        let mut slot = LoginSlot::new();
+        let older = slot.begin_start();
+        let newer = slot.begin_start();
+        assert_eq!(slot.publish(newer, "new"), Ok(None));
+        assert_eq!(slot.publish(older, "late"), Err("late"));
+        let starting = slot.begin_start();
+        assert_eq!(slot.end_all(), Some("new"));
+        assert_eq!(slot.publish(starting, "late"), Err("late"));
+        assert!(slot.active.is_none());
+        let fresh = slot.begin_start();
+        assert_eq!(slot.publish(fresh, "fresh"), Ok(None));
+    }
 
     #[tokio::test]
     async fn callback_rejects_truncated_and_oversized_headers() {

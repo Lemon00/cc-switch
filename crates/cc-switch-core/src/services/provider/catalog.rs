@@ -76,6 +76,12 @@ impl ProviderService {
                 }
             }
             state.db.save_providers(&app_type, &changed)?;
+            if !changed.is_empty() && crate::mode::current::is_proxy(&app_type) {
+                crate::block_on(crate::mode::controller::resync_route_locked(
+                    state, &app_type,
+                ))
+                .map_err(AppError::Message)?;
+            }
             return Ok(saved);
         }
         Ok(state.db.get_provider_rows(&app_type)?.readable)

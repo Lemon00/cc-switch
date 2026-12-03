@@ -128,16 +128,24 @@ pub async fn query_usage(
     app_type: AppType,
     provider_id: &str,
 ) -> Result<UsageResult, AppError> {
-    let (script_code, timeout, api_key, base_url, access_token, user_id, template_type) = {
-        let providers = state.db.get_all_providers(&app_type)?;
-        let provider = providers.get(provider_id).ok_or_else(|| {
+    let provider = state
+        .db
+        .get_provider_by_id(provider_id, &app_type)?
+        .ok_or_else(|| {
             AppError::localized(
                 "provider.not_found",
                 format!("供应商不存在: {provider_id}"),
                 format!("Provider not found: {provider_id}"),
             )
         })?;
+    query_usage_for_provider(&app_type, &provider).await
+}
 
+pub async fn query_usage_for_provider(
+    app_type: &AppType,
+    provider: &crate::provider::Provider,
+) -> Result<UsageResult, AppError> {
+    let (script_code, timeout, api_key, base_url, access_token, user_id, template_type) = {
         let usage_script = provider
             .meta
             .as_ref()
@@ -159,7 +167,7 @@ pub async fn query_usage(
 
         // Get credentials: prioritize UsageScript values, fallback to provider config
         let (api_key, base_url) = resolve_script_credentials(
-            &app_type,
+            app_type,
             provider,
             usage_script.api_key.as_deref(),
             usage_script.base_url.as_deref(),
@@ -202,18 +210,20 @@ pub async fn test_usage_script(
     user_id: Option<&str>,
     template_type: Option<&str>,
 ) -> Result<UsageResult, AppError> {
-    let providers = state.db.get_all_providers(&app_type)?;
-    let provider = providers.get(provider_id).ok_or_else(|| {
-        AppError::localized(
-            "provider.not_found",
-            format!("供应商不存在: {provider_id}"),
-            format!("Provider not found: {provider_id}"),
-        )
-    })?;
+    let provider = state
+        .db
+        .get_provider_by_id(provider_id, &app_type)?
+        .ok_or_else(|| {
+            AppError::localized(
+                "provider.not_found",
+                format!("供应商不存在: {provider_id}"),
+                format!("Provider not found: {provider_id}"),
+            )
+        })?;
 
     // Resolve like the real query so testing matches what a saved script does:
     // explicit values win, empty ones fall back to the provider config.
-    let (api_key, base_url) = resolve_script_credentials(&app_type, provider, api_key, base_url);
+    let (api_key, base_url) = resolve_script_credentials(&app_type, &provider, api_key, base_url);
 
     execute_and_format_usage_result(
         script_code,
@@ -259,6 +269,35 @@ mod tests {
             settings_config,
             None,
         )
+    }
+
+    #[tokio::test]
+    async fn unrelated_unreadable_provider_does_not_block_usage_lookup() {
+        let db = std::sync::Arc::new(crate::database::Database::memory().unwrap());
+        let provider = provider_with_settings(json!({}));
+        db.save_provider(&AppType::Claude, &provider).unwrap();
+        let mut unreadable = provider.clone();
+        unreadable.id = "unreadable".into();
+        db.save_provider(&AppType::Claude, &unreadable).unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE providers SET settings_config = 'broken' WHERE id = 'unreadable'",
+                [],
+            )
+            .unwrap();
+        let state = crate::store::AppState::new(db);
+        let error = super::query_usage(&state, AppType::Claude, &provider.id)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            crate::error::AppError::Localized {
+                key: "provider.usage.script.missing",
+                ..
+            }
+        ));
     }
 
     #[test]

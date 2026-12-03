@@ -191,7 +191,7 @@ const StandardPromptPanel: React.FC<PromptPanelProps> = ({
     if (!beginWrite()) return;
     const app = appId;
     try {
-      const refreshed = await deletePrompt(id);
+      const refreshed = await deletePrompt(id, original);
       if (refreshed === false) {
         externalReloadQueuedRef.current = true;
       }
@@ -200,7 +200,10 @@ const StandardPromptPanel: React.FC<PromptPanelProps> = ({
         description: t("prompts.toast.deletedSub", { path: displayPath }),
         undoneTitle: t("prompts.toast.restored", { name: original.name }),
         onUndo: async () => {
-          await promptsApi.upsertPrompt(app, id, original);
+          await promptsApi.upsertPrompt(app, id, original, {
+            prompt: null,
+            fileContent: null,
+          });
           afterUndo(app);
         },
       });
@@ -223,11 +226,10 @@ const StandardPromptPanel: React.FC<PromptPanelProps> = ({
     const previousActive = Object.entries(before).find(
       ([key, prompt]) => key !== id && prompt.enabled,
     );
-    const fileWasBlank = !currentFileContent?.trim();
     if (!beginWrite()) return;
     const app = appId;
     try {
-      const refreshed = await toggleEnabled(id, enabled);
+      const { refreshed, receipt } = await toggleEnabled(id, enabled);
       if (refreshed === false) {
         externalReloadQueuedRef.current = true;
       }
@@ -239,10 +241,16 @@ const StandardPromptPanel: React.FC<PromptPanelProps> = ({
             path: displayPath,
           }),
           description: effect || undefined,
-          onUndo: async () => {
-            await promptsApi.enablePrompt(app, id);
-            afterUndo(app);
-          },
+          onUndo: receipt
+            ? async () => {
+                await promptsApi.enablePrompt(app, id, {
+                  target: receipt.prompt,
+                  active: null,
+                  fileContent: receipt.fileContent,
+                });
+                afterUndo(app);
+              }
+            : undefined,
         });
         return;
       }
@@ -258,18 +266,30 @@ const StandardPromptPanel: React.FC<PromptPanelProps> = ({
         .filter(Boolean)
         .join(t("prompts.toast.joiner"));
       // 撤销只给能原样还原的：之前有启用中的就换回去；之前文件是空的就停用
-      const onUndo = previousActive
+      const onUndo = receipt?.previousActive
         ? async () => {
-            await promptsApi.enablePrompt(app, previousActive[0]);
+            const restoreId =
+              previousActive?.[1].id === receipt.previousActive!.id
+                ? previousActive[0]
+                : receipt.previousActive!.id;
+            await promptsApi.enablePrompt(app, restoreId, {
+              target: receipt.previousActive!,
+              active: receipt.prompt,
+              fileContent: receipt.fileContent,
+            });
             afterUndo(app);
           }
-        : fileWasBlank && !backup
+        : receipt?.fileWasBlank && !backup
           ? async () => {
-              const latest = (await promptsApi.getPrompts(app))[id] ?? target;
-              await promptsApi.upsertPrompt(app, id, {
-                ...latest,
-                enabled: false,
-              });
+              await promptsApi.upsertPrompt(
+                app,
+                id,
+                { ...receipt.prompt, enabled: false },
+                {
+                  prompt: receipt.prompt,
+                  fileContent: receipt.fileContent,
+                },
+              );
               afterUndo(app);
             }
           : undefined;
@@ -338,11 +358,11 @@ const StandardPromptPanel: React.FC<PromptPanelProps> = ({
     if (!beginWrite()) return;
     const app = appId;
     try {
-      const id = await importFromFile();
+      const imported = await importFromFile();
       showPromptToast(t, {
         title: t("prompts.toast.imported", { path: displayPath }),
         onUndo: async () => {
-          await promptsApi.deletePrompt(app, id);
+          await promptsApi.deletePrompt(app, imported.id, imported);
           afterUndo(app);
         },
       });
@@ -379,13 +399,13 @@ const StandardPromptPanel: React.FC<PromptPanelProps> = ({
     const timestamp = Math.floor(Date.now() / 1000);
     const created: Array<{
       app: AppId;
-      id: string;
+      prompt: Prompt;
     }> = [];
     const failed: AppId[] = [];
     for (const target of targets) {
       const id = `prompt-${crypto.randomUUID()}`;
       try {
-        await promptsApi.upsertPrompt(target, id, {
+        const copy: Prompt = {
           id,
           name: source.name,
           description: source.description,
@@ -393,8 +413,12 @@ const StandardPromptPanel: React.FC<PromptPanelProps> = ({
           enabled: false,
           createdAt: timestamp,
           updatedAt: timestamp,
+        };
+        await promptsApi.upsertPrompt(target, id, copy, {
+          prompt: null,
+          fileContent: null,
         });
-        created.push({ app: target, id });
+        created.push({ app: target, prompt: copy });
       } catch {
         failed.push(target);
       }
@@ -410,10 +434,16 @@ const StandardPromptPanel: React.FC<PromptPanelProps> = ({
             .join(t("prompts.listSeparator")),
         }),
         onUndo: async () => {
-          for (const item of created) {
-            await promptsApi.deletePrompt(item.app, item.id);
+          const failures: string[] = [];
+          for (const { app, prompt } of created) {
+            try {
+              await promptsApi.deletePrompt(app, prompt.id, prompt);
+            } catch (error) {
+              failures.push(`${APP_DISPLAY_NAME[app]}: ${String(error)}`);
+            }
           }
           invalidate();
+          if (failures.length) throw new Error(failures.join("; "));
         },
       });
     }
@@ -430,26 +460,33 @@ const StandardPromptPanel: React.FC<PromptPanelProps> = ({
   const promptEntries = useMemo(() => Object.entries(prompts), [prompts]);
   const listEmpty = promptEntries.length === 0;
   const fileText = currentFileContent ?? null;
-  const fileHasContent = Boolean(fileText?.trim());
-  const duplicate = fileHasContent
-    ? promptEntries.find(
-        ([, prompt]) => prompt.content.trim() === fileText!.trim(),
-      )
-    : undefined;
+  const trimmedFile = useMemo(() => fileText?.trim() ?? "", [fileText]);
+  const duplicate = useMemo(
+    () =>
+      trimmedFile
+        ? promptEntries.find(
+            ([, prompt]) => prompt.content.trim() === trimmedFile,
+          )
+        : undefined,
+    [trimmedFile, promptEntries],
+  );
   const importReason =
     fileText === null
       ? t("prompts.importReason.missing", { file: fileName })
-      : !fileText.trim()
+      : !trimmedFile
         ? t("prompts.importReason.empty", { file: fileName })
         : duplicate
           ? t("prompts.importReason.duplicate", { name: duplicate[1].name })
           : undefined;
-  const fileMeta =
-    fileText === null
-      ? t("prompts.fileMissing")
-      : !fileText.trim()
-        ? t("prompts.fileEmpty")
-        : formatSize(utf8Bytes(fileText));
+  const fileMeta = useMemo(
+    () =>
+      fileText === null
+        ? t("prompts.fileMissing")
+        : !trimmedFile
+          ? t("prompts.fileEmpty")
+          : formatSize(utf8Bytes(fileText)),
+    [fileText, trimmedFile, t],
+  );
   const filteredPromptEntries = useMemo(
     () => filterPromptEntries(promptEntries, searchQuery),
     [promptEntries, searchQuery],
@@ -504,6 +541,7 @@ const StandardPromptPanel: React.FC<PromptPanelProps> = ({
             app={appId}
             displayPath={displayPath}
             fileText={fileText}
+            fileMeta={fileMeta}
             disabled={controlsDisabled}
             onImport={() => void handleImport()}
             onAdd={handleAdd}

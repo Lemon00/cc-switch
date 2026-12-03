@@ -57,6 +57,40 @@ pub fn proxy_origin(host: &str, listen_port: u16) -> String {
 }
 
 impl ProxyService {
+    pub async fn save_app_parameters(
+        state: &crate::store::AppState,
+        mut config: AppProxyConfig,
+    ) -> Result<(), String> {
+        let app: AppType = config
+            .app_type
+            .parse()
+            .map_err(|error| format!("无效的应用类型: {error}"))?;
+        if !app.supports_local_proxy() {
+            return Err(format!("{} 不支持本地路由", app.as_str()));
+        }
+        let _guard = crate::mode::controller::lock_settled(state, &app)
+            .await
+            .map_err(|error| error.to_string())?;
+        config.app_type = app.as_str().to_owned();
+        config.enabled = crate::mode::current::is_proxy(&app);
+        config.auto_failover_enabled = state
+            .db
+            .get_proxy_config_for_app(&app)
+            .await
+            .map_err(|error| error.to_string())?
+            .auto_failover_enabled;
+        let circuit = crate::proxy::CircuitBreakerConfig::from(&config);
+        state
+            .db
+            .update_proxy_config_for_app(config)
+            .await
+            .map_err(|error| error.to_string())?;
+        state
+            .proxy_service
+            .update_circuit_breaker_config_for_app(&app, circuit)
+            .await
+    }
+
     pub fn new(db: Arc<Database>) -> Self {
         Self {
             db,
@@ -202,10 +236,12 @@ impl ProxyService {
     /// 各应用是否处于代理模式（读设备本地的模式状态，不读会随云同步的
     /// `proxy_config.enabled`）。
     pub async fn get_takeover_status(&self) -> Result<ProxyTakeoverStatus, String> {
-        let [claude, codex] = crate::mode::current::proxy_flags([AppType::Claude, AppType::Codex]);
+        let [claude, codex, dsh] =
+            crate::mode::current::proxy_flags(crate::mode::controller::PROXY_APPS);
         Ok(ProxyTakeoverStatus {
             claude,
             codex,
+            dsh,
             // OpenCode does not support proxy features
             opencode: false,
         })
@@ -281,6 +317,7 @@ impl ProxyService {
     /// 时写的契约）。Codex 的官方路由不带占位符，按指向本地代理的地址认。
     pub fn live_has_proxy_placeholder(&self, app_type: &AppType) -> bool {
         match app_type {
+            AppType::Dsh => crate::dsh_config::router_present(),
             AppType::Claude => match self.read_claude_live() {
                 Ok(config) => Self::is_claude_live_taken_over(&config),
                 Err(_) => false,
@@ -318,7 +355,7 @@ impl ProxyService {
     /// 是否有应用处于代理模式
     pub async fn is_takeover_active(&self) -> Result<bool, String> {
         let status = self.get_takeover_status().await?;
-        Ok(status.claude || status.codex)
+        Ok(status.claude || status.codex || status.dsh)
     }
 
     fn is_claude_live_taken_over(config: &Value) -> bool {

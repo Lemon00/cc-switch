@@ -6,7 +6,8 @@ export function useProfileCacheBridge() {
   const queryClient = useQueryClient();
   useTauriEvent<{
     scope?: ProfileScope;
+    changeId?: string;
   } | null>("profile-applied", (payload) =>
-    invalidateProfileCaches(queryClient, payload?.scope),
+    invalidateProfileCaches(queryClient, payload?.scope, payload?.changeId),
   );
 }

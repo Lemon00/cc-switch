@@ -1,6 +1,6 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useDshLogin } from "@/components/providers/DshAccount";
+import { useDshLogin } from "@/hooks/useDshLogin";
 const mocks = vi.hoisted(() => ({
   start: vi.fn(),
   poll: vi.fn(),
@@ -58,6 +58,32 @@ describe("useDshLogin", () => {
       if (ending !== "unmount") unmount();
     },
   );
+  it("keeps one poll across a rerender and notifies the latest completion handler", async () => {
+    let finish!: (done: boolean) => void;
+    mocks.poll.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const before = vi.fn();
+    const after = vi.fn();
+    const { result, rerender, unmount } = renderHook(
+      ({ notify }) => useDshLogin(notify),
+      { initialProps: { notify: before } },
+    );
+    await act(async () => {
+      await result.current.start();
+    });
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    rerender({ notify: after });
+    await act(() => vi.advanceTimersByTimeAsync(4000));
+    expect(mocks.poll).toHaveBeenCalledTimes(1);
+    await act(async () => finish(true));
+    expect(before).not.toHaveBeenCalled();
+    expect(after).toHaveBeenCalledTimes(1);
+    unmount();
+  });
   it("does not overlap polls or let an old error overwrite a replacement flow", async () => {
     let reject!: (error: Error) => void;
     mocks.poll.mockImplementationOnce(

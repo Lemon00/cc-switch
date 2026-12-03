@@ -11,7 +11,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 /**
  * 会话阅读页的数据层：
  * 分块流式读取会话、按需取块全文、图片转 Blob URL。
@@ -69,50 +69,92 @@ export interface TranscriptState {
   /** 已收到 Done（或回退到一次性读取） */
   done: boolean;
   payloadBytes?: number;
+  imageRevision?: number;
 }
 export const EMPTY_TRANSCRIPT: TranscriptState = {
   header: null,
   messages: [],
   done: false,
 };
-/** 把一个 chunk 合进累积状态（不可变更新）；Error chunk 抛错 */
-export const applyTranscriptChunk = (
+// Each stream owns its chunks. Snapshots share immutable chunk arrays; flatten
+// only when a consumer actually reads messages (or once at completion).
+interface TranscriptPage {
+  previous?: TranscriptPage;
+  start: number;
+  rows: SessionMessage[];
+}
+class TranscriptAccumulator {
+  private tail?: TranscriptPage;
+  length = 0;
+  append(start: number, incoming: SessionMessage[], total: number) {
+    if (
+      !Number.isSafeInteger(start) ||
+      start < 0 ||
+      start > this.length ||
+      start + incoming.length > total
+    )
+      throw new Error("Invalid transcript message offset or count");
+    let tail = this.tail;
+    if (start < this.length) {
+      while (tail && tail.start >= start) tail = tail.previous;
+      if (tail && start < tail.start + tail.rows.length)
+        tail = { ...tail, rows: tail.rows.slice(0, start - tail.start) };
+    }
+    this.tail = incoming.length
+      ? { previous: tail, start, rows: incoming }
+      : tail;
+    this.length = start + incoming.length;
+  }
+  snapshot(header: TranscriptHeader): TranscriptState {
+    const { tail, length } = this;
+    let flat: SessionMessage[] | undefined;
+    return {
+      header,
+      done: false,
+      get messages() {
+        if (!flat) {
+          flat = new Array<SessionMessage>(length);
+          for (let page = tail; page; page = page.previous)
+            for (let i = 0; i < page.rows.length; ++i)
+              flat[page.start + i] = page.rows[i];
+        }
+        return flat;
+      },
+    };
+  }
+}
+function reduceChunk(
   state: TranscriptState,
   chunk: TranscriptChunk,
-): TranscriptState => {
+  buffer: TranscriptAccumulator,
+): TranscriptState {
   switch (chunk.type) {
     case "header":
-      if (
-        state.header ||
-        !Number.isSafeInteger(chunk.total) ||
-        chunk.total < 0
-      ) {
+      if (state.header || !Number.isSafeInteger(chunk.total) || chunk.total < 0)
         throw new Error("Invalid transcript header");
-      }
       return { ...state, header: chunk };
-    case "messages": {
-      if (
-        !state.header ||
-        !Number.isSafeInteger(chunk.start) ||
-        chunk.start < 0 ||
-        chunk.start > state.messages.length ||
-        chunk.start + chunk.messages.length > state.header.total
-      ) {
+    case "messages":
+      if (!state.header)
         throw new Error("Invalid transcript message offset or count");
-      }
-      const messages = state.messages.slice(0, chunk.start);
-      messages.push(...chunk.messages);
-      return { ...state, messages };
-    }
+      buffer.append(chunk.start, chunk.messages, state.header.total);
+      return buffer.snapshot(state.header);
     case "done":
-      if (!state.header || state.messages.length !== state.header.total) {
+      if (!state.header || buffer.length !== state.header.total)
         throw new Error("Incomplete transcript");
-      }
       return { ...state, done: true, payloadBytes: chunk.payloadBytes };
     case "error":
       throw new Error(chunk.message);
   }
-};
+}
+/** Standalone immutable reducer (including overlapping chunks). */
+export function applyTranscriptChunk(
+  state: TranscriptState,
+  chunk: TranscriptChunk,
+): TranscriptState {
+  const buffer = new TranscriptAccumulator();
+  if (state.header) buffer.append(0, state.messages, state.header.total);
+  return reduceChunk(state, chunk, buffer);
+}
 /** 命令返回后再等 Done 的宽限时间：Channel 消息与命令返回值不保证先后 */
 export const TRANSCRIPT_DONE_GRACE_MS = 3000;
 /** 分块之间最多等待两分钟；旧接口回退也使用同一等待上限。 */
@@ -147,6 +189,7 @@ export const loadTranscript = async (
 ): Promise<TranscriptState> => {
   signal?.throwIfAborted();
   let state = EMPTY_TRANSCRIPT;
+  let buffer: TranscriptAccumulator | undefined = new TranscriptAccumulator();
   let received = false;
   let active = true;
   let failure: unknown;
@@ -191,7 +234,7 @@ export const loadTranscript = async (
         invokeTimer = undefined;
       }
       try {
-        state = applyTranscriptChunk(state, chunk);
+        state = reduceChunk(state, chunk, buffer!);
         onProgress?.(state);
         if (state.done) {
           active = false;
@@ -250,11 +293,13 @@ export const loadTranscript = async (
     signal?.removeEventListener("abort", abort);
     // Native IPC may outlive cancellation. Its callback must not retain the
     // transcript or the query observer after this request has settled.
+    buffer = undefined;
     state = EMPTY_TRANSCRIPT;
     onProgress = undefined;
   }
 };
 export interface SessionTranscriptResult {
+  imageRevision?: number;
   header: TranscriptHeader | null;
   messages: SessionMessage[];
   /** 正在接收首份数据（后台刷新不算） */
@@ -268,10 +313,9 @@ export interface SessionTranscriptResult {
   error: unknown;
   refetch: () => Promise<unknown>;
 }
-/**
- * stream_session_messages 的 TanStack Query 封装：queryFn 里每收到一个 chunk 就
- * setQueryData，首包到达即可渲染。后台刷新时不推中间态（避免已显示的内容闪回半截）。
- */
+// Unique across query eviction/reopen too; no map of previously visited sessions is retained.
+let nextImageRevision = 0;
+/** 首包立即展示，后续分块合并发布；后台刷新成功前保持旧快照。 */
 export const useSessionTranscript = (
   providerId?: string,
   sourcePath?: string,
@@ -283,15 +327,42 @@ export const useSessionTranscript = (
     queryFn: async ({ signal }) => {
       const previous = queryClient.getQueryData<TranscriptState>(queryKey);
       const live = !previous?.done;
-      const loaded = await loadTranscript(
-        providerId!,
-        sourcePath!,
-        (state) => {
-          if (live && !signal.aborted)
-            queryClient.setQueryData(queryKey, state);
-        },
-        signal,
-      );
+      const imageRevision = ++nextImageRevision;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let pending: TranscriptState | undefined;
+      let first = true;
+      const flush = () => {
+        timer = undefined;
+        if (pending && !signal.aborted)
+          queryClient.setQueryData(queryKey, { ...pending, imageRevision });
+        pending = undefined;
+      };
+      let loaded: TranscriptState;
+      try {
+        loaded = await loadTranscript(
+          providerId!,
+          sourcePath!,
+          live
+            ? (state) => {
+                if (signal.aborted || state.done) return;
+                if (first) {
+                  first = false;
+                  queryClient.setQueryData(queryKey, {
+                    ...state,
+                    imageRevision,
+                  });
+                  return;
+                }
+                pending = state;
+                timer ??= setTimeout(flush, 16);
+              }
+            : undefined,
+          signal,
+        );
+      } finally {
+        clearTimeout(timer);
+        pending = undefined;
+      }
       if (!signal.aborted) {
         // References are offsets/row IDs, so their text can change without the
         // key changing. Discard all pages together before reading them again.
@@ -299,7 +370,10 @@ export const useSessionTranscript = (
           queryKey: sessionKeys.blockContents(providerId, sourcePath),
         });
       }
-      return loaded;
+      return {
+        ...loaded,
+        imageRevision,
+      };
     },
     enabled: Boolean(providerId && sourcePath),
     staleTime: 30 * 1000,
@@ -308,6 +382,7 @@ export const useSessionTranscript = (
   const data = query.data ?? EMPTY_TRANSCRIPT;
   return {
     header: data.header,
+    imageRevision: data.imageRevision ?? 0,
     messages: data.messages,
     isStreaming: query.isFetching && !data.done,
     progress: {
@@ -351,21 +426,17 @@ export const useBlockContent = (
     queryFn: ({ pageParam }) =>
       sessionsApi.getBlockContent(providerId!, sourcePath!, ref!, {
         offset: pageParam,
-        limit: BLOCK_PAGE_CHARS,
+        limit: Math.min(BLOCK_PAGE_CHARS, BLOCK_MAX_CHARS - pageParam),
       }),
     initialPageParam: 0,
-    getNextPageParam: (last, pages) => {
-      let loaded = 0;
-      for (const page of pages) {
-        // Rust counts Unicode scalar values; JS string.length counts UTF-16 units.
-        for (const _character of page.text) loaded += 1;
-      }
-      return last.truncated &&
-        last.nextOffset !== undefined &&
-        loaded < BLOCK_MAX_CHARS
+    // The backend cursor is an absolute Unicode scalar offset. Never rescan old pages.
+    getNextPageParam: (last, _pages, offset) =>
+      last.truncated &&
+      last.nextOffset !== undefined &&
+      last.nextOffset > offset &&
+      last.nextOffset < BLOCK_MAX_CHARS
         ? last.nextOffset
-        : undefined;
-    },
+        : undefined,
     enabled:
       Boolean(providerId && sourcePath && ref) && options.enabled !== false,
     staleTime: Infinity,
@@ -422,7 +493,8 @@ const evictImages = () => {
     if (
       imageCache.size <= SESSION_IMAGE_CACHE_SIZE &&
       imageCacheBytes <= SESSION_IMAGE_CACHE_BYTES
-    ) return;
+    )
+      return;
     if (entry.refs > 0 || imageWaiters.has(key)) continue;
     URL.revokeObjectURL(entry.url);
     imageCacheBytes -= entry.bytes;
@@ -500,11 +572,29 @@ export const useSessionImage = (
   image: ImageRef | undefined,
   options: {
     enabled?: boolean;
+    revision?: number;
   } = {},
 ): SessionImageResult => {
   const enabled =
     Boolean(providerId && sourcePath && image) && options.enabled !== false;
-  const key = image ? `${providerId}|${sourcePath}|${stableKey(image)}` : "";
+  const identity = image
+    ? JSON.stringify([providerId, sourcePath, stableKey(image)])
+    : "";
+  const key = JSON.stringify([identity, options.revision ?? 0]);
+  // The displayed thumbnail/lightbox keeps its old generation pinned until the
+  // new bytes arrive. A different source or image must never display that URL.
+  const held = useRef<{
+    key: string;
+    identity: string;
+    url: string;
+    generation: number;
+  } | null>(null);
+  const releaseHeld = () => {
+    const old = held.current;
+    held.current = null;
+    if (old?.generation === imageCacheGeneration) releaseImage(old.key);
+  };
+  useEffect(() => () => releaseHeld(), [enabled, identity]);
   const [state, setState] = useState<{
     key: string;
     result: SessionImageResult;
@@ -523,7 +613,6 @@ export const useSessionImage = (
     const publish = (result: SessionImageResult) => setState({ key, result });
     const generation = imageCacheGeneration;
     let cancelled = false;
-    let acquired = false;
     let waiting = false;
     const stop = () => {
       if (!waiting || generation !== imageCacheGeneration) return;
@@ -532,13 +621,18 @@ export const useSessionImage = (
     };
     const take = () => {
       const url = acquireImage(key);
-      acquired = Boolean(url);
+      releaseHeld();
+      if (url) held.current = { key, identity, url, generation };
       publish({ url: url ?? null, isLoading: false, error: null });
     };
     if (imageCache.has(key)) {
       take();
     } else {
-      publish({ url: null, isLoading: true, error: null });
+      publish({
+        url: held.current?.identity === identity ? held.current.url : null,
+        isLoading: true,
+        error: null,
+      });
       waiting = true;
       startWaiting(key);
       loadImageUrl(key, providerId!, sourcePath!, image!).then(
@@ -552,14 +646,16 @@ export const useSessionImage = (
         (error: unknown) => {
           if (generation !== imageCacheGeneration) return;
           stop();
-          if (!cancelled) publish({ url: null, isLoading: false, error });
+          if (!cancelled) {
+            releaseHeld();
+            publish({ url: null, isLoading: false, error });
+          }
         },
       );
     }
     return () => {
       cancelled = true;
       stop();
-      if (acquired && generation === imageCacheGeneration) releaseImage(key);
     };
     // image 内容已体现在 key 里
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -567,5 +663,13 @@ export const useSessionImage = (
   if (!enabled) return { url: null, isLoading: false, error: null };
   return state.key === key
     ? state.result
-    : { url: null, isLoading: true, error: null };
+    : {
+        url:
+          held.current?.identity === identity &&
+          held.current?.generation === imageCacheGeneration
+            ? held.current.url
+            : null,
+        isLoading: true,
+        error: null,
+      };
 };

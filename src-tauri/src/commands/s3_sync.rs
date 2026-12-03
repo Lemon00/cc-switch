@@ -103,7 +103,10 @@ pub async fn s3_sync_upload(state: State<'_, AppState>) -> Result<Value, String>
 }
 
 #[tauri::command]
-pub async fn s3_sync_download(state: State<'_, AppState>) -> Result<Value, String> {
+pub async fn s3_sync_download(
+    state: State<'_, AppState>,
+    expected_snapshot_id: Option<String>,
+) -> Result<Value, String> {
     let db = state.db.clone();
     let app_state_for_sync = state.inner().clone();
 
@@ -114,7 +117,12 @@ pub async fn s3_sync_download(state: State<'_, AppState>) -> Result<Value, Strin
         run_download_with_sync_lock::<crate::services::s3_auto_sync::S3AutoSync, _, _, _>(
             async {
                 let mut settings = require_enabled_s3_settings().map_err(AppError::Message)?;
-                let result = s3_sync_service::download(&db, &mut settings).await;
+                let result = s3_sync_service::download_confirmed(
+                    &db,
+                    &mut settings,
+                    expected_snapshot_id.as_deref(),
+                )
+                .await;
                 if let Err(error) = &result {
                     persist_sync_error(&mut settings, error, "manual");
                 }

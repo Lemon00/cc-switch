@@ -875,7 +875,7 @@ fn provider_uses_official_subscription(provider: &Provider) -> bool {
         .unwrap_or(false)
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum TrayUsageSource {
     ManagedCodex(String),
     /// 绑了账号的 Claude 官方卡：按绑定的账号取，不读客户端默认登录的应用级缓存。
@@ -936,7 +936,7 @@ fn usage_view(
         Some(TrayUsageSource::ManagedCodex(_) | TrayUsageSource::Subscription)
     ) {
         // 在用的不是客户端自己的订阅：应用级订阅缓存是别家留下的，不能沿用。
-        usage_cache.invalidate_subscription(app_type);
+        usage_cache.hide_subscription_from_tray(app_type);
     }
     if source.is_none() {
         usage_cache.invalidate_script(app_type, provider_id);
@@ -1063,6 +1063,19 @@ enum TrayMode {
     Stack,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TraySurface {
+    Menu,
+    Panel,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PanelProviderDetail {
+    icon: Option<String>,
+    icon_color: Option<String>,
+    usage_source: Option<TrayUsageSource>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct ProviderEntry {
     id: String,
@@ -1072,6 +1085,7 @@ struct ProviderEntry {
     needs_routing: bool,
     official: bool,
     blocked_from_routing: bool,
+    panel: Option<PanelProviderDetail>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1183,6 +1197,7 @@ fn provider_entry(
     app: &AppType,
     provider: &Provider,
     claude_accounts: &HashMap<String, String>,
+    surface: TraySurface,
 ) -> ProviderEntry {
     ProviderEntry {
         id: provider.id.clone(),
@@ -1191,6 +1206,11 @@ fn provider_entry(
         needs_routing: provider_needs_routing(app, provider),
         official: is_official_account(app, provider),
         blocked_from_routing: blocked_from_routing(app, provider),
+        panel: (surface == TraySurface::Panel).then(|| PanelProviderDetail {
+            icon: provider.icon.clone(),
+            icon_color: provider.icon_color.clone(),
+            usage_source: tray_usage_source(app, provider),
+        }),
     }
 }
 
@@ -1212,10 +1232,10 @@ fn tray_mode(app_state: &AppState, app: &AppType) -> TrayMode {
 fn collect_app_snapshot(
     app_state: &AppState,
     texts: &TrayTexts,
-    settings: &crate::settings::AppSettings,
+    surface: TraySurface,
     app: &AppType,
     service_running: Option<bool>,
-    profiles: &[crate::database::Profile],
+    profiles: Option<&crate::database::dao::profiles::ProfileListSnapshot<(String, String)>>,
 ) -> Result<AppSnapshot, AppError> {
     // 读不出来的行在托盘里略过（界面里单独列出），不拖累其余供应商。
     let rows = app_state
@@ -1229,7 +1249,7 @@ fn collect_app_snapshot(
     };
     let providers: Vec<ProviderEntry> = sort_providers(&rows)
         .into_iter()
-        .map(|(_, provider)| provider_entry(app, provider, &claude_accounts))
+        .map(|(_, provider)| provider_entry(app, provider, &claude_accounts, surface))
         .collect();
     // 代理模式下是代理路由到的那家（含故障转移切过去的）。
     let current_id = crate::mode::current::provider_for(
@@ -1266,22 +1286,21 @@ fn collect_app_snapshot(
         usage_view(&app_state.usage_cache, texts, app, provider, id)
     });
 
-    let profiles = crate::services::profile::ProfileScope::for_app(app)
-        .filter(|_| settings.show_profile_switcher && !profiles.is_empty())
-        .map(|scope| -> Result<ProfileSection, AppError> {
-            Ok(ProfileSection {
-                scope: scope.as_str(),
-                items: profiles
-                    .iter()
-                    .map(|profile| (profile.id.clone(), profile.name.clone()))
-                    .collect(),
-                current: app_state
-                    .db
-                    .get_current_profile_id(scope.as_str())?
-                    .filter(|id| !id.is_empty()),
-            })
-        })
-        .transpose()?;
+    use crate::services::profile::ProfileScope;
+    let profiles = ProfileScope::for_app(app)
+        .zip(profiles)
+        .filter(|(_, snapshot)| !snapshot.items.is_empty())
+        .map(|(scope, snapshot)| ProfileSection {
+            scope: scope.as_str(),
+            items: snapshot.items.clone(),
+            current: match scope {
+                ProfileScope::Claude => &snapshot.current.claude,
+                ProfileScope::Codex => &snapshot.current.codex,
+            }
+            .as_ref()
+            .filter(|id| !id.is_empty())
+            .cloned(),
+        });
 
     let mut snapshot = AppSnapshot {
         app: app.clone(),
@@ -1947,19 +1966,25 @@ struct TrayModel {
 fn collect_snapshots(
     app_state: &AppState,
     texts: &TrayTexts,
+    surface: TraySurface,
 ) -> Result<(Vec<AppSnapshot>, Vec<TrayProblem>), AppError> {
     let settings = crate::settings::get_settings();
     let running = service_running(app_state);
     let profiles = if settings.show_profile_switcher {
-        app_state.db.get_all_profiles()?
+        Some(app_state.db.profile_label_snapshot()?)
     } else {
-        Vec::new()
+        None
     };
 
     let mut snapshots = Vec::new();
     for app in &shown_tray_apps(&settings) {
         snapshots.push(collect_app_snapshot(
-            app_state, texts, &settings, app, running, &profiles,
+            app_state,
+            texts,
+            surface,
+            app,
+            running,
+            profiles.as_ref(),
         )?);
     }
 
@@ -1979,8 +2004,9 @@ fn collect_snapshots(
 fn collect_status(
     app_state: &AppState,
     texts: &TrayTexts,
+    surface: TraySurface,
 ) -> Result<(Vec<AppSnapshot>, MenuStatus), AppError> {
-    let (snapshots, problems) = collect_snapshots(app_state, texts)?;
+    let (snapshots, problems) = collect_snapshots(app_state, texts, surface)?;
     let status = MenuStatus {
         problems,
         feedback: current_feedback(),
@@ -1990,7 +2016,7 @@ fn collect_status(
 }
 
 fn collect_model(app_state: &AppState, texts: &TrayTexts) -> Result<TrayModel, AppError> {
-    let (snapshots, status) = collect_status(app_state, texts)?;
+    let (snapshots, status) = collect_status(app_state, texts, TraySurface::Menu)?;
     let entries = build_menu_model(
         texts,
         &status,
@@ -2157,16 +2183,15 @@ fn panel_rows(
     usage_cache: &UsageCache,
     texts: &TrayTexts,
     snapshot: &AppSnapshot,
-    rows: &indexmap::IndexMap<String, Provider>,
     now: chrono::DateTime<chrono::Local>,
 ) -> (Option<String>, Vec<PanelRow>) {
     let app = snapshot.app.as_str();
     let header_id = format!("info:{app}:header");
     let children = app_children(texts, snapshot, now);
-    let hints: HashMap<_, _> = snapshot
+    let providers: HashMap<_, _> = snapshot
         .providers
         .iter()
-        .map(|entry| (entry.id.as_str(), &entry.hint))
+        .map(|entry| (entry.id.as_str(), entry))
         .collect();
     let mut header = None;
     let rows = children
@@ -2197,23 +2222,23 @@ fn panel_rows(
                 return None;
             }
             let provider = row_provider_id(&id, app).and_then(|provider_id| {
-                let provider = rows.get(provider_id)?;
-                let source = tray_usage_source(&snapshot.app, provider);
+                let provider = providers.get(provider_id)?;
+                let detail = provider.panel.as_ref()?;
+                let source = detail.usage_source.as_ref();
                 Some(PanelProvider {
                     name: provider.name.clone(),
-                    hint: hints.get(provider_id).and_then(|hint| (*hint).clone()),
-                    icon: provider.icon.clone(),
-                    icon_color: provider.icon_color.clone(),
+                    hint: provider.hint.clone(),
+                    icon: detail.icon.clone(),
+                    icon_color: detail.icon_color.clone(),
                     quota: cached_usage_view(
                         usage_cache,
                         texts,
                         &snapshot.app,
                         provider_id,
-                        source.as_ref(),
+                        source,
                     )
                     .map(|view| {
-                        let credits =
-                            cached_reset_credits(usage_cache, &snapshot.app, source.as_ref());
+                        let credits = cached_reset_credits(usage_cache, &snapshot.app, source);
                         panel_quota(texts, &view, now, credits)
                     }),
                 })
@@ -2242,24 +2267,17 @@ fn panel_rows(
 
 pub(crate) fn collect_panel_model(app_state: &AppState) -> Result<PanelModel, AppError> {
     let texts = TrayTexts::current();
-    let (snapshots, status) = collect_status(app_state, &texts)?;
+    let (snapshots, status) = collect_status(app_state, &texts, TraySurface::Panel)?;
     let now = chrono::Local::now();
 
     let mut apps = Vec::with_capacity(snapshots.len());
     for snapshot in &snapshots {
-        let providers = app_state
-            .db
-            .get_provider_rows(&snapshot.app)?
-            .into_readable("托盘用量面板");
-        let (header, rows) = panel_rows(&app_state.usage_cache, &texts, snapshot, &providers, now);
-        let credits = snapshot
-            .current_id
-            .as_deref()
-            .and_then(|id| providers.get(id))
-            .and_then(|provider| {
-                let source = tray_usage_source(&snapshot.app, provider);
-                cached_reset_credits(&app_state.usage_cache, &snapshot.app, source.as_ref())
-            });
+        let (header, rows) = panel_rows(&app_state.usage_cache, &texts, snapshot, now);
+        let source = snapshot
+            .current()
+            .and_then(|p| p.panel.as_ref())
+            .and_then(|detail| detail.usage_source.as_ref());
+        let credits = cached_reset_credits(&app_state.usage_cache, &snapshot.app, source);
         let quota = snapshot
             .quota
             .as_ref()
@@ -2402,7 +2420,7 @@ pub fn create_tray_menu(
 /// 不挂原生菜单的平台（点图标出托盘面板）：只更新图标圆点、悬停提示和状态记账。
 pub fn sync_tray_status(app: &tauri::AppHandle, app_state: &AppState) -> Result<(), AppError> {
     let texts = TrayTexts::current();
-    let (_, status) = collect_status(app_state, &texts)?;
+    let (_, status) = collect_status(app_state, &texts, TraySurface::Menu)?;
     update_problem_indicator(app, &texts, &status.problems);
     *lock(&LAST_STATUS) = status;
     Ok(())
@@ -2574,7 +2592,8 @@ fn update_tray_usage_labels(app: &tauri::AppHandle) {
             return;
         };
         let texts = TrayTexts::current();
-        let Ok((snapshots, _)) = collect_snapshots(app_state.inner(), &texts) else {
+        let Ok((snapshots, _)) = collect_snapshots(app_state.inner(), &texts, TraySurface::Menu)
+        else {
             return;
         };
         // 先拷出句柄再改标题：`set_text` 要回主线程执行，不能拿着锁等。
@@ -2703,7 +2722,7 @@ fn refresh_tray_if_status_changed(app: &tauri::AppHandle) {
         return;
     };
     let texts = TrayTexts::current();
-    let Ok((_, status)) = collect_status(state.inner(), &texts) else {
+    let Ok((_, status)) = collect_status(state.inner(), &texts, TraySurface::Menu) else {
         return;
     };
     if *lock(&LAST_STATUS) != status {
@@ -2736,7 +2755,19 @@ impl TrayNavigation {
 }
 
 /// 等主界面来取的导航：轻量模式下窗口是新建的，事件发出去时前端可能还没开始监听。
-static PENDING_NAVIGATION: Mutex<Option<TrayNavigation>> = Mutex::new(None);
+#[derive(Clone, Serialize)]
+pub struct PendingNavigation {
+    id: String,
+    #[serde(flatten)]
+    navigation: TrayNavigation,
+}
+static PENDING_NAVIGATION: Mutex<Option<PendingNavigation>> = Mutex::new(None);
+
+fn acknowledge(slot: &mut Option<PendingNavigation>, id: &str) {
+    if slot.as_ref().is_some_and(|entry| entry.id == id) {
+        *slot = None;
+    }
+}
 
 /// 解析 `nav:…` 菜单 id：`nav:main`、`nav:settings:<分组>`、`nav:app:<应用>[:…]`、
 /// `nav:add:<应用>`、`nav:needs:<应用>:<供应商 id>`。
@@ -2777,10 +2808,20 @@ fn parse_nav_id(id: &str) -> Option<TrayNavigation> {
     })
 }
 
-/// 主界面取走托盘留下的导航（取一次就清空）。
+/// 老前端不传 peek 时仍取走；新窗口接手意图后按原 ID 确认。
 #[tauri::command]
-pub fn take_tray_navigation() -> Option<TrayNavigation> {
-    lock(&PENDING_NAVIGATION).take()
+pub fn take_tray_navigation(peek: Option<bool>) -> Option<PendingNavigation> {
+    let mut pending = lock(&PENDING_NAVIGATION);
+    if peek == Some(true) {
+        pending.clone()
+    } else {
+        pending.take()
+    }
+}
+
+#[tauri::command]
+pub fn acknowledge_tray_navigation(id: String) {
+    acknowledge(&mut lock(&PENDING_NAVIGATION), &id);
 }
 
 fn navigate(app: &tauri::AppHandle, navigation: TrayNavigation) {
@@ -2794,7 +2835,10 @@ fn navigate(app: &tauri::AppHandle, navigation: TrayNavigation) {
     }
     let pending = !navigation.is_empty();
     if pending {
-        *lock(&PENDING_NAVIGATION) = Some(navigation);
+        *lock(&PENDING_NAVIGATION) = Some(PendingNavigation {
+            id: uuid::Uuid::new_v4().to_string(),
+            navigation,
+        });
     }
     show_main_window(app);
     if pending {
@@ -2950,7 +2994,9 @@ pub fn handle_profile_tray_event(app: &tauri::AppHandle, event_id: &str) -> bool
             app_state.inner(),
             current_id.as_deref(),
             scope,
+            &uuid::Uuid::new_v4().to_string(),
         );
+        refresh_tray_menu(&app_handle);
     });
     true
 }
@@ -3949,6 +3995,7 @@ mod tests {
             needs_routing: false,
             official: false,
             blocked_from_routing: false,
+            panel: None,
         }
     }
 
@@ -4212,24 +4259,31 @@ mod tests {
 
     #[test]
     fn panel_provider_details_follow_ids_and_failover_order() {
-        let mut first = entry("first", "Duplicate");
-        first.hint = Some("first.example".into());
-        let mut second = entry("second", "Duplicate");
-        second.hint = Some("second.example".into());
-        let mut app = snapshot(AppType::Claude, TrayMode::Failover, vec![first, second]);
+        let providers = ["first", "second"].map(|id| {
+            let provider = serde_json::from_value(serde_json::json!({
+                "id": id, "name": "Duplicate", "settingsConfig": {}, "icon": id,
+                "notes": format!("{id}.example")
+            }))
+            .unwrap();
+            assert!(provider_entry(
+                &AppType::Claude,
+                &provider,
+                &HashMap::new(),
+                TraySurface::Menu
+            )
+            .panel
+            .is_none());
+            provider_entry(
+                &AppType::Claude,
+                &provider,
+                &HashMap::new(),
+                TraySurface::Panel,
+            )
+        });
+        let mut app = snapshot(AppType::Claude, TrayMode::Failover, providers.into());
         app.current_id = Some("second".into());
         app.queue = vec!["second".into(), "missing".into(), "first".into()];
-        let providers = ["first", "second"]
-            .into_iter()
-            .map(|id| {
-                let provider = serde_json::from_value(serde_json::json!({
-                    "id": id, "name": "Duplicate", "settingsConfig": {}, "icon": id
-                }))
-                .unwrap();
-                (id.to_string(), provider)
-            })
-            .collect();
-        let (_, rows) = panel_rows(&UsageCache::new(), &en(), &app, &providers, now());
+        let (_, rows) = panel_rows(&UsageCache::new(), &en(), &app, now());
         let providers: Vec<_> = rows.iter().filter(|row| row.provider.is_some()).collect();
         assert_eq!(providers.len(), 2);
         assert_eq!(providers[0].id, "prov:claude:second");
@@ -4394,6 +4448,18 @@ mod tests {
     }
 
     // ─── 托盘 → 主界面 ───
+
+    #[test]
+    fn stale_navigation_ack_cannot_clear_a_new_click() {
+        let mut slot = Some(PendingNavigation {
+            id: "next".into(),
+            navigation: TrayNavigation::default(),
+        });
+        acknowledge(&mut slot, "previous");
+        assert!(slot.is_some());
+        acknowledge(&mut slot, "next");
+        assert!(slot.is_none());
+    }
 
     #[test]
     fn nav_ids_parse_into_navigation_requests() {

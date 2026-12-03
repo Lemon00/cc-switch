@@ -29,9 +29,23 @@ export interface BlockContentPage {
   offset?: number;
   limit?: number;
 }
+export interface SessionSourceScan {
+  sessions: SessionMeta[];
+  warning?: string;
+}
 export const sessionsApi = {
   async list(): Promise<SessionMeta[]> {
-    return await invoke("list_sessions");
+    return invoke("list_sessions");
+  },
+  async listSource(providerId: string): Promise<SessionSourceScan> {
+    const result = await invoke<SessionSourceScan | SessionMeta[]>(
+      "list_sessions",
+      { providerId },
+    );
+    // Old hosts return the full array and ignore the provider argument.
+    return Array.isArray(result)
+      ? { sessions: result.filter((s) => s.providerId === providerId) }
+      : result;
   },
   async getMessages(
     providerId: string,

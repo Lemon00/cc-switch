@@ -1,6 +1,6 @@
 # 项目模块列表与逐模块审查范围
 
-核对日期：2026-11-28。本文维护模块编号、代码入口和职责边界，作为后续逐模块分析的索引。当前架构见 [architecture.md](docs/architecture.md)，可复跑测试命令见 [testing.md](docs/testing.md)。当前发行版应用入口收敛为五个客户端（Claude Code、Codex、OpenCode、DeepSeek Harness、Antigravity），AppType 仅保留这五个变体，历史标识由 is_retired 识别，用于跳过旧持久化记录。
+模块编号沿用 2026-11-28 版。2026-12-02 按当前工作树校准 01、02 的范围及相关模块的归属；不代表其余模块已重新评审。本文维护模块编号、代码入口和职责边界，作为后续逐模块分析的索引。当前架构见 [architecture.md](docs/architecture.md)，可复跑测试命令见 [testing.md](docs/testing.md)。当前发行版应用入口收敛为五个客户端（Claude Code、Codex、OpenCode、DeepSeek Harness、Antigravity），AppType 仅保留这五个变体，历史标识由 is_retired 识别，用于跳过旧持久化记录。
 
 本文不维护易过期的审查进度表，也不以历史测试结果宣称当前工作树已通过。每次审查应针对当时的代码和测试，单独说明发现、修复及实际验证范围。
 
@@ -14,10 +14,10 @@
 | 托盘面板前端 | `src/tray-panel/`                                                | 独立托盘窗口与快捷操作                |
 | 桌面适配层   | `src-tauri/src/`                                                 | Tauri 命令、窗口、系统集成及 GUI 服务 |
 | 共用后端核心 | `crates/cc-switch-core/src/`                                     | 数据库、配置、业务服务、代理、会话等  |
-| 独立命令行   | `crates/cc-switch-cli/src/`                                      | CLI 参数和命令执行                    |
+| 独立命令行   | `crates/cc-switch-cli/src/`                                      | CLI 参数、命令执行与交互式 TUI        |
 | 验证与交付   | `tests/`、`src-tauri/tests/`、源码内测试、`scripts/`、`.github/` | 回归验证、构建、打包、发布            |
 
-审查以功能职责划分，不把一个目录简单视为一个模块。每次只推进一个模块，顺序为：确认范围 → 深入审查 → 说明发现 → 修改代码 → 验证。每项发现包含文件与函数/行号、触发条件、具体表现、潜在影响、严重程度及验证依据。
+审查以功能职责划分，不把一个目录简单视为一个模块。按模块分别给出结论，顺序为：确认范围 → 沿调用链核查 → 记录发现与验证依据；仅在任务包含修复时修改产品代码并做相应回归。每项发现包含文件与函数/行号、触发条件、具体表现、潜在影响、严重程度及验证依据。
 
 每个模块均检查代码质量、逻辑正确性、边界条件、错误处理、性能与可维护性；涉及数据写入的模块额外检查并发、事务、恢复与兼容性。业务模块内对应的测试随模块一起审查，并按当前授权执行验证；明确区分类型检查、编译检查、单元测试和完整打包。
 
@@ -38,7 +38,7 @@
 | 09   | 用量、配额与定价                 | 请求计量、会话用量、余额配额、成本和汇率           |
 | 10   | 授权与账号管理                   | OAuth、登录、凭据刷新、账号切换与安全存储          |
 | 11   | 设置、导入导出与云同步           | 设置持久化、备份恢复、S3/WebDAV、同步冲突          |
-| 12   | CLI、工具发现与进程生命周期      | 独立 CLI、工具安装更新卸载、终端、进程管理         |
+| 12   | CLI、工具发现与进程生命周期      | 独立 CLI/TUI、工具安装更新卸载、终端、进程管理         |
 | 13   | 托盘、深链接与平台集成           | 托盘菜单/面板、URL 导入、窗口、轻量模式、自启      |
 | 14   | 数据库、Schema 与持久化基础      | 连接、事务、迁移、DAO 契约、备份完整性             |
 | 15   | 客户端原生配置与文件写入基础     | JSON/TOML/env、live 补丁、冲突检测、原子写入与恢复 |
@@ -58,9 +58,10 @@
 - `src/App.tsx`、`src/components/shell/`：主界面外壳、页面切换、应用选择和业务入口。
 - `src/lib/navigation.ts`、`src/lib/unsavedChanges.ts`、`src/hooks/useTrayNavigation.ts`、`src/hooks/useStartupFailures.ts`：导航与启动反馈。
 - `src/contexts/UpdateContext.tsx`、`src/lib/updater.ts`、`src/components/DatabaseUpgrade.tsx`：应用更新和启动恢复界面。
-- `src-tauri/src/main.rs`、`lib.rs`、`startup.rs`、`lifecycle.rs`、`init_status.rs`：桌面启动、就绪状态与退出协调；后两者负责启动编排与生命周期协调。
-- `src-tauri/src/commands/settings.rs` 中更新/重启命令，`crates/cc-switch-core/src/startup.rs` 中相关启动逻辑。
-- 核心 `startup::open_database` 负责装配数据库变更观察者和本地定价同步；`store.rs` 负责共享状态及弱引用，`runtime_hooks.rs` 负责组合宿主能力。GUI 与 CLI 都使用此装配入口。
+- `src-tauri/src/lib.rs` 装配宿主、处理退出事件；`startup.rs` 编排初始化、恢复与后台任务；`lifecycle.rs` 定义就绪门闩、一次性退出清理和窗口策略；`init_status.rs` 保存启动结果并暴露等待入口。
+- 目录变更重启使用 core `mode::controller::prepare_directory_restart`，只有旧目录中的客户端配置安全分离才继续；托盘通过带 ID 的查看/确认交付导航，窗口重建不应提前消费待办。
+- `src-tauri/src/commands/misc.rs::get_init_error` 是前端就绪屏障；`commands/settings.rs` 处理更新安装/重启。core 的 `startup.rs::{startup_mcp_apps, startup_prompt_apps, run_startup_imports}` 按 `app.rs` 的能力选取 MCP/提示词导入来源，保存进度、重试未完成项；桌面注入具体导入操作。
+- 核心 `startup::open_database` 负责装配数据库变更观察者和本地定价同步；`store.rs` 负责共享状态及弱引用，`runtime_hooks.rs` 定义宿主接口；`composition.rs` 把事件、认证、托盘回调与 core 故障转移执行器装配起来。GUI 与 CLI 都使用此装配入口。
 
 **重点：** 初始化顺序、线程约束、状态未就绪调用、异步竞态、迁移失败重试、启动阻塞、失败后的退出恢复、导航与表单所属应用一致性。
 
@@ -72,17 +73,19 @@
 
 **主要代码：**
 
-- `src/lib/api/`：命令名、参数、返回值和错误契约。
+- 主窗口 `src/lib/api/`：命令名、参数、返回值和错误契约；托盘窗口使用独立的 `src/tray-panel/api.ts`，不是主窗口 Query 客户端的分支。
 - `src/lib/query/`：`queryClient.ts`、`queries.ts`、`mutations.ts` 及领域查询文件。
 - `providerActions.ts` 管理显式原生同步、删除及操作后刷新；`providerCache.ts` 管理缓存失效规则；`proxyKeys.ts`、`usageKeys.ts` 提供独立查询键。
 - `src/config/appCapabilities.ts` 是无 React 依赖的应用身份与能力入口；`appConfig.tsx` 保留展示配置与兼容导出。
-- `src/lib/localCache.ts`、`src/lib/windowActivity.ts`。
+- `src/lib/query/invalidation.ts` 区分写后取消旧读再失效与身份变化后重置；`useProfileCacheBridge.ts`、`useUsageCacheBridge.ts`（`src/hooks/`）将宿主事件接入 Query。
+- `src/lib/query/lastGoodReset.ts` 共享同一 QueryCache 的身份重置监听；原生订阅事件只带修订号，`read_subscription_snapshot` 校验当前进程内快照，不接受跨账号推送值。
+- `src/lib/localCache.ts`、`src/lib/windowActivity.ts` 与 `src/lib/query/polling.ts`：本地缓存、窗口可见性与轮询间隔边界。
 - `src/hooks/useTauriEvent.ts`、`useLastValidValue.ts`、`useLatestRef.ts`、`useDelayedFlag.ts` 等通用 hook。
 - `src/types.ts`、`src/types/`、`src/lib/api/types.ts`，以及后端对应命令签名。
 
 **重点：** 切应用时串缓存、旧请求覆盖新数据、卸载后更新、重复监听、过度轮询、错误被吞、类型断言掩盖运行时数据不符。
 
-**边界：** 这里检查通信与状态机制；供应商、MCP、会话等具体业务规则在对应模块审查。
+**边界：** 02 审 IPC 契约、缓存隔离和事件消费，01 审主窗口何时挂载这些机制，13 审托盘交互及窗口生命周期。供应商、配额和会话等领域规则仍归各业务模块。
 
 ### 模块 03：供应商、预设与配置档案
 
@@ -93,7 +96,7 @@
 - `src/components/providers/`、`src/components/universal/`、`src/components/profiles/`。
 - `src/config/*ProviderPresets.ts`、`codexTemplates.ts`、`preset*.ts`、`appConfig.tsx` 及相关模型目录配置。
 - `src/hooks/useProviderActions.ts`、`useModelMetadataFill.ts`；`src/lib/schemas/provider.ts`、`modelMetadata.ts`。
-- `src-tauri/src/commands/provider.rs`、`profile.rs`、`omo.rs`、`model_fetch.rs`、`custom_icon.rs`；`src-tauri/src/services/profile.rs` 仅保留核心服务的兼容导出。
+- `src-tauri/src/commands/provider.rs`、`profile.rs`、`omo.rs`、`model_fetch.rs`、`custom_icon.rs`；`src-tauri/src/services/profile.rs` 仅保留核心服务的兼容导出，`services/profile_events.rs` 持有桌面命令与托盘共用的写锁和变更通知。
 - `crates/cc-switch-core/src/provider.rs`、`services/provider/`、`services/profile.rs`、`services/omo.rs`、`services/model_fetch.rs`。
 - `services/provider/catalog.rs` 区分 `list` 只读快照与 `refresh` 原生协调；`desktop_import.rs` 承担 Claude 到 Desktop 的导入转换。
 - `src/lib/providerConfig.ts` 承担纯配置识别与转换；核心 `provider_identity.rs`、`icon.rs` 保存共享身份判断和图标规则。
@@ -110,7 +113,7 @@
 **主要代码：**
 
 - `src/components/proxy/`、`src/components/providers/mode/`；`src/hooks/useModeActions.ts`、`useProxyStatus.ts`、`useGlobalProxy.ts`。
-- `src-tauri/src/commands/proxy.rs`、`failover.rs`、`global_proxy.rs`。
+- `src-tauri/src/commands/proxy.rs`、`failover.rs`、`global_proxy.rs` 是桌面入口；故障转移队列的增删、可选项与开关写入流程由 `crates/cc-switch-core/src/services/failover/queue.rs` 负责。
 - `crates/cc-switch-core/src/mode/`、`provider_routing.rs`、`services/proxy.rs`。
 - `crates/cc-switch-core/src/proxy/` 中 server、forwarder、handlers、response_processor、provider_router、circuit_breaker、failover_switch、HTTP 客户端及协议适配器。
 - 对应 `database/dao/proxy.rs`、`failover.rs`。
@@ -186,7 +189,7 @@
 
 - `src/components/usage/`、`quota/`、`SubscriptionQuotaFooter.tsx` 及账号配额展示。
 - `src/hooks/useUsage*.ts`、`useAutoExchangeRates.ts`、`useMoneyFormat.ts`；`src/lib/modelsDev*.ts`、`usageRange.ts`、`managedAccountUsage.ts`。
-- `src-tauri/src/commands/usage.rs`、`subscription.rs`、`balance.rs`、`coding_plan.rs`；`services/balance.rs` 及账号服务中的配额读取。
+- `src-tauri/src/commands/usage.rs`、`subscription.rs`、`balance.rs`、`coding_plan.rs`；`services/balance.rs` 及账号服务中的配额读取。`src-tauri/src/services/usage_refresh.rs` 供命令与托盘共用，负责用量查询与缓存写回；02 核查前端如何消费快照。
 - `crates/cc-switch-core/src/proxy/usage/`、`usage_events.rs`、`usage_script.rs`。
 - 核心 `services/session_usage*.rs`、`session_usage_agy/`、`usage_*.rs`、`model_pricing.rs`、`exchange_rates.rs`、`subscription*.rs`、`coding_plan.rs`。
 - `database/usage.rs`、`database/sql_helpers.rs`、`database/dao/usage_rollup.rs`、`database/dao/model_pricing.rs` 负责统计及定价读取。
@@ -234,6 +237,7 @@
 **主要代码：**
 
 - `crates/cc-switch-cli/src/main.rs`、其 `Cargo.toml` 和依赖的核心公开接口。CLI 的供应商列表命令显式调用 `ProviderService::refresh`；故障转移通过核心执行器与 GUI 共用实现。
+- `crates/cc-switch-cli/src/tui/` 是交互入口：`mod.rs` 负责运行循环，`keymap.rs`、`actions.rs`、`ui/` 分别承担按键映射、动作和绘制；与非交互命令共用的业务写入仍追到 core。
 - `src/components/apps/`、设置目录中的 `Tool*.tsx`、`TerminalSettings.tsx`；`src/lib/api/vscode.ts`。
 - `src-tauri/src/commands/misc.rs` 中工具入口，以及 `tool_discovery.rs`、`tool_lifecycle_command.rs`、`tool_node_requirement.rs`、`tool_process.rs`、`tool_uninstall.rs`、`tool_version.rs`。
 - `src-tauri/src/commands/plugin.rs`、`claude_plugin.rs`；核心 `process_util.rs`、`background.rs`、`services/provider/codex_terminal.rs`。
@@ -252,7 +256,7 @@
 
 **重点：** 窗口销毁/重建竞态、主线程约束、菜单旧状态、深链接参数与大小限制、重复导入、焦点和任务栏状态、跨平台一致性。
 
-**边界：** 启动显示策略与退出编排归 01；深链接确认后的业务写入归对应业务模块。
+**边界：** 启动显示策略与退出编排归 01；IPC/事件契约归 02。托盘和命令共用 `src-tauri/src/services/profile_events.rs` 的 Profile 写锁与通知、`services/usage_refresh.rs` 的用量查询与缓存写回；Profile、配额规则分别归 03、09。深链接确认后的业务写入归对应业务模块。
 
 ### 模块 14：数据库、Schema 与持久化基础
 
@@ -295,6 +299,7 @@
 - `src/i18n/`、`src/icons/`、`src/assets/`、`src/whats-new/`；`src/utils/` 和未归入业务模块的 `src/lib/` 公共工具。
 - `src/lib/frontendLogger.ts`、`toast.ts`、`platform.ts`、`inputModality.ts`；核心 `error.rs`、`events.rs`、`auth_state.rs`、`runtime_hooks.rs`、`frontend_apps.rs`、`model_capabilities.rs`；GUI `panic_hook.rs`、`frontend_hooks.rs`。
 - `tests/`、`src-tauri/tests/`、源码内测试、MSW 夹具与测试配置。
+- `.github/workflows/layers.yml` 在 PR 运行 `pnpm check:layers`；规则、例外与规则自测分别在 `scripts/check-layers.mjs`、`scripts/layer-exceptions.json`、`scripts/tests/check-layers.test.mjs`。这是静态依赖检查，不代替功能测试。
 - `package.json`、锁文件、`tsconfig*.json`、`vite.config.ts`、`vitest.config.ts`、Tailwind/PostCSS 配置、各 `Cargo.toml`、`rust-toolchain.toml`。
 - `src-tauri/build.rs`、`tauri*.conf.json`、`capabilities/`、`wix/`、平台 manifest/Info.plist，`scripts/`、`.github/workflows/`、`flatpak/`。
 
@@ -311,4 +316,4 @@
 
 ## 五、维护与验证
 
-当前职责、共享接口及未解决的一致性边界统一维护在[架构说明](docs/architecture.md)，测试入口统一维护在[测试指南](docs/testing.md)。模块编号用于定位代码，不代表该模块已经审查、修复或通过全部验证。
+当前职责、共享接口及未解决的一致性边界统一维护在[架构说明](docs/architecture.md)，测试入口统一维护在[测试指南](docs/testing.md)。模块编号用于定位代码，不代表该模块已经审查、修复或通过全部验证。针对本次索引调整的证据与验证范围见 [2026-12-02 模块 01、02 评估](module-review-2026-12-02.md)。

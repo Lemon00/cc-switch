@@ -796,6 +796,18 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// Idle screens can block on input. Only a worker completion needs a timer.
+fn next_event(
+    worker_active: bool,
+    poll: impl FnOnce(Duration) -> io::Result<bool>,
+    read: impl FnOnce() -> io::Result<Event>,
+) -> io::Result<Option<Event>> {
+    if worker_active && !poll(Duration::from_millis(120))? {
+        return Ok(None);
+    }
+    read().map(Some)
+}
+
 pub(super) fn run(app: AppType) -> Result<(), String> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("tui 需要交互式终端，请在终端直接运行 cc-switch-cli tui".into());
@@ -876,11 +888,13 @@ pub(super) fn run(app: AppType) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             redraw = false;
         }
-        if !event::poll(Duration::from_millis(120)).map_err(|e| e.to_string())? {
+        let Some(event) = next_event(worker.is_some(), event::poll, event::read)
+            .map_err(|error| error.to_string())?
+        else {
             continue;
-        }
+        };
         redraw = true;
-        match event::read().map_err(|e| e.to_string())? {
+        match event {
             Event::Key(key) => {
                 if let Err(error) = app.key(key, &state) {
                     app.status = cc_switch_core::error_for_log(&error);

@@ -130,6 +130,14 @@ pub async fn download(
     db: &crate::database::Database,
     settings: &mut WebDavSyncSettings,
 ) -> Result<Value, AppError> {
+    download_confirmed(db, settings, None).await
+}
+
+pub async fn download_confirmed(
+    db: &crate::database::Database,
+    settings: &mut WebDavSyncSettings,
+    expected_snapshot_id: Option<&str>,
+) -> Result<Value, AppError> {
     settings.validate()?;
     let auth = auth_for(settings);
     let snapshot = find_remote_snapshot(settings, &auth)
@@ -142,7 +150,11 @@ pub async fn download(
             )
         })?;
 
-    validate_manifest_compat(&snapshot.manifest, snapshot.layout)?;
+    super::sync_protocol::validate_download_manifest(
+        &snapshot.manifest,
+        snapshot.layout,
+        expected_snapshot_id,
+    )?;
 
     // Download and verify artifacts
     let db_sql = download_and_verify(

@@ -31,6 +31,39 @@ beforeEach(() => {
 });
 afterEach(() => vi.restoreAllMocks());
 describe("database upgrade recovery", () => {
+  it.each([true, false])(
+    "portable recovery opens a download and never invokes an installer (version known: %s)",
+    async (known) => {
+      mocks.invoke.mockImplementation(async (command: string) => {
+        if (command === "check_app_update_available") {
+          if (known) return "9.0.0";
+          throw new Error("offline");
+        }
+        if (command === "is_portable_mode") return true;
+      });
+      render(<DatabaseUpgrade payload={{}} />);
+      fireEvent.click(await screen.findByText("dbUpgrade.upgradeNow"));
+      await waitFor(() =>
+        expect(mocks.invoke).toHaveBeenCalledWith(
+          known ? "open_portable_update_download" : "open_external",
+          known
+            ? { version: "9.0.0" }
+            : { url: expect.stringContaining("releases") },
+        ),
+      );
+      expect(mocks.listen).not.toHaveBeenCalled();
+      expect(mocks.invoke).not.toHaveBeenCalledWith(
+        "install_update_and_restart",
+      );
+    },
+  );
+  it("installs without progress when event registration fails", async () => {
+    mocks.listen.mockRejectedValueOnce(new Error("listener unavailable"));
+    render(<DatabaseUpgrade payload={{}} />);
+    fireEvent.click(await screen.findByText("dbUpgrade.upgradeNow"));
+    await screen.findByText("dbUpgrade.incompatibleTitle");
+    expect(mocks.invoke).toHaveBeenCalledWith("install_update_and_restart");
+  });
   it.each(["throw", "reject"])(
     "keeps the installation error and permits retry when listener cleanup fails (%s)",
     async (mode) => {
@@ -110,6 +143,7 @@ describe("database upgrade recovery", () => {
       <DatabaseUpgrade payload={{ kind: "db_version_too_new" }} />,
     );
     fireEvent.click(await screen.findByText("dbUpgrade.upgradeNow"));
+    await waitFor(() => expect(mocks.listen).toHaveBeenCalledOnce());
     view.unmount();
     const off = vi.fn();
     await act(async () => {
@@ -121,7 +155,8 @@ describe("database upgrade recovery", () => {
   it("releases the listener when installation fails and permits retry", async () => {
     mocks.invoke.mockImplementation(async (command: string) => {
       if (command === "check_app_update_available") return "9.0.0";
-      throw new Error("download failed");
+      if (command === "install_update_and_restart")
+        throw new Error("download failed");
     });
     const off = vi.fn();
     mocks.listen.mockResolvedValue(off);

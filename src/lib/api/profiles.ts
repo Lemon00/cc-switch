@@ -86,8 +86,12 @@ export const profilesApi = {
    * 应用项目快照（只作用于发起页所属分组内的应用），返回 warnings
    * （best-effort，部分失败不中断）
    */
-  async apply(id: string, scope: ProfileScope): Promise<string[]> {
-    return await invoke("apply_profile", { id, scope });
+  async apply(
+    id: string,
+    scope: ProfileScope,
+    changeId?: string,
+  ): Promise<string[]> {
+    return await invoke("apply_profile", { id, scope, changeId });
   },
   /**
    * 不使用项目：仅清除某分组的激活标记，不改动任何配置

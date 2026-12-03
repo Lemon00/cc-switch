@@ -285,11 +285,11 @@ export function SettingsPage({
     }
     try {
       await settingsApi.restart();
+      afterSave();
     } catch (error) {
       console.error("[SettingsPage] Failed to restart app", error);
-      toast.error(t("settings.restartFailed"));
-    } finally {
-      afterSave();
+      toast.error(t("settings.restartFailed"), { description: String(error) });
+      setShowRestartPrompt(true);
     }
   }, [afterSave, t]);
   const handleRevealLogFile = useCallback(async () => {

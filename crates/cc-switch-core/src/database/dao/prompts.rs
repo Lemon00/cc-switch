@@ -7,7 +7,32 @@ use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use crate::prompt::{Prompt, PromptSummary};
 use indexmap::IndexMap;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
+
+fn db_error(err: rusqlite::Error) -> AppError {
+    AppError::Database(err.to_string())
+}
+fn prompt_changed() -> AppError {
+    AppError::Conflict("Prompt changed; reload before trying again".into())
+}
+fn prompt_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Prompt> {
+    Ok(Prompt {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        content: row.get(2)?,
+        description: row.get(3)?,
+        enabled: row.get(4)?,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+    })
+}
+fn lookup_prompt(
+    conn: &rusqlite::Connection,
+    app: &AppType,
+    id: &str,
+) -> Result<Option<Prompt>, AppError> {
+    conn.prepare_cached("SELECT id,name,content,description,enabled,created_at,updated_at FROM prompts WHERE id=?1 AND app_type=?2").map_err(db_error)?.query_row(params![id,app],prompt_row).optional().map_err(db_error)
+}
 
 // Single and batch writes share field ordering and null-safe change detection.
 // Activating one template must not rewrite every unchanged template or emit
@@ -151,6 +176,32 @@ mod tests {
     }
 
     #[test]
+    fn stale_undo_cannot_remove_or_overwrite_an_edited_copy() {
+        let db = Database::memory().unwrap();
+        let mut created = prompt("copy");
+        created.enabled = false;
+        let mut edited = created.clone();
+        edited.content.push('!');
+        let app = AppType::Codex;
+        assert!(db
+            .save_inactive_if_unselected(&app, &created, Some(None))
+            .unwrap());
+        db.save_prompt(&app, &edited).unwrap();
+        assert!(matches!(
+            db.delete_inactive_prompt(&app, "copy", Some(&created)),
+            Err(AppError::Conflict(_))
+        ));
+        assert!(matches!(
+            db.save_inactive_if_unselected(&app, &created, Some(None)),
+            Err(AppError::Conflict(_))
+        ));
+        assert_eq!(db.get_prompts(&app).unwrap()["copy"], edited);
+        db.delete_inactive_prompt(&app, "copy", Some(&edited))
+            .unwrap();
+        assert!(db.get_prompts(&app).unwrap().is_empty());
+    }
+
+    #[test]
     fn failed_prompt_batch_rolls_back_prior_updates() {
         let db = Database::memory().unwrap();
         let mut prompts = IndexMap::from([("a".into(), prompt("a")), ("z".into(), prompt("z"))]);
@@ -168,6 +219,15 @@ mod tests {
 }
 
 impl Database {
+    /// Profile capture needs a selection, not the bodies of inactive drafts.
+    /// Imported libraries can contain several enabled rows: keep the same
+    /// stable first selection as get_prompts().values().find(...).
+    pub(crate) fn active_prompt_id(&self, app: &AppType) -> Result<Option<String>, AppError> {
+        let conn = lock_conn!(self.conn);
+        let mut stmt = conn.prepare_cached("SELECT id FROM prompts WHERE app_type = ?1 AND enabled ORDER BY created_at, id LIMIT 1")?;
+        Ok(stmt.query_row([app], |row| row.get(0)).optional()?)
+    }
+
     pub fn get_prompt_summaries(
         &self,
         app_type: &AppType,
@@ -190,48 +250,106 @@ impl Database {
             .map_err(|e| AppError::Database(e.to_string()))
     }
 
-    /// 获取指定应用类型的所有提示词
-    pub fn get_prompts(&self, app_type: &AppType) -> Result<IndexMap<String, Prompt>, AppError> {
+    /// Only the selected rows and the target can change during a live projection.
+    pub(crate) fn prompt_write_set(
+        &self,
+        app: &AppType,
+        id: &str,
+    ) -> Result<IndexMap<String, Prompt>, AppError> {
+        self.select_prompts(app, Some(id))
+    }
+
+    pub fn get_prompts(&self, app: &AppType) -> Result<IndexMap<String, Prompt>, AppError> {
+        self.select_prompts(app, None)
+    }
+
+    fn select_prompts(
+        &self,
+        app: &AppType,
+        target: Option<&str>,
+    ) -> Result<IndexMap<String, Prompt>, AppError> {
         let conn = lock_conn!(self.conn);
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT id, name, content, description, enabled, created_at, updated_at
-             FROM prompts WHERE app_type = ?1
-             ORDER BY created_at ASC, id ASC",
-            )
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
-        let prompt_iter = stmt
-            .query_map(params![app_type], |row| {
-                let id: String = row.get(0)?;
-                let name: String = row.get(1)?;
-                let content: String = row.get(2)?;
-                let description: Option<String> = row.get(3)?;
-                let enabled: bool = row.get(4)?;
-                let created_at: Option<i64> = row.get(5)?;
-                let updated_at: Option<i64> = row.get(6)?;
-
-                Ok((
-                    id.clone(),
-                    Prompt {
-                        id,
-                        name,
-                        content,
-                        description,
-                        enabled,
-                        created_at,
-                        updated_at,
-                    },
-                ))
-            })
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
+        let sql = if target.is_some() {
+            "SELECT id,name,content,description,enabled,created_at,updated_at FROM prompts WHERE app_type=?1 AND (enabled OR id=?2) ORDER BY created_at,id"
+        } else {
+            "SELECT id,name,content,description,enabled,created_at,updated_at FROM prompts WHERE app_type=?1 ORDER BY created_at,id"
+        };
+        let mut stmt = conn.prepare_cached(sql).map_err(db_error)?;
+        let mut rows = match target {
+            Some(id) => stmt.query(params![app, id]),
+            None => stmt.query([app]),
+        }
+        .map_err(db_error)?;
         let mut prompts = IndexMap::new();
-        for prompt_res in prompt_iter {
-            let (id, prompt) = prompt_res.map_err(|e| AppError::Database(e.to_string()))?;
-            prompts.insert(id, prompt);
+        while let Some(row) = rows.next().map_err(db_error)? {
+            let prompt = prompt_row(row).map_err(db_error)?;
+            prompts.insert(prompt.id.clone(), prompt);
         }
         Ok(prompts)
+    }
+
+    /// Rare first activation: compare native text with all saved bodies without
+    /// materializing the catalog. Rust trim (not SQLite trim) is intentional.
+    pub(crate) fn contains_prompt_text(&self, app: &AppType, text: &str) -> Result<bool, AppError> {
+        let conn = lock_conn!(self.conn);
+        let mut stmt = conn
+            .prepare_cached("SELECT content FROM prompts WHERE app_type=?1")
+            .map_err(db_error)?;
+        let mut rows = stmt.query([app]).map_err(db_error)?;
+        while let Some(row) = rows.next().map_err(db_error)? {
+            if row.get::<_, String>(0).map_err(db_error)?.trim() == text.trim() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// None (outer) = legacy unconditional write; Some(None) = insert only.
+    /// Check and commit in one SQLite transaction, including across processes.
+    pub(crate) fn save_inactive_if_unselected(
+        &self,
+        app: &AppType,
+        prompt: &Prompt,
+        expected: Option<Option<&Prompt>>,
+    ) -> Result<bool, AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction().map_err(db_error)?;
+        let old = lookup_prompt(&tx, app, &prompt.id)?;
+        if expected.is_some_and(|value| value != old.as_ref()) {
+            return Err(prompt_changed());
+        }
+        if old.is_some_and(|value| value.enabled) {
+            return Ok(false);
+        }
+        {
+            let mut stmt = tx.prepare_cached(UPSERT_PROMPT).map_err(db_error)?;
+            save_prompt_row(&mut stmt, app, prompt)?;
+        }
+        tx.commit().map_err(db_error)?;
+        Ok(true)
+    }
+
+    pub(crate) fn delete_inactive_prompt(
+        &self,
+        app: &AppType,
+        id: &str,
+        expected: Option<&Prompt>,
+    ) -> Result<(), AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction().map_err(db_error)?;
+        let current = lookup_prompt(&tx, app, id)?;
+        if expected.is_some() && current.as_ref() != expected {
+            return Err(prompt_changed());
+        }
+        if current.is_some_and(|row| row.enabled) {
+            return Err(AppError::InvalidInput("无法删除已启用的提示词".into()));
+        }
+        tx.execute(
+            "DELETE FROM prompts WHERE id=?1 AND app_type=?2",
+            params![id, app],
+        )
+        .map_err(db_error)?;
+        tx.commit().map_err(db_error)
     }
 
     /// 保存提示词

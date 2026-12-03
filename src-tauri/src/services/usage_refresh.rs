@@ -23,29 +23,62 @@ pub(crate) async fn provider_usage(
     state: &AppState,
     provider_id: String,
     app: String,
+    on_cached: fn(&tauri::AppHandle),
 ) -> Result<crate::provider::UsageResult, String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
-
-    //      不写失败快照、不 emit：保留上一份托盘快照，与前端 react-query reject
-    //      保留上次 data 的语义一致；否则失败快照会经 useUsageCacheBridge 盲写
-    //      回 query 缓存，抹掉 reject 本该保留的旧值。
-    let inner = query_provider_usage_inner(state, app_type.clone(), &provider_id).await;
-    if let Ok(snapshot) = &inner {
-        let payload = serde_json::json!({
-            "kind": "script",
-            "appType": app_type.as_str(),
-            "providerId": &provider_id,
-            "data": snapshot,
-        });
-        if let Err(e) = app_handle.emit("usage-cache-updated", payload) {
-            log::error!("emit usage-cache-updated (script) 失败: {e}");
+    let ticket = state
+        .usage_cache
+        .begin_script(&app_type, &provider_id)
+        .ok_or_else(|| "Provider identity is changing; retry the query".to_string())?;
+    let db = state.db.clone();
+    let query_app = app_type.clone();
+    let query_id = provider_id.clone();
+    let provider =
+        tauri::async_runtime::spawn_blocking(move || db.get_provider_by_id(&query_id, &query_app))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("Provider not found: {provider_id}"))?;
+    let native_ticket = if provider
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.usage_script.as_ref())
+        .and_then(|script| script.template_type.as_deref())
+        == Some(TEMPLATE_TYPE_OFFICIAL_SUBSCRIPTION)
+    {
+        Some(
+            state
+                .usage_cache
+                .begin_subscription(&app_type)
+                .ok_or_else(|| "Subscription identity is changing; retry the query".to_string())?,
+        )
+    } else {
+        None
+    };
+    let snapshot = query_provider_usage_inner(&app_type, &provider).await?;
+    use crate::services::usage_cache::ScriptPublication;
+    match state.usage_cache.finish_script_for_identity(
+        &app_type,
+        &provider_id,
+        ticket,
+        native_ticket,
+        &snapshot,
+    ) {
+        ScriptPublication::Invalidated => {
+            return Err("Provider identity changed; retry the query".into())
         }
-        state
-            .usage_cache
-            .put_script(app_type, provider_id, snapshot.clone());
-        crate::tray::schedule_tray_refresh(app_handle);
+        ScriptPublication::Superseded(newer) => return Ok(newer),
+        ScriptPublication::Published => (),
     }
-    inner
+    let payload = serde_json::json!({
+        "kind": "script", "appType": app_type.as_str(),
+        "providerId": provider_id, "revision": ticket.to_string(),
+    });
+    if let Err(error) = app_handle.emit("usage-cache-updated", payload) {
+        log::error!("emit usage-cache-updated (script) 失败: {error}");
+    }
+    on_cached(app_handle);
+    Ok(snapshot)
 }
 
 /// Resolve `(base_url, api_key)` for native usage queries, delegating to the
@@ -93,17 +126,10 @@ fn resolve_coding_plan_credentials(
 }
 
 async fn query_provider_usage_inner(
-    state: &AppState,
-
-    app_type: AppType,
-    provider_id: &str,
+    app_type: &AppType,
+    stored_provider: &Provider,
 ) -> Result<crate::provider::UsageResult, String> {
-    // 从数据库读取供应商信息，检查特殊模板类型
-    let providers = state
-        .db
-        .get_all_providers(&app_type)
-        .map_err(|e| format!("Failed to get providers: {e}"))?;
-    let provider = providers.get(provider_id);
+    let provider = Some(stored_provider);
     let usage_script = provider
         .and_then(|p| p.meta.as_ref())
         .and_then(|m| m.usage_script.as_ref());
@@ -113,8 +139,7 @@ async fn query_provider_usage_inner(
 
     // ── Coding Plan 专用路径 ──
     if template_type == TEMPLATE_TYPE_TOKEN_PLAN {
-        let (base_url, api_key) =
-            resolve_coding_plan_credentials(&app_type, provider, usage_script);
+        let (base_url, api_key) = resolve_coding_plan_credentials(app_type, provider, usage_script);
 
         // 火山方舟用账号 AK/SK 签名查询用量（存于 usage_script，与推理 api_key 分离）；
         // 其他供应商为 None，service 层沿用 api_key。
@@ -221,7 +246,7 @@ async fn query_provider_usage_inner(
     // ── 官方余额查询路径 ──
     if template_type == TEMPLATE_TYPE_BALANCE {
         // 按 app 区分的凭据存储格式提取 Base URL 与 API Key
-        let (base_url, api_key) = resolve_native_credentials(&app_type, provider);
+        let (base_url, api_key) = resolve_native_credentials(app_type, provider);
 
         return crate::services::balance::get_balance(&base_url, &api_key)
             .await
@@ -277,7 +302,7 @@ async fn query_provider_usage_inner(
     }
 
     // ── 通用 JS 脚本路径 ──
-    ProviderService::query_usage(state, app_type, provider_id)
+    ProviderService::query_usage_for_provider(app_type, stored_provider)
         .await
         .map_err(|e| e.to_string())
 }
@@ -287,6 +312,7 @@ pub(crate) async fn codex_quota(
     app_state: &AppState,
     account_id: Option<String>,
     manager: &CodexOAuthManager,
+    on_cached: fn(&tauri::AppHandle),
 ) -> Result<SubscriptionQuota, String> {
     // 解析最终使用的账号 ID：显式 > 默认账号 > 无账号 (not_found)
     let resolved = match account_id {
@@ -303,7 +329,7 @@ pub(crate) async fn codex_quota(
     // authentication/HTTP failures replace it so the tray hides invalid quotas.
     if let Ok(quota) = &result {
         app_state.usage_cache.put_codex_oauth(id, quota.clone());
-        crate::tray::schedule_tray_refresh(app);
+        on_cached(app);
     }
     result
 }
@@ -356,6 +382,7 @@ pub(crate) async fn claude_quota(
     app: &tauri::AppHandle,
     app_state: &AppState,
     account_id: String,
+    on_cached: fn(&tauri::AppHandle),
 ) -> Result<crate::services::subscription::ClaudeAccountQuota, String> {
     let account_id = account_id.trim().to_string();
     let result = crate::services::subscription::get_claude_account_quota(
@@ -367,7 +394,7 @@ pub(crate) async fn claude_quota(
         app_state
             .usage_cache
             .put_claude_account(account_id, quota.quota.clone());
-        crate::tray::schedule_tray_refresh(app);
+        on_cached(app);
     }
     result
 }
@@ -376,28 +403,35 @@ pub(crate) async fn subscription_quota(
     app: &tauri::AppHandle,
     state: &AppState,
     tool: String,
+    on_cached: fn(&tauri::AppHandle),
 ) -> Result<SubscriptionQuota, String> {
-    let inner = match app.try_state::<AgyAccountState>() {
+    let app_type = AppType::from_str(&tool).map_err(|e| e.to_string())?;
+    let ticket = state
+        .usage_cache
+        .begin_subscription(&app_type)
+        .ok_or_else(|| "Subscription identity is changing; retry the query".to_string())?;
+    let snapshot = match app.try_state::<AgyAccountState>() {
         Some(agy) if tool == "agy" => agy_quota(&agy.0, None).await,
         _ => crate::services::subscription::get_subscription_quota(&tool).await,
-    };
-    if let Ok(snapshot) = &inner {
-        if let Ok(app_type) = AppType::from_str(&tool) {
-            let payload = serde_json::json!({
-                "kind": "subscription",
-                "appType": app_type.as_str(),
-                "data": snapshot,
-            });
-            if let Err(e) = app.emit("usage-cache-updated", payload) {
-                log::error!("emit usage-cache-updated (subscription) 失败: {e}");
-            }
-            state
-                .usage_cache
-                .put_subscription(app_type, snapshot.clone());
-            crate::tray::schedule_tray_refresh(app);
+    }?;
+    use crate::services::usage_cache::SubscriptionPublication;
+    match state
+        .usage_cache
+        .finish_subscription(&app_type, ticket, &snapshot)
+    {
+        SubscriptionPublication::Invalidated => {
+            return Err("Subscription identity changed; retry the query".into())
         }
+        SubscriptionPublication::Superseded(newer) => return Ok(newer),
+        SubscriptionPublication::Published => (),
     }
-    inner
+    let payload =
+        serde_json::json!({"kind":"subscription", "appType":tool, "revision":ticket.to_string()});
+    if let Err(e) = app.emit("usage-cache-updated", payload) {
+        log::error!("Subscription notification failed: {e}");
+    }
+    on_cached(app);
+    Ok(snapshot)
 }
 
 /// Antigravity 官方登录的额度。指定账号就查它；不指定就查 agy 现在登着的号。都用 CC Switch

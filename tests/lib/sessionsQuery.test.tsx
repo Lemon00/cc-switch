@@ -349,26 +349,45 @@ describe("loadTranscript", () => {
 describe("useSessionTranscript", () => {
   it("releases transcript, full messages and expanded blocks after their last reader leaves", async () => {
     const client = newClient();
-    api.streamMessages.mockImplementation(streamOf([
-      { ...header, total: 1 },
-      { type: "messages", start: 0, messages: [message("large transcript")] },
-      { type: "done", payloadBytes: 10 },
-    ]));
+    api.streamMessages.mockImplementation(
+      streamOf([
+        { ...header, total: 1 },
+        { type: "messages", start: 0, messages: [message("large transcript")] },
+        { type: "done", payloadBytes: 10 },
+      ]),
+    );
     api.getMessages.mockResolvedValue([message("full copy")]);
-    api.getBlockContent.mockResolvedValue({ text: "expanded output", totalLen: 15, truncated: false });
+    api.getBlockContent.mockResolvedValue({
+      text: "expanded output",
+      totalLen: 15,
+      truncated: false,
+    });
     const ref: ContentRef = { kind: "sidecar", relPath: "tool-results/a.txt" };
-    const reader = renderHook(() => ({
-      transcript: useSessionTranscript("claude", "/a"),
-      messages: useSessionMessagesQuery("claude", "/a"),
-      content: useBlockContent("claude", "/a", ref),
-    }), { wrapper: wrapperWith(client) });
-    await waitFor(() => expect(reader.result.current.content.text).toBe("expanded output"));
-    await waitFor(() => expect(reader.result.current.messages.data).toHaveLength(1));
-    await waitFor(() => expect(reader.result.current.transcript.messages).toHaveLength(1));
+    const reader = renderHook(
+      () => ({
+        transcript: useSessionTranscript("claude", "/a"),
+        messages: useSessionMessagesQuery("claude", "/a"),
+        content: useBlockContent("claude", "/a", ref),
+      }),
+      { wrapper: wrapperWith(client) },
+    );
+    await waitFor(() =>
+      expect(reader.result.current.content.text).toBe("expanded output"),
+    );
+    await waitFor(() =>
+      expect(reader.result.current.messages.data).toHaveLength(1),
+    );
+    await waitFor(() =>
+      expect(reader.result.current.transcript.messages).toHaveLength(1),
+    );
     await waitFor(() => expect(client.isFetching()).toBe(0));
     reader.unmount();
     await waitFor(() => {
-      for (const key of [sessionKeys.transcript("claude", "/a"), sessionKeys.messages("claude", "/a"), sessionKeys.blockContent("claude", "/a", ref)]) {
+      for (const key of [
+        sessionKeys.transcript("claude", "/a"),
+        sessionKeys.messages("claude", "/a"),
+        sessionKeys.blockContent("claude", "/a", ref),
+      ]) {
         expect(client.getQueryData(key)).toBeUndefined();
       }
     });
@@ -640,6 +659,54 @@ describe("useSessionImage", () => {
         .every((entry) => entry.url === null),
     ).toBe(true);
   });
+  it("refreshes same-key images only for the refreshed transcript", async () => {
+    const client = newClient();
+    api.streamMessages.mockImplementation(
+      streamOf([
+        { ...header, total: 0 },
+        { type: "done", payloadBytes: 0 },
+      ]),
+    );
+    const view = renderHook(
+      () => {
+        const t = useSessionTranscript("codex", "/a");
+        const img = useSessionImage("codex", "/a", image("/p.png"), {
+          revision: t.imageRevision,
+          enabled: !!t.header,
+        });
+        const other = useSessionImage("codex", "/b", image("/p.png"));
+        return { t, img, other };
+      },
+      { wrapper: wrapperWith(client) },
+    );
+    await waitFor(() =>
+      expect(
+        view.result.current.img.url && view.result.current.other.url,
+      ).toBeTruthy(),
+    );
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    const first = view.result.current.img.url,
+      other = view.result.current.other.url;
+    let deliver!: (bytes: ArrayBuffer) => void;
+    api.getImage.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          deliver = resolve;
+        }),
+    );
+    await act(async () => {
+      await view.result.current.t.refetch();
+    });
+    await waitFor(() => expect(view.result.current.img.isLoading).toBe(true));
+    expect(view.result.current.img.url).toBe(first);
+    act(() => deliver(new ArrayBuffer(8)));
+    await waitFor(() => {
+      expect(view.result.current.img.url).toBeTruthy();
+      expect(view.result.current.img.url).not.toBe(first);
+    });
+    expect(view.result.current.other.url).toBe(other);
+    expect(api.getImage).toHaveBeenCalledTimes(3);
+  });
   it("未启用不请求；卸载后留在 LRU，超出上限才 revoke 没人用的", async () => {
     const idle = renderHook(() =>
       useSessionImage("codex", "/a", image("/x.png"), { enabled: false }),
@@ -741,10 +808,16 @@ describe("useSessionImage", () => {
     expect(createObjectURL).not.toHaveBeenCalled();
   });
   it("evicts unused image bytes while keeping visible images valid", async () => {
-    api.getImage.mockImplementation(async () => new ArrayBuffer(SESSION_IMAGE_CACHE_BYTES));
-    const first = renderHook(() => useSessionImage("codex", "/a", image("/large-a.png")));
+    api.getImage.mockImplementation(
+      async () => new ArrayBuffer(SESSION_IMAGE_CACHE_BYTES),
+    );
+    const first = renderHook(() =>
+      useSessionImage("codex", "/a", image("/large-a.png")),
+    );
     await waitFor(() => expect(first.result.current.url).toBe("blob:1"));
-    const second = renderHook(() => useSessionImage("codex", "/a", image("/large-b.png")));
+    const second = renderHook(() =>
+      useSessionImage("codex", "/a", image("/large-b.png")),
+    );
     await waitFor(() => expect(second.result.current.url).toBe("blob:2"));
     expect(revokeObjectURL).not.toHaveBeenCalled();
     first.unmount();

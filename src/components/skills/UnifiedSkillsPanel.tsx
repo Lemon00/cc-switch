@@ -409,7 +409,11 @@ const UnifiedSkillsPanel: React.FC<UnifiedSkillsPanelProps> = ({
       endWrite();
     }
   };
-  const writeMany = async (ids: string[], app: SkillAppId, enabled: boolean) => {
+  const writeMany = async (
+    ids: string[],
+    app: SkillAppId,
+    enabled: boolean,
+  ) => {
     if (ids.length === 0) return { succeeded: [] as string[], failed: 0 };
     try {
       const result = await bulkToggleAppMutation.mutateAsync({

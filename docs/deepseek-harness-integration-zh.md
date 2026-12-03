@@ -1,6 +1,12 @@
 # DeepSeek Harness 接入
 
-DeepSeek Harness 的应用 ID 为 `dsh`，命令为 `dsh`，npm 包为 `@deepseek-ai/dsh`。接入参考 Qoder CLI 和 Kimi Code 的原生配置管理方式：供应商共存，直接连接原生客户端，不启用 CC Switch 本地路由。
+DeepSeek Harness 的应用 ID 为 `dsh`，命令为 `dsh`，npm 包为 `@deepseek-ai/dsh`。原生供应商可以共存；从 CC Switch 1.0.2 起，也可使用本地路由、模型聚合与故障转移。
+
+## 本地路由与模型聚合
+
+在供应商页选择路由或聚合模式后，CC Switch 向目标 profile 写入独立的 `cc-switch-router` 节点，保留其他原生供应商。路由模式发布当前路由供应商的模型，聚合模式发布已加入成员的模型池。默认模型仍由 DeepSeek Harness 原生界面管理；要使用本地代理，需在原生客户端选择该路由节点下的模型。
+
+路由凭据、profile 文件和模式状态使用同一恢复记录。部分写入或状态提交失败后，下次操作或启动会尝试补完；已经被外部修改的文件保留外部内容。退出路由时移除受管路由节点。正在使用的路由供应商不能删除，即使其保存的配置已损坏。操作方法见[聚合模式指南](guides/aggregation-mode-guide-zh.md)和[故障转移](user-manual/zh/4-proxy/4.3-failover.md)。
 
 ## 安装、升级与卸载
 
@@ -72,17 +78,17 @@ Skills 复用现有应用同步、导入、更新和迁移机制，并启用副�
 
 ## 配置保留与支持边界
 
-原生写入使用原子替换，并遵循 DeepSeek Harness 的 `<文件>.lock` 独占文件锁与 PID 记录。供应商、凭据、MCP 写入与数据库提交之间失败时恢复写入前的内容。
+普通供应商和 MCP 写入使用原子替换，并遵循 DeepSeek Harness 的 `<文件>.lock` 独占文件锁与 PID 记录；文件写入与数据库提交之间失败时恢复写入前的内容。本地路由切换则使用前述恢复记录，在开始发布后补完文件和模式状态。
 
 修改保留其他顶层补丁的原始文本（含注释与 `!!js`），并保留目标插件中的其他供应商、配置项及未编辑的扩展字段。被修改的顶层补丁（含其 `insert` 列表）及凭据文档会重新序列化，其中的 YAML 注释和排版不保证保留。无法解析的 YAML、重复插件 ID、无法安全定位的 MCP 条目会报错并保留原文件。供应商本身含动态 YAML 时请在原生配置中编辑。
 
-原生写入在一次修改中同时提交所有目标 profile 与凭据文件：每个文件各自持有 DSH 原生的 `<文件>.lock`，先算出全部新内容再写盘，任一文件或数据库提交失败时全部还原。改写后的 profile 写盘前重新解析一次，删除条目会让别处的别名失去锚点时拒绝写入。
+普通供应商写入在一次修改中同时提交所有目标 profile 与凭据文件：每个文件各自持有 DSH 原生的 `<文件>.lock`，先算出全部新内容再写盘，任一文件或数据库提交失败时全部还原。改写后的 profile 写盘前重新解析一次，删除条目会让别处的别名失去锚点时拒绝写入。
 
 残留的 `<文件>.lock`（上一个写入进程崩溃留下）不会被当成永久占用：锁里记录的 PID 已经不存在的直接接管，两个平台再用修改时间兜底；写入方还活着时仍然按冲突处理，不会两个进程同时改一个文件。
 
 若某个 profile 目录是指向另一个 profile 的链接（符号链接、Windows junction，或大小写、8.3 短名等路径别名），两者指向同一个 `cordis.patch.yml`。CC Switch 按文件的真实位置识别目标，同一个文件只加一把锁、只写一次，不会因为同一份文件被列出两遍而报并发冲突；没有别名时各 profile 仍各自独立写入。完成记录 `$DSH_HOME/.cc-switch-profile-sync.json` 按实体文件记名，别名期间只记录被指向的那个 profile 名。
 
-`headless` profile 的默认组合把 `credentials` 插件关掉了（`dsh --profile headless --dump-config` 里是 `disabled: true`），所以 `apiKeyEnv` 引用在 headless 里解析不到，用 CC Switch 添加的供应商在 headless 里会报 `MISSING_CREDENTIAL`；`web`、`acp` 和 Desktop 正常。需要在 headless 里用同一个 Key 时，把 `CC_SWITCH_DSH_<供应商>` 导出到环境变量，或在那个 profile 里启用 `credentials` 插件。
+`headless` profile 的默认组合关闭了 `credentials` 插件。向该 profile 写入使用已存储凭据的供应商或路由节点时，如果补丁中尚无 `credentials` 条目，CC Switch 会补充启用配置；已有条目保留用户设置。若用户明确禁用了插件，仍需自行启用或导出对应的 `CC_SWITCH_DSH_<供应商>` 环境变量。
 
 ## 实现与回归入口
 

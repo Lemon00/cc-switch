@@ -3,7 +3,7 @@
 use super::super::UnreadableEntry;
 use crate::provider::{Provider, ProviderMeta};
 
-pub(super) struct ProviderRow {
+pub(in crate::database::dao) struct ProviderRow {
     id: String,
     name: String,
     settings: String,
@@ -20,7 +20,7 @@ pub(super) struct ProviderRow {
 
 impl ProviderRow {
     /// Column order is defined by `PROVIDER_SELECT`.
-    pub(super) fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+    pub(in crate::database::dao) fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             id: row.get(0)?,
             name: row.get(1)?,
@@ -37,7 +37,7 @@ impl ProviderRow {
         })
     }
 
-    pub(super) fn decode(self) -> rusqlite::Result<Provider> {
+    pub(in crate::database::dao) fn decode(self) -> rusqlite::Result<Provider> {
         fn json<T: serde::de::DeserializeOwned>(
             raw: &str,
             id: &str,

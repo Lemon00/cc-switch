@@ -30,8 +30,17 @@ pub(crate) struct ExitCleanup(OnceCell<()>);
 
 impl ExitCleanup {
     /// 并发调用等待同一轮；取消或 panic 不会把协调器永久留在 Running。
+    pub async fn try_run<E>(&self, cleanup: impl Future<Output = Result<(), E>>) -> Result<(), E> {
+        self.0.get_or_try_init(|| cleanup).await.map(|_| ())
+    }
+    #[cfg(test)]
     pub async fn run(&self, cleanup: impl Future<Output = ()>) {
-        self.0.get_or_init(|| cleanup).await;
+        self.try_run(async {
+            cleanup.await;
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .await
+        .unwrap();
     }
 }
 
@@ -206,6 +215,16 @@ mod tests {
             })
             .await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_cleanup_does_not_consume_restart() {
+        let cleanup = ExitCleanup::default();
+        assert_eq!(
+            cleanup.try_run(async { Err("denied") }).await,
+            Err("denied")
+        );
+        assert_eq!(cleanup.try_run(async { Ok::<(), &str>(()) }).await, Ok(()));
     }
 
     #[tokio::test]

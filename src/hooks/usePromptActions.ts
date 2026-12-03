@@ -1,7 +1,10 @@
 import { promptsApi, type AppId, type Prompt } from "@/lib/api";
-import type { PromptWriteExpectation } from "@/lib/api/prompts";
-import { isPromptCache } from "@/lib/cacheValidation";
-import { readLocalCache, writeLocalCache } from "@/lib/localCache";
+import type {
+  PromptMutationReceipt,
+  PromptWriteExpectation,
+} from "@/lib/api/prompts";
+import { APP_IDS } from "@/config/appCapabilities";
+import { removeLocalCache } from "@/lib/localCache";
 import { toast } from "@/lib/toast";
 import { extractErrorMessage } from "@/utils/errorUtils";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -57,6 +60,10 @@ export function usePromptActions(
     },
     [],
   );
+  useEffect(() => {
+    // Retire old, unscoped plaintext copies without reading their contents.
+    for (const app of APP_IDS) removeLocalCache(`prompts.${app}.v1`);
+  }, []);
   const reload = useCallback(async (): Promise<boolean> => {
     const requestAppId = appId;
     if (currentAppIdRef.current !== requestAppId) return false;
@@ -64,16 +71,9 @@ export function usePromptActions(
     const isCurrentRequest = () =>
       reloadGenerationRef.current === requestGeneration &&
       currentAppIdRef.current === requestAppId;
-    // 先显示上次的列表（本地缓存），后台读到最新的再替换；没有缓存才显示「加载中」
-    const cacheKey = `prompts.${requestAppId}.v1`;
-    const hasVisiblePrompts = promptsAppIdRef.current === requestAppId;
-    const cached = hasVisiblePrompts
-      ? undefined
-      : readLocalCache(cacheKey, isPromptCache);
-    if (cached) {
-      updatePromptsForApp(requestAppId, () => cached);
-    }
-    setLoading(!hasVisiblePrompts && !cached);
+    // Keep a mounted page's last complete snapshot on transient file errors.
+    // localStorage, in contrast, outlives database replacements and restarts.
+    setLoading(promptsAppIdRef.current !== requestAppId);
     try {
       const { prompts: data, fileContent } =
         await promptsApi.getSnapshot(requestAppId);
@@ -82,7 +82,6 @@ export function usePromptActions(
       updatePromptsForApp(requestAppId, () => data);
       setCurrentFileContent(fileContent);
       setCurrentFileAppId(requestAppId);
-      writeLocalCache(cacheKey, data);
       return true;
     } catch {
       if (isCurrentRequest()) {
@@ -138,9 +137,10 @@ export function usePromptActions(
     ],
   );
   const deletePrompt = useCallback(
-    async (id: string) => {
+    async (id: string, expected?: Prompt) => {
       try {
-        await promptsApi.deletePrompt(appId, id);
+        if (expected) await promptsApi.deletePrompt(appId, id, expected);
+        else await promptsApi.deletePrompt(appId, id);
         updatePromptsForApp(appId, (current) => {
           const next = { ...current };
           delete next[id];
@@ -206,13 +206,14 @@ export function usePromptActions(
         }));
       }
       try {
+        let receipt: PromptMutationReceipt;
         if (enabled) {
-          await promptsApi.enablePrompt(appId, id);
+          receipt = await promptsApi.enablePrompt(appId, id);
           if (notify) {
             toast.success(t("prompts.enableSuccess"), { closeButton: true });
           }
         } else {
-          await promptsApi.upsertPrompt(
+          receipt = await promptsApi.upsertPrompt(
             appId,
             id,
             {
@@ -228,7 +229,9 @@ export function usePromptActions(
             toast.success(t("prompts.disableSuccess"), { closeButton: true });
           }
         }
-        return currentAppIdRef.current === appId ? await reload() : false;
+        const refreshed =
+          currentAppIdRef.current === appId ? await reload() : false;
+        return { refreshed, receipt };
       } catch (error) {
         if (
           currentAppIdRef.current === appId &&
@@ -254,14 +257,14 @@ export function usePromptActions(
   );
   const importFromFile = useCallback(async () => {
     try {
-      const id = await promptsApi.importFromFile(appId);
+      const imported = await promptsApi.importRecord(appId);
       if (currentAppIdRef.current === appId) {
         await reload();
       }
       if (notify) {
         toast.success(t("prompts.importSuccess"), { closeButton: true });
       }
-      return id;
+      return imported;
     } catch (error) {
       toast.error(t("prompts.importFailed"));
       throw error;

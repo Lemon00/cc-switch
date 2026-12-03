@@ -24,9 +24,9 @@ import { DEFAULT_VISIBLE_APPS } from "@/config/appConfig";
 import { useUsageAutoRefresh } from "@/hooks/useUsageAutoRefresh";
 import { useUsageEventBridge } from "@/hooks/useUsageEventBridge";
 import { usageApi } from "@/lib/api/usage";
+import { usageLogQueryFilters } from "@/lib/query/usageKeys";
 import { useSettingsQuery } from "@/lib/query";
 import {
-  localUsageQueryFilters,
   usageKeys,
   useModelStats,
   useProviderStats,
@@ -370,7 +370,7 @@ export function UsageDashboard({
     setRebuildingCodex(true);
     try {
       const result = await usageApi.rebuildCodexUsage();
-      await queryClient.invalidateQueries(localUsageQueryFilters);
+      await queryClient.invalidateQueries(usageLogQueryFilters);
       const message = t("usage.rebuildCodex.completed", {
         imported: result.imported,
         errors: result.errors.length,
@@ -392,7 +392,7 @@ export function UsageDashboard({
     setSyncingSession(true);
     try {
       const result = await syncSessionUsage();
-      await queryClient.invalidateQueries(localUsageQueryFilters);
+      await queryClient.invalidateQueries(usageLogQueryFilters);
       lastManualSessionSyncAt = Date.now();
       setLastManualSyncAt(lastManualSessionSyncAt);
       const message = t("usage.sessionSync.syncCompleted", {
@@ -441,12 +441,12 @@ export function UsageDashboard({
     refetch,
   );
   // 有没有任何用量（不分时间范围）：一条都没有时显示空状态
-  const { data: allTimeSummary } = useQuery({
-    queryKey: [...usageKeys.all, "all-time-summary"],
-    queryFn: () => usageApi.getUsageSummary(),
+  const usagePresence = useQuery({
+    queryKey: [...usageKeys.all, "has-records"],
+    queryFn: usageApi.hasUsageRecords,
     refetchInterval: refetch.refetchInterval,
   });
-  const isEmpty = allTimeSummary != null && allTimeSummary.totalRequests === 0;
+  const isEmpty = usagePresence.isSuccess && !usagePresence.data;
   const providerOptions = useMemo(() => {
     const counts = new Map<string, number>();
     for (const stat of providerOptionsData ?? []) {

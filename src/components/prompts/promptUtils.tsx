@@ -20,13 +20,22 @@ export function formatSize(bytes: number): string {
   return bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
 }
 export function charCount(text: string): number {
-  return Array.from(text).length;
+  let count = 0;
+  for (const _ of text) count++;
+  return count;
 }
 /** 正文里第一行有字的内容（去掉 Markdown 标题符号），给没有说明的条目当第二行。 */
 export function firstLine(text: string): string | null {
-  for (const line of text.split("\n")) {
-    const trimmed = line.replace(/^#+\s*/, "").trim();
+  let start = 0;
+  while (start < text.length) {
+    const end = text.indexOf("\n", start);
+    const trimmed = text
+      .slice(start, end < 0 ? undefined : end)
+      .replace(/^#+\s*/, "")
+      .trim();
     if (trimmed) return trimmed;
+    if (end < 0) break;
+    start = end + 1;
   }
   return null;
 }

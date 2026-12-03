@@ -8,6 +8,7 @@ import {
  * 值在 SessionReader 里 useMemo，只有会话、查找词变化时才更新。
  */
 export interface ReaderContextValue {
+  imageRevision?: number;
   providerId?: string;
   sourcePath?: string;
   /** 会话项目目录：路径显示为相对路径 */

@@ -49,7 +49,7 @@ fn database_excludes_retired_clients_without_deleting_archived_rows() {
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    assert_eq!(proxy_apps, ["claude", "codex"]);
+    assert_eq!(proxy_apps, ["claude", "codex", "dsh"]);
     for table in ["mcp_servers", "skills"] {
         let mut query = connection.prepare(&format!(
             "SELECT name FROM pragma_table_info('{table}') WHERE name LIKE 'enabled_%' ORDER BY name"

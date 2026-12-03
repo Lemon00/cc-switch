@@ -2,7 +2,10 @@ import { APP_IDS } from "@/config/appCapabilities";
 import type { AppId } from "@/lib/api/types";
 import { SETTINGS_SECTIONS, type SettingsSection } from "@/lib/navigation";
 import { cleanupTauriListener } from "@/lib/tauriEventCleanup";
-import { trayNavigationApi, type RawTrayNavigation } from "@/lib/api/trayNavigation";
+import {
+  trayNavigationApi,
+  type RawTrayNavigation,
+} from "@/lib/api/trayNavigation";
 import { listen, type UnlistenFn } from "@/lib/api/desktopEvents";
 import { useEffect, useRef } from "react";
 /** 托盘让主界面去的地方（后端 `tray::TrayNavigation`）。 */
@@ -28,6 +31,9 @@ export function parseTrayNavigation(
   if (intent === "needsRoute" && !raw.providerId) return { app };
   return { app, intent, providerId: raw.providerId };
 }
+// Survives React remounts in this WebView. If an ack fails, retry the ack,
+// not the navigation. The backend retains only the latest intent.
+let lastHandledId: string | undefined;
 /**
  * 托盘里点「打开 X 页面」「（需要路由）…」「添加供应商…」和问题区：后端先打开主窗口，留下一条
  * 导航再发 `tray-navigate`。轻量模式下窗口是新建的，事件可能早于监听，所以挂载时也取一次。
@@ -51,9 +57,15 @@ export function useTrayNavigation(
         do {
           takeAgain = false;
           try {
-            const raw = await trayNavigationApi.take();
-            const navigation = parseTrayNavigation(raw);
-            if (navigation && !disposed) handlerRef.current(navigation);
+            const raw = await trayNavigationApi.peek();
+            if (disposed) return;
+            if (!raw) continue;
+            if (!raw.id || raw.id !== lastHandledId) {
+              const navigation = parseTrayNavigation(raw);
+              if (navigation) handlerRef.current(navigation);
+              lastHandledId = raw.id;
+            }
+            if (raw.id) await trayNavigationApi.acknowledge(raw.id);
           } catch (error) {
             console.error("Failed to take tray navigation", error);
           }
@@ -89,9 +101,11 @@ export function useTrayAppPageSeen(app: AppId | null): void {
   useEffect(() => {
     if (!app) return;
     const report = () => {
-      trayNavigationApi.pageSeen(app).catch((error) =>
-        console.error("Failed to report app page to tray", error),
-      );
+      trayNavigationApi
+        .pageSeen(app)
+        .catch((error) =>
+          console.error("Failed to report app page to tray", error),
+        );
     };
     report();
     window.addEventListener("focus", report);

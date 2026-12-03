@@ -1211,7 +1211,42 @@ fn local_day_start_rfc3339(day: NaiveDate) -> String {
     local_midnight.to_rfc3339()
 }
 
+// Keep the indexed timestamp bare. A one-day guard covers UTC offsets even on
+// days with a skipped/repeated midnight; the final comparison uses local dates
+// just like the original separate day/month queries. ?3 is one SQLite clock.
+const PROVIDER_PERIOD_SPEND: &str = "
+    WITH bounds AS (
+        SELECT date(?3, 'localtime') AS today,
+               date(?3, 'localtime', 'start of month') AS first_day,
+               date(?3, 'localtime', 'start of month', '+1 month') AS next_month
+    ), costs AS (
+        SELECT date(created_at, 'unixepoch', 'localtime') AS day, total_cost_usd AS cost
+        FROM proxy_request_logs, bounds
+        WHERE provider_id = ?1 AND app_type = ?2
+          AND created_at >= unixepoch(first_day, '-1 day')
+          AND created_at < unixepoch(next_month, '+1 day')
+        UNION ALL
+        SELECT date, total_cost_usd FROM usage_daily_rollups, bounds
+        WHERE provider_id = ?1 AND app_type = ?2 AND date >= first_day AND date < next_month
+    )
+    SELECT COALESCE(SUM(CASE WHEN day = today THEN CAST(cost AS REAL) ELSE 0 END), 0),
+           COALESCE(SUM(CAST(cost AS REAL)), 0),
+           (SELECT meta FROM providers WHERE id = ?1 AND app_type = ?2)
+    FROM costs, bounds WHERE day >= first_day AND day < next_month";
+
 impl Database {
+    /// An unfiltered existence check needs no cross-source dedup: suppressing a
+    /// session row requires a matching proxy row of the same supported app.
+    pub fn has_usage_records(&self) -> Result<bool, AppError> {
+        let conn = lock_conn!(self.conn);
+        let apps = supported_usage_apps_sql("app_type");
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM proxy_request_logs WHERE {apps}
+             UNION ALL SELECT 1 FROM usage_daily_rollups WHERE {apps} AND request_count > 0)"
+        );
+        Ok(conn.query_row(&sql, [], |row| row.get(0))?)
+    }
+
     /// 获取使用量汇总
     pub fn get_usage_summary(
         &self,
@@ -2272,68 +2307,29 @@ impl Database {
     ) -> Result<ProviderLimitStatus, AppError> {
         let conn = lock_conn!(self.conn);
 
-        // 获取 provider 的限额设置
-        let (limit_daily, limit_monthly) = conn
-            .query_row(
-                "SELECT meta FROM providers WHERE id = ? AND app_type = ?",
-                params![provider_id, app_type],
-                |row| {
-                    let meta_str: String = row.get(0)?;
-                    Ok(meta_str)
-                },
-            )
-            .ok()
-            .and_then(|meta_str| serde_json::from_str::<serde_json::Value>(&meta_str).ok())
-            .map(|meta| {
-                let daily = meta
-                    .get("limitDailyUsd")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse::<f64>().ok());
-                let monthly = meta
-                    .get("limitMonthlyUsd")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse::<f64>().ok());
-                (daily, monthly)
-            })
-            .unwrap_or((None, None));
-
-        // 计算今日使用量 (detail logs + rollup)
-        let daily_usage: f64 = conn
-            .query_row(
-                "SELECT COALESCE(SUM(cost), 0) FROM (
-                    SELECT CAST(total_cost_usd AS REAL) as cost
-                    FROM proxy_request_logs
-                    WHERE provider_id = ? AND app_type = ?
-                      AND date(datetime(created_at, 'unixepoch', 'localtime')) = date('now', 'localtime')
-                    UNION ALL
-                    SELECT CAST(total_cost_usd AS REAL)
-                    FROM usage_daily_rollups
-                    WHERE provider_id = ? AND app_type = ?
-                      AND date = date('now', 'localtime')
-                )",
-                params![provider_id, app_type, provider_id, app_type],
-                |row| row.get(0),
-            )
-            .unwrap_or(0.0);
-
-        // 计算本月使用量 (detail logs + rollup)
-        let monthly_usage: f64 = conn
-            .query_row(
-                "SELECT COALESCE(SUM(cost), 0) FROM (
-                    SELECT CAST(total_cost_usd AS REAL) as cost
-                    FROM proxy_request_logs
-                    WHERE provider_id = ? AND app_type = ?
-                      AND strftime('%Y-%m', datetime(created_at, 'unixepoch', 'localtime')) = strftime('%Y-%m', 'now', 'localtime')
-                    UNION ALL
-                    SELECT CAST(total_cost_usd AS REAL)
-                    FROM usage_daily_rollups
-                    WHERE provider_id = ? AND app_type = ?
-                      AND strftime('%Y-%m', date) = strftime('%Y-%m', 'now', 'localtime')
-                )",
-                params![provider_id, app_type, provider_id, app_type],
-                |row| row.get(0),
-            )
-            .unwrap_or(0.0);
+        // Deleted providers may still have historical spend. Only a missing row
+        // means no configured limit; a damaged store must not look like $0.
+        let (daily_usage, monthly_usage, meta): (f64, f64, Option<String>) = conn.query_row(
+            PROVIDER_PERIOD_SPEND,
+            params![provider_id, app_type, "now"],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let meta = meta
+            .map(|raw| serde_json::from_str::<serde_json::Value>(&raw))
+            .transpose()
+            .map_err(|e| AppError::Database(format!("Invalid provider metadata: {e}")))?;
+        let limit = |key: &str| -> Result<Option<f64>, AppError> {
+            match meta.as_ref().and_then(|m| m.get(key)) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(value) => value
+                    .as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|n| n.is_finite())
+                    .map(Some)
+                    .ok_or_else(|| AppError::Database(format!("Invalid provider limit: {key}"))),
+            }
+        };
+        let (limit_daily, limit_monthly) = (limit("limitDailyUsd")?, limit("limitMonthlyUsd")?);
 
         let daily_exceeded = limit_daily
             .map(|limit| daily_usage >= limit)
@@ -2372,19 +2368,62 @@ type PricingInfo = ModelPricing;
 impl Database {
     /// Recalculate stored zero-cost usage rows once pricing becomes available.
     pub fn backfill_missing_usage_costs(&self) -> Result<u64, AppError> {
-        let conn = lock_conn!(self.conn);
-        Self::backfill_missing_usage_costs_on_conn(&conn, None)
+        self.backfill_cost_pages(None)
     }
 
-    /// 仅回填指定 model_id 相关的零成本行；用于单条定价更新后的精准回填。
     pub fn backfill_missing_usage_costs_for_model(&self, model_id: &str) -> Result<u64, AppError> {
-        let conn = lock_conn!(self.conn);
-        Self::backfill_missing_usage_costs_on_conn(&conn, Some(model_id))
+        self.backfill_cost_pages(Some(model_id))
     }
 
-    pub fn backfill_missing_usage_costs_on_conn(
+    fn backfill_cost_pages(&self, model_id: Option<&str>) -> Result<u64, AppError> {
+        let target = model_id.map(model_pricing_candidates);
+        let bounds: (Option<i64>, Option<i64>) = {
+            let conn = lock_conn!(self.conn);
+            conn.query_row(
+                "SELECT (SELECT MIN(rowid) FROM proxy_request_logs),
+                                   (SELECT MAX(rowid) FROM proxy_request_logs)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+        };
+        let (Some(mut first), Some(last)) = bounds else {
+            return Ok(0);
+        };
+        let mut updated = 0;
+        loop {
+            let end = {
+                let conn = lock_conn!(self.conn);
+                let tx = conn.unchecked_transaction()?;
+                let end: Option<i64> = tx.query_row(
+                    "SELECT MAX(rowid) FROM (SELECT rowid FROM proxy_request_logs
+                     WHERE rowid BETWEEN ?1 AND ?2 ORDER BY rowid LIMIT 512)",
+                    params![first, last],
+                    |r| r.get(0),
+                )?;
+                let Some(end) = end else { break };
+                updated += Self::backfill_cost_batch(
+                    &tx,
+                    "rowid BETWEEN ?1 AND ?2",
+                    [first, end],
+                    target.as_deref(),
+                )?;
+                tx.commit()?;
+                end
+            };
+            if end >= last {
+                break;
+            }
+            first = end + 1;
+            std::thread::yield_now();
+        }
+        Ok(updated)
+    }
+
+    pub(super) fn backfill_cost_batch(
         conn: &Connection,
-        only_model_id: Option<&str>,
+        selection: &str,
+        params: impl rusqlite::Params,
+        target: Option<&[PricingCandidate]>,
     ) -> Result<u64, AppError> {
         const BASE_SQL: &str =
             "SELECT request_id, provider_id, NULL AS provider_name, app_type, model, request_model,
@@ -2400,42 +2439,20 @@ impl Database {
                     OR cache_read_tokens > 0 OR cache_creation_tokens > 0)";
 
         let mut logs = {
-            let mut stmt = conn.prepare(BASE_SQL)?;
-            let rows = stmt.query_map([], row_to_request_log_detail)?;
+            let mut stmt = conn.prepare(&format!("{BASE_SQL} AND ({selection})"))?;
+            let rows = stmt.query_map(params, row_to_request_log_detail)?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
-
-        // 精准回填的行筛选必须与查价层共用 candidates 归一化：SQL 精确匹配会漏掉
-        // 以原始别名落库的行（如 openrouter/anthropic/claude-sonnet-4.5:free），
-        // 这些行查价时能归一化命中新定价，却在筛选层被挡掉，导致导入定价后
-        // 历史成本要等下次全量回填才更新。误纳无害——查不到价的行会被跳过。
-        if let Some(model_id) = only_model_id {
-            let target = model_pricing_candidates(model_id);
-            logs.retain(|log| log_pricing_scope_matches(log, &target));
-        }
-
-        if logs.is_empty() {
-            return Ok(0);
-        }
-
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(|e| AppError::Database(format!("启动用量成本回填事务失败: {e}")))?;
-
-        let mut updated = 0u64;
         let mut pricing_cache = HashMap::new();
+        let mut updated = 0;
         for log in &mut logs {
-            if Self::maybe_backfill_log_costs(&tx, log, &mut pricing_cache)? {
+            if target.is_some_and(|models| !log_pricing_scope_matches(log, models)) {
+                continue;
+            }
+            if Self::maybe_backfill_log_costs(conn, log, &mut pricing_cache)? {
                 updated += 1;
             }
         }
-        tx.commit()
-            .map_err(|e| AppError::Database(format!("提交用量成本回填事务失败: {e}")))?;
-
-        if updated > 0 {
-            log::info!("已回填 {updated} 条缺失的用量成本");
-        }
-
         Ok(updated)
     }
 
@@ -2631,7 +2648,7 @@ pub fn find_model_pricing(conn: &Connection, model_id: &str) -> Option<ModelPric
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct PricingCandidate {
+pub(super) struct PricingCandidate {
     model_id: String,
     allow_prefix_match: bool,
 }
@@ -3155,6 +3172,108 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn usage_presence_matches_unfiltered_summary_for_detail_and_rollup() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let check = |expected| -> Result<(), AppError> {
+            assert_eq!(db.has_usage_records()?, expected);
+            assert_eq!(
+                db.get_usage_summary(None, None, None, None, None)?
+                    .total_requests
+                    > 0,
+                expected
+            );
+            Ok(())
+        };
+        check(false)?;
+        {
+            let conn = lock_conn!(db.conn);
+            insert_usage_log(
+                &conn, "retired", "gemini", "p", "m", "proxy", 100, 1, 1, 0, 0, 200, "1",
+            )?;
+            conn.execute("INSERT INTO usage_daily_rollups (date, app_type, provider_id, model) VALUES ('2026-01-01','claude','p','m')", [])?;
+        }
+        check(false)?;
+        lock_conn!(db.conn).execute("UPDATE usage_daily_rollups SET request_count=3", [])?;
+        check(true)?;
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute("DELETE FROM usage_daily_rollups", [])?;
+            for (id, source) in [("local", "session_log"), ("proxied", "proxy")] {
+                insert_usage_log(
+                    &conn, id, "claude", "p", "m", source, 100, 1, 1, 0, 0, 200, "1",
+                )?;
+            }
+        }
+        check(true)
+    }
+
+    #[test]
+    fn provider_period_spend_respects_local_boundaries_and_scope() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        for (id, app, provider, day, hour, cost) in [
+            ("last-month", "claude", "p", (2026, 2, 28), 23, "100"),
+            ("first", "claude", "p", (2026, 3, 1), 0, "2.25"),
+            ("today", "claude", "p", (2026, 3, 8), 0, "0.50"),
+            ("late-today", "claude", "p", (2026, 3, 8), 23, "0.75"),
+            ("next", "claude", "p", (2026, 4, 1), 0, "100"),
+            ("other-app", "codex", "p", (2026, 3, 8), 12, "100"),
+            ("other-id", "claude", "q", (2026, 3, 8), 12, "100"),
+        ] {
+            insert_usage_log(
+                &conn,
+                id,
+                app,
+                provider,
+                "m",
+                "proxy",
+                local_ts(day.0, day.1, day.2, hour, 0, 0),
+                1,
+                1,
+                0,
+                0,
+                200,
+                cost,
+            )?;
+        }
+        for (day, cost) in [
+            ("2026-02-28", "100"),
+            ("2026-03-08", "3"),
+            ("2026-03-31", "5"),
+            ("2026-04-01", "100"),
+        ] {
+            conn.execute("INSERT INTO usage_daily_rollups(date,app_type,provider_id,model,total_cost_usd) VALUES (?1,'claude','p','m',?2)", params![day,cost])?;
+        }
+        let now = Local
+            .timestamp_opt(local_ts(2026, 3, 8, 12, 0, 0), 0)
+            .unwrap()
+            .to_rfc3339();
+        let spend: (f64, f64) =
+            conn.query_row(PROVIDER_PERIOD_SPEND, params!["p", "claude", now], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+        assert_eq!(spend, (4.25, 11.5));
+        Ok(())
+    }
+
+    #[test]
+    fn provider_limits_distinguish_missing_provider_from_failed_read() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let missing = db.check_provider_limits("deleted", "claude")?;
+        assert_eq!(missing.daily_usage, "0.000000");
+        assert!(missing.monthly_limit.is_none());
+        lock_conn!(db.conn).execute("INSERT INTO providers(id,app_type,name,settings_config,meta) VALUES ('p','claude','P','{}',?1)", [r#"{"limitDailyUsd":"0","limitMonthlyUsd":"2"}"#])?;
+        let valid = db.check_provider_limits("p", "claude")?;
+        assert!(valid.daily_exceeded);
+        assert_eq!(valid.monthly_limit.as_deref(), Some("2.00"));
+        lock_conn!(db.conn).execute("UPDATE providers SET meta='not JSON' WHERE id='p'", [])?;
+        assert!(db.check_provider_limits("p", "claude").is_err());
+        lock_conn!(db.conn).execute("DROP TABLE usage_daily_rollups", [])?;
+        assert!(db.check_provider_limits("deleted", "claude").is_err());
+        Ok(())
+    }
 
     #[test]
     fn request_log_pagination_rejects_unbounded_pages_and_avoids_overflow() {

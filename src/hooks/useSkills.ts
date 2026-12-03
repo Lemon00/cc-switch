@@ -18,6 +18,11 @@ import type { SkillAppId } from "@/config/appCapabilities";
 import { isSkillDiscoveryCache } from "@/lib/cacheValidation";
 import { readLocalCache, writeLocalCache } from "@/lib/localCache";
 import { invalidateQueriesAfterChange } from "@/lib/query/invalidation";
+import {
+  DISCOVER_CACHE_KEY,
+  DISCOVERABLE_QUERY_KEY,
+  skillDiscoveryState,
+} from "@/lib/query/skillDiscoveryState";
 import { runSequentialBulkAction } from "@/lib/utils/sequentialBulkAction";
 import {
   keepPreviousData,
@@ -25,6 +30,7 @@ import {
   useQuery,
   useQueryClient,
   type QueryClient,
+  type Query,
 } from "@tanstack/react-query";
 import { useCallback } from "react";
 
@@ -101,37 +107,40 @@ export function useDeleteSkillBackup() {
  */
 // 发现要从 GitHub 下载每个仓库，很慢：上次的结果存在本地，打开时先显示，
 // 每次启动只在后台重新拉一次（之后同一次运行里不再自动拉，手动刷新照常）
-const DISCOVER_CACHE_KEY = "skills.discoverable.v1";
-const DISCOVERABLE_QUERY_KEY = ["skills", "discoverable"];
-let discoverRevalidated = false;
-// 下一次发现绕过后端按仓库的缓存（只有手动刷新会置位）
-let discoverForceNext = false;
-// 按仓库改过缓存就加一：被取消的旧请求晚到时不能再覆盖本地缓存
-let discoverGeneration = 0;
-
-const discoverableQuery = {
-  queryKey: DISCOVERABLE_QUERY_KEY,
-  queryFn: async ({ signal }: { signal: AbortSignal }) => {
-    const force = discoverForceNext;
-    discoverForceNext = false;
-    const generation = discoverGeneration;
-    const result = await skillsApi.discoverAvailable(force);
-    if (!signal.aborted && generation === discoverGeneration) {
-      discoverRevalidated = true;
-      writeLocalCache(DISCOVER_CACHE_KEY, result);
-    }
-    return result;
-  },
-  staleTime: Infinity,
-  initialData: () => readLocalCache(DISCOVER_CACHE_KEY, isSkillDiscoveryCache),
-  // 本地缓存是旧数据：时间记成 0，配合 refetchOnMount 在后台刷新
-  initialDataUpdatedAt: 0,
-  refetchOnMount: () => (discoverRevalidated ? false : ("always" as const)),
-  placeholderData: keepPreviousData,
+const discoverableQuery = (queryClient: QueryClient) => {
+  const state = skillDiscoveryState(queryClient);
+  return {
+    queryKey: DISCOVERABLE_QUERY_KEY,
+    queryFn: async ({ signal }: { signal: AbortSignal }) => {
+      const force = state.forceNext;
+      state.forceNext = false;
+      const generation = state.generation;
+      const result = await skillsApi.discoverAvailable(force);
+      if (!signal.aborted && generation === state.generation) {
+        state.revalidated = true;
+        writeLocalCache(DISCOVER_CACHE_KEY, result);
+      }
+      return result;
+    },
+    staleTime: Infinity,
+    initialData: () =>
+      readLocalCache(DISCOVER_CACHE_KEY, isSkillDiscoveryCache),
+    // 本地缓存是旧数据：时间记成 0，配合 refetchOnMount 在后台刷新
+    initialDataUpdatedAt: 0,
+    refetchOnMount: (query: Query<SkillDiscoveryResult>) =>
+      !state.revalidated || query.state.isInvalidated
+        ? ("always" as const)
+        : false,
+    placeholderData: keepPreviousData,
+  };
 };
 
 export function useDiscoverableSkills() {
-  return useQuery({ ...discoverableQuery, select: selectDiscoveredSkills });
+  const queryClient = useQueryClient();
+  return useQuery({
+    ...discoverableQuery(queryClient),
+    select: selectDiscoveredSkills,
+  });
 }
 
 /**
@@ -140,12 +149,15 @@ export function useDiscoverableSkills() {
 export function useRefreshDiscoverableSkills() {
   const queryClient = useQueryClient();
   return useCallback(async () => {
-    discoverGeneration += 1;
+    const state = skillDiscoveryState(queryClient);
+    const restoreGeneration = state.restoreGeneration;
+    state.generation += 1;
     await queryClient.cancelQueries({
       queryKey: DISCOVERABLE_QUERY_KEY,
       exact: true,
     });
-    discoverForceNext = true;
+    if (state.restoreGeneration !== restoreGeneration) return;
+    state.forceNext = true;
     return queryClient.refetchQueries({
       queryKey: DISCOVERABLE_QUERY_KEY,
       exact: true,
@@ -157,8 +169,9 @@ export function useRefreshDiscoverableSkills() {
  * Deeplink / 外部加仓后作废进行中的发现请求，避免旧结果盖掉新仓（M06-10）
  */
 export function invalidateSkillsDiscoverCache(queryClient: QueryClient) {
-  discoverRevalidated = false;
-  discoverGeneration += 1;
+  const state = skillDiscoveryState(queryClient);
+  state.revalidated = false;
+  state.generation += 1;
   return invalidateQueriesAfterChange(queryClient, {
     queryKey: DISCOVERABLE_QUERY_KEY,
   });
@@ -173,18 +186,18 @@ async function patchRepoDiscovery(
   repo: { owner: string; name: string },
   next?: SkillDiscoveryResult,
 ) {
-  discoverGeneration += 1;
+  const state = skillDiscoveryState(queryClient);
+  const restoreGeneration = state.restoreGeneration;
+  state.generation += 1;
   await queryClient.cancelQueries({
     queryKey: DISCOVERABLE_QUERY_KEY,
     exact: true,
   });
+  if (state.restoreGeneration !== restoreGeneration) return;
   // 还没有任何发现结果（首次发现被上面取消了，或压根没开始）：没有底可以
   // 打补丁，重新整体发现一次，此时读到的仓库表已包含这次改动
   if (!queryClient.getQueryData(DISCOVERABLE_QUERY_KEY)) {
-    void invalidateQueriesAfterChange(queryClient, {
-      queryKey: DISCOVERABLE_QUERY_KEY,
-      exact: true,
-    });
+    void invalidateSkillsDiscoverCache(queryClient);
     return;
   }
   const updated = queryClient.setQueryData<SkillDiscoveryResult>(
@@ -196,15 +209,22 @@ async function patchRepoDiscovery(
 
 // 同一仓库的增删改各记一个序号：单仓库发现要下载归档，期间如果又停用 /
 // 删除 / 改了分支，晚到的旧结果不能再写回缓存
-const repoMutationSeq = new Map<string, number>();
-const nextRepoMutation = (repo: { owner: string; name: string }) => {
+const nextRepoMutation = (
+  queryClient: QueryClient,
+  repo: { owner: string; name: string },
+) => {
+  const state = skillDiscoveryState(queryClient);
   const key = `${repo.owner}/${repo.name}`;
-  const seq = (repoMutationSeq.get(key) ?? 0) + 1;
-  repoMutationSeq.set(key, seq);
-  return { key, seq };
+  const seq = ++state.mutationSequence;
+  state.repoMutations.set(key, seq);
+  return { key, seq, restoreGeneration: state.restoreGeneration };
 };
-const isLatestRepoMutation = (ctx?: { key: string; seq: number }) =>
-  !!ctx && repoMutationSeq.get(ctx.key) === ctx.seq;
+const isLatestRepoMutation = (
+  queryClient: QueryClient,
+  ctx?: { key: string; seq: number },
+) =>
+  !!ctx &&
+  skillDiscoveryState(queryClient).repoMutations.get(ctx.key) === ctx.seq;
 
 const selectDiscoveredSkills = (result: SkillDiscoveryResult) => result.skills;
 const selectDiscoveryFailures = (result: SkillDiscoveryResult) =>
@@ -214,7 +234,11 @@ const selectDiscoveryFailures = (result: SkillDiscoveryResult) =>
  * 发现时没读到的仓库（和 useDiscoverableSkills 共用一次请求）
  */
 export function useDiscoverableSkillsFailures() {
-  return useQuery({ ...discoverableQuery, select: selectDiscoveryFailures });
+  const queryClient = useQueryClient();
+  return useQuery({
+    ...discoverableQuery(queryClient),
+    select: selectDiscoveryFailures,
+  });
 }
 
 /**
@@ -483,15 +507,20 @@ export function useAddSkillRepo() {
         return null;
       }
     },
-    onMutate: nextRepoMutation,
+    onMutate: (repo) => nextRepoMutation(queryClient, repo),
     onSuccess: async (discovery, repo, ctx) => {
-      if (!isLatestRepoMutation(ctx)) return;
+      if (
+        ctx?.restoreGeneration !==
+        skillDiscoveryState(queryClient).restoreGeneration
+      ) {
+        await invalidateSkillsDiscoverCache(queryClient);
+        return;
+      }
+      if (!isLatestRepoMutation(queryClient, ctx)) return;
       if (discovery) {
         await patchRepoDiscovery(queryClient, repo, discovery);
       } else {
-        void invalidateQueriesAfterChange(queryClient, {
-          queryKey: DISCOVERABLE_QUERY_KEY,
-        });
+        void invalidateSkillsDiscoverCache(queryClient);
       }
     },
   });
@@ -505,12 +534,19 @@ export function useRemoveSkillRepo() {
   return useMutation({
     mutationFn: ({ owner, name }: { owner: string; name: string }) =>
       skillsApi.removeRepo(owner, name),
-    onMutate: nextRepoMutation,
+    onMutate: (repo) => nextRepoMutation(queryClient, repo),
     onSuccess: async (_result, repo, ctx) => {
       void invalidateQueriesAfterChange(queryClient, {
         queryKey: ["skills", "repos"],
       });
-      if (!isLatestRepoMutation(ctx)) return;
+      if (
+        ctx?.restoreGeneration !==
+        skillDiscoveryState(queryClient).restoreGeneration
+      ) {
+        await invalidateSkillsDiscoverCache(queryClient);
+        return;
+      }
+      if (!isLatestRepoMutation(queryClient, ctx)) return;
       await patchRepoDiscovery(queryClient, repo);
     },
   });

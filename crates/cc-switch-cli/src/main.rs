@@ -638,14 +638,6 @@ fn parse_bool(s: &str) -> Result<bool, String> {
     }
 }
 
-fn display_width(s: &str) -> usize {
-    unicode_width::UnicodeWidthStr::width(s)
-}
-
-fn pad_display(s: &str, width: usize) -> String {
-    provider_display::pad(s, width)
-}
-
 /// CLI 代理状态事件的 sink：没有前端可推，写到 stderr（低频事件）。
 ///
 /// 用量写入通知走单独的 [`QuietEventSink`]：它每条日志都会触发（200ms
@@ -995,55 +987,26 @@ fn cmd_provider(state: &AppState, app: AppType, args: &[String]) {
                 Err(e) => err(&format!("列供应商失败: {e}")),
             };
             let current = ProviderService::current(state, app.clone()).unwrap_or_default();
-            if std::io::stdout().is_terminal() {
-                let width = crossterm::terminal::size().map_or(80, |(w, _)| w as usize);
-                let color =
-                    env::var_os("NO_COLOR").is_none() && env::var("TERM").as_deref() != Ok("dumb");
-                print!(
-                    "{}",
-                    provider_display::terminal_list(
-                        &list.values().collect::<Vec<_>>(),
-                        &current,
-                        &app,
-                        width,
-                        color,
-                    )
-                );
-                return;
-            }
-
-            if list.is_empty() {
-                println!("（{} 暂无供应商）", app.as_str());
-                return;
-            }
-            // 按显示宽度补齐再输出：原来用 \t 分隔，id 长短不一 + 中文名称时
-            // 名称列会错位。当前供应商单独占一列，避免 " *" 又把 id 列推歪。
-            let id_width = list
-                .keys()
-                .map(|id| display_width(id))
-                .max()
-                .unwrap_or(0)
-                .max(display_width("ID"));
-            println!(
-                "{}  {}  名称",
-                pad_display("当前", 4),
-                pad_display("ID", id_width)
+            let terminal = std::io::stdout().is_terminal();
+            // 重定向下不截断名称，让管道拿到的内容保持完整。
+            let width = if terminal {
+                crossterm::terminal::size().map_or(80, |(w, _)| w as usize)
+            } else {
+                usize::MAX
+            };
+            let color = terminal
+                && env::var_os("NO_COLOR").is_none()
+                && env::var("TERM").as_deref() != Ok("dumb");
+            print!(
+                "{}",
+                provider_display::terminal_list(
+                    &list.values().collect::<Vec<_>>(),
+                    &current,
+                    &app,
+                    width,
+                    color,
+                )
             );
-            println!(
-                "{}  {}  {}",
-                "-".repeat(4),
-                "-".repeat(id_width),
-                "-".repeat(4)
-            );
-            for (id, p) in &list {
-                let mark = if *id == current { "*" } else { "" };
-                println!(
-                    "{}  {}  {}",
-                    pad_display(mark, 4),
-                    pad_display(id, id_width),
-                    provider_display::clean(&p.name)
-                );
-            }
         }
         Some("current") => {
             let cur = match ProviderService::current(state, app.clone()) {
@@ -1714,21 +1677,6 @@ mod tests {
         assert_eq!(read_json_object_or_default(&path).unwrap()["other"], "keep");
         fs::remove_file(&path).unwrap();
         fs::remove_dir(&root).unwrap();
-    }
-
-    #[test]
-    fn display_width_counts_cjk_as_two_columns() {
-        assert_eq!(display_width("abc"), 3);
-        assert_eq!(display_width("中文"), 4);
-        assert_eq!(display_width("a中b"), 4);
-        assert_eq!(display_width(""), 0);
-    }
-
-    #[test]
-    fn padding_aligns_mixed_width_ids() {
-        assert_eq!(pad_display("ab", 6), "ab    ");
-        assert_eq!(pad_display("中文", 6), "中文  ");
-        assert_eq!(display_width(&pad_display("中文", 6)), 6);
     }
 
     fn merge_reasoning_options(

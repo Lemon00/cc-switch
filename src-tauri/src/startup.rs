@@ -377,70 +377,8 @@ fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> 
         Err(e) => log::warn!("✗ Failed to import OpenCode providers: {e}"),
     }
 
-    // 2. OMO 配置导入（当数据库中无 OMO provider 时，从本地文件导入）
-    {
-        let has_omo = app_state
-            .db
-            .get_all_providers(&AppType::OpenCode)
-            .map(|providers| {
-                providers
-                    .values()
-                    .any(|p| p.category.as_deref() == Some("omo"))
-            })
-            // 读不出 OpenCode 的供应商时不导入：没法确认已有，导入会每次启动都多加一份。
-            .unwrap_or(true);
-        if !has_omo {
-            match crate::services::OmoService::import_from_local(
-                &app_state,
-                &crate::services::omo::STANDARD,
-            ) {
-                Ok(provider) => {
-                    log::info!(
-                        "✓ Imported OMO config from local as provider '{}'",
-                        provider.name
-                    );
-                }
-                Err(AppError::OmoConfigNotFound) => {
-                    log::debug!("○ No OMO config to import");
-                }
-                Err(e) => {
-                    log::warn!("✗ Failed to import OMO config from local: {e}");
-                }
-            }
-        }
-    }
-
-    // 2.3 OMO Slim config import (when no omo-slim provider in DB, import from local)
-    {
-        let has_omo_slim = app_state
-            .db
-            .get_all_providers(&AppType::OpenCode)
-            .map(|providers| {
-                providers
-                    .values()
-                    .any(|p| p.category.as_deref() == Some("omo-slim"))
-            })
-            // 读不出 OpenCode 的供应商时不导入：没法确认已有，导入会每次启动都多加一份。
-            .unwrap_or(true);
-        if !has_omo_slim {
-            match crate::services::OmoService::import_from_local(
-                &app_state,
-                &crate::services::omo::SLIM,
-            ) {
-                Ok(provider) => {
-                    log::info!(
-                        "✓ Imported OMO Slim config from local as provider '{}'",
-                        provider.name
-                    );
-                }
-                Err(AppError::OmoConfigNotFound) => {
-                    log::debug!("○ No OMO Slim config to import");
-                }
-                Err(e) => {
-                    log::warn!("✗ Failed to import OMO Slim config from local: {e}");
-                }
-            }
-        }
+    if let Err(error) = crate::services::OmoService::import_missing_on_startup(&app_state) {
+        log::warn!("Skipping OMO startup imports: {error}");
     }
 
     // 启动阶段不再无条件保存,避免意外覆盖用户配置。

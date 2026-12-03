@@ -5,32 +5,21 @@ import {
   ManagedAccountsGroup,
   type GroupAccountRow,
 } from "@/components/settings/auth/ManagedAccountsGroup";
+import { dshApi, type DshAccountStatus, type DshWallet } from "@/lib/api/dsh";
+import { useDshLogin } from "@/hooks/useDshLogin";
 import {
-  dshApi,
-  type DshAccountStatus,
-  type DshLoginStart,
-  type DshWallet,
-} from "@/lib/api/dsh";
-import { deliverLoginLink } from "@/lib/authLoginLink";
+  resetDshAccountStatus,
+  useDshAccountStatus,
+} from "@/lib/query/dshAccount";
 import { toast } from "@/lib/toast";
 import { extractErrorMessage } from "@/utils/errorUtils";
 import { resolveProviderIcon } from "@/utils/providerIcon";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { CardChipBadge } from "./ProviderCard";
 import { ProviderCardActions } from "./ProviderCardActions";
 import type { CardChip } from "./presentation";
-/** 授权中心和两个 DeepSeek Harness 供应商页共用一份查询：登录本来就是 Web / Desktop 共用的 */
-export const DSH_ACCOUNT_STATUS_KEY = ["dsh-account-status"] as const;
-export function useDshAccountStatus(enabled = true) {
-  return useQuery({
-    queryKey: DSH_ACCOUNT_STATUS_KEY,
-    queryFn: dshApi.accountStatus,
-    staleTime: 60000,
-    enabled,
-  });
-}
 const CURRENCY_SYMBOL: Record<string, string> = { CNY: "¥", USD: "$" };
 function formatWallet({ currency, balance }: DshWallet): string {
   const amount = Number(balance);
@@ -95,107 +84,6 @@ function DshBalance({
     </>
   );
 }
-const POLL_INTERVAL_MS = 2000;
-/**
- * 浏览器登录：后端起本机回调、向平台登记，这里打开授权页并轮询，直到登录写进共用的凭据文件。
- */
-export function useDshLogin(onSignedIn: () => void) {
-  const { t } = useTranslation();
-  const [flow, setFlow] = useState<DshLoginStart | null>(null);
-  const [starting, setStarting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const flowRef = useRef<DshLoginStart | null>(null);
-  const generation = useRef(0);
-  const start = useCallback(async () => {
-    const currentGeneration = ++generation.current;
-    const previous = flowRef.current;
-    flowRef.current = null;
-    setFlow(null);
-    setError(null);
-    setStarting(true);
-    try {
-      if (previous) await dshApi.loginCancel(previous.flowId);
-      if (generation.current !== currentGeneration) return;
-      const next = await dshApi.loginStart();
-      if (generation.current !== currentGeneration) {
-        void dshApi.loginCancel(next.flowId).catch(() => {});
-        return;
-      }
-      flowRef.current = next;
-      setFlow(next);
-      void deliverLoginLink(next.authUrl, t);
-    } catch (e) {
-      if (generation.current !== currentGeneration) return;
-      setFlow(null);
-      setError(extractErrorMessage(e) || t("dsh.account.signInFailed"));
-    } finally {
-      if (generation.current === currentGeneration) setStarting(false);
-    }
-  }, [t]);
-  const cancel = useCallback(() => {
-    generation.current += 1;
-    const current = flowRef.current;
-    flowRef.current = null;
-    if (current) void dshApi.loginCancel(current.flowId).catch(() => {});
-    setFlow(null);
-    setStarting(false);
-    setError(null);
-  }, []);
-  useEffect(() => {
-    if (!flow || error) return;
-    let polling = false;
-    const timer = window.setInterval(() => {
-      if (polling || flowRef.current?.flowId !== flow.flowId) return;
-      polling = true;
-      dshApi
-        .loginPoll(flow.flowId)
-        .then((done) => {
-          if (!done || flowRef.current?.flowId !== flow.flowId) return;
-          flowRef.current = null;
-          setFlow(null);
-          toast.success(t("dsh.account.signedIn"));
-          onSignedIn();
-        })
-        .catch((e) => {
-          if (flowRef.current?.flowId !== flow.flowId) return;
-          setError(extractErrorMessage(e) || t("dsh.account.signInFailed"));
-        })
-        .finally(() => {
-          polling = false;
-        });
-    }, POLL_INTERVAL_MS);
-    return () => window.clearInterval(timer);
-  }, [flow, error, onSignedIn, t]);
-  // 离开页面时撤下还在等的登录，本机回调端口随之关闭
-  useEffect(
-    () => () => {
-      generation.current += 1;
-      const current = flowRef.current;
-      flowRef.current = null;
-      if (current) void dshApi.loginCancel(current.flowId).catch(() => {});
-    },
-    [],
-  );
-  return {
-    start,
-    login: {
-      starting,
-      polling: Boolean(flow) && !error,
-      pollingState: error
-        ? ("error" as const)
-        : flow
-          ? ("polling" as const)
-          : ("idle" as const),
-      // 没有验证码：等待块只显示「在浏览器里继续」和打开授权页的按钮
-      deviceCode: flow
-        ? { user_code: "", verification_uri: flow.authUrl }
-        : null,
-      error,
-      onCancel: cancel,
-      onRetry: () => void start(),
-    },
-  };
-}
 interface DshAccountLoginProps {
   helpSide?: "top" | "bottom";
 }
@@ -210,8 +98,7 @@ export function DshAccountLogin({ helpSide }: DshAccountLoginProps) {
   const status = useDshAccountStatus();
   const [confirmSignOut, setConfirmSignOut] = useState(false);
   const refreshStatus = useCallback(
-    () =>
-      void queryClient.invalidateQueries({ queryKey: DSH_ACCOUNT_STATUS_KEY }),
+    () => void resetDshAccountStatus(queryClient),
     [queryClient],
   );
   const { start, login } = useDshLogin(refreshStatus);
@@ -219,7 +106,7 @@ export function DshAccountLogin({ helpSide }: DshAccountLoginProps) {
     mutationFn: dshApi.accountSignOut,
     onSuccess: async () => {
       setConfirmSignOut(false);
-      await queryClient.invalidateQueries({ queryKey: DSH_ACCOUNT_STATUS_KEY });
+      await resetDshAccountStatus(queryClient);
     },
     onError: (error) =>
       toast.error(t("dsh.account.signOutFailed"), {

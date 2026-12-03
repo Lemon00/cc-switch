@@ -175,33 +175,36 @@ describe("SwitchModePanel — Stack mode", () => {
       }),
     ).toBeInTheDocument();
   });
-  it("opens round robin and failover settings for Claude Code", async () => {
-    const user = userEvent.setup();
-    mockMode("stack", "route");
-    server.use(
-      http.post(`${TAURI_ENDPOINT}/get_proxy_stack`, () =>
-        HttpResponse.json({
-          active: true,
-          members: [{ providerId: "route", modelIds: ["m"], route: true }],
+  it.each(["claude", "dsh"] as const)(
+    "opens round robin and failover settings for %s",
+    async (app) => {
+      const user = userEvent.setup();
+      mockMode("stack", "route");
+      server.use(
+        http.post(`${TAURI_ENDPOINT}/get_proxy_stack`, () =>
+          HttpResponse.json({
+            active: true,
+            members: [{ providerId: "route", modelIds: ["m"], route: true }],
+          }),
+        ),
+      );
+      renderPanel(app, { route: provider("route") });
+      await user.click(
+        await screen.findByRole("button", { name: "mode.stackSettings.title" }),
+      );
+      expect(
+        await screen.findByRole("combobox", {
+          name: "mode.stackSettings.routingStrategy",
         }),
-      ),
-    );
-    renderPanel("claude", { route: provider("route") });
-    await user.click(
-      await screen.findByRole("button", { name: "mode.stackSettings.title" }),
-    );
-    expect(
-      await screen.findByRole("combobox", {
-        name: "mode.stackSettings.routingStrategy",
-      }),
-    ).toHaveTextContent("mode.stackSettings.roundRobin");
-    expect(
-      screen.queryByRole("combobox", {
-        name: "mode.stackSettings.subagentModel",
-      }),
-    ).not.toBeInTheDocument();
-    expect(await screen.findByLabelText("最大重试次数")).toHaveValue(3);
-  });
+      ).toHaveTextContent("mode.stackSettings.roundRobin");
+      expect(
+        screen.queryByRole("combobox", {
+          name: "mode.stackSettings.subagentModel",
+        }),
+      ).not.toBeInTheDocument();
+      expect(await screen.findByLabelText("最大重试次数")).toHaveValue(3);
+    },
+  );
   it("adds and removes Stack members through the backend", async () => {
     mockMode("stack", "route");
     const setCalls: unknown[] = [];

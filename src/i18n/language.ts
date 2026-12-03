@@ -2,7 +2,8 @@ export type Language = "zh" | "en";
 
 export function syncDocumentLanguage(value?: string | null): void {
   if (typeof document !== "undefined") {
-    document.documentElement.lang = normalizeLanguage(value) === "zh" ? "zh-CN" : "en";
+    document.documentElement.lang =
+      normalizeLanguage(value) === "zh" ? "zh-CN" : "en";
   }
 }
 

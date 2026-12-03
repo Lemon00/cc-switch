@@ -41,56 +41,28 @@ impl From<Profile> for ProfileDto {
     }
 }
 
-/// 每个分组当前激活的项目 id（未使用项目时为 null）
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CurrentProfileIds {
-    pub claude: Option<String>,
-    pub codex: Option<String>,
-}
-
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfilesResponse {
     pub profiles: Vec<ProfileDto>,
-    pub current_ids: CurrentProfileIds,
-    pub pending_ids: CurrentProfileIds,
+    pub current_ids: crate::database::dao::profiles::ProfileScopeIds,
+    pub pending_ids: crate::database::dao::profiles::ProfileScopeIds,
 }
 
 #[tauri::command]
 pub async fn list_profiles(state: State<'_, AppState>) -> Result<ProfilesResponse, String> {
-    let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || list_profiles_blocking(&state))
-        .await
-        .map_err(|e| format!("读取项目列表任务失败: {e}"))?
-}
-
-fn list_profiles_blocking(state: &AppState) -> Result<ProfilesResponse, String> {
-    let profiles = ProfileService::list(state).map_err(|e| e.to_string())?;
-    let current_ids = CurrentProfileIds {
-        claude: state
+    run_db_task(&state, |state| {
+        let snapshot = state
             .db
-            .get_current_profile_id(ProfileScope::Claude.as_str())
-            .map_err(|e| e.to_string())?,
-        codex: state
-            .db
-            .get_current_profile_id(ProfileScope::Codex.as_str())
-            .map_err(|e| e.to_string())?,
-    };
-    Ok(ProfilesResponse {
-        profiles: profiles.into_iter().map(ProfileDto::from).collect(),
-        current_ids,
-        pending_ids: CurrentProfileIds {
-            claude: state
-                .db
-                .get_pending_profile_id("claude")
-                .map_err(|e| e.to_string())?,
-            codex: state
-                .db
-                .get_pending_profile_id("codex")
-                .map_err(|e| e.to_string())?,
-        },
+            .profile_list_snapshot()
+            .map_err(|e| e.to_string())?;
+        Ok(ProfilesResponse {
+            profiles: snapshot.items.into_iter().map(ProfileDto::from).collect(),
+            current_ids: snapshot.current,
+            pending_ids: snapshot.pending,
+        })
     })
+    .await
 }
 
 async fn profile_mutation<T, F>(state: &State<'_, AppState>, task: F) -> Result<T, String>
@@ -172,8 +144,10 @@ pub async fn apply_profile(
     state: State<'_, AppState>,
     id: String,
     scope: String,
+    change_id: Option<String>,
 ) -> Result<Vec<String>, String> {
     let scope = ProfileScope::parse(&scope).map_err(|e| e.to_string())?;
+    let change_id = change_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     profile_mutation(&state, move |state| {
         let result = ProfileService::apply(state, &id, scope).map_err(|e| e.to_string());
         // Earlier resources may already be committed when a later write fails.
@@ -183,7 +157,8 @@ pub async fn apply_profile(
             .get_current_profile_id(scope.as_str())
             .ok()
             .flatten();
-        emit_profile_apply_events(&app, state, current_id.as_deref(), scope);
+        emit_profile_apply_events(&app, state, current_id.as_deref(), scope, &change_id);
+        crate::tray::refresh_tray_menu(&app);
         result
     })
     .await

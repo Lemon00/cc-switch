@@ -19,7 +19,10 @@ import {
 import { Switch } from "@/components/ui/switch";
 import type { SettingsFormState } from "@/hooks/useSettings";
 import { settingsApi } from "@/lib/api";
-import { invalidateQueriesAfterChange } from "@/lib/query/invalidation";
+import {
+  invalidateQueriesAfterChange,
+  resetQueriesAfterRestore,
+} from "@/lib/query/invalidation";
 import { toast } from "@/lib/toast";
 import type {
   RemoteSnapshotInfo,
@@ -676,16 +679,19 @@ export function WebdavSyncSection({
       toast.error(t("settings.webdavSync.unsavedChanges"));
       return;
     }
+    if (!remoteInfo?.snapshotId) return;
     closeDialog();
     setActionState("downloading");
     try {
-      const result = await settingsApi.webdavSyncDownload();
+      const result = await settingsApi.webdavSyncDownload(
+        remoteInfo.snapshotId,
+      );
       if (result.warning) {
         toast.warning(result.warning);
       } else {
         toast.success(t("settings.webdavSync.downloadSuccess"));
       }
-      await invalidateQueriesAfterChange(queryClient);
+      await resetQueriesAfterRestore(queryClient);
     } catch (error) {
       toast.error(
         t("settings.webdavSync.downloadFailed", {
@@ -695,7 +701,7 @@ export function WebdavSyncSection({
     } finally {
       setActionState("idle");
     }
-  }, [closeDialog, dirty, queryClient, t]);
+  }, [closeDialog, dirty, remoteInfo, queryClient, t]);
   // ─── S3 helpers ────────────────────────────────────────────
   const markS3Dirty = useCallback(() => {
     setS3Dirty(true);
@@ -887,16 +893,17 @@ export function WebdavSyncSection({
       toast.error(t("settings.s3Sync.unsavedChanges"));
       return;
     }
+    if (!s3RemoteInfo?.snapshotId) return;
     closeS3Dialog();
     setS3ActionState("downloading");
     try {
-      const result = await settingsApi.s3SyncDownload();
+      const result = await settingsApi.s3SyncDownload(s3RemoteInfo.snapshotId);
       if (result.warning) {
         toast.warning(result.warning);
       } else {
         toast.success(t("settings.s3Sync.downloadSuccess"));
       }
-      await invalidateQueriesAfterChange(queryClient);
+      await resetQueriesAfterRestore(queryClient);
     } catch (error) {
       toast.error(
         t("settings.s3Sync.downloadFailed", {
@@ -906,7 +913,7 @@ export function WebdavSyncSection({
     } finally {
       setS3ActionState("idle");
     }
-  }, [closeS3Dialog, s3Dirty, queryClient, t]);
+  }, [closeS3Dialog, s3Dirty, s3RemoteInfo, queryClient, t]);
   // ─── Sync type switching with mutual exclusion ─────────────
   const handleSyncTypeChange = useCallback(
     (value: string) => {

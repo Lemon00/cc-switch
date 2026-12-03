@@ -6,7 +6,13 @@
  *
  * MSW 替身：投影在原内容上加一份「配置文件里已有的全局设置」，模拟真实的 live。
  */
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { http, HttpResponse } from "msw";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -112,6 +118,11 @@ describe("新增对话框的草稿投影", () => {
     const bases: Base[] = [];
     renderForm("codex", bases);
     let base = await nextBase(bases, 0);
+    // The TOML editor is lazy-loaded independently of draft projection. Settle
+    // that module before asserting its contents, even on a cold test worker.
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
     await waitFor(() => expect(editorTexts()).toContain(String(base!.config)));
     const preset = codexProviderPresets.find(
       (item) => item.category !== "official" && item.name === "Nvidia",

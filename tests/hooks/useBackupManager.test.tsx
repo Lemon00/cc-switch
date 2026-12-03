@@ -121,7 +121,7 @@ describe("backup restoration", () => {
     expect(skillRead).toHaveBeenCalledTimes(2);
     off();
   });
-  it("refreshes active cold queries and invalidates inactive data after replacing the database", async () => {
+  it("refreshes active cold queries and clears inactive data after replacing the database", async () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -157,7 +157,7 @@ describe("backup restoration", () => {
       await Promise.all([restoring, oldReply]);
     });
     expect(client.getQueryData(key)).toBe("restored");
-    expect(client.getQueryState(["prompts"])?.isInvalidated).toBe(true);
+    expect(client.getQueryData(["prompts"])).toBeUndefined();
     expect(reads).toBe(2);
     off();
   });

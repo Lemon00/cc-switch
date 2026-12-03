@@ -67,10 +67,13 @@ function normalizeForSerialization(
   if (typeof value === "string") {
     // 值一级脱敏：对“看起来像密钥”的不透明串整体隐藏。命名字段(apiKey/token/...)
     // 由上层 isSensitiveKey 按属性名整体隐藏；文本里的裸密钥再由 redactFrontendLogText 兜底。
+    // Do not scan an unbounded string, or reveal a credential by cutting it in half.
+    if (value.length > MAX_SERIALIZED_STRING_LENGTH)
+      return "[oversized value omitted]";
     if (looksLikeSecretValue(value)) {
       return "[REDACTED]";
     }
-    return truncateForProcessing(value, MAX_SERIALIZED_STRING_LENGTH);
+    return value;
   }
   if (
     value == null ||
@@ -121,6 +124,10 @@ function normalizeForSerialization(
         output["[truncated]"] = "Serialization budget exhausted";
         break;
       }
+      if (key.length > MAX_SERIALIZED_STRING_LENGTH) {
+        output["[truncated]"] = "Oversized property name omitted";
+        continue;
+      }
       try {
         const descriptor = Object.getOwnPropertyDescriptor(value, key);
         if (descriptor?.get) {
@@ -167,18 +174,18 @@ function serializeStructured(value: unknown): string | null {
 // throw new Error(JSON.stringify(...)))。不还原结构就只剩文本正则，够不着数组/嵌套字段。
 // 命中 JSON 结构则 parse 后走属性级脱敏；非 JSON 返回 null 交调用方按普通文本处理。
 function redactStructuredString(text: string): string | null {
-  const trimmed = text.trim();
-  if (!(trimmed.startsWith("{") || trimmed.startsWith("["))) {
-    return null;
-  }
+  // Inspect a bounded prefix. If it is all whitespace the actual shape is unknown;
+  // do not pass a fragment of a possible credential container to the text fallback.
+  const prefix = text.slice(0, MAX_RAW_LOG_INPUT_LENGTH).trimStart();
   if (text.length > MAX_RAW_LOG_INPUT_LENGTH) {
-    // 合法的超大 JSON 一旦截断必成非法 JSON，会退回够不着数组字段的文本正则并泄漏；
-    // 也不冒险 parse 多 MiB 输入阻塞 UI。检出 JSON-like 且超限即整体丢弃。
-    return "[oversized structured error omitted]";
+    return !prefix || prefix.startsWith("{") || prefix.startsWith("[")
+      ? "[oversized structured error omitted]"
+      : null;
   }
+  if (!(prefix.startsWith("{") || prefix.startsWith("["))) return null;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(trimmed);
+    parsed = JSON.parse(prefix);
   } catch {
     return null;
   }
@@ -199,6 +206,9 @@ function renderRedactedError(error: Error, structuredMessage: string): string {
   if (!stack) {
     return head;
   }
+  // Cutting raw stack text before replacement could expose part of the message.
+  if (stack.length > MAX_RAW_LOG_INPUT_LENGTH)
+    return `${head}\n[oversized stack omitted]`;
   if (error.message && stack.includes(error.message)) {
     // V8：message 内嵌在 stack —— 全局字面量替换(split/join 换掉所有出现)，栈帧原样保留。
     return stack.split(error.message).join(structuredMessage);
@@ -211,7 +221,15 @@ function describeError(error: unknown): string {
     // throw new Error(JSON.stringify(payload)) 很常见：凭据会藏进 message，而 V8 的
     // stack 首行就是原始 message。先对 message 按 JSON 结构化脱敏，命中则渲染成
     // “脱敏 message + 原生栈”，避免 stack 把未脱敏的 message 直接吐出去。
-    const structuredMessage = redactStructuredString(error.message);
+    const message = error.message;
+    const structuredMessage = redactStructuredString(message);
+    // Stack can be lazy and may contain multiple copies of the raw message.
+    if (message.length > MAX_RAW_LOG_INPUT_LENGTH) {
+      return (
+        structuredMessage ??
+        truncateForProcessing(message, MAX_RAW_LOG_INPUT_LENGTH)
+      );
+    }
     if (structuredMessage !== null) {
       return truncateForProcessing(
         renderRedactedError(error, structuredMessage),
@@ -244,11 +262,19 @@ export function reportFrontendError(
   error: unknown,
   details?: string,
 ): void {
+  // Error subclasses (and revoked proxies) can throw while reading name/message/stack.
+  // The error reporter itself is called by the global error handlers; never rethrow it.
+  let description: string;
+  try {
+    description = describeError(error);
+  } catch {
+    description = "[Unreadable thrown value]";
+  }
   // 先限制每段原始输入，再执行全局正则，避免异常携带多 MiB 文本时阻塞 UI。
   const raw = truncateForProcessing(
     [
       `[frontend] ${truncateForProcessing(context, MAX_RAW_LOG_INPUT_LENGTH)}`,
-      describeError(error),
+      description,
       details
         ? truncateForProcessing(details, MAX_RAW_LOG_INPUT_LENGTH).trim()
         : undefined,

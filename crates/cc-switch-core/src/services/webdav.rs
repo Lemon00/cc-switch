@@ -243,7 +243,15 @@ pub async fn put_bytes(
     bytes: Vec<u8>,
     content_type: &str,
 ) -> Result<(), AppError> {
-    put_bytes_conditional(url, auth, bytes, content_type, &super::sync_protocol::PublishCondition::Overwrite).await.map(|_| ())
+    put_bytes_conditional(
+        url,
+        auth,
+        bytes,
+        content_type,
+        &super::sync_protocol::PublishCondition::Overwrite,
+    )
+    .await
+    .map(|_| ())
 }
 
 pub async fn put_bytes_conditional(
@@ -270,7 +278,11 @@ pub async fn put_bytes_conditional(
     .map_err(|e| webdav_transport_error("webdav.put_failed", "PUT 请求", "PUT request", url, e))?;
 
     if resp.status().is_success() {
-        return Ok(resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string));
+        return Ok(resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string));
     }
     if matches!(resp.status().as_u16(), 409 | 412) {
         return Err(super::sync_protocol::publication_conflict());

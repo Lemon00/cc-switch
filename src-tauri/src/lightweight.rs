@@ -78,48 +78,36 @@ pub(crate) fn create_main_window(app: &tauri::AppHandle) -> Result<tauri::Webvie
 
 /// 调用方已持有 [`with_lifecycle_lock`] 时使用，避免重入死锁。
 pub(crate) fn exit_lightweight_mode_unlocked(app: &tauri::AppHandle) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-        #[cfg(target_os = "linux")]
-        {
-            crate::linux_fix::nudge_main_window(window.clone(), "lightweight-exit");
-        }
+    let existing = app.get_webview_window("main");
+    let recreated = existing.is_none();
+    let window = match existing {
+        Some(window) => window,
+        None => create_main_window(app)?,
+    };
+    if recreated {
+        // 重建时 window-state 插件同样会恢复旧位置。
         #[cfg(target_os = "windows")]
         {
-            let _ = window.set_skip_taskbar(false);
+            let _ = window.set_decorations(false);
+            let _ = window.set_shadow(true);
         }
-        #[cfg(target_os = "macos")]
-        {
-            crate::tray::apply_tray_policy(app, true);
-        }
-        LIGHTWEIGHT_MODE.store(false, Ordering::Release);
-        #[cfg(feature = "session-monitor")]
-        crate::session_manager::cache::global().set_enabled(true);
-        persist_lightweight_mode(false);
-        crate::tray::refresh_tray_menu(app);
-        crate::startup::trigger_session_sync_if_needed(app);
-        log::info!("退出轻量模式");
-        return Ok(());
+        #[cfg(target_os = "linux")]
+        let _ = window.set_decorations(!crate::settings::get_settings().use_app_window_controls);
+        crate::window_fit::fit_to_work_area(&window);
     }
-
-    let window = create_main_window(app)?;
-    // 重建时 window-state 插件同样会恢复旧位置
-    #[cfg(target_os = "windows")]
-    {
-        let _ = window.set_decorations(false);
-        let _ = window.set_shadow(true);
-    }
-    #[cfg(target_os = "linux")]
-    let _ = window.set_decorations(!crate::settings::get_settings().use_app_window_controls);
-    crate::window_fit::fit_to_work_area(&window);
     let _ = window.unminimize();
     let _ = window.show();
     let _ = window.set_focus();
     #[cfg(target_os = "linux")]
     {
-        crate::linux_fix::nudge_main_window(window.clone(), "lightweight-recreated");
+        crate::linux_fix::nudge_main_window(
+            window.clone(),
+            if recreated {
+                "lightweight-recreated"
+            } else {
+                "lightweight-exit"
+            },
+        );
     }
 
     #[cfg(target_os = "windows")]

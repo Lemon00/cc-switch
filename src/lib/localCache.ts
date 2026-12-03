@@ -23,3 +23,11 @@ export function writeLocalCache(key: string, value: unknown): void {
     // 写不进去就算了，下次照常从头加载
   }
 }
+
+export function removeLocalCache(key: string): void {
+  try {
+    localStorage.removeItem(PREFIX + key);
+  } catch {
+    // Storage may be disabled; the retired value is never read.
+  }
+}

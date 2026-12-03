@@ -2,7 +2,7 @@
 //!
 //! 管理代理模式下的故障转移队列（基于 providers 表的 in_failover_queue 字段）
 
-use super::providers::{row_to_provider, PROVIDER_SELECT};
+use super::providers::{ProviderRow, PROVIDER_SELECT};
 use crate::app_config::AppType;
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
@@ -27,34 +27,45 @@ impl Database {
         &self,
         app_type: &AppType,
     ) -> Result<Vec<FailoverQueueItem>, AppError> {
-        let conn = lock_conn!(self.conn);
+        self.project_failover_queue(app_type, |item, _| item)
+    }
 
-        let mut stmt = conn
-            .prepare(&format!(
-                "{PROVIDER_SELECT}
-                 WHERE app_type = ?1 AND in_failover_queue = 1
+    /// Use the same ordered rows for display and eligibility. An unreadable
+    /// configuration is not evidence that a member should be pruned.
+    pub(crate) fn project_failover_queue<T>(
+        &self,
+        app_type: &AppType,
+        project: impl Fn(FailoverQueueItem, Option<&Provider>) -> T,
+    ) -> Result<Vec<T>, AppError> {
+        let rows = {
+            let conn = lock_conn!(self.conn);
+            let mut stmt = conn.prepare_cached(&format!(
+                "{PROVIDER_SELECT} WHERE app_type = ?1 AND in_failover_queue = 1
                  ORDER BY COALESCE(sort_index, 999999), id ASC"
-            ))
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
-        let items = stmt
-            .query_map([app_type], |row| {
-                // 不支持的服务不进入队列 UI；损坏的行仍可展示并由用户移除。
-                if row_to_provider(row).is_ok_and(|provider| provider.is_retired_service()) {
-                    return Ok(None);
+            ))?;
+            let rows = stmt.query_map([app_type], |row| {
+                Ok((
+                    FailoverQueueItem {
+                        provider_id: row.get(0)?,
+                        provider_name: row.get(1)?,
+                        sort_index: row.get(6)?,
+                        provider_notes: row.get(7)?,
+                    },
+                    ProviderRow::read(row).ok(),
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(rows
+            .into_iter()
+            .filter_map(|(item, raw)| {
+                let provider = raw.and_then(|raw| raw.decode().ok());
+                if provider.as_ref().is_some_and(Provider::is_retired_service) {
+                    return None;
                 }
-                Ok(Some(FailoverQueueItem {
-                    provider_id: row.get(0)?,
-                    provider_name: row.get(1)?,
-                    sort_index: row.get(6)?,
-                    provider_notes: row.get(7)?,
-                }))
+                Some(project(item, provider.as_ref()))
             })
-            .map_err(|e| AppError::Database(e.to_string()))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
-        Ok(items.into_iter().flatten().collect())
+            .collect())
     }
 
     /// 获取故障转移队列中的供应商（完整 Provider 信息，与队列的排序一致）
@@ -65,6 +76,69 @@ impl Database {
             .into_readable("故障转移队列")
             .into_values()
             .collect())
+    }
+
+    pub(crate) fn get_strict_failover_members(
+        &self,
+        app: &AppType,
+    ) -> Result<indexmap::IndexMap<String, Provider>, AppError> {
+        self.load_providers(app, true)?.into_strict()
+    }
+
+    /// Only touch the two routing flags. On enable, an optional initial queue
+    /// member and the flags commit or roll back together, including on replay.
+    pub(crate) fn commit_failover_flags(
+        &self,
+        app: &AppType,
+        proxy_enabled: bool,
+        target: Option<(&str, bool)>,
+    ) -> Result<(), AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let previous: bool = tx.query_row(
+            "SELECT auto_failover_enabled FROM proxy_config WHERE app_type = ?1",
+            [app],
+            |row| row.get(0),
+        )?;
+        if let Some((id, seed)) = target {
+            let queued: Option<bool> = tx
+                .query_row(
+                    "SELECT in_failover_queue FROM providers WHERE app_type = ?1 AND id = ?2",
+                    rusqlite::params![app, id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match queued {
+                Some(true) => {}
+                Some(false) if seed => {
+                    tx.execute(
+                        "UPDATE providers SET in_failover_queue = 1 WHERE app_type = ?1 AND id = ?2",
+                        rusqlite::params![app, id],
+                    )?;
+                }
+                // An external edit removed the target. Replaying cannot make it
+                // eligible again without overriding that edit.
+                Some(false) => {
+                    return Err(AppError::localized(
+                        "failover.target_removed",
+                        format!("故障转移队列已移除 {id}"),
+                        format!("Failover target {id} was removed from the queue"),
+                    ))
+                }
+                None => return Err(AppError::InvalidInput(format!("供应商不存在: {id}"))),
+            }
+        }
+        let enabled = target.is_some();
+        tx.execute(
+            "UPDATE proxy_config SET enabled = ?2, auto_failover_enabled = ?3, updated_at = datetime('now')
+             WHERE app_type = ?1 AND (enabled != ?2 OR auto_failover_enabled != ?3)",
+            rusqlite::params![app, proxy_enabled, enabled],
+        )?;
+        tx.commit()?;
+        if previous != enabled {
+            self.advance_route_revision(app);
+        }
+        Ok(())
     }
 
     /// 添加供应商到故障转移队列

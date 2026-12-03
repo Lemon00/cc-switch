@@ -106,6 +106,14 @@ pub async fn download(
     db: &crate::database::Database,
     settings: &mut S3SyncSettings,
 ) -> Result<Value, AppError> {
+    download_confirmed(db, settings, None).await
+}
+
+pub async fn download_confirmed(
+    db: &crate::database::Database,
+    settings: &mut S3SyncSettings,
+    expected_snapshot_id: Option<&str>,
+) -> Result<Value, AppError> {
     settings.validate()?;
     let creds = creds_for(settings);
 
@@ -126,7 +134,11 @@ pub async fn download(
             source: e,
         })?;
 
-    validate_manifest_compat(&manifest, RemoteLayout::Current)?;
+    super::sync_protocol::validate_download_manifest(
+        &manifest,
+        RemoteLayout::Current,
+        expected_snapshot_id,
+    )?;
 
     // Download and verify artifacts
     let db_sql = download_and_verify(settings, &creds, REMOTE_DB_SQL, &manifest).await?;

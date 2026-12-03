@@ -417,7 +417,7 @@ fn read_sqlite_cell(
     )
     .map_err(|_| "无法打开会话数据库".to_string())?;
     // 表名、列名来自上面的白名单，可以安全拼接
-    let select = format!("SELECT length(CAST({column} AS BLOB)), {column} FROM {table}");
+    let select = format!("SELECT length(CAST({column} AS BLOB)), CASE WHEN length(CAST({column} AS BLOB)) <= {MAX_TEXT_BYTES} THEN {column} END FROM {table}");
     let read_row = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?));
     let (size, cell): (Option<i64>, rusqlite::types::Value) = if table == "session_part" {
         // OpenCode 2.4+ 的 session_part 没有 id 列，主键是 (message_id, ordinal)，引用写成 `<message_id>:<ordinal>`
@@ -968,6 +968,20 @@ mod tests {
         assert_eq!(
             resolve_content_ref(&source, &sqlite("part", "p1", "data")).unwrap(),
             "hello"
+        );
+        let SourceLocation::Sqlite { db, .. } = &source.location else {
+            unreachable!()
+        };
+        let writer = Connection::open(db).unwrap();
+        writer
+            .execute(
+                "INSERT INTO part VALUES ('big','ses_1',zeroblob(?1))",
+                [33 * 1024 * 1024],
+            )
+            .unwrap();
+        assert_eq!(
+            resolve_content_ref(&source, &sqlite("part", "big", "data")).unwrap_err(),
+            TOO_LARGE_TEXT
         );
         // 其他会话的行读不到
         assert_eq!(

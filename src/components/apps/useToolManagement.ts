@@ -851,13 +851,23 @@ export function useToolManagement() {
         try {
           reports = await settingsApi.probeToolInstallations(toolNames);
         } catch (error) {
-          // 探测失败不应阻断升级：退回直接执行（等同旧行为）。
           console.error(
             "[useToolManagement] probeToolInstallations failed",
             error,
           );
-          toolsToRelease = [];
-          await executeRun(toolNames, action, wslOverrides);
+          toast.error(t("settings.toolUpgradePreflightFailed"), {
+            description: extractErrorMessage(error) || undefined,
+          });
+          return;
+        }
+        // A missing or ambiguous plan cannot authorize a write to an installation.
+        if (
+          reports.length !== toolNames.length ||
+          !toolNames.every((name) =>
+            reports.some((report) => report.tool === name),
+          )
+        ) {
+          toast.error(t("settings.toolUpgradePreflightFailed"));
           return;
         }
         // 认不出安装渠道的原生安装（winget / Scoop / 手动下载的二进制等）不执行升级：

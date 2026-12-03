@@ -125,8 +125,7 @@ impl McpService {
     /// 删除 MCP 服务器
     pub fn delete_server(state: &AppState, id: &str) -> Result<bool, AppError> {
         // 读不出来的行只删库里这一行：不知道它往各应用写过什么，不碰 live，也不写回任何东西。
-        if state.db.get_unreadable_mcp_server(id)?.is_some() {
-            state.db.delete_mcp_server(id)?;
+        if state.db.delete_unreadable_mcp_server(id)? {
             return Ok(true);
         }
         let server = state.db.get_mcp_server(id)?;
@@ -167,16 +166,14 @@ impl McpService {
                 app.as_str()
             )));
         }
-        let Some(server) = state.db.get_mcp_server(server_id)? else {
-            return Err(AppError::Message(format!(
-                "MCP 服务器 '{server_id}' 不存在"
-            )));
-        };
+        let missing = || AppError::Message(format!("MCP 服务器 '{server_id}' 不存在或未更新"));
+        let server = state.db.get_mcp_server(server_id)?.ok_or_else(missing)?;
         McpWritePlan::toggle(&server, app.clone(), enabled).execute(state, || {
             state
                 .db
-                .update_mcp_server_app_enabled(server_id, &app, enabled)
+                .update_mcp_server_app_enabled(server_id, &app, enabled)?
                 .map(|_| ())
+                .ok_or_else(missing)
         })
     }
 
@@ -738,6 +735,31 @@ mod tests {
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
             }
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn toggle_restores_live_file_when_commit_updates_zero_rows() {
+        let _settings = TestSettings::new();
+        let state = AppState::new(Arc::new(Database::memory().unwrap()));
+        state.db.save_mcp_server(&server(false)).unwrap();
+        let path = crate::codex_config::get_codex_config_path();
+        let original = b"# preserve exact bytes\nmodel = 'keep'\n";
+        std::fs::write(&path, original).unwrap();
+        state.db.conn.lock().unwrap().execute_batch(
+            "CREATE TRIGGER skip_toggle BEFORE UPDATE ON mcp_servers BEGIN SELECT RAISE(IGNORE); END;"
+        ).unwrap();
+        assert!(McpService::toggle_app(&state, "example", AppType::Codex, true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(
+            !state
+                .db
+                .get_mcp_server("example")
+                .unwrap()
+                .unwrap()
+                .apps
+                .codex
+        );
     }
 
     #[test]

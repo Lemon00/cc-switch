@@ -3,6 +3,31 @@ use cc_switch_core::{config, Database, ProviderService};
 use ratatui::{backend::TestBackend, Terminal};
 use serde_json::json;
 
+#[test]
+fn idle_input_needs_no_ticks_and_a_busy_worker_never_blocks_on_absent_input() {
+    let read = || Ok(Event::Resize(80, 24));
+    assert_eq!(
+        next_event(false, |_| panic!("idle timer"), read).unwrap(),
+        Some(Event::Resize(80, 24))
+    );
+    assert_eq!(
+        next_event(
+            true,
+            |wait| {
+                assert_eq!(wait, Duration::from_millis(120));
+                Ok(false)
+            },
+            || panic!("blocking read")
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        next_event(true, |_| Ok(true), read).unwrap(),
+        Some(Event::Resize(80, 24))
+    );
+}
+
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
 }

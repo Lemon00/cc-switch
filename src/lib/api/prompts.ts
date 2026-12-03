@@ -22,6 +22,12 @@ export interface PromptSnapshot {
   prompts: Record<string, Prompt>;
   fileContent: string | null;
 }
+export interface PromptMutationReceipt {
+  prompt: Prompt;
+  previousActive: Prompt | null;
+  fileContent: string | null;
+  fileWasBlank: boolean;
+}
 export type PromptSummary = Pick<Prompt, "id" | "name" | "enabled">;
 export const promptsApi = {
   async getSummaries(app: AppId): Promise<Record<string, PromptSummary>> {
@@ -38,7 +44,7 @@ export const promptsApi = {
     id: string,
     prompt: Prompt,
     expected?: PromptWriteExpectation,
-  ): Promise<void> {
+  ): Promise<PromptMutationReceipt> {
     return await invoke("upsert_prompt", {
       app,
       id,
@@ -46,11 +52,30 @@ export const promptsApi = {
       ...(expected ? { expected } : {}),
     });
   },
-  async deletePrompt(app: AppId, id: string): Promise<void> {
-    return await invoke("delete_prompt", { app, id });
+  async deletePrompt(app: AppId, id: string, expected?: Prompt): Promise<void> {
+    return await invoke("delete_prompt", {
+      app,
+      id,
+      ...(expected ? { expected } : {}),
+    });
   },
-  async enablePrompt(app: AppId, id: string): Promise<void> {
-    return await invoke("enable_prompt", { app, id });
+  async enablePrompt(
+    app: AppId,
+    id: string,
+    expected?: {
+      target: Prompt;
+      active: Prompt | null;
+      fileContent: string | null;
+    },
+  ): Promise<PromptMutationReceipt> {
+    return await invoke("enable_prompt", {
+      app,
+      id,
+      ...(expected ? { expected } : {}),
+    });
+  },
+  async importRecord(app: AppId): Promise<Prompt> {
+    return await invoke("import_prompt_record", { app });
   },
   async importFromFile(app: AppId): Promise<string> {
     return await invoke("import_prompt_from_file", { app });

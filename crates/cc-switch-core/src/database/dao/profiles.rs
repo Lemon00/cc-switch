@@ -11,6 +11,8 @@ use rusqlite::params;
 /// 每个 scope 的 current 标记 key = 前缀 + scope（如 current_profile_id_claude）
 const CURRENT_PROFILE_ID_KEY_PREFIX: &str = "current_profile_id_";
 
+const PROFILE_LIST_ORDER: &str = "ORDER BY sort_order IS NULL, sort_order, created_at, id";
+
 fn current_profile_key(scope: &str) -> String {
     format!("{CURRENT_PROFILE_ID_KEY_PREFIX}{scope}")
 }
@@ -31,36 +33,94 @@ pub struct Profile {
     pub updated_at: Option<i64>,
 }
 
+#[derive(Default, Debug, serde::Serialize)]
+pub struct ProfileScopeIds {
+    pub claude: Option<String>,
+    pub codex: Option<String>,
+}
+
+pub struct ProfileListSnapshot<T> {
+    pub items: Vec<T>,
+    pub current: ProfileScopeIds,
+    pub pending: ProfileScopeIds,
+}
+
+fn read_profiles(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<Profile>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT id, name, payload, sort_order, created_at, updated_at FROM profiles {PROFILE_LIST_ORDER}"
+    ))?;
+    let rows = stmt.query_map([], |row| {
+        Ok(Profile {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            payload: row.get(2)?,
+            sort_order: row.get(3)?,
+            created_at: row.get(4)?,
+            updated_at: row.get(5)?,
+        })
+    })?;
+    rows.collect()
+}
+
+fn read_labels(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT id, name FROM profiles {PROFILE_LIST_ORDER}"
+    ))?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    rows.collect()
+}
+
 impl Database {
-    /// 获取所有项目（按 sort_order 优先、created_at 兜底排序）
     pub fn get_all_profiles(&self) -> Result<Vec<Profile>, AppError> {
         let conn = lock_conn!(self.conn);
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, name, payload, sort_order, created_at, updated_at
-                 FROM profiles
-                 ORDER BY sort_order IS NULL, sort_order, created_at, id",
-            )
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(read_profiles(&conn)?)
+    }
 
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(Profile {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    payload: row.get(2)?,
-                    sort_order: row.get(3)?,
-                    created_at: row.get(4)?,
-                    updated_at: row.get(5)?,
-                })
-            })
-            .map_err(|e| AppError::Database(e.to_string()))?;
+    /// Both UI projections read their list and markers at the same SQLite
+    /// revision, including when a different connection commits in between.
+    fn profile_snapshot<T>(
+        &self,
+        read_items: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<Vec<T>>,
+    ) -> Result<ProfileListSnapshot<T>, AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction()?;
+        let items = read_items(&tx)?;
+        let keys = [
+            current_profile_key("claude"),
+            current_profile_key("codex"),
+            pending_profile_key("claude"),
+            pending_profile_key("codex"),
+        ];
+        let mut values = {
+            let mut stmt =
+                tx.prepare_cached("SELECT key, value FROM settings WHERE key IN (?1, ?2, ?3, ?4)")?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(&keys), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?
+        };
+        tx.commit()?;
+        Ok(ProfileListSnapshot {
+            items,
+            current: ProfileScopeIds {
+                claude: values.remove(&keys[0]),
+                codex: values.remove(&keys[1]),
+            },
+            pending: ProfileScopeIds {
+                claude: values.remove(&keys[2]),
+                codex: values.remove(&keys[3]),
+            },
+        })
+    }
 
-        let mut profiles = Vec::new();
-        for row in rows {
-            profiles.push(row.map_err(|e| AppError::Database(e.to_string()))?);
-        }
-        Ok(profiles)
+    pub fn profile_list_snapshot(&self) -> Result<ProfileListSnapshot<Profile>, AppError> {
+        self.profile_snapshot(read_profiles)
+    }
+
+    pub fn profile_label_snapshot(
+        &self,
+    ) -> Result<ProfileListSnapshot<(String, String)>, AppError> {
+        self.profile_snapshot(read_labels)
     }
 
     /// 获取单个项目
@@ -248,6 +308,32 @@ mod tests {
             created_at: Some(1_000),
             updated_at: Some(1_000),
         }
+    }
+
+    #[test]
+    fn selector_labels_match_full_order_without_reading_payload() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        for (id, order) in [("c", None), ("b", Some(0)), ("a", Some(0))] {
+            db.save_profile(&sample(id, id, order))?;
+        }
+        let expected: Vec<_> = db
+            .get_all_profiles()?
+            .into_iter()
+            .map(|p| (p.id, p.name))
+            .collect();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE profiles SET payload = zeroblob(1048576)", [])?;
+        assert!(db.get_all_profiles().is_err());
+        db.set_current_profile_id("codex", Some("b"))?;
+        db.begin_profile_apply("claude", "c")?;
+        let snapshot = db.profile_label_snapshot()?;
+        assert_eq!(snapshot.items, expected);
+        assert_eq!(snapshot.current.codex.as_deref(), Some("b"));
+        assert_eq!(snapshot.pending.claude.as_deref(), Some("c"));
+        assert!(snapshot.current.claude.is_none() && snapshot.pending.codex.is_none());
+        Ok(())
     }
 
     #[test]

@@ -48,6 +48,29 @@ describe("tray panel snapshot reads", () => {
     act(() => result.current.clearFeedback());
     expect(result.current.state?.feedback).toBeNull();
   });
+  it("retains identical snapshots and shares unchanged branches when feedback changes", async () => {
+    const read = vi
+      .spyOn(trayPanelApi, "state")
+      .mockImplementation(async () => ({
+        ...snapshot("same"),
+        problems: [{ id: "p", text: "problem" }],
+      }));
+    const { result } = renderHook(() => usePanelState());
+    await act(() => result.current.load());
+    const original = result.current.state!;
+    await act(() => result.current.load());
+    expect(result.current.state).toBe(original);
+    read.mockResolvedValue({
+      ...snapshot("changed"),
+      problems: [{ id: "p", text: "problem" }],
+    });
+    await act(() => result.current.load());
+    expect(result.current.state?.feedback).toBe("changed");
+    expect(result.current.state?.problems).toBe(original.problems);
+    act(() => result.current.clearFeedback());
+    expect(result.current.state?.problems).toBe(original.problems);
+    expect(result.current.state?.feedback).toBeNull();
+  });
   it("recovers after failed reads and retains the last good snapshot", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const read = vi
@@ -73,11 +96,11 @@ describe("tray panel snapshot reads", () => {
       void result.current.load();
       void result.current.load();
     });
-    const lastState = result.current.hasSnapshot;
+    const lastState = result.current.lastSnapshot;
     unmount();
     pending.resolve(snapshot("late"));
     await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
-    expect(lastState.current).toBe("");
+    expect(lastState.current).toBeNull();
   });
   it.each([false, true])(
     "drops queued reads while hidden, including failed IPC (fails=%s)",

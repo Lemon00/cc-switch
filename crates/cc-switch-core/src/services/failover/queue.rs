@@ -70,44 +70,46 @@ pub async fn list(
     app_type: &str,
 ) -> Result<(Vec<FailoverQueueItem>, bool), String> {
     let app_enum = require_failover_app(app_type)?;
-    let queue = state
-        .db
-        .get_failover_queue(&app_enum)
-        .map_err(|e| e.to_string())?;
-    // 非 Codex 不过滤；Codex 才剔除不支持 failover 的官方卡，并清掉 DB flag。
-    // 按 id 单查，避免 get_all_providers 严格模式因一张坏卡拖垮整份队列。
-    if app_enum != AppType::Codex {
-        return Ok((queue, false));
-    }
+    let _prune_guard = if app_enum == AppType::Codex {
+        Some(
+            crate::mode::controller::lock_settled(state, &app_enum)
+                .await
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let db = state.db.clone();
+    let app = app_enum.clone();
+    let queue = tokio::task::spawn_blocking(move || {
+        db.project_failover_queue(&app, |item, provider| {
+            let unsupported = provider.is_some_and(|p| {
+                !crate::proxy::provider_router::provider_supports_failover(&app, p)
+            });
+            (item, unsupported)
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
     let mut kept = Vec::with_capacity(queue.len());
     let mut pruned = false;
-    for item in queue {
-        match state.db.get_provider_by_id(&item.provider_id, &app_enum) {
-            Ok(Some(provider))
-                if crate::proxy::provider_router::provider_supports_failover(
-                    &app_enum, &provider,
-                ) =>
-            {
-                kept.push(item);
-            }
-            Ok(Some(_)) => {
-                pruned = true;
-                if let Err(error) = state
-                    .proxy_service
-                    .remove_from_failover_queue(&app_enum, &item.provider_id)
-                    .await
-                {
-                    log::warn!(
-                        "[Failover] 清理不支持故障转移的队列项失败: app={}, provider={}, error={error}",
-                        app_enum.as_str(),
-                        item.provider_id,
-                    );
-                }
-            }
-            Ok(None) | Err(_) => {
-                // 读不出 / 已删：保留队列项，不因「不在 map」误删
-                kept.push(item);
-            }
+    for (item, unsupported) in queue {
+        if !unsupported {
+            kept.push(item);
+            continue;
+        }
+        match state
+            .proxy_service
+            .remove_from_failover_queue(&app_enum, &item.provider_id)
+            .await
+        {
+            Ok(()) => pruned = true,
+            Err(error) => log::warn!(
+                "[Failover] 清理不支持故障转移的队列项失败: app={}, provider={}, error={error}",
+                app_enum.as_str(),
+                item.provider_id,
+            ),
         }
     }
     Ok((kept, pruned))
@@ -127,8 +129,11 @@ pub fn available(state: &AppState, app_type: &str) -> Result<Vec<Provider>, Stri
         .collect())
 }
 
-pub fn add(state: &AppState, app_type: &str, provider_id: &str) -> Result<(), String> {
+pub async fn add(state: &AppState, app_type: &str, provider_id: &str) -> Result<(), String> {
     let app_enum = require_failover_app(app_type)?;
+    let _guard = crate::mode::controller::lock_settled(state, &app_enum)
+        .await
+        .map_err(|e| e.to_string())?;
     require_failover_provider(&state.db, &app_enum, provider_id)?;
     state
         .db
@@ -139,6 +144,9 @@ pub fn add(state: &AppState, app_type: &str, provider_id: &str) -> Result<(), St
 
 pub async fn remove(state: &AppState, app_type: &str, provider_id: &str) -> Result<(), String> {
     let app_enum = require_failover_app(app_type)?;
+    let _guard = crate::mode::controller::lock_settled(state, &app_enum)
+        .await
+        .map_err(|e| e.to_string())?;
     state
         .proxy_service
         .remove_from_failover_queue(&app_enum, provider_id)
@@ -172,105 +180,41 @@ pub async fn set_enabled(
     let _guard = crate::mode::controller::lock_settled(state, &app_enum)
         .await
         .map_err(|e| e.to_string())?;
-    // 读取当前配置
-    let mut config = state
-        .db
-        .get_proxy_config_for_app(&app_enum)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    if enabled && !crate::mode::current::is_proxy(&app_enum) {
+    let proxy_enabled = crate::mode::current::is_proxy(&app_enum);
+    if !enabled {
+        state
+            .db
+            .commit_failover_flags(&app_enum, proxy_enabled, None)
+            .map_err(|e| e.to_string())?;
+        notify(None);
+        return Ok(());
+    }
+    if !proxy_enabled {
         return Err("需要先让该应用进入路由模式，再开启故障转移".to_string());
     }
-
-    // 队列为空时把当前供应商自动加入作为 P1，避免用户陷入"必须先加队列才能开启"的死锁
-    let mut auto_added_provider_id: Option<String> = None;
-    let p1_provider_id = if enabled {
-        let all_providers = state
-            .db
-            .get_all_providers(&app_enum)
-            .map_err(|e| e.to_string())?;
-        let eligible_queue = || -> Result<Vec<FailoverQueueItem>, crate::error::AppError> {
-            Ok(state
-                .db
-                .get_failover_queue(&app_enum)?
-                .into_iter()
-                .filter(|item| {
-                    all_providers
-                        .get(&item.provider_id)
-                        .is_some_and(|provider| {
-                            crate::proxy::provider_router::provider_supports_failover(
-                                &app_enum, provider,
-                            )
-                        })
-                })
-                .collect::<Vec<_>>())
-        };
-        let mut queue = eligible_queue().map_err(|e| e.to_string())?;
-
-        if queue.is_empty() {
-            let current_id = crate::mode::current::provider_for(
+    // Read only the queue, strictly: a corrupt member is not an empty queue,
+    // and an unrelated corrupt row must not prevent enabling a healthy one.
+    let members = state
+        .db
+        .get_strict_failover_members(&app_enum)
+        .map_err(|e| e.to_string())?;
+    let (p1, seed) = match members.into_values().find(|provider| {
+        crate::proxy::provider_router::provider_supports_failover(&app_enum, provider)
+    }) {
+        Some(provider) => (provider.id, false),
+        None => {
+            let id = crate::mode::current::provider_for(
                 &state.db,
                 &app_enum,
                 crate::mode::current::Purpose::InUse,
             )
-            .map_err(|e| e.to_string())?;
-
-            let Some(current_id) = current_id else {
-                return Err("故障转移队列为空，且未设置当前供应商，无法开启故障转移".to_string());
-            };
-
-            require_failover_provider(&state.db, &app_enum, &current_id)?;
-
-            state
-                .db
-                .add_to_failover_queue(&app_enum, &current_id)
-                .map_err(|e| e.to_string())?;
-            auto_added_provider_id = Some(current_id);
-
-            queue = eligible_queue().map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "故障转移队列为空，且未设置当前供应商，无法开启故障转移".to_string())?;
+            require_failover_provider(&state.db, &app_enum, &id)?;
+            (id, true)
         }
-
-        queue
-            .first()
-            .map(|item| item.provider_id.clone())
-            .ok_or_else(|| "故障转移队列为空，无法开启故障转移".to_string())?
-    } else {
-        String::new()
     };
-
-    // 开启前先切到 P1。只有切换成功后才写入 auto_failover_enabled=true，
-    // 避免 P1 不可切换（例如 official provider）时留下“开关已开但目标未切”的脏状态。
-    // Stack 模式不做故障转移，切换在锁内拒绝（见 `switch_route_for_failover`）。
-    if enabled {
-        if let Err(e) = crate::mode::controller::switch_route_for_failover_locked(
-            state,
-            &app_enum,
-            &p1_provider_id,
-        )
-        .await
-        {
-            if let Some(provider_id) = auto_added_provider_id {
-                let _ = state
-                    .proxy_service
-                    .remove_from_failover_queue(&app_enum, &provider_id)
-                    .await;
-            }
-            return Err(e);
-        }
-    }
-
-    // 更新 auto_failover_enabled 字段（enabled 是模式的镜像，保持和模式一致）
-    config.auto_failover_enabled = enabled;
-    config.enabled = crate::mode::current::is_proxy(&app_enum);
-
-    // 写回数据库
-    state
-        .db
-        .update_proxy_config_for_app(config)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    notify(enabled.then_some(p1_provider_id.as_str()));
+    crate::mode::controller::enable_failover_locked(state, &app_enum, &p1, seed).await?;
+    notify(Some(&p1));
     Ok(())
 }

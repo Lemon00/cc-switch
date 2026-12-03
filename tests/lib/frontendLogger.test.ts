@@ -312,6 +312,40 @@ describe("frontendLogger", () => {
     expect(message).not.toContain("sk-ant-api03-real-secret");
     expect(message).toContain("[REDACTED]");
   });
+  it("does not read a lazy stack for an oversized structured message", () => {
+    const error = new Error(" ".repeat(30000) + '{"tokens":["private-value"]}');
+    const getStack = vi.fn(() => {
+      throw new Error("must not materialize the stack");
+    });
+    Object.defineProperty(error, "stack", { get: getStack });
+    reportFrontendError("window.error", error);
+    expect(getStack).not.toHaveBeenCalled();
+    expect(writeErrorLog.mock.calls[0][0]).toContain(
+      "[oversized structured error omitted]",
+    );
+  });
+  it("omits large structured values without logging a raw prefix", () => {
+    reportFrontendError("unhandledrejection", {
+      detail: "private-prefix " + "x".repeat(100000),
+      status: 502,
+    });
+    const [message] = writeErrorLog.mock.calls[0];
+    expect(message).toContain("[oversized value omitted]");
+    expect(message).not.toContain("private-prefix");
+    expect(message).toContain('"status":502');
+  });
+  it("does not rethrow an unreadable Error from the global reporter", () => {
+    const error = new Error("ignored");
+    Object.defineProperty(error, "stack", {
+      get() {
+        throw new Error("private details");
+      },
+    });
+    reportFrontendError("window.error", error);
+    const [message] = writeErrorLog.mock.calls[0];
+    expect(message).toContain("[Unreadable thrown value]");
+    expect(message).not.toContain("private details");
+  });
   it("handles circular rejection objects", () => {
     const reason: Record<string, unknown> = { message: "failed" };
     reason.self = reason;

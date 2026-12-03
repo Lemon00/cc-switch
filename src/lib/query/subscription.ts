@@ -16,7 +16,8 @@ import {
   type QueryKey,
   type UseQueryResult,
 } from "@tanstack/react-query";
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
+import { useLastGoodRef } from "./lastGoodReset";
 import { resolveDisplayUsage, type LastGoodSnapshot } from "./queries";
 import { subscriptionKeys } from "./subscriptionKeys";
 import { usagePollingInterval } from "./polling";
@@ -53,33 +54,9 @@ function useQuotaKeepLastGood(
   query: UseQueryResult<SubscriptionQuota>,
   queryKey: QueryKey,
 ) {
-  const queryClient = useQueryClient();
-  const cache = queryClient.getQueryCache();
-  const { queryHash } = queryClient.defaultQueryOptions({ queryKey });
-  const cachedQuery = cache.get(queryHash);
-  const lastGoodRef = useRef<{
-    query: typeof cachedQuery;
-    snap: LastGoodSnapshot<SubscriptionQuota> | null;
-  }>({ query: cachedQuery, snap: null });
-  if (lastGoodRef.current.query !== cachedQuery || query.data === undefined) {
-    lastGoodRef.current = { query: cachedQuery, snap: null };
-  }
-  useEffect(
-    () =>
-      cache.subscribe((event) => {
-        if (event.query !== lastGoodRef.current.query) return;
-        // Observe resets synchronously: React may batch a reset and a fast failed
-        // refetch into one render, skipping the intermediate empty query result.
-        if (
-          event.type === "removed" ||
-          (event.type === "updated" &&
-            event.action.type === "setState" &&
-            event.query.state.data === undefined)
-        ) {
-          lastGoodRef.current.snap = null;
-        }
-      }),
-    [cache],
+  const lastGoodRef = useLastGoodRef<LastGoodSnapshot<SubscriptionQuota>>(
+    queryKey,
+    query.data === undefined,
   );
   const { data, lastGood } = resolveDisplayUsage(
     query.data,

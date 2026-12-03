@@ -16,7 +16,7 @@ const usageHeroMock = vi.hoisted(() => vi.fn());
 const requestLogTableMock = vi.hoisted(() => vi.fn());
 const detailPanelMock = vi.hoisted(() => vi.fn());
 const usageApiMock = vi.hoisted(() => ({
-  getUsageSummary: vi.fn(),
+  hasUsageRecords: vi.fn(),
   syncSessionUsage: vi.fn(),
   getSessionUsageLastSync: vi.fn(),
   rebuildCodexUsage: vi.fn(),
@@ -137,11 +137,12 @@ const renderDashboard = (props: ComponentProps<typeof UsageDashboard> = {}) => {
       queries: { retry: false },
     },
   });
-  return render(
+  const view = render(
     <QueryClientProvider client={queryClient}>
       <UsageDashboard {...props} />
     </QueryClientProvider>,
   );
+  return { ...view, queryClient };
 };
 const openSettings = async (user: ReturnType<typeof userEvent.setup>) => {
   await user.click(
@@ -187,7 +188,7 @@ describe("UsageDashboard", () => {
     });
     useModelStatsMock.mockReturnValue({ data: [] });
     useSummaryByAppMock.mockReturnValue({ data: [] });
-    usageApiMock.getUsageSummary.mockResolvedValue({ totalRequests: 5 });
+    usageApiMock.hasUsageRecords.mockResolvedValue(true);
     usageApiMock.getSessionUsageLastSync.mockReset().mockResolvedValue(null);
     usageApiMock.syncSessionUsage.mockResolvedValue({
       imported: 2,
@@ -441,7 +442,9 @@ describe("UsageDashboard", () => {
   });
   it("syncs session logs from the header and shows when it last synced", async () => {
     const user = userEvent.setup();
-    renderDashboard();
+    const { queryClient } = renderDashboard();
+    const pricing = ["usage", "pricing"];
+    queryClient.setQueryData(pricing, []);
     // 还没同步过时按钮写「立即同步」
     expect(syncButton()).toHaveTextContent("usage.sessionSync.syncNow");
     // 打开页面会先自动扫一次，等它结束后再手动同步
@@ -455,6 +458,7 @@ describe("UsageDashboard", () => {
     await waitFor(() =>
       expect(syncButton()).toHaveTextContent("usage.syncStatus.justNow"),
     );
+    expect(queryClient.getQueryState(pricing)?.isInvalidated).toBe(false);
   });
   it("shows when the background scan last finished", async () => {
     usageApiMock.getSessionUsageLastSync.mockResolvedValue(
@@ -638,14 +642,26 @@ describe("UsageDashboard", () => {
     );
     expect(onOpenRoutingSettings).toHaveBeenCalledTimes(1);
   });
+  it("does not report an unreadable history as empty", async () => {
+    usageApiMock.hasUsageRecords.mockRejectedValueOnce(
+      new Error("read failed"),
+    );
+    const { queryClient } = renderDashboard();
+    await waitFor(() =>
+      expect(queryClient.getQueryState(["usage", "has-records"])?.status).toBe(
+        "error",
+      ),
+    );
+    expect(screen.queryByText("usage.empty.title")).not.toBeInTheDocument();
+  });
   it("shows the empty state when there is no usage at all", async () => {
-    usageApiMock.getUsageSummary.mockResolvedValue({ totalRequests: 0 });
+    usageApiMock.hasUsageRecords.mockResolvedValue(false);
     renderDashboard();
     expect(await screen.findByText("usage.empty.title")).toBeInTheDocument();
     expect(screen.queryByTestId("usage-hero")).not.toBeInTheDocument();
   });
   it("still lets pricing be opened from the empty state", async () => {
-    usageApiMock.getUsageSummary.mockResolvedValue({ totalRequests: 0 });
+    usageApiMock.hasUsageRecords.mockResolvedValue(false);
     const user = userEvent.setup();
     renderDashboard();
     await screen.findByText("usage.empty.title");

@@ -132,6 +132,7 @@ export function RoutingSection({ onOpenApp }: RoutingSectionProps) {
   const providerQueries = {
     claude: useProvidersQuery("claude").data,
     codex: useProvidersQuery("codex").data,
+    dsh: useProvidersQuery("dsh").data,
   };
   const usingApps = MODE_APP_IDS.flatMap((app, index) => {
     const view = modeQueries[index]?.data;

@@ -216,10 +216,12 @@ function EnterBody({
   const notes =
     target === "route"
       ? [
-          t("mode.dialog.routeNoteFile", {
-            file: CLIENT_FILE[app] ?? "",
-          }),
-          t("mode.dialog.routeNoteSwitch"),
+          app === "dsh"
+            ? t("mode.dialog.dshRouter")
+            : t("mode.dialog.routeNoteFile", {
+                file: CLIENT_FILE[app] ?? "",
+              }),
+          ...(app === "dsh" ? [] : [t("mode.dialog.routeNoteSwitch")]),
           t("mode.dialog.routeNoteKeepRunning"),
         ]
       : [
@@ -230,6 +232,7 @@ function EnterBody({
               })
             : t("mode.dialog.stackNoteEmpty"),
           t("mode.stackSettings.routingDescription"),
+          ...(app === "dsh" ? [t("mode.dialog.dshRouter")] : []),
           // Claude Code 运行中就会读到改过的 settings.json，不用重启。
           ...(app === "codex"
             ? [t("mode.dialog.stackNoteRestartCodex", { app: appName })]
@@ -396,10 +399,12 @@ function ExitBody({
   const provider =
     providers.find((p) => p.id === targetId)?.name ?? t("mode.noProvider");
   const notes = [
-    t("mode.dialog.exitNoteFile", {
-      file: CLIENT_FILE[app] ?? "",
-      provider,
-    }),
+    app === "dsh"
+      ? t("mode.dialog.dshExit")
+      : t("mode.dialog.exitNoteFile", {
+          file: CLIENT_FILE[app] ?? "",
+          provider,
+        }),
     active === "stack"
       ? t("mode.dialog.leaveStackNote")
       : t("mode.dialog.exitNoteRouteKept"),
@@ -428,7 +433,9 @@ function ExitBody({
           })}
         </DialogTitle>
         <DialogDescription className="text-body text-fg-2">
-          {t("mode.dialog.exitLead", { app: appName, provider })}
+          {app === "dsh"
+            ? t("mode.status.dshNative")
+            : t("mode.dialog.exitLead", { app: appName, provider })}
         </DialogDescription>
       </div>
 

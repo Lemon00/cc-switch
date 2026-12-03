@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { ThemeProvider, useTheme } from "@/components/theme-provider";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -42,5 +42,53 @@ it("keeps the interface and theme controls usable when storage is blocked", () =
       "light",
       "theme-switching",
     );
+  }
+});
+
+it("follows OS changes only in system mode and unsubscribes when explicitly set", () => {
+  const media = Object.assign(new EventTarget(), { matches: false });
+  const remove = vi.spyOn(media, "removeEventListener");
+  const match = vi.fn(() => media);
+  vi.stubGlobal("matchMedia", match);
+  try {
+    render(
+      <ThemeProvider storageKey="test-system-theme">
+        <ThemeControl />
+      </ThemeProvider>,
+    );
+    expect(document.documentElement).toHaveClass("light");
+    act(() => {
+      media.matches = true;
+      media.dispatchEvent(new Event("change"));
+    });
+    expect(document.documentElement).toHaveClass("dark");
+    fireEvent.click(screen.getByRole("button", { name: "system" }));
+    expect(remove).toHaveBeenCalledTimes(1);
+    act(() => {
+      media.matches = false;
+      media.dispatchEvent(new Event("change"));
+    });
+    expect(document.documentElement).toHaveClass("dark");
+    expect(match).toHaveBeenCalledTimes(1);
+  } finally {
+    window.localStorage.removeItem("test-system-theme");
+    vi.unstubAllGlobals();
+  }
+});
+
+it("falls back to light without matchMedia and still accepts an explicit choice", () => {
+  vi.stubGlobal("matchMedia", undefined);
+  try {
+    render(
+      <ThemeProvider storageKey="test-missing-media">
+        <ThemeControl />
+      </ThemeProvider>,
+    );
+    expect(document.documentElement).toHaveClass("light");
+    fireEvent.click(screen.getByRole("button", { name: "system" }));
+    expect(document.documentElement).toHaveClass("dark");
+  } finally {
+    window.localStorage.removeItem("test-missing-media");
+    vi.unstubAllGlobals();
   }
 });

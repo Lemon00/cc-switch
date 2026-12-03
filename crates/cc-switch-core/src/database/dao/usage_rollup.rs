@@ -82,24 +82,20 @@ fn parse_cost_text(value: Option<&str>) -> Decimal {
         .unwrap_or(Decimal::ZERO)
 }
 
-fn merge_rollup_costs(
-    conn: &rusqlite::Connection,
-    cutoff: i64,
-    effective_filter: &str,
-) -> Result<(), AppError> {
+fn merge_rollup_costs(conn: &rusqlite::Connection, effective_filter: &str) -> Result<(), AppError> {
     let detail_sql = format!(
         "SELECT date(l.created_at, 'unixepoch', 'localtime'),
                 l.app_type, l.provider_id, l.model,
                 COALESCE(l.request_model, ''), COALESCE(l.pricing_model, ''),
                 l.total_cost_usd
          FROM proxy_request_logs l
-         WHERE l.created_at < ?1 AND {effective_filter}"
+         WHERE l.rowid IN (SELECT id FROM temp.usage_prune_batch) AND {effective_filter}"
     );
     let mut stmt = conn
         .prepare(&detail_sql)
         .map_err(|e| AppError::Database(e.to_string()))?;
     let rows = stmt
-        .query_map([cutoff], |row| {
+        .query_map([], |row| {
             Ok((
                 RollupCostKey {
                     date: row.get(0)?,
@@ -169,43 +165,62 @@ impl Database {
     /// Returns the number of deleted detail rows.
     pub fn rollup_and_prune(&self, retain_days: i64) -> Result<u64, AppError> {
         let cutoff = compute_local_midnight_cutoff(Local::now(), retain_days)?;
-        let conn = lock_conn!(self.conn);
-
-        // Check if there are any rows to process
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM proxy_request_logs WHERE created_at < ?1",
-                [cutoff],
-                |row| row.get(0),
-            )
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
-        if count == 0 {
-            return Ok(0);
+        let mut deleted = 0;
+        loop {
+            let result = {
+                let conn = lock_conn!(self.conn);
+                Self::in_savepoint(&conn, "rollup_prune", || Self::prune_batch(&conn, cutoff))
+            };
+            match result {
+                Ok(0) => break,
+                Ok(count) => deleted += count,
+                Err(error) => {
+                    if deleted > 0 {
+                        crate::usage_events::notify_log_recorded();
+                    }
+                    return Err(error);
+                }
+            }
+            // Let foreground DAO work acquire the connection between commits.
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
-
-        // 剪枝是不可逆的：明细一旦汇总删除，0 成本行就永远失去按 pricing_model
-        // 补价重算的机会（启动序列里 seed 定价先于 rollup、但启动回填在 rollup
-        // 之后；周期任务同理）。所以剪枝前先尽力回填一次。失败仅告警不阻断——
-        // 否则一行损坏的定价数据会永久卡死日志清理。
-        // 注意必须在 SAVEPOINT 之外调用：回填内部自己开顶层事务。
-        if let Err(e) = Self::backfill_missing_usage_costs_on_conn(&conn, None) {
-            log::warn!("Pre-prune cost backfill failed, pruning anyway: {e}");
-        }
-
-        let deleted = Self::in_savepoint(&conn, "rollup_prune", || {
-            Self::do_rollup_and_prune(&conn, cutoff)
-        })?;
         if deleted > 0 {
             log::info!("Rolled up and pruned {deleted} proxy_request_logs (retain={retain_days}d)");
-            // 归档触发了表结构变化，前端 30 天前的统计可能跟着变，
-            // 通知一次让 UsageDashboard 重拉数据
             crate::usage_events::notify_log_recorded();
         }
         Ok(deleted)
     }
 
-    fn do_rollup_and_prune(conn: &rusqlite::Connection, cutoff: i64) -> Result<u64, AppError> {
+    fn prune_batch(conn: &rusqlite::Connection, cutoff: i64) -> Result<u64, AppError> {
+        const BATCH_SIZE: i64 = 256;
+        conn.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS usage_prune_batch (id INTEGER PRIMARY KEY);
+                            DELETE FROM temp.usage_prune_batch;",
+        )?;
+        // A session row can match a proxy row from a different batch. Archive
+        // sessions first while their proxy counterparts are still available.
+        let selected = conn.execute(
+            "INSERT INTO temp.usage_prune_batch SELECT rowid FROM proxy_request_logs
+             WHERE data_source IN ('session_log','codex_session','opencode_session')
+               AND created_at < ?1 ORDER BY created_at LIMIT ?2",
+            params![cutoff, BATCH_SIZE],
+        )?;
+        if selected == 0
+            && conn.execute(
+                "INSERT INTO temp.usage_prune_batch SELECT rowid FROM proxy_request_logs
+             WHERE created_at < ?1 ORDER BY created_at LIMIT ?2",
+                params![cutoff, BATCH_SIZE],
+            )? == 0
+        {
+            return Ok(0);
+        }
+        // Price the selected rows before the detail is irreversibly removed.
+        Self::backfill_cost_batch(
+            conn,
+            "rowid IN (SELECT id FROM temp.usage_prune_batch)",
+            [],
+            None,
+        )?;
         // Aggregate old logs, merging with any pre-existing rollup rows via LEFT JOIN.
         let effective_filter = effective_usage_log_filter("l");
         let fresh_detail_input = fresh_input_sql("l");
@@ -249,7 +264,7 @@ impl Database {
                     COALESCE(SUM(l.cache_creation_tokens), 0) as new_cc,
                     COALESCE(AVG(l.latency_ms), 0) as new_lat
                 FROM proxy_request_logs l
-                WHERE l.created_at < ?1 AND {effective_filter}
+                WHERE l.rowid IN (SELECT id FROM temp.usage_prune_batch) AND {effective_filter}
                 GROUP BY d, a, p, m, rm, pm
             ) agg
             LEFT JOIN usage_daily_rollups old
@@ -258,9 +273,9 @@ impl Database {
                 AND old.request_model = agg.rm AND old.pricing_model = agg.pm"
         );
 
-        conn.execute(&aggregation_sql, [cutoff])
+        conn.execute(&aggregation_sql, [])
             .map_err(|e| AppError::Database(format!("Rollup aggregation failed: {e}")))?;
-        merge_rollup_costs(conn, cutoff, &effective_filter)?;
+        merge_rollup_costs(conn, &effective_filter)?;
 
         // Keep identities in the same transaction as the rollup and deletion.
         // Mutable session files are reread in full; detail-only deduplication
@@ -270,19 +285,19 @@ impl Database {
                 (data_source, request_id, semantic_id, has_entry_id)
              SELECT CASE WHEN COALESCE(data_source, 'proxy') = 'proxy' THEN 'session_log' ELSE data_source END,
                     request_id, request_id, 1 FROM proxy_request_logs
-             WHERE created_at < ?1
+             WHERE rowid IN (SELECT id FROM temp.usage_prune_batch)
                AND (data_source IN ('session_log', 'opencode_session', 'codex_session')
                     OR (COALESCE(data_source, 'proxy') = 'proxy' AND app_type = 'claude'
                         AND request_id LIKE 'session:%'))",
-            [cutoff],
+            [],
         )?;
 
         // INSERT uses the effective-log filter to exclude duplicate session rows.
         // DELETE intentionally prunes all old details so those duplicates are discarded.
         let deleted = conn
             .execute(
-                "DELETE FROM proxy_request_logs WHERE created_at < ?1",
-                [cutoff],
+                "DELETE FROM proxy_request_logs WHERE rowid IN (SELECT id FROM temp.usage_prune_batch)",
+                [],
             )
             .map_err(|e| AppError::Database(format!("Pruning old logs failed: {e}")))?;
 

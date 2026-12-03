@@ -27,18 +27,35 @@ describe("bilingual resources", () => {
         .sort();
     // These call sites supply both locale-specific forms (date/month/day,
     // count/more, and labels with or without spacing).
-    const localizedParams: Record<string, string[]> = {
-      "providerPreset.matchedVersions": ["more", "name"],
-      "prompts.updatedOn": ["date"],
-      "quota.tierLeft": ["label", "value"],
-      "quota.tierUsedUp": ["label"],
-      "quota.tierUsed": ["label", "value"],
+    const localizedParams: Record<string, [string[], string[]]> = {
+      "providerPreset.matchedVersions": [
+        ["n", "name"],
+        ["more", "name"],
+      ],
+      "prompts.updatedOn": [["day", "month"], ["date"]],
+      "quota.tierLeft": [
+        ["labelSp", "value"],
+        ["label", "value"],
+      ],
+      "quota.tierUsedUp": [["labelSp"], ["label"]],
+      "quota.tierUsed": [
+        ["labelSp", "value"],
+        ["label", "value"],
+      ],
     };
+    const optionalPlaceholders = new Set([
+      "providerForm.modelPlaceholder",
+      "providerForm.smallModelPlaceholder",
+      "providerForm.haikuModelPlaceholder",
+    ]);
     for (const [key, text] of Object.entries(chinese)) {
-      if (text.trim()) expect(english[key].trim(), key).not.toBe("");
-      expect(params(english[key]), key).toEqual(
-        localizedParams[key] ?? params(text),
-      );
+      if (!optionalPlaceholders.has(key)) {
+        expect(text.trim(), `zh: ${key}`).not.toBe("");
+        expect(english[key].trim(), `en: ${key}`).not.toBe("");
+      }
+      const localized = localizedParams[key];
+      if (localized) expect(params(text), key).toEqual(localized[0]);
+      expect(params(english[key]), key).toEqual(localized?.[1] ?? params(text));
     }
   });
 });

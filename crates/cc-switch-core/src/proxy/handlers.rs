@@ -999,6 +999,26 @@ pub async fn handle_responses_websocket() -> (StatusCode, Json<Value>) {
 }
 
 /// 处理 /v1/responses 请求（OpenAI Responses API - Codex CLI 透传）
+pub async fn handle_dsh_responses(
+    State(state): State<ProxyState>,
+    request: axum::extract::Request,
+) -> Result<axum::response::Response, ProxyError> {
+    if !crate::mode::current::mode_state(&AppType::Dsh).is_proxy() {
+        return Err(ProxyError::InvalidRequest(
+            "DeepSeek Harness routing is disabled".into(),
+        ));
+    }
+    handle_responses_for_app(
+        state,
+        request,
+        AppType::Dsh,
+        "DeepSeek Harness",
+        "dsh",
+        ResponsesEndpoint::Responses,
+    )
+    .await
+}
+
 pub async fn handle_responses(
     State(state): State<ProxyState>,
     request: axum::extract::Request,

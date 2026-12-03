@@ -28,9 +28,11 @@ const lastProps = (id: string) =>
     .filter((props) => props.provider.id === id)
     .at(-1);
 const dshAccountStatusMock = vi.fn();
-vi.mock("@/components/providers/DshAccount", () => ({
+vi.mock("@/lib/query/dshAccount", () => ({
   useDshAccountStatus: (enabled: boolean) =>
     enabled ? dshAccountStatusMock() : { data: undefined },
+}));
+vi.mock("@/components/providers/DshAccount", () => ({
   accountName: (status: any, fallback: string) =>
     status.profile?.name ?? fallback,
   DshAccountCard: ({ status }: any) => (

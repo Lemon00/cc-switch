@@ -16,14 +16,14 @@ pub const PRICING_SOURCE_REQUEST: &str = "request";
 
 fn proxy_config_read_app(app_type: &AppType) -> Option<AppType> {
     match app_type {
-        AppType::Claude | AppType::Codex => Some(app_type.clone()),
+        app if app.supports_local_proxy() => Some(app.clone()),
         _ => None,
     }
 }
 
 fn proxy_config_write_app(app_type: &AppType) -> Option<AppType> {
     match app_type {
-        AppType::Claude | AppType::Codex => Some(app_type.clone()),
+        app if app.supports_local_proxy() => Some(app.clone()),
 
         _ => None,
     }
@@ -316,7 +316,7 @@ impl Database {
     ///
     /// 使用与 schema.rs seed 相同的 per-app 默认值
     fn ensure_proxy_config_row_exists(&self, app_type: &AppType) -> Result<(), AppError> {
-        if !matches!(app_type, AppType::Claude | AppType::Codex) {
+        if !app_type.supports_local_proxy() {
             return Err(AppError::InvalidInput(format!(
                 "proxy_config does not support app type {app_type}"
             )));
@@ -328,7 +328,7 @@ impl Database {
         let (retries, fb_timeout, idle_timeout, cb_fail, cb_succ, cb_timeout, cb_rate, cb_min) =
             match app_type {
                 AppType::Claude => (6, 90, 180, 8, 3, 90, 0.7, 15),
-                AppType::Codex => (3, 60, 120, 4, 2, 60, 0.6, 10),
+                AppType::Codex | AppType::Dsh => (3, 60, 120, 4, 2, 60, 0.6, 10),
 
                 _ => unreachable!("validated above"),
             };
@@ -383,7 +383,8 @@ impl Database {
                 streaming_first_byte_timeout, streaming_idle_timeout, non_streaming_timeout,
                 circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
                 circuit_error_rate_threshold, circuit_min_requests
-            ) VALUES ('codex', 3, 60, 120, 600, 4, 2, 60, 0.6, 10)",
+            ) VALUES ('codex', 3, 60, 120, 600, 4, 2, 60, 0.6, 10),
+                     ('dsh', 3, 60, 120, 600, 4, 2, 60, 0.6, 10)",
             [],
         )
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -510,6 +511,35 @@ impl Database {
             }),
             Err(e) => Err(AppError::Database(e.to_string())),
         }
+    }
+
+    /// A single indexed lookup per requested ID within one statement. json_each
+    /// avoids one bind variable per card (and SQLite's parameter limit).
+    pub fn provider_health_badges(
+        &self,
+        app: &AppType,
+        ids: &[String],
+    ) -> Result<Vec<ProviderHealthBadge>, AppError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = serde_json::to_string(ids).map_err(|e| AppError::Database(e.to_string()))?;
+        let conn = lock_conn!(self.conn);
+        let mut stmt = conn.prepare_cached(
+            "SELECT item.value,
+                    CASE WHEN h.provider_id IS NULL THEN 1 ELSE h.is_healthy END,
+                    CASE WHEN h.provider_id IS NULL THEN 0 ELSE h.consecutive_failures END
+             FROM json_each(?1) AS item LEFT JOIN provider_health AS h
+             ON h.app_type = ?2 AND h.provider_id = item.value",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![ids, app], |row| {
+            Ok(ProviderHealthBadge {
+                provider_id: row.get(0)?,
+                is_healthy: row.get(1)?,
+                consecutive_failures: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// 更新Provider健康状态
@@ -1004,7 +1034,7 @@ mod tests {
                 .unwrap();
             rows
         };
-        assert_eq!(apps(), ["claude", "codex"]);
+        assert_eq!(apps(), ["claude", "codex", "dsh"]);
         {
             let conn = db.conn.lock().unwrap();
             conn.execute("DELETE FROM proxy_config WHERE app_type = 'claude'", [])
@@ -1016,7 +1046,7 @@ mod tests {
             .unwrap();
         }
         db.init_proxy_config_rows().await.unwrap();
-        assert_eq!(apps(), ["claude", "codex", "grokbuild"]);
+        assert_eq!(apps(), ["claude", "codex", "dsh", "grokbuild"]);
         let retries: i64 = db
             .conn
             .lock()

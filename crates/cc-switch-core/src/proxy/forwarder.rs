@@ -1295,6 +1295,16 @@ impl RequestForwarder {
         } = *attempt;
         *codex_upstream_format_out = None;
         self.set_last_outbound_model(None);
+        let native_models = provider
+            .settings_config
+            .get("models")
+            .and_then(Value::as_object);
+        let dsh_provider = if *app_type == AppType::Dsh {
+            Some(super::providers::dsh_responses_upstream(provider)?)
+        } else {
+            None
+        };
+        let provider = dsh_provider.as_ref().unwrap_or(provider);
         // 使用适配器提取 base_url
         let base_url = adapter.extract_base_url(provider)?;
 
@@ -1308,13 +1318,14 @@ impl RequestForwarder {
         // Codex upstream conversion mode — computed early because the [1m]-suffix strip
         // below must be skipped on the Anthropic path (the marker has to survive to
         // catalog matching and to the transform's own strip+beta detection).
-        let codex_responses_to_chat = matches!(app_type, AppType::Codex)
+        let responses_client = matches!(app_type, AppType::Codex | AppType::Dsh);
+        let codex_responses_to_chat = responses_client
             && super::providers::should_convert_codex_responses_to_chat(provider, endpoint);
         let codex_responses_to_gemini = matches!(app_type, AppType::Codex)
             && super::providers::codex::should_convert_codex_responses_to_gemini(
                 provider, endpoint,
             );
-        let codex_responses_to_anthropic = matches!(app_type, AppType::Codex)
+        let codex_responses_to_anthropic = responses_client
             && (codex_responses_to_gemini
                 || super::providers::should_convert_codex_responses_to_anthropic(
                     provider, endpoint,
@@ -1384,6 +1395,19 @@ impl RequestForwarder {
             // 那家时，换成它自己的模型。
             if self.maps_codex_failover_model(app_type, endpoint) {
                 super::model_mapper::map_codex_failover_model(mapped_body, provider)
+            } else if *app_type == AppType::Dsh && self.failover_chain {
+                let mut mapped_body = mapped_body;
+                if let Some(models) = native_models {
+                    if !mapped_body["model"]
+                        .as_str()
+                        .is_some_and(|id| models.contains_key(id))
+                    {
+                        if let Some(first) = models.keys().next() {
+                            mapped_body["model"] = Value::String(first.clone());
+                        }
+                    }
+                }
+                mapped_body
             } else {
                 mapped_body
             }
@@ -1423,21 +1447,20 @@ impl RequestForwarder {
         if codex_responses_to_gemini && !self.keeps_resolved_model() {
             super::providers::apply_codex_upstream_model(provider, &mut mapped_body);
         }
-        let codex_upstream_format = if matches!(app_type, AppType::Codex)
-            && super::providers::is_codex_responses_endpoint(endpoint)
-        {
-            Some(if codex_responses_to_gemini {
-                CodexUpstreamFormat::Gemini
-            } else if codex_responses_to_anthropic {
-                CodexUpstreamFormat::Anthropic
-            } else if codex_responses_to_chat {
-                CodexUpstreamFormat::ChatCompletions
+        let codex_upstream_format =
+            if responses_client && super::providers::is_codex_responses_endpoint(endpoint) {
+                Some(if codex_responses_to_gemini {
+                    CodexUpstreamFormat::Gemini
+                } else if codex_responses_to_anthropic {
+                    CodexUpstreamFormat::Anthropic
+                } else if codex_responses_to_chat {
+                    CodexUpstreamFormat::ChatCompletions
+                } else {
+                    CodexUpstreamFormat::NativeResponses
+                })
             } else {
-                CodexUpstreamFormat::NativeResponses
-            })
-        } else {
-            None
-        };
+                None
+            };
         *codex_upstream_format_out = codex_upstream_format;
 
         {}

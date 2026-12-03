@@ -38,7 +38,7 @@ pub async fn add_to_failover_queue(
     app_type: String,
     provider_id: String,
 ) -> Result<(), String> {
-    queue::add(&state, &app_type, &provider_id)?;
+    queue::add(&state, &app_type, &provider_id).await?;
     crate::tray::refresh_tray_menu(&app);
     Ok(())
 }

@@ -137,8 +137,6 @@ export function SessionManagerPage({
 }: SessionManagerPageProps) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
-  const { data, isLoading, isError, error, refetch } = useSessionsQuery();
-  const sessions = useMemo(() => data ?? [], [data]);
   const { data: settings } = useSettingsQuery();
   const [appFilter, setAppFilter] = useState<AppFilter>(
     isSessionAppId(appId) ? appId : "claude",
@@ -182,6 +180,15 @@ export function SessionManagerPage({
     const visible = { ...DEFAULT_VISIBLE_APPS, ...settings?.visibleApps };
     return SESSION_APP_IDS.filter((app) => visible[app] || app === appFilter);
   }, [settings?.visibleApps, appFilter]);
+  const {
+    data: sessions,
+    isLoading,
+    isError,
+    error,
+    refetch,
+    failedProviders,
+    pendingProviders,
+  } = useSessionsQuery(availableApps, appFilter);
   const scopedSessions = useMemo(
     () =>
       sessions.filter((session) =>
@@ -215,7 +222,10 @@ export function SessionManagerPage({
     [trimmedQuery, expanded],
   );
   const matches = useMemo(
-    () => sortSessionsByTime(searchSessions(query)),
+    () =>
+      query.trim()
+        ? sortSessionsByTime(searchSessions(query))
+        : searchSessions(query),
     [searchSessions, query],
   );
   const unknownLabel = t("sessionManager.unknownDirectory", {
@@ -520,8 +530,8 @@ export function SessionManagerPage({
       return next;
     });
   };
-  const refreshList = async () => {
-    const result = await refetch();
+  const refreshList = async (onlyFailed = false) => {
+    const result = await refetch(onlyFailed);
     if (result.error) {
       toast.error(
         t("sessionManager.listRefreshFailed", {
@@ -569,6 +579,18 @@ export function SessionManagerPage({
   const noSessionsLabel = t("sessionManager.noSessionsCount", {
     defaultValue: "无会话",
   });
+  const sourceCountLabel = (id: string, count: number) => {
+    const partial = [...failedProviders, ...pendingProviders].some(
+      (p) => id === "all" || p === id,
+    );
+    return partial
+      ? count
+        ? `${count}+`
+        : "—"
+      : count || id === "all"
+        ? String(count)
+        : noSessionsLabel;
+  };
   // ─── 列表行 ────────────────────────────────────────────────────────────
   const renderRow = (session: SessionMeta, bordered: boolean) => {
     const key = getSessionKey(session);
@@ -1019,9 +1041,7 @@ export function SessionManagerPage({
                       : appName(appFilter)}
                   </span>
                   <span className="text-caption font-normal tabular-nums text-fg-2">
-                    {currentCount || appFilter === "all"
-                      ? currentCount
-                      : noSessionsLabel}
+                    {sourceCountLabel(appFilter, currentCount)}
                   </span>
                   <ChevronDown
                     aria-hidden="true"
@@ -1048,7 +1068,7 @@ export function SessionManagerPage({
                   label={t("sessionManager.allApps", {
                     defaultValue: "全部应用",
                   })}
-                  count={String(totalCount)}
+                  count={sourceCountLabel("all", totalCount)}
                   onSelect={() => setAppFilter("all")}
                 />
                 <DropdownMenuSeparator />
@@ -1068,7 +1088,7 @@ export function SessionManagerPage({
                         />
                       }
                       label={APP_DISPLAY_NAME[app]}
-                      count={count ? String(count) : noSessionsLabel}
+                      count={sourceCountLabel(app, count)}
                       onSelect={() => setAppFilter(app)}
                     />
                   );
@@ -1190,13 +1210,29 @@ export function SessionManagerPage({
             </div>
           )}
 
+          {isError && matches.length > 0 && (
+            <p role="alert" className="mx-6 mt-3 text-caption">
+              {t("sessionManager.listRefreshFailed")} (
+              {failedProviders
+                .filter((p) => appFilter === "all" || p === appFilter)
+                .join(", ")}
+              ): {extractErrorMessage(error)}{" "}
+              <button
+                type="button"
+                className={linkButton}
+                onClick={() => void refreshList(true)}
+              >
+                {t("common.retry", { defaultValue: "重试" })}
+              </button>
+            </p>
+          )}
           {isLoading ? (
             <div className="flex flex-1 items-center justify-center text-body text-fg-2">
               {t("sessionManager.loadingSessions", {
                 defaultValue: "加载会话中...",
               })}
             </div>
-          ) : isError && sessions.length === 0 ? (
+          ) : isError && matches.length === 0 ? (
             <div role="alert" className="mx-6 mt-3">
               <Notice
                 tone="danger"
@@ -1210,7 +1246,7 @@ export function SessionManagerPage({
               <Button
                 variant="neutral"
                 size="regular"
-                onClick={() => void refreshList()}
+                onClick={() => void refreshList(true)}
               >
                 {t("common.retry", { defaultValue: "重试" })}
               </Button>

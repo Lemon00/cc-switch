@@ -17,7 +17,32 @@ import { claudeLoginQueryKeys } from "./providerCache";
 import { proxyKeys } from "./proxy";
 import { nativeIdentityQueryKeys } from "./subscriptionKeys";
 /** UI 和托盘应用 Profile 共用同一份失效清单。旧事件无 scope 时刷新所有受支持分组。 */
-export async function invalidateProfileCaches(
+const profileChanges = new WeakMap<QueryClient, Map<string, Promise<void>>>();
+
+export function invalidateProfileCaches(
+  queryClient: QueryClient,
+  scope?: ProfileScope,
+  changeId?: string,
+): Promise<void> {
+  if (!changeId) return refreshProfileCaches(queryClient, scope);
+  let changes = profileChanges.get(queryClient);
+  if (!changes) {
+    changes = new Map();
+    profileChanges.set(queryClient, changes);
+  }
+  const key = JSON.stringify([scope, changeId]);
+  const existing = changes.get(key);
+  if (existing) return existing;
+  const refresh = refreshProfileCaches(queryClient, scope).catch((error) => {
+    changes.delete(key);
+    throw error;
+  });
+  changes.set(key, refresh);
+  if (changes.size > 128) changes.delete(changes.keys().next().value!);
+  return refresh;
+}
+
+async function refreshProfileCaches(
   queryClient: QueryClient,
   scope?: ProfileScope,
 ) {
@@ -31,7 +56,8 @@ export async function invalidateProfileCaches(
     ...[
       ["profiles"],
       ["mcp", "all"],
-      ["skills"],
+      ["skills", "installed"],
+      ["skills", "unmanaged"],
       ["prompts"],
       proxyKeys.takeoverStatus,
       proxyKeys.status,
@@ -150,8 +176,21 @@ export const useApplyProfileMutation = () => {
   const queryClient = useQueryClient();
   const { t } = useTranslation();
   return useMutation({
-    mutationFn: ({ id, scope }: { id: string; scope: ProfileScope }) =>
-      profilesApi.apply(id, scope),
+    mutationFn: async ({ id, scope }: { id: string; scope: ProfileScope }) => {
+      const changeId = crypto.randomUUID();
+      try {
+        return await profilesApi.apply(id, scope, changeId);
+      } finally {
+        try {
+          await invalidateProfileCaches(queryClient, scope, changeId);
+        } catch (error) {
+          console.error(
+            "Failed to refresh state after applying profile",
+            error,
+          );
+        }
+      }
+    },
     onSuccess: (warnings) => {
       if (warnings.length > 0) {
         toast.warning(
@@ -164,12 +203,6 @@ export const useApplyProfileMutation = () => {
       } else {
         toast.success(t("profiles.applySuccess"), { closeButton: true });
       }
-    },
-    // Applying a profile writes several resources before the final current-ID
-    // commit. An error can therefore still leave changes that must be read back.
-    onSettled: async (_warnings, _error, { scope }) => {
-      await invalidateProfileCaches(queryClient, scope);
-      await updateTrayMenuSafely();
     },
     onError: (error: Error) => {
       const detail = extractErrorMessage(error) || t("common.unknown");

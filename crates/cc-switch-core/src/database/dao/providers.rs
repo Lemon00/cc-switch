@@ -13,7 +13,7 @@ mod tests;
 
 #[path = "providers_row.rs"]
 mod row;
-use row::ProviderRow;
+pub(super) use row::ProviderRow;
 
 type OmoProviderRow = (
     String,
@@ -27,12 +27,6 @@ type OmoProviderRow = (
 );
 
 pub(super) const PROVIDER_SELECT: &str = "SELECT id, name, settings_config, website_url, category, created_at, sort_index, notes, icon, icon_color, meta, in_failover_queue FROM providers";
-
-/// 按 [`PROVIDER_SELECT`] 的列序（`id, name, settings_config, website_url, category, created_at, sort_index, notes, icon,
-/// icon_color, meta, in_failover_queue`）读一行供应商。
-pub(super) fn row_to_provider(row: &rusqlite::Row<'_>) -> rusqlite::Result<Provider> {
-    ProviderRow::read(row)?.decode()
-}
 
 impl Database {
     /// Detach Codex providers bound to these deleted local accounts, atomically.

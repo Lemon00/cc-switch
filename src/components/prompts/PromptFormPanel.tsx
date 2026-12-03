@@ -81,7 +81,10 @@ const PromptFormPanel: React.FC<PromptFormPanelProps> = ({
     saving,
     onClose,
   );
-  const bodyBytes = utf8Bytes(content);
+  const [bodyBytes, bodyChars] = React.useMemo(
+    () => [utf8Bytes(content), charCount(content)],
+    [content],
+  );
   const nameError = !name.trim() ? t("prompts.nameRequired") : "";
   const showNameError = attempted && Boolean(nameError);
   const handleSave = async () => {
@@ -131,7 +134,7 @@ const PromptFormPanel: React.FC<PromptFormPanelProps> = ({
       ? t("prompts.saveAndOverwrite", { file: fileName })
       : t("common.save");
   const countText = t("prompts.charCount", {
-    chars: charCount(content).toLocaleString(),
+    chars: bodyChars.toLocaleString(),
     size: formatSize(bodyBytes),
   });
   const nameHintId = `${baseId}-name-hint`;

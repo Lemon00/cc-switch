@@ -124,6 +124,144 @@ pub fn credentials_path() -> PathBuf {
     data_dir().join(".credentials.yaml")
 }
 
+pub(crate) const ROUTER_ID: &str = "cc-switch-router";
+const ROUTER_KEY_REF: &str = "CC_SWITCH_DSH_CC_SWITCH_ROUTER";
+
+fn is_router_node(id: &str, node: &Yaml) -> bool {
+    id == ROUTER_ID
+        && node["apiKeyEnv"].as_str() == Some(ROUTER_KEY_REF)
+        && node["baseURL"]
+            .as_str()
+            .is_some_and(|url| url.ends_with("/dsh/v1"))
+}
+
+pub(crate) fn router_present() -> bool {
+    target_paths().iter().any(|path| {
+        read_text(path)
+            .and_then(|text| existing_provider_node(&text, ROUTER_ID))
+            .is_ok_and(|node| node.is_some_and(|node| is_router_node(ROUTER_ID, &node)))
+    })
+}
+
+pub(crate) fn write_router(
+    db: &crate::database::Database,
+    op: &str,
+    config: Option<&Value>,
+    target: crate::mode::state::PendingTarget,
+) -> Result<(), AppError> {
+    use crate::live::engine::{digest, LiveFile};
+    use crate::live::patch::{Guarded, WholeFile};
+    use crate::mode::operation::{AppWrite, FileChange};
+
+    // Recover before reading the native files. Once publication begins, keep
+    // files and state in the same journal instead of rolling back only YAML.
+    let write = AppWrite::begin(db, "dsh")?;
+    if config.is_some() {
+        ensure_providers_not_shadowed(&home_patch_path())?;
+    }
+    let paths: Vec<_> = target_paths()
+        .into_iter()
+        .filter(|path| config.is_some() || path.exists())
+        .collect();
+    if paths.is_empty() {
+        return write.run(op, &[], target).map(|_| ());
+    }
+    let mut files = vec![credentials_path()];
+    files.extend(paths.iter().cloned());
+    let mut lock_order: Vec<_> = files.iter().collect();
+    lock_order.sort();
+    let _guards: Vec<_> = lock_order
+        .into_iter()
+        .map(|path| FileLock::acquire(path))
+        .collect::<Result<_, _>>()?;
+    let previous: Vec<_> = files
+        .iter()
+        .map(|path| read_config_bytes(path))
+        .collect::<Result<_, _>>()?;
+    let texts: Vec<_> = files
+        .iter()
+        .zip(&previous)
+        .map(|(path, bytes)| {
+            String::from_utf8(bytes.clone().unwrap_or_default()).map_err(|error| {
+                AppError::io(
+                    path,
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+                )
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let next = (|| {
+        let mut credentials = credential_document_from(&texts[0])?;
+        let key = &credentials["refs"][ROUTER_KEY_REF];
+        let token = crate::live::project::claude::PROXY_TOKEN_PLACEHOLDER;
+        let (credentials_text, native) = if let Some(config) = config {
+            if !key.is_null() && key.as_str() != Some(token) {
+                return Err(AppError::Conflict(format!(
+                    "DeepSeek Harness credential {ROUTER_KEY_REF} already exists"
+                )));
+            }
+            let (text, node) = native_provider(ROUTER_ID, config, &texts[0])?;
+            (text, Some(node))
+        } else if key.as_str() == Some(token) {
+            credentials["refs"]
+                .as_mapping_mut()
+                .unwrap()
+                .remove(Yaml::from(ROUTER_KEY_REF));
+            (
+                serde_yaml::to_string(&credentials)
+                    .map_err(|error| AppError::Config(error.to_string()))?,
+                None,
+            )
+        } else {
+            (texts[0].clone(), None)
+        };
+        let mut next = vec![credentials_text];
+        for (path, text) in paths.iter().zip(&texts[1..]) {
+            if existing_provider_node(text, ROUTER_ID)?
+                .is_some_and(|node| !is_router_node(ROUTER_ID, &node))
+            {
+                if native.is_none() {
+                    next.push(text.clone());
+                    continue;
+                }
+                return Err(AppError::Conflict(format!(
+                    "DeepSeek Harness provider '{ROUTER_ID}' already exists in {}",
+                    path.display()
+                )));
+            }
+            let updated = update_provider(text, ROUTER_ID, native.clone(), false)?;
+            next.push(match &native {
+                Some(node) => restore_headless_credentials(path, &updated, node, &next[0])?,
+                None => updated,
+            });
+        }
+        Ok(next)
+    })()
+    .map_err(|error| name_invalid_profile(&files, &texts, error))?;
+    let patches: Vec<_> = previous
+        .iter()
+        .zip(&texts)
+        .zip(next)
+        .map(|((before, text), next)| Guarded {
+            expected_pre: digest(before.as_deref()),
+            then: if text == &next && before.is_none() {
+                WholeFile::Delete
+            } else {
+                WholeFile::Write(next.into_bytes())
+            },
+        })
+        .collect();
+    let changes: Vec<_> = files
+        .into_iter()
+        .zip(&patches)
+        .map(|(path, patch)| FileChange {
+            file: LiveFile::private(path),
+            patch,
+        })
+        .collect();
+    write.run(op, &changes, target).map(|_| ())
+}
+
 fn read_text(path: &Path) -> Result<String, AppError> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(text),
@@ -735,6 +873,9 @@ fn get_providers_from(
         let id = key
             .as_str()
             .ok_or_else(|| AppError::Config("Invalid DeepSeek Harness provider id".into()))?;
+        if is_router_node(id, native) {
+            continue;
+        }
         let mut config: Value = serde_json::to_value(native).map_err(|_| {
             AppError::Config(format!(
                 "Provider '{id}' contains dynamic YAML; edit it in DeepSeek Harness"
@@ -932,6 +1073,11 @@ pub fn save_and_commit<T>(
     create: bool,
     commit: impl FnOnce() -> Result<T, AppError>,
 ) -> Result<T, AppError> {
+    if id == ROUTER_ID && router_present() {
+        return Err(AppError::Conflict(format!(
+            "'{ROUTER_ID}' is managed by CC Switch routing"
+        )));
+    }
     if config.is_some() {
         ensure_providers_not_shadowed(&home_patch_path())?;
     }

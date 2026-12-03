@@ -979,6 +979,7 @@
     "toolDiagnoseNoConflict": "未发现安装冲突",
     "toolDiagnoseConflicts": "{{count}} 个工具有多处安装，冲突列表已在对应行展开",
     "toolDiagnoseFailed": "诊断失败",
+    "toolUpgradePreflightFailed": "未开始升级：无法核实安装目标，请重试。",
     "toolUpgradeConfirmTitle": "确认升级位置",
     "toolUpgradeConfirmHint": "检测到多处安装。本次升级不会全部更新，具体作用的位置以下方各项为准。",
     "toolUpgradeWillRun": "将执行：",
@@ -3024,6 +3025,8 @@
       "syncSymlinkDesc": "Windows 需要开启开发者模式",
       "syncCopy": "只用复制",
       "syncCopyDesc": "占用更多空间，更新后会重新复制",
+      "moveConfirmUnknown": "把已安装的 Skill 移到 {{path}}？",
+      "moveHintUnknown": "暂时无法确认数量。切换位置会移动已安装的 Skill。",
       "moveHint": "切换位置会把 {{count}} 个 Skill 移动过去。"
     },
     "updatesIncomplete": "没有发现更新，但有 {{count}} 个仓库没有读到"
@@ -3800,6 +3803,7 @@
     "queueMoved": "{{name}} 移到第 {{position}} 位。",
     "status": {
       "directLead": "直连生效中 · 直接连接",
+      "dshNative": "在 Harness 中选择供应商",
       "routeLead": "路由生效中",
       "byQueue": "按队列",
       "stackLead": "聚合生效中 · 默认",
@@ -3843,6 +3847,8 @@
       "officialOption": "{{name}}（官方）",
       "stackOfficialNote": "如果你在用官方订阅，请把官方账号设为默认供应商。",
       "routeNoteFile": "会改写 {{file}} 里的地址和密钥；真实密钥留在 CC Switch 里，其他设置不动。",
+      "dshRouter": "在 DeepSeek Harness 的模型列表里选择 CC Switch 下的模型才会走代理。原有供应商和 DeepSeek 账号仍然直连。",
+      "dshExit": "将移除 CC Switch 的模型入口，保留原有供应商和 DeepSeek 账号。如正在使用代理模型，请重新选择直连模型。",
       "routeNoteSwitch": "之后在「路由」页签里换供应商，不再改写配置文件。",
       "routeNoteKeepRunning": "CC Switch 需要保持运行；退出时自动写回直连，下次启动再接上。",
       "desktopRouteNoteRestart": "{{app}} 只在启动时读配置，确认后要重启 {{app}} 才生效。",

@@ -16,9 +16,7 @@ use tokio::sync::mpsc::{channel, Receiver, Sender};
 use crate::database::Database;
 use crate::error::AppError;
 use crate::events::EventSink;
-use crate::services::sync_protocol::{
-    run_with_sync_lock, should_trigger_auto_sync_for_table, AUTO_SYNC_TABLES,
-};
+use crate::services::sync_protocol::{run_with_sync_lock, should_trigger_auto_sync_for_table};
 use crate::services::{s3_auto_sync, webdav_auto_sync};
 use crate::settings::WebDavSyncStatus;
 
@@ -31,8 +29,10 @@ pub struct AutoSyncDatabaseObserver;
 
 impl crate::database::changes::DatabaseChangeObserver for AutoSyncDatabaseObserver {
     fn table_changed(&self, table: &str) {
-        notify_db_changed::<webdav_auto_sync::WebDavAutoSync>(table);
-        notify_db_changed::<s3_auto_sync::S3AutoSync>(table);
+        if should_trigger_auto_sync_for_table(table) {
+            notify_dirty::<webdav_auto_sync::WebDavAutoSync>(table);
+            notify_dirty::<s3_auto_sync::S3AutoSync>(table);
+        }
     }
 
     fn database_replaced(&self) {
@@ -143,7 +143,7 @@ fn retry_delay(attempt: u32) -> Duration {
     Duration::from_millis((base + jitter).min(MAX_RETRY_DELAY_MS))
 }
 
-/// While alive, DB changes don't queue an auto upload for backend `B`.
+/// Suppress the replacement notification from this backend's serialized restore, not independent row writes.
 pub struct SuppressionGuard<B: AutoSyncBackend>(PhantomData<B>);
 
 impl<B: AutoSyncBackend> SuppressionGuard<B> {
@@ -253,21 +253,25 @@ async fn run_auto_sync_upload<B: AutoSyncBackend>(
 }
 
 /// After a full-database replace (import/restore), SQLite hooks do not run.
-/// Mark cloud sync pending for every syncable table on both backends.
+/// Each worker uploads a whole snapshot; one dirty generation per backend is enough.
 pub fn notify_all_syncable_tables_changed() {
-    for table in AUTO_SYNC_TABLES {
-        notify_db_changed::<webdav_auto_sync::WebDavAutoSync>(table);
-        notify_db_changed::<s3_auto_sync::S3AutoSync>(table);
+    notify_replacement::<webdav_auto_sync::WebDavAutoSync>();
+    notify_replacement::<s3_auto_sync::S3AutoSync>();
+}
+
+fn notify_replacement<B: AutoSyncBackend>() {
+    if !is_suppressed::<B>() {
+        notify_dirty::<B>("database-replaced");
     }
 }
 
 pub fn notify_db_changed<B: AutoSyncBackend>(table: &str) {
-    if is_suppressed::<B>() {
-        return;
+    if should_trigger_auto_sync_for_table(table) {
+        notify_dirty::<B>(table);
     }
-    if !should_trigger_auto_sync_for_table(table) {
-        return;
-    }
+}
+
+fn notify_dirty<B: AutoSyncBackend>(table: &str) {
     if load_if_auto_sync::<B>().is_none() {
         return;
     }
@@ -425,6 +429,25 @@ mod tests {
             }
             Ok(serde_json::Value::Null)
         }
+    }
+
+    #[test]
+    #[serial]
+    fn restore_suppresses_only_its_replacement_not_concurrent_user_writes() {
+        let _home = IsolatedHome::new();
+        RETRY_ENABLED.store(true, Ordering::SeqCst);
+        let generation = || RETRY_STATE.pending.lock().unwrap().generation;
+        let before = generation();
+        let guard = super::SuppressionGuard::<RetryBackend>::new();
+        super::notify_replacement::<RetryBackend>();
+        super::notify_db_changed::<RetryBackend>("proxy_request_logs");
+        assert_eq!(generation(), before);
+        super::notify_db_changed::<RetryBackend>("providers");
+        assert_eq!(generation(), before + 1);
+        drop(guard);
+        super::notify_replacement::<RetryBackend>();
+        assert_eq!(generation(), before + 2);
+        assert!(super::pending_marker::<RetryBackend>().exists());
     }
 
     #[tokio::test]

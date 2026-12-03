@@ -1,4 +1,4 @@
-import { DSH_ACCOUNT_STATUS_KEY } from "@/components/providers/DshAccount";
+import { DSH_ACCOUNT_STATUS_KEY } from "@/lib/query/dshAccount";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import {
@@ -9,13 +9,7 @@ import {
 import { RefreshCw } from "lucide-react";
 import { useTranslation } from "react-i18next";
 /** 授权中心各组账号行的额度缓存：`[服务, "quota", 账号]` */
-const QUOTA_SERVICES = new Set([
-  "claude_official",
-
-  "codex_oauth",
-
-  "agy_oauth",
-]);
+const QUOTA_SERVICES = new Set(["claude_official", "codex_oauth", "agy_oauth"]);
 function isAccountQuotaQuery({ queryKey }: Query): boolean {
   const [service, kind] = queryKey;
   if (service === DSH_ACCOUNT_STATUS_KEY[0]) return true;

@@ -50,36 +50,17 @@ pub async fn start_mcp_connectivity_checks(
     server_ids: Vec<String>,
     on_result: tauri::ipc::Channel<crate::services::mcp_connectivity::ConnectivityResult>,
 ) -> Result<String, String> {
-    let servers = run_db_task(&state, |state| {
-        McpService::get_all_servers(state).map_err(|e| e.to_string())
+    let selected = run_db_task(&state, move |state| {
+        state
+            .db
+            .get_mcp_servers_by_ids(server_ids)
+            .map_err(|e| e.to_string())
     })
     .await?;
-    let selected = select_connectivity_servers(&servers, server_ids)?;
     Ok(crate::services::mcp_connectivity::start_checks(
         selected,
         move |result| on_result.send(result).is_ok(),
     ))
-}
-
-fn select_connectivity_servers(
-    servers: &IndexMap<String, McpServer>,
-    ids: Vec<String>,
-) -> Result<Vec<McpServer>, String> {
-    let mut seen = std::collections::HashSet::new();
-    let mut selected = Vec::new();
-    for id in ids {
-        if !seen.insert(id.clone()) {
-            continue;
-        }
-        // Never silently omit a requested row: the page would wait forever for its result.
-        selected.push(
-            servers
-                .get(&id)
-                .cloned()
-                .ok_or_else(|| format!("MCP 服务器 '{id}' 不存在或无法读取，请刷新后重试"))?,
-        );
-    }
-    Ok(selected)
 }
 
 #[tauri::command]
@@ -315,6 +296,21 @@ pub async fn get_unreadable_mcp_servers(
     .await
 }
 
+/// The notice promises not to edit native files, even if its snapshot is stale.
+#[tauri::command]
+pub async fn delete_unreadable_mcp_server(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
+    run_db_task(&state, move |state| {
+        state
+            .db
+            .delete_unreadable_mcp_server(&id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn upsert_mcp_server(
     state: State<'_, AppState>,
@@ -429,22 +425,6 @@ mod tests {
             .expect("finished task releases the app lock");
             assert!(locked, "dropping the waiter must not release the app lock");
         });
-    }
-
-    #[test]
-    fn connectivity_selection_rejects_missing_rows_and_deduplicates() {
-        let server: McpServer = serde_json::from_value(serde_json::json!({"id":"fixture", "name":"fixture", "server":{"command":"echo"}, "apps":{}})).unwrap();
-        let servers = IndexMap::from([("fixture".into(), server)]);
-        assert_eq!(
-            select_connectivity_servers(&servers, vec!["fixture".into(), "fixture".into()])
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(
-            select_connectivity_servers(&servers, vec!["fixture".into(), "missing".into()])
-                .is_err()
-        );
     }
 
     #[test]

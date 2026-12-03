@@ -5297,6 +5297,12 @@ impl ProviderService {
         editor: Option<EditorSave>,
         expected: Option<&Provider>,
     ) -> Result<bool, AppError> {
+        let _script_identity = state
+            .usage_cache
+            .script_identity_change(&app_type, &provider.id);
+        let _original_script_identity = original_id
+            .filter(|id| *id != provider.id)
+            .map(|id| state.usage_cache.script_identity_change(&app_type, id));
         match (app_type, editor) {
             (AppType::Claude, Some(editor))
                 if original_id.is_none_or(|original| original == provider.id) =>
@@ -5549,7 +5555,15 @@ impl ProviderService {
         provider: Provider,
         expected: Option<&Provider>,
     ) -> Result<bool, AppError> {
-        let _native_guard = lock_native_provider_operations(state, &app_type);
+        let _identity = state.usage_cache.subscription_identity_change(&app_type);
+        let _script_identity = state
+            .usage_cache
+            .script_identity_change(&app_type, &provider.id);
+        let _original_script_identity = original_id
+            .filter(|id| *id != provider.id)
+            .map(|id| state.usage_cache.script_identity_change(&app_type, id));
+        let _native_guard =
+            (!app_type.has_route_mode()).then(|| lock_native_provider_operations(state, &app_type));
         let mut provider = provider;
 
         let original_id = original_id.unwrap_or(provider.id.as_str()).to_string();
@@ -5584,6 +5598,14 @@ impl ProviderService {
         Self::normalize_usage_script_credential_overrides(&app_type, &mut provider);
 
         if provider_id_changed {
+            if app_type == AppType::Dsh
+                && (crate::mode::current::mode_state(&app_type).routes_to(&original_id)
+                    || crate::mode::stack::is_member(&app_type, &original_id)?)
+            {
+                return Err(AppError::Message(
+                    "Remove the provider from routing and aggregation before renaming it".into(),
+                ));
+            }
             if !app_type.is_additive_mode() {
                 return Err(AppError::Message(
                     "Only additive-mode providers support changing provider key".to_string(),
@@ -5705,13 +5727,15 @@ impl ProviderService {
             Self::set_provider_live_config_managed(&mut provider, live_config_managed);
 
             if matches!(app_type, AppType::Dsh) {
-                return Self::save_native_provider(
+                Self::save_native_provider(
                     state,
                     &app_type,
                     &provider,
                     live_config_managed,
                     false,
-                );
+                )?;
+                Self::resync_proxy_for_saved_row(state, &app_type, &provider)?;
+                return Ok(true);
             }
 
             let previous = existing_provider.clone();
@@ -5848,16 +5872,33 @@ impl ProviderService {
     }
 
     pub fn delete(state: &AppState, app_type: AppType, id: &str) -> Result<(), AppError> {
+        let _script_identity = state.usage_cache.script_identity_change(&app_type, id);
         let _native_guard = lock_native_provider_operations(state, &app_type);
         if !app_type.capabilities().live_providers {
             let _guard = crate::mode::controller::lock_settled_blocking(state, &app_type)?;
             return state.db.delete_provider(&app_type, id);
+        }
+        if matches!(app_type, AppType::Dsh) {
+            // The native guard already holds the app operation lock. Finish any
+            // published switch before deciding whether this row is still used.
+            crate::mode::operation::settle(&state.db, app_type.as_str())?;
+            if crate::mode::current::mode_state(&app_type).routes_to(id) {
+                return Err(AppError::Message(
+                    "Switch the active route before deleting this provider".into(),
+                ));
+            }
         }
         if state.db.get_unreadable_provider(&app_type, id)?.is_some() {
             return Self::delete_unreadable(state, &app_type, id);
         }
 
         if matches!(app_type, AppType::Dsh) {
+            if crate::mode::stack::is_member(&app_type, id)? {
+                crate::block_on(crate::mode::controller::set_stack_member_locked(
+                    state, &app_type, id, false,
+                ))
+                .map_err(AppError::Message)?;
+            }
             return crate::dsh_config::save_and_commit(id, None, false, || {
                 state.db.delete_provider(&app_type, id)
             });
@@ -6053,6 +6094,7 @@ impl ProviderService {
                 app_type.as_str()
             )));
         }
+        let _identity = state.usage_cache.subscription_identity_change(&app_type);
         let app = app_type.as_str().to_string();
         let result = Self::switch_inner(state, app_type, id);
         match &result {
@@ -6105,6 +6147,18 @@ impl ProviderService {
         let providers = &rows.readable;
 
         if matches!(app_type, AppType::Dsh) {
+            if crate::mode::current::is_proxy(&app_type) {
+                crate::mode::controller::reject_unsupported_official(&app_type, _provider)
+                    .map_err(AppError::Message)?;
+                let route = crate::block_on(crate::mode::controller::switch_route_locked(
+                    state, &app_type, _provider,
+                ))
+                .map_err(AppError::Message)?;
+                return Ok(SwitchResult {
+                    route: Some(route),
+                    ..Default::default()
+                });
+            }
             let mut provider = _provider.clone();
             Self::set_provider_live_config_managed(&mut provider, true);
             crate::dsh_config::save_and_commit(
@@ -6813,6 +6867,13 @@ impl ProviderService {
         provider_id: &str,
     ) -> Result<UsageResult, AppError> {
         usage::query_usage(state, app_type, provider_id).await
+    }
+
+    pub async fn query_usage_for_provider(
+        app_type: &AppType,
+        provider: &Provider,
+    ) -> Result<UsageResult, AppError> {
+        usage::query_usage_for_provider(app_type, provider).await
     }
 
     /// Test usage script (re-export)

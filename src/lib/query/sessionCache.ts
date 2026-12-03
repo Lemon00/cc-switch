@@ -1,5 +1,8 @@
 import type { QueryClient } from "@tanstack/react-query";
-import type { DeleteSessionOptions } from "@/lib/api/sessions";
+import type {
+  DeleteSessionOptions,
+  SessionSourceScan,
+} from "@/lib/api/sessions";
 import type { SessionMeta } from "@/types";
 import { sessionKeys } from "./sessions";
 
@@ -25,16 +28,29 @@ export async function removeDeletedSessions(
   const sources = new Set(
     deleted.map((session) => sourceKey(session.providerId, session.sourcePath)),
   );
-  await client.cancelQueries({ queryKey: ["sessions"], exact: true });
+  await client.cancelQueries({ queryKey: ["sessions"] });
   const removed: SessionMeta[] = [];
-  client.setQueryData<SessionMeta[]>(["sessions"], (current) =>
-    current?.filter((session) => {
+  const seen = new Set<string>();
+  const filter = (rows: SessionMeta[]) =>
+    rows.filter((session) => {
       if (session.sourcePath != null && ids.has(sessionKey(session))) {
-        removed.push(session);
+        const key = sessionKey(session);
+        if (!seen.has(key)) {
+          seen.add(key);
+          removed.push(session);
+        }
         return false;
       }
       return true;
-    }),
+    });
+  client.setQueriesData<SessionMeta[] | SessionSourceScan>(
+    { queryKey: ["sessions"] },
+    (current) =>
+      !current
+        ? current
+        : Array.isArray(current)
+          ? filter(current)
+          : { ...current, sessions: filter(current.sessions) },
   );
   // One pass for the whole batch; removeQueries also cancels pending body reads.
   client.removeQueries({

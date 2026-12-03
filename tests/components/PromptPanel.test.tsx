@@ -13,6 +13,7 @@ import PromptPanel, {
   type PromptPanelProps,
 } from "@/components/prompts/PromptPanel";
 import { promptsApi, type AppId, type Prompt } from "@/lib/api";
+import type { PromptMutationReceipt } from "@/lib/api/prompts";
 const mocks = vi.hoisted(() => ({
   state: {
     prompts: {} as Record<string, Prompt>,
@@ -194,7 +195,28 @@ describe("PromptPanel", () => {
     mocks.deletePrompt.mockReset();
     mocks.deletePrompt.mockResolvedValue(true);
     mocks.toggleEnabled.mockReset();
-    mocks.toggleEnabled.mockResolvedValue(true);
+    mocks.toggleEnabled.mockImplementation(
+      async (id: string, enabled: boolean) => ({
+        refreshed: true,
+        receipt: {
+          prompt: { ...mocks.state.prompts[id], enabled },
+          previousActive: enabled
+            ? (Object.values(mocks.state.prompts)
+                .filter(
+                  (prompt) =>
+                    prompt !== mocks.state.prompts[id] && prompt.enabled,
+                )
+                .map((prompt) => ({ ...prompt, enabled: false }))[0] ?? null)
+            : null,
+          fileContent: enabled
+            ? mocks.state.prompts[id].content
+            : mocks.state.currentFileContent === null
+              ? null
+              : "",
+          fileWasBlank: !mocks.state.currentFileContent?.trim(),
+        },
+      }),
+    );
     mocks.importFromFile.mockReset();
     mocks.importFromFile.mockResolvedValue("imported-1");
     mocks.toastSuccess.mockReset();
@@ -205,8 +227,14 @@ describe("PromptPanel", () => {
     }));
     vi.spyOn(promptsApi, "getPrompts").mockResolvedValue({});
     vi.spyOn(promptsApi, "getSummaries").mockResolvedValue({});
-    vi.spyOn(promptsApi, "upsertPrompt").mockResolvedValue(undefined);
-    vi.spyOn(promptsApi, "enablePrompt").mockResolvedValue(undefined);
+    const receipt: PromptMutationReceipt = {
+      prompt: createPrompts()["second-record"],
+      previousActive: null,
+      fileContent: null,
+      fileWasBlank: true,
+    };
+    vi.spyOn(promptsApi, "upsertPrompt").mockResolvedValue(receipt);
+    vi.spyOn(promptsApi, "enablePrompt").mockResolvedValue(receipt);
     vi.spyOn(promptsApi, "deletePrompt").mockResolvedValue(undefined);
   });
   it.each([
@@ -298,7 +326,10 @@ describe("PromptPanel", () => {
       within(menu).getByRole("menuitem", { name: "common.delete" }),
     );
     await waitFor(() => {
-      expect(mocks.deletePrompt).toHaveBeenCalledWith("second-record");
+      expect(mocks.deletePrompt).toHaveBeenCalledWith(
+        "second-record",
+        mocks.state.prompts["second-record"],
+      );
     });
   });
   it("deletes without a confirmation and restores the same record on undo", async () => {
@@ -324,6 +355,7 @@ describe("PromptPanel", () => {
         "claude",
         "second-record",
         original,
+        { prompt: null, fileContent: null },
       ),
     );
   });
@@ -363,6 +395,11 @@ describe("PromptPanel", () => {
       expect(promptsApi.enablePrompt).toHaveBeenCalledWith(
         "claude",
         "record-index-47",
+        {
+          target: { ...mocks.state.prompts["record-index-47"], enabled: false },
+          active: { ...mocks.state.prompts["second-record"], enabled: true },
+          fileContent: mocks.state.prompts["second-record"].content,
+        },
       ),
     );
   });
@@ -383,6 +420,134 @@ describe("PromptPanel", () => {
     renderPanel();
     await waitFor(() => expect(enableButton("Draft")).toBeEnabled());
     fireEvent.click(enableButton("Draft"));
+    await waitFor(() => expect(mocks.toastSuccess).toHaveBeenCalled());
+    expect(lastUndo()).toBeUndefined();
+  });
+  it("undo uses the write receipt after backfill even if the reload contains newer edits", async () => {
+    const previous = mocks.state.prompts["record-index-47"];
+    const selected = { ...mocks.state.prompts["second-record"], enabled: true };
+    const backfilled = {
+      ...previous,
+      content: "External before switch",
+      updatedAt: 123,
+      enabled: false,
+    };
+    mocks.state.latest = {
+      "record-index-47": {
+        ...backfilled,
+        content: "Edited after switch",
+        updatedAt: 124,
+      },
+      "second-record": selected,
+    };
+    mocks.toggleEnabled.mockResolvedValueOnce({
+      refreshed: true,
+      receipt: {
+        prompt: selected,
+        previousActive: backfilled,
+        fileContent: selected.content,
+        fileWasBlank: false,
+      },
+    });
+    renderPanel();
+    await waitForPanelReady();
+    fireEvent.click(enableButton("Harbor Prompt"));
+    await waitFor(() => expect(lastUndo()).toBeDefined());
+    act(() => lastUndo()?.());
+    await waitFor(() =>
+      expect(promptsApi.enablePrompt).toHaveBeenCalledWith(
+        "claude",
+        "record-index-47",
+        {
+          target: backfilled,
+          active: selected,
+          fileContent: selected.content,
+        },
+      ),
+    );
+  });
+  it("keeps an undo receipt when the follow-up reload fails", async () => {
+    const previous = {
+      ...mocks.state.prompts["record-index-47"],
+      content: "Backfilled",
+      enabled: false,
+    };
+    const selected = { ...mocks.state.prompts["second-record"], enabled: true };
+    mocks.toggleEnabled.mockResolvedValueOnce({
+      refreshed: false,
+      receipt: {
+        prompt: selected,
+        previousActive: previous,
+        fileContent: selected.content,
+        fileWasBlank: false,
+      },
+    });
+    renderPanel();
+    await waitForPanelReady();
+    fireEvent.click(enableButton("Harbor Prompt"));
+    await waitFor(() => expect(lastUndo()).toBeDefined());
+    act(() => lastUndo()?.());
+    await waitFor(() =>
+      expect(promptsApi.enablePrompt).toHaveBeenCalledWith(
+        "claude",
+        "record-index-47",
+        {
+          target: previous,
+          active: selected,
+          fileContent: selected.content,
+        },
+      ),
+    );
+  });
+  it("undo after disabling uses the saved native contents from the receipt", async () => {
+    const disabled = {
+      ...mocks.state.prompts["record-index-47"],
+      content: "Native contents saved on disable",
+      enabled: false,
+    };
+    mocks.toggleEnabled.mockResolvedValueOnce({
+      refreshed: true,
+      receipt: {
+        prompt: disabled,
+        previousActive: null,
+        fileContent: "",
+        fileWasBlank: false,
+      },
+    });
+    renderPanel();
+    await waitForPanelReady();
+    fireEvent.click(
+      screen.getByRole("button", { name: "prompts.disableAria:Aurora Prompt" }),
+    );
+    await waitFor(() => expect(lastUndo()).toBeDefined());
+    act(() => lastUndo()?.());
+    await waitFor(() =>
+      expect(promptsApi.enablePrompt).toHaveBeenCalledWith(
+        "claude",
+        "record-index-47",
+        {
+          target: disabled,
+          active: null,
+          fileContent: "",
+        },
+      ),
+    );
+  });
+  it("offers no disabling undo when the write found new untracked native content", async () => {
+    mocks.state.prompts = { "second-record": createPrompts()["second-record"] };
+    mocks.state.currentFileContent = "";
+    mocks.toggleEnabled.mockResolvedValueOnce({
+      refreshed: false,
+      receipt: {
+        prompt: { ...mocks.state.prompts["second-record"], enabled: true },
+        previousActive: null,
+        fileContent: mocks.state.prompts["second-record"].content,
+        fileWasBlank: false,
+      },
+    });
+    renderPanel();
+    await waitForPanelReady();
+    fireEvent.click(enableButton("Harbor Prompt"));
     await waitFor(() => expect(mocks.toastSuccess).toHaveBeenCalled());
     expect(lastUndo()).toBeUndefined();
   });
@@ -440,6 +605,7 @@ describe("PromptPanel", () => {
           content: "Prepare the release notes.",
           enabled: false,
         }),
+        { prompt: null, fileContent: null },
       ),
     );
     expect(promptsApi.upsertPrompt).toHaveBeenCalledTimes(3);
@@ -453,8 +619,8 @@ describe("PromptPanel", () => {
   it("serializes toggle writes and reports the interaction as blocked", async () => {
     let resolveToggle!: () => void;
     mocks.toggleEnabled.mockReturnValueOnce(
-      new Promise<void>((resolve) => {
-        resolveToggle = resolve;
+      new Promise((resolve) => {
+        resolveToggle = () => resolve({ refreshed: true });
       }),
     );
     const onInteractionBlockedChange = vi.fn();
@@ -503,8 +669,8 @@ describe("PromptPanel", () => {
     mocks.reload.mockClear();
     let resolveToggle!: () => void;
     mocks.toggleEnabled.mockReturnValueOnce(
-      new Promise<void>((resolve) => {
-        resolveToggle = resolve;
+      new Promise((resolve) => {
+        resolveToggle = () => resolve({ refreshed: true });
       }),
     );
     fireEvent.click(enableButton("Harbor Prompt"));
@@ -527,7 +693,7 @@ describe("PromptPanel", () => {
     renderPanel();
     await waitForPanelReady();
     mocks.reload.mockClear();
-    mocks.toggleEnabled.mockResolvedValueOnce(false);
+    mocks.toggleEnabled.mockResolvedValueOnce({ refreshed: false });
     fireEvent.click(enableButton("Harbor Prompt"));
     await waitFor(() => expect(mocks.reload).toHaveBeenCalledTimes(1));
   });

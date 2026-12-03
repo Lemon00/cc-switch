@@ -46,7 +46,7 @@ function createWrapper() {
   const wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
   );
-  return { wrapper, invalidateSpy };
+  return { wrapper, invalidateSpy, queryClient };
 }
 function createProvider(overrides: Partial<Provider> = {}): Provider {
   return {
@@ -62,8 +62,12 @@ beforeEach(() => {
   apiMocks.updateTrayMenu.mockReset().mockResolvedValue(true);
 });
 describe("useUpdateProviderMutation", () => {
-  it("invalidates the updated provider usage query", async () => {
-    const { wrapper, invalidateSpy } = createWrapper();
+  it("clears only the updated provider usage identity", async () => {
+    const { wrapper, invalidateSpy, queryClient } = createWrapper();
+    const changed = usageKeys.script("provider-b", "codex");
+    const unaffected = usageKeys.script("other", "codex");
+    queryClient.setQueryData(changed, { success: true });
+    queryClient.setQueryData(unaffected, { success: true });
     const provider = createProvider({ id: "provider-b" });
     const { result } = renderHook(() => useUpdateProviderMutation("codex"), {
       wrapper,
@@ -82,9 +86,8 @@ describe("useUpdateProviderMutation", () => {
     expect(invalidateSpy).toHaveBeenCalledWith({
       queryKey: ["providers", "codex"],
     });
-    expect(invalidateSpy).toHaveBeenCalledWith({
-      queryKey: usageKeys.script("provider-b", "codex"),
-    });
+    expect(queryClient.getQueryData(changed)).toBeUndefined();
+    expect(queryClient.getQueryData(unaffected)).toEqual({ success: true });
     expect(invalidateSpy).not.toHaveBeenCalledWith({
       queryKey: usageKeys.all,
     });
@@ -109,7 +112,11 @@ describe("useUpdateProviderMutation", () => {
   });
   it("refreshes DSH provider caches even when an update fails", async () => {
     apiMocks.update.mockRejectedValueOnce(new Error("conflict"));
-    const { wrapper, invalidateSpy } = createWrapper();
+    const { wrapper, invalidateSpy, queryClient } = createWrapper();
+    const changed = usageKeys.script("provider-b", "codex");
+    const unaffected = usageKeys.script("other", "codex");
+    queryClient.setQueryData(changed, { success: true });
+    queryClient.setQueryData(unaffected, { success: true });
     const provider = createProvider({ id: "dsh-provider" });
     const { result } = renderHook(() => useUpdateProviderMutation("dsh"), {
       wrapper,

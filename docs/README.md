@@ -1,6 +1,6 @@
 # 项目文档
 
-本文档索引对应当前工作树（`package.json` 预定版本 1.0.3，版本信息核对日期 2026-12-01）。版本号不代表工作树已发布，也不代表所有平台都已验收。
+本文档索引对应当前工作树（`package.json` 预定版本 1.0.2，版本信息核对日期 2026-12-03）。版本号不代表工作树已发布，也不代表所有平台都已验收。
 
 ## 使用 CC Switch
 
@@ -18,6 +18,7 @@
 
 - [贡献指南](../CONTRIBUTING.md)：环境准备、开发、打包与提交。
 - [当前架构](architecture.md)：前端、桌面适配、核心库、CLI 的职责及一致性边界。
+- [四层依赖与重构清单](analysis/layer-boundaries-2026-12.md)：已核实的模块环、越层调用，以及逐项迁移和验收顺序。
 - [测试指南](testing.md)：可复跑命令、测试隔离、模块 13 回归入口和验证范围。
 - [模块划分](../PROJECT_MODULE_REVIEW_PLAN.md)：16 个功能模块的编号、代码入口及审查边界。
 - [Windows GNU 构建](windows-gnu-build.md)、[Flatpak 构建](../flatpak/README.md)。
@@ -25,7 +26,7 @@
 
 ## 发布说明与项目政策
 
-[1.0.3 发布说明（待发布）](release-notes/v1.0.3-zh.md) · [1.0.0 发布说明](release-notes/v1.0.0-zh.md) · [五应用范围更新（2026-11-26）](release-notes/five-apps-2026-11-26.md) · [CHANGELOG](../CHANGELOG.md)。仅维护独立版本记录，当前用法以用户手册为准。
+[1.0.2 发布说明（待发布）](release-notes/v1.0.2-zh.md) · [1.0.0 发布说明](release-notes/v1.0.0-zh.md) · [五应用范围更新（2026-11-26）](release-notes/five-apps-2026-11-26.md) · [CHANGELOG](../CHANGELOG.md)。仅维护独立版本记录，当前用法以用户手册为准。
 
 [安全报告](../SECURITY.md) · [支持渠道](../SUPPORT.md) · [行为准则](../CODE_OF_CONDUCT.md)
 

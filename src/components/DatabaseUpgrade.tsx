@@ -1,6 +1,6 @@
 import { Button } from "@/components/ui/button";
 import { cleanupTauriListener } from "@/lib/tauriEventCleanup";
-import { startupApi } from "@/lib/api/startup";
+import { startupApi, type ConfigLoadErrorPayload } from "@/lib/api/startup";
 import { settingsApi } from "@/lib/api/settings";
 import { listen } from "@/lib/api/desktopEvents";
 import { exit } from "@/lib/api/startupDialog";
@@ -17,13 +17,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 const RELEASES_URL = "https://github.com/Lemon00/cc-switch/releases";
 interface DatabaseUpgradeProps {
-  payload: {
-    path?: string;
-    error?: string;
-    kind?: string;
-    db_version?: number;
-    supported_version?: number;
-  };
+  payload: ConfigLoadErrorPayload;
 }
 // checking: 启动时检查是否有可用更新
 // upgradable: 有可用更新，升级应用即可解决
@@ -96,17 +90,30 @@ export function DatabaseUpgrade({ payload }: DatabaseUpgradeProps) {
     setErrorMsg(null);
     try {
       stopListening();
+      const portable = await settingsApi.isPortable();
+      if (!mountedRef.current) return;
+      if (portable) {
+        if (availableVersion)
+          await settingsApi.openPortableUpdateDownload(availableVersion);
+        else await settingsApi.openExternal(RELEASES_URL);
+        if (mountedRef.current) setPhase("upgradable");
+        return;
+      }
       let listening = true;
       const off = await listen<DownloadProgress>(
         "update-download-progress",
         (e) => {
           if (listening && mountedRef.current) setProgress(e.payload);
         },
-      );
+      ).catch((error) => {
+        // Progress is optional. A broken event channel must not block recovery.
+        console.warn("Unable to subscribe to update progress", error);
+        return undefined;
+      });
       const stop = () => {
         // IPC 清理失败或事件已排队时，旧订阅也不能再更新后续重试的进度。
         listening = false;
-        cleanupTauriListener(off, "update-download-progress");
+        if (off) cleanupTauriListener(off, "update-download-progress");
       };
       if (!mountedRef.current) {
         stop();
@@ -129,7 +136,7 @@ export function DatabaseUpgrade({ payload }: DatabaseUpgradeProps) {
       stopListening();
       upgradingRef.current = false;
     }
-  }, [stopListening]);
+  }, [stopListening, availableVersion]);
   const runRecoveryAction = async (action: () => Promise<unknown>) => {
     setErrorMsg(null);
     try {

@@ -2,6 +2,7 @@ import { APP_DISPLAY_NAME } from "@/components/shell/AppGlyph";
 import { Button } from "@/components/ui/button";
 import type { AppId, Prompt } from "@/lib/api";
 import { Download, FileText, Plus } from "lucide-react";
+import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import PromptListItem from "./PromptListItem";
 import {
@@ -11,6 +12,20 @@ import {
   renderSegs,
   utf8Bytes,
 } from "./promptUtils";
+// Prompt objects are immutable snapshots: filtering/reordering a list should
+// not re-encode all bodies. Weak keys release values with their snapshot.
+const bodyInfo = new WeakMap<Prompt, { first: string | null; size: string }>();
+function describePrompt(prompt: Prompt) {
+  let info = bodyInfo.get(prompt);
+  if (!info) {
+    info = {
+      first: prompt.description?.trim() || firstLine(prompt.content),
+      size: formatSize(utf8Bytes(prompt.content)),
+    };
+    bodyInfo.set(prompt, info);
+  }
+  return info;
+}
 interface PromptLibraryProps {
   entries: Array<[string, Prompt]>;
   searchQuery: string;
@@ -70,12 +85,10 @@ export function PromptLibrary({
       className="m-0 min-h-0 shrink list-none overflow-y-auto scroll-stable rounded-panel border border-border bg-surface p-0"
     >
       {entries.map(([id, prompt], index) => {
-        const summary =
-          prompt.description?.trim() ||
-          firstLine(prompt.content) ||
-          t("prompts.emptyContent");
+        const info = describePrompt(prompt);
+        const summary = info.first || t("prompts.emptyContent");
         const updated = formatUpdated(t, i18n.language, prompt.updatedAt);
-        const detail = [summary, formatSize(utf8Bytes(prompt.content)), updated]
+        const detail = [summary, info.size, updated]
           .filter(Boolean)
           .join(" · ");
         const blocked = getDeleteBlockedReason
@@ -109,6 +122,7 @@ interface PromptEmptyStateProps {
   displayPath: string;
   /** 目标文件现在的内容；null = 文件不存在 */
   fileText: string | null;
+  fileMeta: string;
   disabled?: boolean;
   onImport: () => void;
   onAdd: () => void;
@@ -121,17 +135,25 @@ export function PromptEmptyState({
   app,
   displayPath,
   fileText,
+  fileMeta,
   disabled = false,
   onImport,
   onAdd,
 }: PromptEmptyStateProps) {
   const { t } = useTranslation();
-  const hasFile = Boolean(fileText?.trim());
-  const peek = (fileText ?? "")
-    .split("\n")
-    .filter((line) => line.trim())
-    .slice(0, 2)
-    .join("  ");
+  const peek = useMemo(() => {
+    const text = fileText ?? "";
+    const lines: string[] = [];
+    for (let start = 0; start < text.length && lines.length < 2; ) {
+      const end = text.indexOf("\n", start);
+      const line = text.slice(start, end < 0 ? undefined : end);
+      if (line.trim()) lines.push(line);
+      if (end < 0) break;
+      start = end + 1;
+    }
+    return lines.join("  ");
+  }, [fileText]);
+  const hasFile = Boolean(peek);
   return (
     <div className="flex flex-1 flex-col items-center justify-center gap-2 px-10 pb-10 text-center">
       <h2 className="m-0 text-section text-fg-1">
@@ -155,7 +177,7 @@ export function PromptEmptyState({
               {renderSegs(
                 t("prompts.emptyFile", {
                   path: displayPath,
-                  size: formatSize(utf8Bytes(fileText ?? "")),
+                  size: fileMeta,
                 }),
               )}
             </span>

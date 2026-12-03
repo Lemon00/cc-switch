@@ -113,6 +113,8 @@ pub struct ProxyServerInfo {
 pub struct ProxyTakeoverStatus {
     pub claude: bool,
     pub codex: bool,
+    #[serde(default)]
+    pub dsh: bool,
 
     pub opencode: bool,
 }
@@ -128,6 +130,15 @@ pub struct ProviderHealth {
     pub last_failure_at: Option<String>,
     pub last_error: Option<String>,
     pub updated_at: String,
+}
+
+/// The list only displays these fields. Do not send error details or regenerate
+/// synthetic timestamps on every poll for providers without a health row.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderHealthBadge {
+    pub provider_id: String,
+    pub is_healthy: bool,
+    pub consecutive_failures: u32,
 }
 
 /// Live 配置备份记录

@@ -33,10 +33,12 @@ pub async fn get_providers(
 pub async fn refresh_providers(
     state: State<'_, AppState>,
     app: String,
-) -> Result<IndexMap<String, Provider>, String> {
+    include_catalog: Option<bool>,
+) -> Result<Option<IndexMap<String, Provider>>, String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
     run_db_task(&state, move |state| {
-        ProviderService::refresh(state, app_type).map_err(|e| e.to_string())
+        let catalog = ProviderService::refresh(state, app_type).map_err(|e| e.to_string())?;
+        Ok((include_catalog != Some(false)).then_some(catalog))
     })
     .await
 }
@@ -268,7 +270,27 @@ pub async fn queryProviderUsage(
     #[allow(non_snake_case)] providerId: String, // 使用 camelCase 匹配前端
     app: String,
 ) -> Result<crate::provider::UsageResult, String> {
-    crate::services::usage_refresh::provider_usage(&app_handle, &state, providerId, app).await
+    crate::services::usage_refresh::provider_usage(
+        &app_handle,
+        &state,
+        providerId,
+        app,
+        crate::tray::schedule_tray_refresh,
+    )
+    .await
+}
+
+#[tauri::command]
+pub fn read_script_usage_snapshot(
+    state: State<'_, AppState>,
+    app: String,
+    provider_id: String,
+    revision: String,
+) -> Option<crate::provider::UsageResult> {
+    let app_type = AppType::from_str(&app).ok()?;
+    state
+        .usage_cache
+        .script_at(&app_type, &provider_id, revision.parse().ok()?)
 }
 
 #[allow(non_snake_case)]

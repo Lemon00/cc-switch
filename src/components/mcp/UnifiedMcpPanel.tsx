@@ -17,6 +17,7 @@ import { MCP_APP_IDS, isMcpAppId, type McpAppId } from "@/config/appConfig";
 import { mcpPresets } from "@/config/mcpPresets";
 import { useDelayedFlag } from "@/hooks/useDelayedFlag";
 import {
+  MCP_SERVERS_QUERY_KEY,
   MCP_UPSERT_MUTATION_KEY,
   useAllMcpServers,
   useBulkToggleMcpApp,
@@ -31,12 +32,12 @@ import { mcpApi, type McpAppSyncOutcome } from "@/lib/api/mcp";
 import { copyText } from "@/lib/clipboard";
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
-import type { McpServer } from "@/types";
+import type { McpServer, McpServersMap } from "@/types";
 import {
   extractErrorMessage,
   translateMcpBackendError,
 } from "@/utils/errorUtils";
-import { useIsMutating } from "@tanstack/react-query";
+import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
   Download,
@@ -111,7 +112,7 @@ interface UnifiedMcpPanelProps {
   onInteractionBlockedChange?: (blocked: boolean) => void;
 }
 interface ImportReport {
-  added: string[];
+  added?: string[];
   hadExisting: boolean;
   error?: string;
 }
@@ -119,6 +120,7 @@ const UnifiedMcpPanel: React.FC<UnifiedMcpPanelProps> = ({
   onInteractionBlockedChange,
 }) => {
   const { t } = useTranslation();
+  const queryClient = useQueryClient();
   const appIds = useVisibleAppIds(MCP_APP_IDS);
   const [drawer, setDrawer] = useState<
     | {
@@ -491,10 +493,33 @@ const UnifiedMcpPanel: React.FC<UnifiedMcpPanelProps> = ({
       error = extractErrorMessage(err) || String(err);
     }
     try {
-      const { data } = await refetch();
-      const added = Object.keys(data ?? {})
-        .filter((id) => !before.has(id))
-        .sort();
+      // mutateAsync has awaited onSettled, including the active list refresh
+      // after a partial import. Retry only if there is no reconciled snapshot.
+      const snapshot = queryClient.getQueryState<McpServersMap>(
+        MCP_SERVERS_QUERY_KEY,
+      );
+      let data =
+        snapshot?.status === "success" && !snapshot.isInvalidated
+          ? snapshot.data
+          : undefined;
+      if (!data) {
+        const retried = await refetch();
+        if (retried.isError) {
+          error = [
+            error,
+            extractErrorMessage(retried.error) || String(retried.error),
+          ]
+            .filter(Boolean)
+            .join("\n");
+        } else {
+          data = retried.data;
+        }
+      }
+      const added =
+        data &&
+        Object.keys(data)
+          .filter((id) => !before.has(id))
+          .sort();
       setImportFilesOpen(false);
       setImportReport({ added, hadExisting: before.size > 0, error });
     } finally {
@@ -714,8 +739,8 @@ const UnifiedMcpPanel: React.FC<UnifiedMcpPanelProps> = ({
           <UnreadableEntriesNotice
             queryKey={["mcp", "unreadable"]}
             load={mcpApi.getUnreadableServers}
-            remove={mcpApi.deleteUnifiedServer}
-            invalidate={[["mcp", "all"]]}
+            remove={mcpApi.deleteUnreadableServer}
+            invalidate={[MCP_SERVERS_QUERY_KEY]}
           />
         </div>
 
@@ -1126,12 +1151,14 @@ const UnifiedMcpPanel: React.FC<UnifiedMcpPanelProps> = ({
                 {t("mcpPage.import.title")}
               </DialogTitle>
               <p id="mcp-import-lead" className="m-0 text-body">
-                {importReport.added.length
-                  ? t("mcpPage.import.added", {
-                      count: importReport.added.length,
-                      names: importReport.added.join(listSeparator),
-                    })
-                  : t("mcpPage.import.none")}
+                {!importReport.added
+                  ? t("mcpPage.loadFailed")
+                  : importReport.added.length
+                    ? t("mcpPage.import.added", {
+                        count: importReport.added.length,
+                        names: importReport.added.join(listSeparator),
+                      })
+                    : t("mcpPage.import.none")}
               </p>
               {importReport.hadExisting && (
                 <p className="m-0 text-body text-fg-2">

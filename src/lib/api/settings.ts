@@ -156,8 +156,10 @@ export const settingsApi = {
   async webdavSyncUpload(): Promise<WebDavSyncResult> {
     return await invoke("webdav_sync_upload");
   },
-  async webdavSyncDownload(): Promise<WebDavSyncResult> {
-    return await invoke("webdav_sync_download");
+  async webdavSyncDownload(
+    expectedSnapshotId: string,
+  ): Promise<WebDavSyncResult> {
+    return await invoke("webdav_sync_download", { expectedSnapshotId });
   },
   async webdavSyncSaveSettings(
     settings: WebDavSyncSettings,
@@ -196,8 +198,8 @@ export const settingsApi = {
   async s3SyncUpload(): Promise<WebDavSyncResult> {
     return await invoke("s3_sync_upload");
   },
-  async s3SyncDownload(): Promise<WebDavSyncResult> {
-    return await invoke("s3_sync_download");
+  async s3SyncDownload(expectedSnapshotId: string): Promise<WebDavSyncResult> {
+    return await invoke("s3_sync_download", { expectedSnapshotId });
   },
   async s3SyncSaveSettings(
     settings: S3SyncSettings,

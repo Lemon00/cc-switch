@@ -254,6 +254,13 @@ pub struct PendingFile {
     pub staged: Option<PathBuf>,
 }
 
+/// Database part of a manual failover enable. The target ID comes from the
+/// same journaled mode state, never from the current UI or a new queue read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnableFailover {
+    pub seed_queue: bool,
+}
+
 /// 文件都写完之后要落定的状态。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PendingTarget {
@@ -270,6 +277,8 @@ pub struct PendingTarget {
     /// `state` 会整体替换，不认识 `stack` 的版本写下的 pending 前滚时就会把名单清空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stack: Option<StackState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_failover: Option<EnableFailover>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -296,6 +305,7 @@ impl PendingTarget {
             && self.state.is_none()
             && self.written.is_none()
             && self.stack.is_none()
+            && self.enable_failover.is_none()
             && self.extra.is_empty()
     }
 }

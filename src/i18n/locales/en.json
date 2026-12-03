@@ -979,6 +979,7 @@
     "toolDiagnoseNoConflict": "No conflicting installations found",
     "toolDiagnoseConflicts": "{{count}} tool(s) have multiple installations; the lists are expanded on their rows",
     "toolDiagnoseFailed": "Diagnosis failed",
+    "toolUpgradePreflightFailed": "Update not started: could not verify the installation targets. Try again.",
     "toolUpgradeConfirmTitle": "Confirm upgrade target",
     "toolUpgradeConfirmHint": "Multiple installations detected. This upgrade won't update all of them; refer to each tool below for what it actually targets.",
     "toolUpgradeWillRun": "Will run:",
@@ -3024,6 +3025,8 @@
       "syncSymlinkDesc": "Requires Developer Mode on Windows",
       "syncCopy": "Copy only",
       "syncCopyDesc": "Uses more disk space; copied again after each update",
+      "moveConfirmUnknown": "Move installed Skills to {{path}}?",
+      "moveHintUnknown": "The count is unavailable. Switching locations moves installed Skills.",
       "moveHint": "Switching moves {{count}} Skills to the new location."
     },
     "updatesIncomplete": "No updates found, but {{count}} repositories couldn't be read"
@@ -3800,6 +3803,7 @@
     "queueMoved": "{{name}} moved to position {{position}}.",
     "status": {
       "directLead": "Direct is active · connected to",
+      "dshNative": "Select a provider in Harness",
       "routeLead": "Routing is active",
       "byQueue": "by queue",
       "stackLead": "Aggregation is active · default",
@@ -3843,6 +3847,8 @@
       "officialOption": "{{name}} (official)",
       "stackOfficialNote": "If you use an official subscription, set the official account as the default provider.",
       "routeNoteFile": "Rewrites the address and key in {{file}}. The real key stays in CC Switch; other settings are untouched.",
+      "dshRouter": "In DeepSeek Harness, select a model under CC Switch to use routing. Your other providers and the DeepSeek account still connect directly.",
+      "dshExit": "Removes the CC Switch model entry and keeps your existing providers and DeepSeek account. If you are using a routed model, select a native model instead.",
       "routeNoteSwitch": "Changing providers later on the Routing tab won't rewrite the config file.",
       "routeNoteKeepRunning": "Keep CC Switch running. Quitting writes the direct config back; it reconnects on the next start.",
       "desktopRouteNoteRestart": "{{app}} only reads its config at launch: restart {{app}} after confirming.",

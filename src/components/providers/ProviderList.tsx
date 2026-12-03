@@ -2,8 +2,8 @@ import { UnreadableEntriesNotice } from "@/components/common/UnreadableEntriesNo
 import {
   DshAccountCard,
   accountName as dshAccountName,
-  useDshAccountStatus,
 } from "@/components/providers/DshAccount";
+import { useDshAccountStatus } from "@/lib/query/dshAccount";
 import { getOpencodeDeclaredModels } from "@/components/providers/forms/helpers/opencodeFormUtils";
 import {
   buildAdditiveSections,
@@ -27,6 +27,8 @@ import {
   useCurrentOmoProviderId,
   useCurrentOmoSlimProviderId,
 } from "@/lib/query/omo";
+import { useProviderHealthBadges } from "@/lib/query/failover";
+import type { ProviderHealthBadge } from "@/types/proxy";
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import type { Provider } from "@/types";
@@ -139,6 +141,7 @@ export function ProviderList({
     (provider: Provider): boolean => {
       switch (appId) {
         case "dsh":
+          return provider.meta?.liveConfigManaged === true;
         case "opencode":
           return opencodeLiveIds?.includes(provider.id) ?? false;
         default:
@@ -239,7 +242,7 @@ export function ProviderList({
   // DSH 登录了 DeepSeek 账号时，「已添加」最前面画一张官方账号卡（不是供应商行，见 DshAccountCard）
   const { data: dshAccount } = useDshAccountStatus(appId === "dsh");
   const dshAccountCard =
-    appId === "dsh" && dshAccount?.signedIn ? dshAccount : null;
+    appId === "dsh" && !switchMode && dshAccount?.signedIn ? dshAccount : null;
   const showDshAccountCard = Boolean(
     dshAccountCard &&
       (!searchKeyword ||
@@ -338,6 +341,24 @@ export function ProviderList({
     onDisableOmoSlim,
     onSetAsDefault,
   ]);
+  const healthIds = useMemo(
+    () =>
+      [
+        ...new Set(
+          sections.flatMap((section) =>
+            section.items
+              .filter((item) => item.presentation.showHealth)
+              .map((item) => item.provider.id),
+          ),
+        ),
+      ].sort(),
+    [sections],
+  );
+  const badges = useProviderHealthBadges(
+    appId,
+    healthIds,
+    !isLoading && !isLiveMembershipPending,
+  );
   const piStateErrorNotice = null;
   // 累加式应用读不了 live 配置（如 YAML 写坏了）时，列表和空状态看起来跟没配置过一样，
   // 添加 / 移除又会报错，所以在顶部说清楚
@@ -407,6 +428,7 @@ export function ProviderList({
       provider={provider}
       appId={appId}
       presentation={presentation}
+      health={badges.isError ? undefined : badges.data?.get(provider.id)}
       isCurrent={isCurrentFor(provider)}
       onEdit={onEdit}
       onDelete={onDelete}
@@ -566,6 +588,7 @@ export function ProviderList({
   );
 }
 interface SortableProviderCardProps {
+  health?: ProviderHealthBadge;
   provider: Provider;
   appId: AppId;
   presentation: CardPresentation;

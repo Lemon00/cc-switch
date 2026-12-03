@@ -1,4 +1,7 @@
 import { getAppLabel } from "@/config/appCapabilities";
+import { isProxyAppId } from "@/config/appConfig";
+import type { AppId } from "@/lib/api";
+import type { ProviderHealthBadge } from "@/types/proxy";
 import { failoverApi } from "@/lib/api/failover";
 import { proxyKeys } from "@/lib/query/proxy";
 import { toast } from "@/lib/toast";
@@ -23,6 +26,26 @@ export function useProviderHealth(
     retry: false,
   });
 }
+const indexHealthBadges = (rows: ProviderHealthBadge[]) =>
+  new Map(rows.map((row) => [row.provider_id, row]));
+
+/** One observer per displayed queue, not per card. The caller canonicalizes IDs
+ * so dragging/reordering does not cancel a poll or create another cache entry. */
+export function useProviderHealthBadges(
+  app: AppId,
+  ids: string[],
+  enabled: boolean,
+) {
+  return useQuery({
+    queryKey: ["providerHealthBadges", app, ids],
+    queryFn: () => failoverApi.getProviderHealthBadges(ids, app),
+    enabled: enabled && isProxyAppId(app) && ids.length > 0,
+    refetchInterval: 5000,
+    retry: false,
+    gcTime: 0, // search can produce many transient sets
+    select: indexHealthBadges,
+  });
+}
 /**
  * 重置熔断器
  *
@@ -43,6 +66,7 @@ export function useResetCircuitBreaker() {
       return Promise.all(
         [
           ["providerHealth", variables.providerId, variables.appType],
+          ["providerHealthBadges", variables.appType],
           ["circuitBreakerStats", variables.providerId, variables.appType],
           ["providers", variables.appType],
           proxyKeys.status,
@@ -110,6 +134,7 @@ export function useAddToFailoverQueue() {
         [
           ["failoverQueue", variables.appType],
           ["availableProvidersForFailover", variables.appType],
+          ["providerHealthBadges", variables.appType],
           ["providers", variables.appType],
         ].map((queryKey) =>
           invalidateQueriesAfterChange(queryClient, { queryKey }),
@@ -144,6 +169,7 @@ export function useRemoveFromFailoverQueue() {
         [
           ["failoverQueue", variables.appType],
           ["availableProvidersForFailover", variables.appType],
+          ["providerHealthBadges", variables.appType],
           ["providers", variables.appType],
           ["providerHealth", variables.providerId, variables.appType],
           ["circuitBreakerStats", variables.providerId, variables.appType],
@@ -242,6 +268,7 @@ export function useSetAutoFailoverEnabled() {
           proxyKeys.appConfig(variables.appType),
           ["failoverQueue", variables.appType],
           ["availableProvidersForFailover", variables.appType],
+          ["providerHealthBadges", variables.appType],
           ["providers", variables.appType],
           proxyKeys.status,
         ].map((queryKey) => {

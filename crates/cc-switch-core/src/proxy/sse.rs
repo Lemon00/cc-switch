@@ -449,8 +449,7 @@ mod tests {
     #[test]
     fn json_document_limit_counts_blank_line_separated_fragments() {
         let mut sse = super::SseBuffer::with_max_pending_bytes(32);
-        sse.push_bytes(b"{\n\n\"a\": 1234567890,\n\n")
-            .unwrap();
+        sse.push_bytes(b"{\n\n\"a\": 1234567890,\n\n").unwrap();
         sse.push_bytes(b"\"b\": 1234567890\n\n}").unwrap();
         assert!(sse.check_pending_document_size().is_err());
     }

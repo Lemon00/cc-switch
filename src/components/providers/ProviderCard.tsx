@@ -8,14 +8,13 @@ import SubscriptionQuotaFooter from "@/components/SubscriptionQuotaFooter";
 import { HoverTip } from "@/components/ui/hover-tip";
 import UsageFooter from "@/components/UsageFooter";
 
-import { isProxyAppId } from "@/config/appConfig";
 import { PROVIDER_TYPES, TEMPLATE_TYPES } from "@/config/constants";
 import type { AppId } from "@/lib/api";
 import { authApi } from "@/lib/api";
 import { resolveManagedAccountId } from "@/lib/authBinding";
 import { claudePlanLabel } from "@/lib/claudePlan";
 import { isMac } from "@/lib/platform";
-import { useProviderHealth } from "@/lib/query/failover";
+import type { ProviderHealthBadge } from "@/types/proxy";
 import { useUsageQuery } from "@/lib/query/queries";
 import { useClaudeDefaultPlan } from "@/lib/query/subscription";
 import { cn } from "@/lib/utils";
@@ -55,6 +54,7 @@ interface DragHandleProps {
   isDragging: boolean;
 }
 interface ProviderCardProps {
+  health?: ProviderHealthBadge;
   provider: Provider;
   appId: AppId;
   /** 卡片怎么画：模式色、状态 / 按钮、徽标（由列表按模式算好） */
@@ -169,6 +169,7 @@ const extractApiUrl = (provider: Provider, fallbackText: string) => {
   return extractProviderBaseUrl(provider.settingsConfig) ?? fallbackText;
 };
 export function ProviderCard({
+  health,
   provider,
   appId,
   presentation,
@@ -215,11 +216,6 @@ export function ProviderCard({
       (provider.name.trim() === managedCodexAccount.login ||
         provider.name.trim() ===
           `OpenAI Official (${managedCodexAccount.login})`),
-  );
-  const { data: health } = useProviderHealth(
-    provider.id,
-    appId,
-    Boolean(presentation.showHealth) && isProxyAppId(appId),
   );
   const fallbackUrlText = t("provider.notConfigured", {
     defaultValue: "未配置接口地址",

@@ -113,7 +113,8 @@ impl Summary {
     }
 }
 
-/// Human-facing output only. Redirected stdout retains the existing table.
+/// Human-facing output. Interactive and redirected stdout share the same table
+/// so the layout does not change between `provider list` and pipes.
 pub(crate) fn terminal_list(
     providers: &[&Provider],
     current: &str,
@@ -143,37 +144,73 @@ pub(crate) fn terminal_list(
         .unwrap();
         return output;
     }
-    for provider in providers {
-        let active = *app != AppType::Agy && provider.id == current;
-        let badge = if active { "  [当前]" } else { "" };
-        let name = fit(&provider.name, width.saturating_sub(4 + badge.width()));
+
+    // 只列当前标记、ID 和名称；模型和地址留给 TUI 详情面板。
+    let rows: Vec<(bool, &str, String)> = providers
+        .iter()
+        .map(|provider| {
+            let active = *app != AppType::Agy && provider.id == current;
+            (active, provider.id.as_str(), clean(&provider.name))
+        })
+        .collect();
+    let mark_width = "当前".width();
+    // ID 保持完整：它要能被复制进 switch / launch。
+    let id_width = rows
+        .iter()
+        .map(|(_, id, _)| id.width())
+        .max()
+        .unwrap_or(0)
+        .max("ID".width());
+    // 三列各占一格内边距，加上内部分隔线和左右边框。
+    let fixed = mark_width + id_width + 3 * 3 + 1;
+    let name_width = rows
+        .iter()
+        .map(|(_, _, name)| name.width())
+        .max()
+        .unwrap_or(0)
+        .max("名称".width())
+        .min(width.saturating_sub(fixed).max(2));
+    let widths = [mark_width, id_width, name_width];
+    let divider = |left: &str, middle: &str, right: &str| {
+        let mut line = String::from(left);
+        for (index, column) in widths.iter().enumerate() {
+            line.push_str(&"─".repeat(column + 2));
+            line.push_str(if index + 1 == widths.len() {
+                right
+            } else {
+                middle
+            });
+        }
+        line
+    };
+    let row = |cells: [&str; 3]| {
+        let mut line = String::from("│");
+        for (cell, column) in cells.iter().zip(widths) {
+            line.push(' ');
+            line.push_str(&pad(&fit(cell, column), column));
+            line.push_str(" │");
+        }
+        line
+    };
+    // 框线不套颜色属性：dim 在部分终端里会把横线画成断断续续的虚线。
+    writeln!(output, "{}", divider("┌", "┬", "┐")).unwrap();
+    writeln!(output, "{}", paint(&row(["当前", "ID", "名称"]), "1")).unwrap();
+    writeln!(output, "{}", divider("├", "┼", "┤")).unwrap();
+    for (index, (active, id, name)) in rows.iter().enumerate() {
+        // 每个供应商之间都用一条实线横线隔开。
+        if index > 0 {
+            writeln!(output, "{}", divider("├", "┼", "┤")).unwrap();
+        }
+        let line = row([if *active { "*" } else { "" }, id, name]);
         writeln!(
             output,
             "{}",
-            paint(
-                &fit(
-                    &format!("  {} {name}{badge}", if active { "●" } else { "○" }),
-                    width
-                ),
-                if active { "1;32" } else { "1" }
-            )
+            if *active { paint(&line, "1;32") } else { line }
         )
         .unwrap();
-        let summary = Summary::new(provider, app);
-        for (label, value) in [
-            ("模型", summary.model.as_str()),
-            ("地址", summary.endpoint.as_str()),
-        ] {
-            writeln!(
-                output,
-                "{}",
-                paint(&fit(&format!("    {label}  {value}"), width), "2")
-            )
-            .unwrap();
-        }
-        // Keep IDs intact so they can be copied into switch/launch commands.
-        writeln!(output, "    ID    {}\n", clean(&provider.id)).unwrap();
     }
+    writeln!(output, "{}", divider("└", "┴", "┘")).unwrap();
+    writeln!(output).unwrap();
     let hint = if *app == AppType::Agy {
         "启动：agy launch <ID>"
     } else {
@@ -241,20 +278,62 @@ mod tests {
     }
 
     #[test]
-    fn terminal_list_preserves_ids_without_color_and_agy_has_no_current_badge() {
+    fn terminal_list_is_a_name_and_id_table() {
         let provider = Provider::with_id(
             "long-id-0123456789-abcdef".into(),
             "中文供应商\nname".into(),
             json!({}),
             None,
         );
-        let output = terminal_list(&[&provider], &provider.id, &AppType::Codex, 32, false);
+        let output = terminal_list(&[&provider], &provider.id, &AppType::Codex, 80, false);
         assert!(output.contains(&provider.id));
-        assert!(output.contains("[当前]"));
-        assert!(!output.contains('\x1b'));
         assert!(output.contains("中文供应商 name"));
+        assert!(output.lines().any(|line| line.starts_with("│ *")));
+        assert!(!output.contains('\x1b'));
+        // 模型和地址只在 TUI 详情里出现，列表不再打印。
+        assert!(!output.contains("模型"));
+        assert!(!output.contains("地址"));
         let output = terminal_list(&[&provider], &provider.id, &AppType::Agy, 80, false);
-        assert!(!output.contains("[当前]"));
+        assert!(!output.lines().any(|line| line.starts_with("│ *")));
         assert!(output.contains("agy launch <ID>"));
+    }
+
+    #[test]
+    fn providers_are_separated_by_a_solid_rule() {
+        let current = Provider::with_id("aaa".into(), "当前".into(), json!({}), None);
+        let other = Provider::with_id("bbb".into(), "其它".into(), json!({}), None);
+        let output = terminal_list(&[&current, &other], "aaa", &AppType::Codex, 60, false);
+        // 表头下一条 + 两个供应商之间一条。
+        assert_eq!(
+            output.lines().filter(|line| line.starts_with("├─")).count(),
+            2,
+            "{output}"
+        );
+        assert!(output.lines().any(|line| line.starts_with("│ *")));
+        assert!(!output.contains('\x1b'));
+    }
+
+    #[test]
+    fn table_keeps_columns_aligned_when_narrow() {
+        let provider = Provider::with_id(
+            "long-id-0123456789-abcdef".into(),
+            "中文供应商名称".into(),
+            json!({}),
+            None,
+        );
+        for width in [20, 40, 80, usize::MAX] {
+            let output = terminal_list(&[&provider], &provider.id, &AppType::Codex, width, false);
+            let lines: Vec<usize> = output
+                .lines()
+                .filter(|line| line.starts_with(|c| matches!(c, '┌' | '├' | '└' | '│')))
+                .map(|line| line.width())
+                .collect();
+            assert!(lines.len() >= 5, "{width}: {output}");
+            assert!(
+                lines.windows(2).all(|pair| pair[0] == pair[1]),
+                "{width}: {output}"
+            );
+            assert!(output.contains(&provider.id), "{width}: {output}");
+        }
     }
 }

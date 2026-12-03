@@ -243,8 +243,9 @@ describe("App integration with MSW", () => {
     const keys = [
       ["failoverQueue", "claude"],
       ["availableProvidersForFailover", "codex"],
-      ["usage", "script", "universal-codex-shared", "codex"],
     ];
+    const childUsage = ["usage", "script", "universal-codex-shared", "codex"];
+    client.setQueryData(childUsage, { success: true });
     keys.forEach((key) => client.setQueryData(key, []));
     const unrelated = ["usage", "script", "ordinary", "codex"];
     client.setQueryData(unrelated, []);
@@ -266,6 +267,9 @@ describe("App integration with MSW", () => {
         expect(invalidated.has(JSON.stringify(key))).toBe(true),
       ),
     );
+    // Script credentials may have changed: clearing the old balance is stronger than invalidation.
+    await waitFor(() => expect(client.getQueryData(childUsage)).toBeUndefined());
+    expect(client.getQueryData(unrelated)).toEqual([]);
     expect(client.getQueryState(unrelated)?.isInvalidated).toBe(false);
     unsubscribe();
   });

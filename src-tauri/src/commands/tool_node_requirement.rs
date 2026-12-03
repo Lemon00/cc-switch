@@ -34,11 +34,16 @@ pub(super) async fn update_node_gap(
 
 /// 执行升级前的检查：目标是 `latest`（`npm i -g <pkg>@latest` 与各家 self-update 的稳定通道）。
 pub(super) async fn ensure_update_node(tool: &str) -> Result<(), String> {
-    let owned = tool.to_string();
-    let local = tokio::task::spawn_blocking(move || local_tool_version(&owned))
-        .await
-        .ok()
-        .flatten();
+    // Only OpenCode uses its installed major version to choose between npm packages.
+    // Do not launch a CLI (or a WSL login shell) for a fixed package or a non-npm tool.
+    let local = if tool == "opencode" {
+        tokio::task::spawn_blocking(|| local_tool_version("opencode"))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     let Some(package) = npm_package_for_version(tool, local.as_deref()).map(|pkg| pkg.name) else {
         return Ok(());
     };

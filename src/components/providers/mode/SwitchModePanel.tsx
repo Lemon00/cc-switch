@@ -58,6 +58,7 @@ type ListCallbacks = Pick<
   React.ComponentProps<typeof ProviderList>,
   | "onEdit"
   | "onDelete"
+  | "onRemoveFromConfig"
   | "onDuplicate"
   | "onConfigureUsage"
   | "onOpenWebsite"
@@ -311,7 +312,9 @@ export function SwitchModePanel({
   ).size;
   const status =
     active === "direct"
-      ? { lead: t("mode.status.directLead"), value: nameOf(directId) }
+      ? app === "dsh"
+        ? { lead: t("mode.names.direct"), value: t("mode.status.dshNative") }
+        : { lead: t("mode.status.directLead"), value: nameOf(directId) }
       : active === "route"
         ? {
             lead: t("mode.status.routeLead"),
@@ -397,6 +400,15 @@ export function SwitchModePanel({
     }
   };
   const notices: React.ReactNode[] = [];
+  if (app === "dsh" && active !== "direct") {
+    notices.push(
+      <Notice
+        key="dsh-router"
+        tone={active}
+        title={t("mode.dialog.dshRouter")}
+      />,
+    );
+  }
   if (active !== "direct" && proxyStatus !== undefined && !serviceRunning) {
     notices.push(
       <Notice
@@ -614,9 +626,7 @@ export function SwitchModePanel({
             : undefined
         }
         onOpenStackSettings={
-          (app === "codex" || app === "claude") &&
-          view === "stack" &&
-          active === "stack"
+          isStackAppId(app) && view === "stack" && active === "stack"
             ? () => setStackSettingsOpen(true)
             : undefined
         }
@@ -642,7 +652,11 @@ export function SwitchModePanel({
             if (modeBusy) return;
             void onSwitch(provider);
           }}
-          switchMode={switchMode}
+          switchMode={
+            app === "dsh" && view === "direct" && active === "direct"
+              ? undefined
+              : switchMode
+          }
           searchSlot={searchSlot}
         />
       </div>
@@ -692,7 +706,7 @@ export function SwitchModePanel({
         />
       )}
 
-      {(app === "codex" || app === "claude") && (
+      {isStackAppId(app) && (
         <StackSettingsSheet
           app={app}
           open={stackSettingsOpen}

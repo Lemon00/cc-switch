@@ -120,10 +120,10 @@ pub const AUTO_SYNC_TABLES: &[&str] = &[
 
 /// Tables whose changes make the remote configuration snapshot stale.
 pub fn should_trigger_auto_sync_for_table(table: &str) -> bool {
-    let normalized = table.trim().to_ascii_lowercase();
+    let table = table.trim();
     AUTO_SYNC_TABLES
         .iter()
-        .any(|table| *table == normalized.as_str())
+        .any(|name| name.eq_ignore_ascii_case(table))
 }
 
 // ─── Error helpers ───────────────────────────────────────────
@@ -427,11 +427,34 @@ pub fn validate_manifest_compat(
     Ok(())
 }
 
+/// Bind a destructive restore to the artifact set the user actually previewed.
+/// Older direct clients without a preview still get full manifest validation.
+pub(super) fn validate_download_manifest(
+    manifest: &SyncManifest,
+    layout: RemoteLayout,
+    expected_snapshot_id: Option<&str>,
+) -> Result<(), AppError> {
+    validate_manifest_compat(manifest, layout)?;
+    if expected_snapshot_id.is_some_and(|id| id != manifest.snapshot_id) {
+        return Err(AppError::Conflict(
+            "远端快照在确认后已变化，请重新预览再下载。 (The remote snapshot changed. Preview it again before downloading.)".into(),
+        ));
+    }
+    Ok(())
+}
+
 // ─── Artifact verification ───────────────────────────────────
 
 pub fn validate_artifact_size_limit(artifact_name: &str, size: u64) -> Result<(), AppError> {
-    if size > MAX_SYNC_ARTIFACT_BYTES {
-        let max_mb = MAX_SYNC_ARTIFACT_BYTES / 1024 / 1024;
+    // Do not publish a SQL artifact that a peer cannot import, or fetch one
+    // only to reject it after replacing (and rolling back) the Skills tree.
+    let limit = if artifact_name == REMOTE_DB_SQL {
+        MAX_SYNC_ARTIFACT_BYTES.min(crate::database::backup::MAX_IMPORT_SQL_BYTES as u64)
+    } else {
+        MAX_SYNC_ARTIFACT_BYTES
+    };
+    if size > limit {
+        let max_mb = limit / 1024 / 1024;
         return Err(localized(
             "sync.artifact_too_large",
             format!("artifact {artifact_name} 超过下载上限（{} MB）", max_mb),
@@ -633,7 +656,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn automatic_uploads_to_both_transports_refuse_unknown_remote_before_writing() {
+    async fn both_transports_reject_unknown_auto_uploads_and_changed_downloads_before_artifact_io()
+    {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -644,7 +668,7 @@ mod tests {
         ))
         .unwrap();
         let server = tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..4 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
                 let mut buffer = [0; 1024];
@@ -685,6 +709,14 @@ mod tests {
         };
         assert!(matches!(
             super::super::s3_sync::auto_upload(&db, &mut s3).await,
+            Err(AppError::Conflict(_))
+        ));
+        assert!(matches!(
+            super::super::webdav_sync::download_confirmed(&db, &mut webdav, Some("old")).await,
+            Err(AppError::Conflict(_))
+        ));
+        assert!(matches!(
+            super::super::s3_sync::download_confirmed(&db, &mut s3, Some("old")).await,
             Err(AppError::Conflict(_))
         ));
         server.await.unwrap();
@@ -852,6 +884,19 @@ mod tests {
     }
 
     #[test]
+    fn download_confirmation_checks_content_identity_and_preserves_legacy_compatibility() {
+        let manifest = manifest_with(PROTOCOL_FORMAT, 2, None);
+        for expected in [None, Some(manifest.snapshot_id.as_str())] {
+            assert!(validate_download_manifest(&manifest, RemoteLayout::Legacy, expected).is_ok());
+        }
+        assert!(matches!(
+            validate_download_manifest(&manifest, RemoteLayout::Legacy, Some("old")),
+            Err(AppError::Conflict(_))
+        ));
+        assert!(validate_download_manifest(&manifest, RemoteLayout::Current, None).is_err());
+    }
+
+    #[test]
     fn manifest_preflight_rejects_incomplete_oversized_or_inconsistent_snapshots() {
         let valid = manifest_with(PROTOCOL_FORMAT, PROTOCOL_VERSION, Some(DB_COMPAT_VERSION));
         let mut invalid = valid.clone();
@@ -973,6 +1018,18 @@ mod tests {
     #[test]
     fn validate_artifact_size_limit_accepts_limit_boundary() {
         assert!(validate_artifact_size_limit("skills.zip", MAX_SYNC_ARTIFACT_BYTES).is_ok());
+    }
+
+    #[test]
+    fn download_manifest_rejects_sql_above_import_limit_without_lowering_zip_limit() {
+        let limit = crate::database::backup::MAX_IMPORT_SQL_BYTES as u64;
+        let mut manifest =
+            manifest_with(PROTOCOL_FORMAT, PROTOCOL_VERSION, Some(DB_COMPAT_VERSION));
+        manifest.artifacts.get_mut(REMOTE_DB_SQL).unwrap().size = limit;
+        manifest.artifacts.get_mut(REMOTE_SKILLS_ZIP).unwrap().size = MAX_SYNC_ARTIFACT_BYTES;
+        assert!(validate_download_manifest(&manifest, RemoteLayout::Current, None).is_ok());
+        manifest.artifacts.get_mut(REMOTE_DB_SQL).unwrap().size += 1;
+        assert!(validate_download_manifest(&manifest, RemoteLayout::Current, None).is_err());
     }
 
     #[test]

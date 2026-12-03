@@ -20,6 +20,11 @@ where
 }
 
 #[tauri::command]
+pub async fn has_usage_records(state: State<'_, AppState>) -> Result<bool, AppError> {
+    run_db_query(&state, |db| db.has_usage_records()).await
+}
+
+#[tauri::command]
 pub async fn get_usage_summary(
     state: State<'_, AppState>,
     start_date: Option<i64>,

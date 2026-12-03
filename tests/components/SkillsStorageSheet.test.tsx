@@ -9,9 +9,13 @@ const m = vi.hoisted(() => ({
     skillStorageLocation: "cc_switch",
     skillSyncMethod: "auto",
   } as Record<string, string | undefined>,
-  installed: [] as {
-    id: string;
-  }[],
+  installed: [] as
+    | {
+        id: string;
+      }[]
+    | undefined,
+  installedError: false,
+  fetching: false,
   updateSettings: vi.fn(),
   autoSaveSettings: vi.fn(),
   resync: vi.fn(),
@@ -36,7 +40,11 @@ vi.mock("@/hooks/useSettings", () => ({
   }),
 }));
 vi.mock("@/hooks/useSkills", () => ({
-  useInstalledSkills: () => ({ data: m.installed }),
+  useInstalledSkills: () => ({
+    data: m.installed,
+    isError: m.installedError,
+    isFetching: m.fetching,
+  }),
   useCcSwitchSkillsDir: () => ({ data: "/Users/jason/.cc-switch/skills" }),
   useResyncSkillsToApps: () => ({ mutateAsync: m.resync, isPending: false }),
 }));
@@ -55,6 +63,8 @@ describe("SkillsStorageSheet", () => {
   beforeEach(() => {
     m.settings = { skillStorageLocation: "cc_switch", skillSyncMethod: "auto" };
     m.installed = [];
+    m.installedError = false;
+    m.fetching = false;
     m.autoSaveSettings.mockResolvedValue(undefined);
   });
   it("refreshes the shared settings after committing a storage migration", async () => {
@@ -190,6 +200,24 @@ describe("SkillsStorageSheet", () => {
     ).not.toBeInTheDocument();
     expect(m.migrate).not.toHaveBeenCalled();
   });
+  it.each(["loading", "failed", "refreshing"])(
+    "%s inventory cannot bypass confirmation",
+    async (state) => {
+      m.installed = state === "loading" ? undefined : [];
+      m.installedError = state === "failed";
+      m.fetching = state !== "failed";
+      renderDialog();
+      await userEvent.click(radio(/skills\.storageSheet\.locationUnified/));
+      expect(moveButton()).toHaveAccessibleDescription(
+        "skills.storageSheet.moveHintUnknown",
+      );
+      await userEvent.click(moveButton());
+      expect(
+        screen.getByText("skills.storageSheet.moveConfirmUnknown"),
+      ).toBeInTheDocument();
+      expect(m.migrate).not.toHaveBeenCalled();
+    },
+  );
   it("confirms before moving Skills to the other location", async () => {
     m.installed = [{ id: "a" }, { id: "b" }];
     m.migrate.mockResolvedValue({

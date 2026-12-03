@@ -12,12 +12,26 @@ use crate::session_manager::model::{ContentRef, ImageRef, TranscriptChunk};
 #[path = "session_manager_tests.rs"]
 mod tests;
 
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub enum SessionList {
+    All(Vec<session_manager::SessionMeta>),
+    Source(session_manager::SourceScan),
+}
+
 #[tauri::command]
-pub async fn list_sessions() -> Result<Vec<session_manager::SessionMeta>, String> {
+pub async fn list_sessions(provider_id: Option<String>) -> Result<SessionList, String> {
+    if let Some(id) = provider_id {
+        return tauri::async_runtime::spawn_blocking(move || {
+            session_manager::scan_provider(&id).map(SessionList::Source)
+        })
+        .await
+        .map_err(|e| format!("Session scan failed: {e}"))?;
+    }
     let sessions = tauri::async_runtime::spawn_blocking(session_manager::scan_sessions)
         .await
         .map_err(|e| format!("Failed to scan sessions: {e}"))?;
-    Ok(sessions)
+    Ok(SessionList::All(sessions))
 }
 
 /// 一次性返回全部消息（兼容旧前端；「复制整段」等一次性场景也用它）。走解析缓存。

@@ -8,6 +8,7 @@ import { emitTauriEvent } from "../msw/tauriMocks";
  * 不 mock 子组件，把整页（指标、趋势图、四个页签）真渲染一遍，接口用假数据。
  */
 const usageApiMock = vi.hoisted(() => ({
+  hasUsageRecords: vi.fn(),
   getUsageSummary: vi.fn(),
   getUsageSummaryByApp: vi.fn(),
   getUsageTrends: vi.fn(),
@@ -65,6 +66,7 @@ describe("UsageDashboard (smoke)", () => {
       filesScanned: 0,
       errors: [],
     });
+    usageApiMock.hasUsageRecords.mockResolvedValue(true);
     usageApiMock.getUsageSummary.mockResolvedValue(summary);
     usageApiMock.getUsageSummaryByApp.mockResolvedValue([
       { appType: "claude", summary },
@@ -179,13 +181,14 @@ describe("UsageDashboard (smoke)", () => {
     );
     await act(() => vi.advanceTimersByTimeAsync(10));
     const queries = [
-      usageApiMock.getUsageSummary,
+      usageApiMock.hasUsageRecords,
       usageApiMock.getUsageSummaryByApp,
       usageApiMock.getUsageTrends,
       usageApiMock.getProviderStats,
       usageApiMock.getModelStats,
       usageApiMock.getRequestLogs,
     ];
+    expect(usageApiMock.getUsageSummary).not.toHaveBeenCalledWith();
     const counts = queries.map((query) => query.mock.calls.length);
     // 三个页签的计数都查，没打开的页签也有数字
     expect(counts.every((count) => count > 0)).toBe(true);

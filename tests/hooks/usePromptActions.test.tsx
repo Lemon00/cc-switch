@@ -75,7 +75,7 @@ describe("usePromptActions reload concurrency", () => {
     await act(async () => {
       await result.current.reload();
     });
-    let toggled!: Promise<boolean>;
+    let toggled!: ReturnType<typeof result.current.toggleEnabled>;
     act(() => {
       toggled = result.current.toggleEnabled("__proto__", true);
     });
@@ -87,7 +87,6 @@ describe("usePromptActions reload concurrency", () => {
     });
   });
   beforeEach(() => {
-    // 提示词列表有本地缓存（先显示上次的结果），用例之间不能互相带过去
     localStorage.clear();
     mocks.getSnapshot.mockReset();
     mocks.enablePrompt.mockReset();
@@ -263,7 +262,7 @@ describe("usePromptActions reload concurrency", () => {
     await act(async () => {
       expect(await result.current.reload()).toBe(true);
     });
-    let togglePromise!: Promise<boolean>;
+    let togglePromise!: ReturnType<typeof result.current.toggleEnabled>;
     act(() => {
       togglePromise = result.current.toggleEnabled("claude-prompt", true);
     });
@@ -333,31 +332,30 @@ describe("usePromptActions reload concurrency", () => {
     expect(result.current.getLatestPrompts()).toEqual(prompts);
     expect(mocks.toastError).toHaveBeenCalledWith("prompts.loadFailed");
   });
-  it("uses the visible list instead of reparsing local storage on every refresh", async () => {
-    const storageRead = vi.spyOn(Storage.prototype, "getItem");
-    try {
-      mocks.getSnapshot.mockResolvedValue(
-        snapshot(makePrompts("active", "Prompt")),
-      );
-      const { result, rerender } = renderPromptActions("claude");
-      await act(async () => {
-        await result.current.reload();
-      });
-      await act(async () => {
-        await result.current.reload();
-      });
-      expect(storageRead).toHaveBeenCalledTimes(1);
-      rerender({ appId: "codex" });
-      await act(async () => {
-        await result.current.reload();
-      });
-      expect(storageRead).toHaveBeenCalledTimes(2);
-      expect(storageRead).toHaveBeenLastCalledWith(
-        "cc-switch-cache:prompts.codex.v1",
-      );
-    } finally {
-      storageRead.mockRestore();
-    }
+  it("never displays or persists prompt bodies across database sessions", async () => {
+    const key = "cc-switch-cache:prompts.codex.v1";
+    const previous = makePrompts("private", "Database A");
+    localStorage.setItem(key, JSON.stringify(previous)); // previous version
+    const first = renderPromptActions("codex");
+    mocks.getSnapshot.mockResolvedValueOnce(snapshot(previous));
+    await act(async () => {
+      await first.result.current.reload();
+    });
+    expect(first.result.current.prompts).toEqual(previous);
+    expect(localStorage.getItem(key)).toBeNull();
+    first.unmount();
+    localStorage.setItem(key, JSON.stringify(previous));
+    const second = renderPromptActions("codex");
+    mocks.getSnapshot.mockRejectedValueOnce(
+      new Error("database B unavailable"),
+    );
+    await act(async () => {
+      expect(await second.result.current.reload()).toBe(false);
+    });
+    expect(second.result.current.prompts).toEqual({});
+    expect(second.result.current.currentFileContent).toBeNull();
+    expect(second.result.current.getLatestPrompts()).toBeNull();
+    expect(localStorage.getItem(key)).toBeNull();
   });
   it("saves with the native bytes belonging to the displayed snapshot", async () => {
     const prompts = makePrompts("active", "Active Prompt");
@@ -397,6 +395,13 @@ describe("usePromptActions reload concurrency", () => {
   });
   it("keeps an optimistic toggle when the follow-up reload fails", async () => {
     const initialPrompts = makePrompts("toggle", "Toggle Prompt");
+    const receipt = {
+      prompt: { ...initialPrompts.toggle, enabled: true },
+      previousActive: null,
+      fileContent: initialPrompts.toggle.content,
+      fileWasBlank: true,
+    };
+    mocks.enablePrompt.mockResolvedValueOnce(receipt);
     mocks.getSnapshot
       .mockResolvedValueOnce(snapshot(initialPrompts))
       .mockRejectedValueOnce(new Error("refresh failed"));
@@ -405,7 +410,10 @@ describe("usePromptActions reload concurrency", () => {
       expect(await result.current.reload()).toBe(true);
     });
     await act(async () => {
-      expect(await result.current.toggleEnabled("toggle", true)).toBe(false);
+      expect(await result.current.toggleEnabled("toggle", true)).toEqual({
+        refreshed: false,
+        receipt,
+      });
     });
     expect(mocks.enablePrompt).toHaveBeenCalledWith("claude", "toggle");
     expect(result.current.prompts.toggle.enabled).toBe(true);

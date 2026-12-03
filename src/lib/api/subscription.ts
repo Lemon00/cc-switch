@@ -5,6 +5,11 @@ import type {
 } from "@/types/subscription";
 import { invoke } from "@tauri-apps/api/core";
 export const subscriptionApi = {
+  readSnapshot: (
+    tool: string,
+    revision: string,
+  ): Promise<SubscriptionQuota | null> =>
+    invoke("read_subscription_snapshot", { tool, revision }),
   getQuota: (tool: string): Promise<SubscriptionQuota> =>
     invoke("get_subscription_quota", { tool }),
   getCodexOauthQuota: (accountId: string | null): Promise<SubscriptionQuota> =>

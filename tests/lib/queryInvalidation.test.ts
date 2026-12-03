@@ -1,6 +1,9 @@
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
-import { afterEach, describe, expect, it } from "vitest";
-import { invalidateQueriesAfterChange } from "@/lib/query/invalidation";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  invalidateQueriesAfterChange,
+  resetQueriesAfterRestore,
+} from "@/lib/query/invalidation";
 import { invalidateProfileCaches } from "@/lib/query/profiles";
 const clients: QueryClient[] = [];
 afterEach(() => clients.splice(0).forEach((client) => client.clear()));
@@ -29,10 +32,12 @@ describe("queries after persisted changes", () => {
       const refreshing =
         change === "profile"
           ? invalidateProfileCaches(client, "codex")
-          : invalidateQueriesAfterChange(
-              client,
-              change === "sort" ? { queryKey: key } : {},
-            );
+          : change === "restore"
+            ? resetQueriesAfterRestore(client)
+            : invalidateQueriesAfterChange(
+                client,
+                change === "sort" ? { queryKey: key } : {},
+              );
       finishOld("before-change");
       await refreshing;
       expect(client.getQueryData(key)).toBe("after-change");
@@ -49,7 +54,41 @@ describe("queries after persisted changes", () => {
     const client = new QueryClient();
     clients.push(client);
     client.setQueryData(["prompts"], "old");
-    await invalidateQueriesAfterChange(client);
-    expect(client.getQueryState(["prompts"])?.isInvalidated).toBe(true);
+    const read = vi.fn().mockResolvedValue("restored");
+    const observer = new QueryObserver(client, {
+      queryKey: ["prompts"],
+      queryFn: read,
+      staleTime: Infinity,
+    });
+    await resetQueriesAfterRestore(client);
+    expect(client.getQueryData(["prompts"])).toBeUndefined();
+    expect(read).not.toHaveBeenCalled();
+    const off = observer.subscribe(() => {});
+    await client.refetchQueries({ queryKey: ["prompts"] });
+    expect(client.getQueryData(["prompts"])).toBe("restored");
+    off();
+  });
+
+  it("clears disabled identity data and does not restore it when the new read fails", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    clients.push(client);
+    const key = ["usage", "script", "same-id", "codex"];
+    client.setQueryData(key, "old-account");
+    const read = vi.fn().mockRejectedValue(new Error("unavailable"));
+    const observer = new QueryObserver(client, {
+      queryKey: key,
+      queryFn: read,
+      enabled: false,
+    });
+    const off = observer.subscribe(() => {});
+    await resetQueriesAfterRestore(client);
+    expect(client.getQueryData(key)).toBeUndefined();
+    expect(read).not.toHaveBeenCalled();
+    await observer.refetch();
+    expect(observer.getCurrentResult().isError).toBe(true);
+    expect(observer.getCurrentResult().data).toBeUndefined();
+    off();
   });
 });

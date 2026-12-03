@@ -2,7 +2,7 @@
 
 面向多种 AI 编程客户端的桌面配置与管理工具，基于 React、TypeScript、Tauri 和 Rust。此仓库由 `Lemon00/cc-switch` 独立维护，版本从 **1.0.0** 重新开始。
 
-[用户手册](docs/user-manual/zh/README.md) · [1.0.3 发布说明（待发布）](docs/release-notes/v1.0.3-zh.md) · [文档索引](docs/README.md) · [贡献指南](CONTRIBUTING.md)
+[用户手册](docs/user-manual/zh/README.md) · [1.0.2 发布说明（待发布）](docs/release-notes/v1.0.2-zh.md) · [文档索引](docs/README.md) · [贡献指南](CONTRIBUTING.md)
 
 ## 功能
 
@@ -15,12 +15,12 @@
 
 ## 管理的客户端
 
-| 类别 | 客户端 |
-| --- | --- |
+| 类别                    | 客户端                          |
+| ----------------------- | ------------------------------- |
 | 单供应商切换 / 专用接入 | Claude Code、Codex、Antigravity |
-| 多供应商共存 | OpenCode、DeepSeek Harness |
+| 多供应商共存            | OpenCode、DeepSeek Harness      |
 
-应用实现、配置、MCP、Skills、会话和用量仅支持以上五个客户端。本地路由与 Stack 面向 Claude Code 和 Codex。旧数据库中的其他应用记录不再参与运行或统计；打开旧数据库不会主动删除这些历史记录。五个客户端使用的上游模型、API 协议与供应商支持独立于客户端范围。
+应用实现、配置、MCP、Skills、会话和用量仅支持以上五个客户端。本地路由与 Stack 面向 Claude Code、Codex 和 DeepSeek Harness。旧数据库中的其他应用记录不再参与运行或统计；打开旧数据库不会主动删除这些历史记录。五个客户端使用的上游模型、API 协议与供应商支持独立于客户端范围。
 
 Antigravity 的第三方 Key 卡通过卡片「打开终端」使用；CLI 会话支持删除，IDE、ACP 会话仍需在原应用处理。源码范围与历史数据处理见[五应用清理说明](docs/five-app-code-scope.md)。
 

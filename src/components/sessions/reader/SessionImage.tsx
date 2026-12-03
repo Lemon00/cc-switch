@@ -48,12 +48,14 @@ export const SessionImage = memo(function SessionImage({
   className,
 }: SessionImageProps) {
   const rt = useReaderT();
-  const { providerId, sourcePath, projectDir } = useReaderContext();
+  const { providerId, sourcePath, projectDir, imageRevision } =
+    useReaderContext();
   const [ref, near] = useNearViewport();
   const [open, setOpen] = useState(false);
   const { url, error } = useSessionImage(providerId, sourcePath, image, {
     // 灯箱开着时即使滚出视口也要保住 Blob，否则 url 会被收回
     enabled: near || open,
+    revision: imageRevision,
   });
   const sizeClass =
     variant === "thumb" ? "h-24 max-w-[240px]" : "max-h-[320px] max-w-full";

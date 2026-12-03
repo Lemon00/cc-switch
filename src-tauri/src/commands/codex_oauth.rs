@@ -22,7 +22,14 @@ pub async fn get_codex_oauth_quota(
     account_id: Option<String>,
     state: State<'_, CodexOAuthState>,
 ) -> Result<SubscriptionQuota, String> {
-    crate::services::usage_refresh::codex_quota(&app, &app_state, account_id, &state.0).await
+    crate::services::usage_refresh::codex_quota(
+        &app,
+        &app_state,
+        account_id,
+        &state.0,
+        crate::tray::schedule_tray_refresh,
+    )
+    .await
 }
 
 /// 获取 Codex OAuth (ChatGPT Plus/Pro) 可用模型列表

@@ -141,6 +141,19 @@ impl OpenCodeDocument {
         })
     }
 
+    /// Apply one edit to this snapshot; only serialize/publish a changed document.
+    fn edit(
+        &mut self,
+        edit: impl FnOnce(&mut Value) -> Result<(), AppError>,
+    ) -> Result<Option<Vec<u8>>, AppError> {
+        let mut desired = self.document.value().clone();
+        edit(&mut desired)?;
+        self.document
+            .apply(&desired)?
+            .then(|| self.save())
+            .transpose()
+    }
+
     // The caller holds opencode_config_lock from path selection through commit.
     // Return the exact validated bytes for guarded rollback; callers must not
     // serialize and validate the same syntax tree again to build an expectation.
@@ -186,14 +199,7 @@ fn try_edit_config(
 ) -> Result<bool, AppError> {
     let _guard = opencode_config_lock().lock()?;
     let path = resolve_path()?;
-    let mut document = OpenCodeDocument::load(&path)?;
-    let mut desired = document.document.value().clone();
-    edit(&mut desired)?;
-    if !document.document.apply(&desired)? {
-        return Ok(false);
-    }
-    document.save()?;
-    Ok(true)
+    Ok(OpenCodeDocument::load(&path)?.edit(edit)?.is_some())
 }
 
 pub fn get_providers() -> Result<Map<String, Value>, AppError> {
@@ -615,22 +621,32 @@ pub fn set_default_model(model: &str) -> Result<(), AppError> {
         )));
     }
 
-    let providers = get_providers()?;
-    let provider = providers.get(provider_id).ok_or_else(|| {
-        AppError::InvalidInput(format!(
-            "OpenCode provider \"{provider_id}\" is not in opencode.json"
-        ))
-    })?;
-    if let Some(models) = provider.get("models").and_then(Value::as_object) {
-        if !models.contains_key(model_id) {
-            return Err(AppError::InvalidInput(format!(
-                "OpenCode model \"{model_id}\" is not declared under provider \"{provider_id}\""
-            )));
+    try_edit_config(get_opencode_config_path, |config| {
+        // Validate the selected ID on the same locked JSONC snapshot we edit.
+        // Like get_providers_with_format, an invalid V2 row does not shadow V1.
+        let provider = config
+            .get("providers")
+            .and_then(|rows| rows.get(provider_id))
+            .filter(|row| is_native_provider(row))
+            .or_else(|| {
+                config
+                    .get("provider")
+                    .and_then(|rows| rows.get(provider_id))
+            })
+            .ok_or_else(|| {
+                AppError::InvalidInput(format!(
+                    "OpenCode provider \"{provider_id}\" is not in opencode.json"
+                ))
+            })?;
+        if let Some(models) = provider.get("models").and_then(Value::as_object) {
+            if !models.contains_key(model_id) {
+                return Err(AppError::InvalidInput(format!(
+                    "OpenCode model \"{model_id}\" is not declared under provider \"{provider_id}\""
+                )));
+            }
         }
-    }
-
-    edit_config(get_opencode_config_path, |config| {
         config["model"] = json!(model);
+        Ok(())
     })
     .map(|_| ())
 }
@@ -786,17 +802,34 @@ pub fn remove_mcp_server(id: &str) -> Result<(), AppError> {
 }
 
 pub fn add_plugin(plugin_name: &str) -> Result<(), AppError> {
-    edit_config(get_opencode_config_path, |config| {
+    try_edit_config(get_opencode_config_path, |config| {
         insert_plugin(config, plugin_name)
     })
     .map(|_| ())
 }
 
-fn insert_plugin(config: &mut Value, plugin_name: &str) {
+// A missing section can be initialized. An unknown existing shape is user data:
+// neither replace it on add nor report a successful removal to the DB callback.
+fn plugin_array(config: &mut Value) -> Result<Option<&mut Vec<Value>>, AppError> {
+    config
+        .get_mut("plugin")
+        .map(|value| {
+            value.as_array_mut().ok_or_else(|| {
+                AppError::localized(
+                    "opencode.plugin.not_array",
+                    "OpenCode 配置中的 plugin 必须是数组，未修改配置",
+                    "OpenCode plugin must be an array; configuration was not changed",
+                )
+            })
+        })
+        .transpose()
+}
+
+fn insert_plugin(config: &mut Value, plugin_name: &str) -> Result<(), AppError> {
     let normalized = canonicalize_plugin_name(plugin_name);
     let target_is_omo = matches_any_plugin_prefix(&normalized, &STANDARD_OMO_PLUGIN_PREFIXES)
         || matches_any_plugin_prefix(&normalized, &SLIM_OMO_PLUGIN_PREFIXES);
-    if let Some(plugins) = config.get_mut("plugin").and_then(Value::as_array_mut) {
+    if let Some(plugins) = plugin_array(config)? {
         let mut found = false;
         plugins.retain(|value| {
             let Some(name) = value.as_str() else {
@@ -818,6 +851,7 @@ fn insert_plugin(config: &mut Value, plugin_name: &str) {
     } else {
         config["plugin"] = json!([normalized]);
     }
+    Ok(())
 }
 
 pub fn remove_plugins_by_prefixes(prefixes: &[&str]) -> Result<bool, AppError> {
@@ -839,16 +873,14 @@ pub(crate) fn add_plugin_with_commit(
 }
 
 fn edit_plugins_with_commit(
-    edit: impl FnOnce(&mut Value),
+    edit: impl FnOnce(&mut Value) -> Result<(), AppError>,
     commit: impl FnOnce() -> Result<(), AppError>,
 ) -> Result<bool, AppError> {
     let _guard = opencode_config_lock().lock()?;
     let path = get_opencode_config_path()?;
     let mut document = OpenCodeDocument::load(&path)?;
-    let mut desired = document.document.value().clone();
-    edit(&mut desired);
-    let changed = document.document.apply(&desired)?;
-    let written = changed.then(|| document.save()).transpose()?;
+    let written = document.edit(edit)?;
+    let changed = written.is_some();
     if let Err(error) = commit() {
         if let Some(expected) = written {
             let rollback = (|| -> Result<(), AppError> {
@@ -874,8 +906,8 @@ fn edit_plugins_with_commit(
     Ok(changed)
 }
 
-fn remove_plugins(config: &mut Value, prefixes: &[&str]) {
-    if let Some(plugins) = config.get_mut("plugin").and_then(Value::as_array_mut) {
+fn remove_plugins(config: &mut Value, prefixes: &[&str]) -> Result<(), AppError> {
+    if let Some(plugins) = plugin_array(config)? {
         let previous_len = plugins.len();
         plugins.retain(|value| {
             value
@@ -889,6 +921,7 @@ fn remove_plugins(config: &mut Value, prefixes: &[&str]) {
                 .remove("plugin");
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1505,7 +1538,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().join("opencode.json");
 
-        let result = edit_config(
+        let result = try_edit_config(
             || Ok(path.clone()),
             |config| remove_plugins(config, &["oh-my-openagent"]),
         )
@@ -1526,7 +1559,7 @@ mod tests {
 }"#;
         std::fs::write(&path, original).unwrap();
 
-        let result = edit_config(
+        let result = try_edit_config(
             || Ok(path.clone()),
             |config| remove_plugins(config, &["oh-my-openagent"]),
         )
@@ -1547,7 +1580,7 @@ mod tests {
 }"#;
         std::fs::write(&path, original).unwrap();
 
-        edit_config(
+        try_edit_config(
             || Ok(path.clone()),
             |config| insert_plugin(config, "oh-my-openagent@latest"),
         )
@@ -1830,6 +1863,48 @@ mod tests {
             document.previous_contents.as_deref(),
             Some(source.as_bytes())
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn malformed_plugin_is_not_replaced_or_committed() {
+        let temp = tempfile::tempdir().unwrap();
+        let _home = TestHomeGuard::set(temp.path());
+        for value in ["null", "{}", "\"custom\""] {
+            let source = format!("{{/* keep */\"plugin\":{value}}}\r\n");
+            write_config(temp.path(), &source);
+            let path = get_opencode_config_path().unwrap();
+            assert!(add_plugin("new").is_err());
+            assert!(add_plugin_with_commit("new", || panic!("unexpected commit")).is_err());
+            assert!(remove_plugins_by_prefixes_with_commit(&["new"], || panic!(
+                "unexpected commit"
+            ))
+            .is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), source.as_bytes());
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn default_model_uses_valid_native_before_legacy_and_leaves_rejected_edits_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let _home = TestHomeGuard::set(temp.path());
+        for (native, allowed, rejected) in [
+            (r#"{"models":{"new":{}}}"#, "relay/new", "relay/old"),
+            (r#"{"package":false}"#, "relay/old", "relay/new"),
+        ] {
+            let source = format!(
+                r#"{{/* keep */"providers":{{"relay":{native}}},"provider":{{"relay":{{"models":{{"old":{{}}}}}}}}}}"#
+            );
+            write_config(temp.path(), &source);
+            assert!(set_default_model(rejected).is_err());
+            assert_eq!(
+                std::fs::read(get_opencode_config_path().unwrap()).unwrap(),
+                source.as_bytes()
+            );
+            set_default_model(allowed).unwrap();
+            assert_eq!(get_default_model().unwrap().as_deref(), Some(allowed));
+        }
     }
 
     #[test]

@@ -81,9 +81,34 @@ fn get_v2_migration_marker_ts(conn: &Connection) -> Option<i64> {
 /// Scan sessions from both the legacy JSON files and the newer SQLite database,
 /// merging results with SQLite taking precedence on ID conflicts.
 pub fn scan_sessions() -> Vec<SessionMeta> {
-    let json_sessions = scan_sessions_json();
-    let sqlite_sessions = scan_sessions_sqlite();
+    match scan_sessions_checked() {
+        Ok(scan) => {
+            if let Some(error) = scan.warning {
+                log::warn!("OpenCode scan: {error}");
+            }
+            scan.sessions
+        }
+        Err(error) => {
+            log::warn!("OpenCode scan: {error}");
+            Vec::new()
+        }
+    }
+}
 
+pub(crate) fn scan_sessions_checked() -> Result<crate::session_manager::SourceScan, String> {
+    let json = scan_sessions_json();
+    let (sessions, warning) = match scan_sessions_sqlite() {
+        Ok(sqlite) => (merge_sessions(json, sqlite), None),
+        Err(error) if !json.is_empty() => (json, Some(error)),
+        Err(error) => return Err(error),
+    };
+    Ok(crate::session_manager::SourceScan { sessions, warning })
+}
+
+fn merge_sessions(
+    json_sessions: Vec<SessionMeta>,
+    sqlite_sessions: Vec<SessionMeta>,
+) -> Vec<SessionMeta> {
     if sqlite_sessions.is_empty() {
         return json_sessions;
     }
@@ -138,19 +163,17 @@ pub fn parse_sqlite_source(source: &str) -> Option<(PathBuf, String)> {
     Some((db_path, session_id))
 }
 
-fn scan_sessions_sqlite() -> Vec<SessionMeta> {
+fn scan_sessions_sqlite() -> Result<Vec<SessionMeta>, String> {
     let db_path = get_opencode_db_path();
-    if !db_path.exists() {
-        return Vec::new();
+    if !db_path.try_exists().map_err(|e| e.to_string())? {
+        return Ok(Vec::new());
     }
 
-    let conn = match Connection::open_with_flags(
+    let conn = Connection::open_with_flags(
         &db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
+    )
+    .map_err(|e| e.to_string())?;
 
     let schema = detect_schema(&conn);
     let db_display = db_path.display().to_string();
@@ -159,6 +182,7 @@ fn scan_sessions_sqlite() -> Vec<SessionMeta> {
         OpenCodeSchema::V1 => scan_sessions_sqlite_v1(&conn, &db_display),
         OpenCodeSchema::V2 => scan_sessions_sqlite_v2(&conn, &db_display),
     }
+    .map_err(|e| e.to_string())
 }
 
 fn parse_sqlite_session_row(
@@ -193,24 +217,23 @@ fn parse_sqlite_session_row(
     })
 }
 
-fn scan_sessions_sqlite_v1(conn: &Connection, db_display: &str) -> Vec<SessionMeta> {
+fn scan_sessions_sqlite_v1(
+    conn: &Connection,
+    db_display: &str,
+) -> rusqlite::Result<Vec<SessionMeta>> {
     let sql = "SELECT id, COALESCE(title, ''), directory, time_created, time_updated \
                FROM session ORDER BY time_updated DESC";
 
-    let mut stmt = match conn.prepare(sql) {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
-    };
+    let mut stmt = conn.prepare(sql)?;
+    let iter = stmt.query_map([], |row| parse_sqlite_session_row(row, db_display))?;
 
-    let iter = match stmt.query_map([], |row| parse_sqlite_session_row(row, db_display)) {
-        Ok(rows) => rows,
-        Err(_) => return Vec::new(),
-    };
-
-    iter.flatten().collect()
+    iter.collect()
 }
 
-fn scan_sessions_sqlite_v2(conn: &Connection, db_display: &str) -> Vec<SessionMeta> {
+fn scan_sessions_sqlite_v2(
+    conn: &Connection,
+    db_display: &str,
+) -> rusqlite::Result<Vec<SessionMeta>> {
     let sql = "SELECT s.id, \
                       COALESCE(s.title, ''), \
                       s.directory, \
@@ -221,17 +244,10 @@ fn scan_sessions_sqlite_v2(conn: &Connection, db_display: &str) -> Vec<SessionMe
                GROUP BY s.id \
                ORDER BY last_active_at DESC";
 
-    let mut stmt = match conn.prepare(sql) {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
-    };
+    let mut stmt = conn.prepare(sql)?;
+    let iter = stmt.query_map([], |row| parse_sqlite_session_row(row, db_display))?;
 
-    let iter = match stmt.query_map([], |row| parse_sqlite_session_row(row, db_display)) {
-        Ok(rows) => rows,
-        Err(_) => return Vec::new(),
-    };
-
-    let mut sessions: Vec<SessionMeta> = iter.flatten().collect();
+    let mut sessions = iter.collect::<rusqlite::Result<Vec<_>>>()?;
 
     // Include V1 sessions for mixed V1/V2 databases (e.g. user tested 2.x beta then continued on 1.x)
     if sqlite_table_exists(conn, "session") {
@@ -241,18 +257,15 @@ fn scan_sessions_sqlite_v2(conn: &Connection, db_display: &str) -> Vec<SessionMe
                           WHERE NOT EXISTS (SELECT 1 FROM session_v2 WHERE session_v2.id = session.id) \
                             AND time_updated > ?1 \
                           ORDER BY time_updated DESC";
-            if let Ok(mut v1_stmt) = conn.prepare(v1_sql) {
-                if let Ok(rows) =
-                    v1_stmt.query_map([marker_ts], |row| parse_sqlite_session_row(row, db_display))
-                {
-                    sessions.extend(rows.flatten());
-                    sessions.sort_by_key(|s| std::cmp::Reverse(s.last_active_at));
-                }
-            }
+            let mut stmt = conn.prepare(v1_sql)?;
+            let rows =
+                stmt.query_map([marker_ts], |row| parse_sqlite_session_row(row, db_display))?;
+            sessions.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+            sessions.sort_by_key(|s| std::cmp::Reverse(s.last_active_at));
         }
     }
 
-    sessions
+    Ok(sessions)
 }
 
 pub fn load_messages(path: &Path) -> Result<Vec<SessionMessage>, String> {
@@ -1234,7 +1247,7 @@ mod tests {
         .expect("insert session 2");
         drop(conn);
 
-        let sessions = scan_sessions_sqlite();
+        let sessions = scan_sessions_sqlite().unwrap();
 
         #[allow(deprecated)]
         if let Some(value) = original_xdg {
@@ -1509,7 +1522,7 @@ mod tests {
         .expect("insert v2 message");
         drop(conn);
 
-        let sessions = scan_sessions_sqlite();
+        let sessions = scan_sessions_sqlite().unwrap();
 
         if let Some(value) = original_xdg {
             std::env::set_var("XDG_DATA_HOME", value);
@@ -1877,7 +1890,7 @@ mod tests {
         .expect("insert v1 part");
         drop(conn);
 
-        let sessions = scan_sessions_sqlite();
+        let sessions = scan_sessions_sqlite().unwrap();
         assert_eq!(sessions.len(), 2);
         assert_eq!(sessions[0].session_id, "ses_v1_post");
         assert_eq!(sessions[0].title.as_deref(), Some("Post Migration 1.x"));

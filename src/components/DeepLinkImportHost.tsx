@@ -18,7 +18,8 @@ export function DeepLinkImportHost() {
     };
     const listener = listen("deeplink-pending", activate);
     const checkPending = () =>
-      deeplinkApi.peekPendingDeeplink()
+      deeplinkApi
+        .peekPendingDeeplink()
         .then((pending) => {
           if (pending) activate();
         })

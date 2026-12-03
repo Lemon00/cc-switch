@@ -182,7 +182,16 @@ export const handlers = [
 
   http.post(`${TAURI_ENDPOINT}/open_external`, () => success(true)),
 
-  http.post(`${TAURI_ENDPOINT}/list_sessions`, () => success(listSessions())),
+  http.post(`${TAURI_ENDPOINT}/list_sessions`, async ({ request }) => {
+    const { providerId } = await withJson<{ providerId?: string }>(request);
+    return success(
+      providerId
+        ? {
+            sessions: listSessions().filter((s) => s.providerId === providerId),
+          }
+        : listSessions(),
+    );
+  }),
 
   http.post(`${TAURI_ENDPOINT}/get_session_messages`, async ({ request }) => {
     const { providerId, sourcePath } = await withJson<{
@@ -502,6 +511,7 @@ export const handlers = [
   http.post(`${TAURI_ENDPOINT}/reset_circuit_breaker`, () => success(true)),
   http.post(`${TAURI_ENDPOINT}/get_circuit_breaker_stats`, () => success(null)),
 
+  http.post(`${TAURI_ENDPOINT}/has_usage_records`, () => success(false)),
   http.post(`${TAURI_ENDPOINT}/get_usage_summary`, () =>
     success({
       totalRequests: 0,

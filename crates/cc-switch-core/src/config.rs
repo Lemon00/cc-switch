@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -504,20 +504,9 @@ pub fn read_json_file<T: for<'a> Deserialize<'a>>(path: &Path) -> Result<T, AppE
 }
 
 /// 递归排序 JSON 对象的键（按字母顺序），确保序列化输出是确定性的
-fn sort_json_keys(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut sorted_map = Map::new();
-            let mut keys: Vec<_> = map.keys().collect();
-            keys.sort();
-            for key in keys {
-                sorted_map.insert(key.clone(), sort_json_keys(&map[key]));
-            }
-            Value::Object(sorted_map)
-        }
-        Value::Array(arr) => Value::Array(arr.iter().map(sort_json_keys).collect()),
-        other => other.clone(),
-    }
+fn sort_json_keys(mut value: Value) -> Value {
+    value.sort_all_objects();
+    value
 }
 
 /// 写入 JSON 配置文件并返回实际写入的字节。
@@ -537,10 +526,8 @@ pub fn write_json_file_with_contents<T: Serialize>(
 
 pub fn sorted_json_bytes<T: Serialize>(data: &T) -> Result<Vec<u8>, AppError> {
     let value = serde_json::to_value(data).map_err(|e| AppError::JsonSerialize { source: e })?;
-    let sorted_value = sort_json_keys(&value);
-    let json = serde_json::to_string_pretty(&sorted_value)
-        .map_err(|e| AppError::JsonSerialize { source: e })?;
-    Ok(json.into_bytes())
+    serde_json::to_vec_pretty(&sort_json_keys(value))
+        .map_err(|e| AppError::JsonSerialize { source: e })
 }
 
 /// 写入 JSON 配置文件（键按字母排序，确保确定性输出）
@@ -1357,7 +1344,7 @@ mod tests {
             "a": 2,
             "m": 3,
         });
-        let sorted = sort_json_keys(&input);
+        let sorted = sort_json_keys(input);
         let serialized = serde_json::to_string(&sorted).unwrap();
         assert_eq!(serialized, r#"{"a":2,"m":3,"z":1}"#);
     }
@@ -1368,7 +1355,7 @@ mod tests {
             "outer_b": {"z": 1, "a": 2},
             "outer_a": {"y": 3, "b": 4},
         });
-        let sorted = sort_json_keys(&input);
+        let sorted = sort_json_keys(input);
         let serialized = serde_json::to_string(&sorted).unwrap();
         assert_eq!(
             serialized,
@@ -1379,7 +1366,7 @@ mod tests {
     #[test]
     fn sort_json_keys_preserves_array_order() {
         let input = serde_json::json!([3, 1, 2]);
-        let sorted = sort_json_keys(&input);
+        let sorted = sort_json_keys(input);
         let serialized = serde_json::to_string(&sorted).unwrap();
         assert_eq!(serialized, "[3,1,2]");
     }
@@ -1390,7 +1377,7 @@ mod tests {
             {"z": 1, "a": 2},
             {"y": 3, "b": 4},
         ]);
-        let sorted = sort_json_keys(&input);
+        let sorted = sort_json_keys(input);
         let serialized = serde_json::to_string(&sorted).unwrap();
         assert_eq!(serialized, r#"[{"a":2,"z":1},{"b":4,"y":3}]"#);
     }
@@ -1405,7 +1392,7 @@ mod tests {
             serde_json::json!(null),
         ];
         for value in cases {
-            let sorted = sort_json_keys(&value);
+            let sorted = sort_json_keys(value.clone());
             assert_eq!(sorted, value);
         }
     }
@@ -1414,13 +1401,13 @@ mod tests {
     fn sort_json_keys_handles_empty_collections() {
         let empty_obj = serde_json::json!({});
         assert_eq!(
-            serde_json::to_string(&sort_json_keys(&empty_obj)).unwrap(),
+            serde_json::to_string(&sort_json_keys(empty_obj)).unwrap(),
             "{}"
         );
 
         let empty_arr = serde_json::json!([]);
         assert_eq!(
-            serde_json::to_string(&sort_json_keys(&empty_arr)).unwrap(),
+            serde_json::to_string(&sort_json_keys(empty_arr)).unwrap(),
             "[]"
         );
     }
@@ -1428,18 +1415,18 @@ mod tests {
     #[test]
     fn sort_json_keys_produces_identical_output_for_different_insertion_orders() {
         // 核心保证：同一逻辑配置无论键的插入顺序如何，写出的字节序列必须一致。
-        let mut a = Map::new();
+        let mut a = serde_json::Map::new();
         a.insert("env".to_string(), serde_json::json!({"PATH": "/usr/bin"}));
         a.insert("model".to_string(), serde_json::json!("claude-sonnet-4-5"));
         a.insert("permissions".to_string(), serde_json::json!({"allow": []}));
 
-        let mut b = Map::new();
+        let mut b = serde_json::Map::new();
         b.insert("permissions".to_string(), serde_json::json!({"allow": []}));
         b.insert("model".to_string(), serde_json::json!("claude-sonnet-4-5"));
         b.insert("env".to_string(), serde_json::json!({"PATH": "/usr/bin"}));
 
-        let sorted_a = sort_json_keys(&Value::Object(a));
-        let sorted_b = sort_json_keys(&Value::Object(b));
+        let sorted_a = sort_json_keys(Value::Object(a));
+        let sorted_b = sort_json_keys(Value::Object(b));
 
         assert_eq!(
             serde_json::to_string(&sorted_a).unwrap(),

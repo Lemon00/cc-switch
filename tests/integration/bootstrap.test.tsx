@@ -12,6 +12,9 @@ const m = vi.hoisted(() => ({
 vi.mock("react-dom/client", () => ({
   default: { createRoot: () => ({ render: m.render }) },
 }));
+// Rendering is mocked here; compiling global CSS only adds cold-start work to
+// tests of the startup gate and can let a timed-out import leak into the next test.
+vi.mock("@/index.css", () => ({}));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: m.invoke }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: m.listen,

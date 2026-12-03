@@ -40,6 +40,7 @@ export interface ProxyServerInfo {
 export interface ProxyTakeoverStatus {
   claude: boolean;
   codex: boolean;
+  dsh: boolean;
   opencode: boolean;
 }
 /** Applied under the backend switch lock, not inferred from a possibly stale UI mode. */
@@ -156,6 +157,10 @@ export interface ProviderHealth {
   last_error: string | null;
   updated_at: string;
 }
+export type ProviderHealthBadge = Pick<
+  ProviderHealth,
+  "provider_id" | "is_healthy" | "consecutive_failures"
+>;
 // 熔断器相关类型
 export interface CircuitBreakerConfig {
   failureThreshold: number;

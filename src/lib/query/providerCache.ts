@@ -49,7 +49,11 @@ export async function invalidateProviderCaches(
     isProxyAppId(app) &&
     ["add", "update", "delete", "live"].includes(change)
   ) {
-    keys.push(["availableProvidersForFailover", app], ["failoverQueue", app]);
+    keys.push(
+      ["availableProvidersForFailover", app],
+      ["failoverQueue", app],
+      ["providerHealthBadges", app],
+    );
   }
   if (app === "opencode") {
     keys.push(

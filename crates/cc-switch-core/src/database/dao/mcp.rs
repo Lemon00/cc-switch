@@ -64,6 +64,37 @@ impl Database {
         .transpose()
     }
 
+    /// One snapshot, in first-requested order. Never omit a requested result:
+    /// the connectivity batch sends exactly one terminal status per selected ID.
+    pub fn get_mcp_servers_by_ids(&self, ids: Vec<String>) -> Result<Vec<McpServer>, AppError> {
+        let ids: indexmap::IndexSet<_> = ids.into_iter().collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Bind the ID list as one value (no variable-count limit for Check All).
+        let requested =
+            serde_json::to_string(&ids).map_err(|e| AppError::Database(e.to_string()))?;
+        let mut selected = std::collections::HashMap::with_capacity(ids.len());
+        {
+            let conn = lock_conn!(self.conn);
+            let mut stmt = conn.prepare_cached(&format!(
+                "{MCP_SERVER_SELECT} WHERE id IN (SELECT value FROM json_each(?1))"
+            ))?;
+            for row in stmt.query_map([requested], |row| super::read_row(row, row_to_mcp_server))? {
+                if let Ok((id, server)) = row? {
+                    selected.insert(id, server);
+                }
+            }
+        }
+        ids.into_iter()
+            .map(|id| {
+                selected.remove(&id).ok_or_else(|| {
+                    AppError::Message(format!("MCP 服务器 '{id}' 不存在或无法读取，请刷新后重试"))
+                })
+            })
+            .collect()
+    }
+
     /// 获取所有 MCP 服务器。一行读不出来就整体报错（见 [`super::Rows::into_strict`]）；
     /// 只展示、不写的地方用 [`Self::get_mcp_server_rows`]。
     pub fn get_all_mcp_servers(&self) -> Result<IndexMap<String, McpServer>, AppError> {
@@ -99,15 +130,32 @@ impl Database {
     /// 这一行在库里、但存的 JSON 读不出来。
     pub fn get_unreadable_mcp_server(&self, id: &str) -> Result<Option<UnreadableEntry>, AppError> {
         let conn = lock_conn!(self.conn);
+        Self::unreadable_mcp_on(&conn, id)
+    }
+
+    fn unreadable_mcp_on(
+        conn: &rusqlite::Connection,
+        id: &str,
+    ) -> Result<Option<UnreadableEntry>, AppError> {
         let result = conn
-            .query_row(
-                &format!("{MCP_SERVER_SELECT} WHERE id = ?1"),
-                params![id],
-                |row| super::read_row(row, row_to_mcp_server),
-            )
-            .optional()
-            .map_err(|e| AppError::Database(e.to_string()))?;
+            .query_row(&format!("{MCP_SERVER_SELECT} WHERE id = ?1"), [id], |row| {
+                super::read_row(row, row_to_mcp_server)
+            })
+            .optional()?;
         Ok(result.and_then(Result::err))
+    }
+
+    /// The corruption notice authorizes deleting a broken database row only.
+    /// Never delete a repaired row, even when another connection writes between reads.
+    pub fn delete_unreadable_mcp_server(&self, id: &str) -> Result<bool, AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction()?;
+        if Self::unreadable_mcp_on(&tx, id)?.is_none() {
+            return Ok(false);
+        }
+        let deleted = tx.execute("DELETE FROM mcp_servers WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(deleted == 1)
     }
 
     /// Atomically update one application's flag and return the authoritative row.
@@ -309,6 +357,50 @@ mod tests {
                 [],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn corrupt_only_delete_refuses_repaired_or_missing_rows() {
+        let db = Database::memory().unwrap();
+        let server = test_server();
+        db.save_mcp_server(&server).unwrap();
+        break_server_config(&db);
+        assert!(db.get_unreadable_mcp_server(&server.id).unwrap().is_some());
+        db.save_mcp_server(&server).unwrap(); // repair after opening the notice
+        assert!(!db.delete_unreadable_mcp_server(&server.id).unwrap());
+        assert_eq!(
+            db.get_mcp_server(&server.id).unwrap().unwrap().server,
+            server.server
+        );
+        break_server_config(&db);
+        assert!(db.delete_unreadable_mcp_server(&server.id).unwrap());
+        assert!(!db.delete_unreadable_mcp_server(&server.id).unwrap());
+    }
+
+    #[test]
+    fn requested_probe_rows_keep_order_and_isolate_unreadable_configs() {
+        let db = Database::memory().unwrap();
+        let mut server = test_server();
+        db.save_mcp_server(&server).unwrap();
+        break_server_config(&db);
+        for id in ["a", "z'?"] {
+            server.id = id.into();
+            db.save_mcp_server(&server).unwrap();
+        }
+        let selected = db
+            .get_mcp_servers_by_ids(vec!["z'?".into(), "a".into(), "z'?".into()])
+            .unwrap();
+        assert_eq!(
+            selected.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["z'?", "a"]
+        );
+        for bad in ["missing", "shared-server"] {
+            let err = db
+                .get_mcp_servers_by_ids(vec!["a".into(), bad.into()])
+                .unwrap_err();
+            assert!(err.to_string().contains(bad));
+        }
+        assert!(db.get_mcp_servers_by_ids(Vec::new()).unwrap().is_empty());
     }
 
     #[test]

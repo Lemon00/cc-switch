@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use toml_edit::DocumentMut;
@@ -246,12 +247,14 @@ pub fn maybe_migrate_codex_official_history_to_unified_bucket(
     let source_provider_ids: BTreeSet<String> =
         std::iter::once(OFFICIAL_OPENAI_CODEX_MODEL_PROVIDER_ID.to_string()).collect();
     let backup_root = migration_backup_root(OFFICIAL_UNIFY_MIGRATION_NAME);
+    // Establish provenance before the first backup/live change. A partial run is
+    // still restorable, but only against this same canonical Codex directory.
+    fs::create_dir_all(&backup_root).map_err(|e| AppError::io(&backup_root, e))?;
+    write_backup_generation_meta(&backup_root, &codex_dir_key)?;
     let migrated_jsonl_files =
         migrate_codex_jsonl_files(&codex_dir, &source_provider_ids, &backup_root)?;
     let migrated_state_rows =
         migrate_codex_state_dbs(&codex_dir, &source_provider_ids, &backup_root)?;
-    // 备份代际记录来源目录，restore 据此只取当前目录的账本。
-    write_backup_generation_meta(&backup_root, &codex_dir_key)?;
 
     let outcome = CodexHistoryProviderBucketMigrationOutcome {
         source_provider_ids: source_provider_ids.into_iter().collect(),
@@ -399,11 +402,8 @@ fn canonical_dir_string(dir: &Path) -> String {
 }
 
 /// 在备份代际根目录写入 meta.json，记录这批备份来自哪个 Codex 目录。
-/// 代际目录不存在（本轮没有任何文件被迁移）时跳过。
+/// 调用方必须先创建本代目录；写失败时不得继续迁移。
 fn write_backup_generation_meta(backup_root: &Path, codex_dir_key: &str) -> Result<(), AppError> {
-    if !backup_root.exists() {
-        return Ok(());
-    }
     let payload = serde_json::json!({ "codexConfigDir": codex_dir_key });
     let bytes =
         serde_json::to_vec_pretty(&payload).map_err(|e| AppError::JsonSerialize { source: e })?;
@@ -441,7 +441,8 @@ fn has_official_history_unify_backup_for_dir(ledger_parent: &Path, codex_dir_key
     };
     entries.flatten().any(|entry| {
         let generation = entry.path();
-        generation.is_dir() && backup_generation_matches_dir(&generation, codex_dir_key)
+        (generation.join("jsonl").is_dir() || generation.join("state").is_dir())
+            && backup_generation_matches_dir(&generation, codex_dir_key)
     })
 }
 
@@ -546,10 +547,15 @@ fn collect_official_ledger(
     let mut thread_ids = BTreeSet::new();
     let entries = match fs::read_dir(ledger_parent) {
         Ok(entries) => entries,
-        Err(_) => return Ok((session_ids, thread_ids)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((session_ids, thread_ids))
+        }
+        Err(err) => return Err(AppError::io(ledger_parent, err)),
     };
-    for entry in entries.flatten() {
-        let generation = entry.path();
+    for entry in entries {
+        let generation = entry
+            .map_err(|err| AppError::io(ledger_parent, err))?
+            .path();
         if !generation.is_dir() {
             continue;
         }
@@ -559,47 +565,44 @@ fn collect_official_ledger(
         let mut backup_files = Vec::new();
         collect_jsonl_files(&generation.join("jsonl"), &mut backup_files, 0, 10)?;
         for backup_file in backup_files {
-            collect_official_session_ids_from_backup(&backup_file, &mut session_ids);
+            collect_official_session_ids_from_backup(&backup_file, &mut session_ids)?;
         }
         let mut backup_dbs = Vec::new();
-        collect_files_with_extension(&generation.join("state"), "sqlite", &mut backup_dbs, 0, 4);
+        collect_files_with_extension(&generation.join("state"), "sqlite", &mut backup_dbs, 0, 4)?;
         for backup_db in backup_dbs {
-            collect_official_thread_ids_from_backup(&backup_db, &mut thread_ids);
+            collect_official_thread_ids_from_backup(&backup_db, &mut thread_ids)?;
         }
     }
     Ok((session_ids, thread_ids))
 }
 
-/// 备份代际是否属于指定 Codex 目录。无 meta.json 或解析失败时宽容接受：
-/// 早期版本的备份没有 meta，而那个时期不存在切目录场景；误纳的代价也被
-/// "按会话 id 精确匹配 + 仅改写 custom"双重条件兜底。
+/// Unknown provenance is not evidence of ownership, even for matching thread IDs.
 fn backup_generation_matches_dir(generation: &Path, codex_dir_key: &str) -> bool {
-    let Ok(text) = fs::read_to_string(generation.join("meta.json")) else {
-        return true;
-    };
-    serde_json::from_str::<Value>(&text)
+    fs::read_to_string(generation.join("meta.json"))
         .ok()
-        .and_then(|value| {
-            value
-                .get("codexConfigDir")
-                .and_then(Value::as_str)
-                .map(|dir| dir == codex_dir_key)
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .is_some_and(|meta| {
+            meta.get("codexConfigDir").and_then(Value::as_str) == Some(codex_dir_key)
         })
-        .unwrap_or(true)
 }
 
-fn collect_official_session_ids_from_backup(path: &Path, session_ids: &mut HashSet<String>) {
-    let Ok(content) = codex_rollout_file::read_to_string(path) else {
-        log::debug!("Failed to read unify backup file {}", path.display());
-        return;
-    };
-    for line in content.lines() {
+fn collect_official_session_ids_from_backup(
+    path: &Path,
+    session_ids: &mut HashSet<String>,
+) -> Result<(), AppError> {
+    let mut reader =
+        codex_rollout_file::open_reader(path).map_err(|err| AppError::io(path, err))?;
+    let mut line = String::new();
+    while read_migration_line(&mut *reader, path, &mut line)? {
         if !line.contains("\"session_meta\"") || !line.contains("\"model_provider\"") {
             continue;
         }
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
+        let value = serde_json::from_str::<Value>(&line).map_err(|err| {
+            AppError::Message(format!(
+                "Invalid backup session metadata in {}: {err}",
+                path.display()
+            ))
+        })?;
         if value.get("type").and_then(Value::as_str) != Some("session_meta") {
             continue;
         }
@@ -615,36 +618,33 @@ fn collect_official_session_ids_from_backup(path: &Path, session_ids: &mut HashS
             session_ids.insert(session_id.to_string());
         }
     }
+    Ok(())
 }
 
-fn collect_official_thread_ids_from_backup(db_path: &Path, thread_ids: &mut BTreeSet<String>) {
-    let conn =
-        match Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) {
-            Ok(conn) => conn,
-            Err(err) => {
-                log::debug!(
-                    "Failed to open unify backup state DB {}: {err}",
-                    db_path.display()
-                );
-                return;
-            }
-        };
-    let has_threads = Database::table_exists(&conn, "threads").unwrap_or(false)
-        && Database::has_column(&conn, "threads", "model_provider").unwrap_or(false);
-    if !has_threads {
-        return;
+fn collect_official_thread_ids_from_backup(
+    path: &Path,
+    thread_ids: &mut BTreeSet<String>,
+) -> Result<(), AppError> {
+    let db_err = |err| AppError::Database(format!("Cannot read backup {}: {err}", path.display()));
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(db_err)?;
+    if !Database::table_exists(&conn, "threads")?
+        || !Database::has_column(&conn, "threads", "model_provider")?
+    {
+        return Ok(());
     }
-    let Ok(mut stmt) = conn.prepare("SELECT id FROM threads WHERE model_provider = ?1") else {
-        return;
-    };
-    let Ok(rows) = stmt.query_map([OFFICIAL_OPENAI_CODEX_MODEL_PROVIDER_ID], |row| {
-        row.get::<_, String>(0)
-    }) else {
-        return;
-    };
-    for thread_id in rows.flatten() {
-        thread_ids.insert(thread_id);
+    let mut stmt = conn
+        .prepare("SELECT id FROM threads WHERE model_provider = ?1")
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map([OFFICIAL_OPENAI_CODEX_MODEL_PROVIDER_ID], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(db_err)?;
+    for row in rows {
+        thread_ids.insert(row.map_err(db_err)?);
     }
+    Ok(())
 }
 
 fn collect_files_with_extension(
@@ -653,25 +653,30 @@ fn collect_files_with_extension(
     files: &mut Vec<PathBuf>,
     depth: u8,
     max_depth: u8,
-) {
-    if depth > max_depth || !dir.is_dir() {
-        return;
+) -> Result<(), AppError> {
+    if depth > max_depth {
+        return Err(AppError::Message(format!(
+            "Backup directory exceeds scan depth: {}",
+            dir.display()
+        )));
     }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(AppError::io(dir, err)),
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|err| AppError::io(dir, err))?;
         let path = entry.path();
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
+        let kind = entry.file_type().map_err(|err| AppError::io(&path, err))?;
         if kind.is_dir() {
-            collect_files_with_extension(&path, extension, files, depth + 1, max_depth);
+            collect_files_with_extension(&path, extension, files, depth + 1, max_depth)?;
         } else if kind.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some(extension)
         {
             files.push(path);
         }
     }
+    Ok(())
 }
 
 fn rewrite_codex_session_meta_line_for_restore(
@@ -860,7 +865,11 @@ fn migration_backup_root(migration_name: &str) -> PathBuf {
     get_app_config_dir()
         .join("backups")
         .join(migration_name)
-        .join(Local::now().format("%Y%m%d_%H%M%S").to_string())
+        .join(format!(
+            "{}-{}",
+            Local::now().format("%Y%m%d_%H%M%S"),
+            uuid::Uuid::new_v4()
+        ))
 }
 
 fn is_known_cc_switch_legacy_codex_model_provider_id(provider_id: &str) -> bool {
@@ -1160,34 +1169,96 @@ fn rewrite_codex_session_file_lines(
     let metadata_before = fs::metadata(path).map_err(|e| AppError::io(path, e))?;
     let modified_before = metadata_before.modified().ok();
     let len_before = metadata_before.len();
-    // Codex 压缩过的 rollout（`.jsonl.zst`）解压后改写、再压回原形态
-    let content = codex_rollout_file::read_to_string(path).map_err(|e| AppError::io(path, e))?;
-
-    let mut rewritten = String::with_capacity(content.len());
-    let mut changed = false;
-    for segment in content.split_inclusive('\n') {
-        let (line, newline) = segment
-            .strip_suffix('\n')
-            .map(|line| (line, "\n"))
-            .unwrap_or((segment, ""));
-        if let Some(next_line) = rewrite_line(line) {
-            rewritten.push_str(&next_line);
-            changed = true;
-        } else {
-            rewritten.push_str(line);
+    let open = || codex_rollout_file::open_reader(path).map_err(|e| AppError::io(path, e));
+    let mut line = String::new();
+    // Common no-op: no staging file and no second full, uncompressed buffer.
+    let mut reader = open()?;
+    loop {
+        if !read_migration_line(&mut *reader, path, &mut line)? {
+            ensure_codex_session_file_unchanged(path, modified_before, len_before)?;
+            return Ok(false);
         }
-        rewritten.push_str(newline);
+        if rewrite_line(line.strip_suffix('\n').unwrap_or(&line)).is_some() {
+            break;
+        }
     }
-
-    if !changed {
-        return Ok(false);
+    drop(reader);
+    ensure_codex_session_file_unchanged(path, modified_before, len_before)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| AppError::Config("Invalid rollout path".into()))?;
+    let mut staged =
+        tempfile::NamedTempFile::new_in(parent).map_err(|e| AppError::io(parent, e))?;
+    let mut reader = open()?;
+    let mut copy_lines = |out: &mut dyn Write| -> Result<(), AppError> {
+        while read_migration_line(&mut *reader, path, &mut line)? {
+            let (text, eol) = if let Some(text) = line.strip_suffix("\r\n") {
+                (text, "\r\n")
+            } else {
+                line.strip_suffix('\n')
+                    .map_or((line.as_str(), ""), |s| (s, "\n"))
+            };
+            if let Some(next) = rewrite_line(text) {
+                out.write_all(next.as_bytes())
+                    .and_then(|_| out.write_all(eol.as_bytes()))
+            } else {
+                out.write_all(line.as_bytes())
+            }
+            .map_err(|e| AppError::io(path, e))?;
+        }
+        out.flush().map_err(|e| AppError::io(path, e))
+    };
+    if codex_rollout_file::is_compressed(path) {
+        let mut encoder = zstd::stream::write::Encoder::new(staged.as_file_mut(), 3)
+            .map_err(|e| AppError::io(path, e))?;
+        copy_lines(&mut encoder)?;
+        encoder.finish().map_err(|e| AppError::io(path, e))?;
+    } else {
+        copy_lines(&mut std::io::BufWriter::new(staged.as_file_mut()))?;
     }
-
+    drop(reader);
+    #[cfg(unix)]
+    staged
+        .as_file()
+        .set_permissions(metadata_before.permissions())
+        .map_err(|e| AppError::io(path, e))?;
+    if let Some(time) = modified_before {
+        staged
+            .as_file()
+            .set_modified(time)
+            .map_err(|e| AppError::io(path, e))?;
+    }
+    staged
+        .as_file()
+        .sync_all()
+        .map_err(|e| AppError::io(path, e))?;
     ensure_codex_session_file_unchanged(path, modified_before, len_before)?;
     backup_codex_jsonl_file(path, codex_dir, backup_root)?;
+    let temp_path = staged.into_temp_path();
     ensure_codex_session_file_unchanged(path, modified_before, len_before)?;
-    codex_rollout_file::write_rollout(path, rewritten.as_bytes())?;
+    crate::config::commit_staged(&temp_path, path)?;
     Ok(true)
+}
+
+// Abort rather than truncate an unusually large record or exhaust the process.
+fn read_migration_line(
+    reader: &mut dyn BufRead,
+    path: &Path,
+    line: &mut String,
+) -> Result<bool, AppError> {
+    const MAX_LINE: u64 = 64 * 1024 * 1024;
+    line.clear();
+    let len = reader
+        .take(MAX_LINE + 1)
+        .read_line(line)
+        .map_err(|e| AppError::io(path, e))?;
+    if len as u64 > MAX_LINE {
+        return Err(AppError::Message(format!(
+            "Rollout line exceeds 64 MiB; original preserved: {}",
+            path.display()
+        )));
+    }
+    Ok(len != 0)
 }
 
 fn ensure_codex_session_file_unchanged(
@@ -1452,6 +1523,37 @@ fn relative_backup_path(path: &Path, root: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_preserves_concurrent_append_and_refuses_an_oversized_line() {
+        use std::cell::Cell;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("session.jsonl");
+        let backup = dir.path().join("backup");
+        fs::write(&file, b"meta\n").unwrap();
+        let changed = Cell::new(false);
+        let failed = rewrite_codex_session_file_lines(&file, dir.path(), &backup, |line| {
+            if !changed.replace(true) {
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(&file)
+                    .unwrap()
+                    .write_all(b"append\n")
+                    .unwrap();
+            }
+            Some(line.to_uppercase())
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"meta\nappend\n");
+        assert!(!backup.exists());
+        let writer = fs::File::create(&file).unwrap();
+        writer.set_len(64 * 1024 * 1024 + 1).unwrap();
+        drop(writer);
+        let failed = rewrite_codex_session_file_lines(&file, dir.path(), &backup, |_| None);
+        assert!(failed.unwrap_err().to_string().contains("64 MiB"));
+        assert_eq!(fs::metadata(&file).unwrap().len(), 64 * 1024 * 1024 + 1);
+        assert!(!backup.exists());
+    }
 
     #[test]
     fn migration_scan_reports_unreadable_roots_and_depth_exhaustion() {
@@ -2081,8 +2183,26 @@ base_url = "https://proxy.example/v1"
         )
         .expect("restore");
         assert_eq!(outcome.skipped_reason.as_deref(), Some("no_backup_ledger"));
-        let text = fs::read_to_string(&session_path).expect("read session");
-        assert!(text.contains("\"model_provider\":\"custom\""));
+        let before = fs::read(&session_path).unwrap();
+        for bad_meta in [None, Some("{truncated"), Some("{}")] {
+            let meta = generation.join("meta.json");
+            if let Some(text) = bad_meta {
+                fs::write(meta, text).unwrap();
+            } else {
+                fs::remove_file(meta).unwrap();
+            }
+            let result = restore_codex_official_history_inner(
+                &codex_dir,
+                &ledger_parent,
+                &dir.path().join("restore-backup"),
+                "",
+            )
+            .unwrap();
+            assert_eq!(result.skipped_reason.as_deref(), Some("no_backup_ledger"));
+            assert_eq!(fs::read(&session_path).unwrap(), before);
+            assert!(backup_session_dir.join("official.jsonl").is_file());
+            assert!(!dir.path().join("restore-backup").exists());
+        }
     }
 
     #[test]
@@ -2110,17 +2230,26 @@ base_url = "https://proxy.example/v1"
             codex_dir_key
         ));
 
-        // 无 meta 的早期代际：宽容接受（与 restore 的账本口径一致）
-        fs::create_dir_all(ledger_parent.join("20260612_020202")).expect("create legacy gen");
-        assert!(has_official_history_unify_backup_for_dir(
+        // Old or corrupt metadata never claims the current directory.
+        fs::create_dir_all(ledger_parent.join("20260612_020202/jsonl")).expect("create legacy gen");
+        assert!(!has_official_history_unify_backup_for_dir(
             &ledger_parent,
             codex_dir_key
         ));
 
+        fs::write(
+            ledger_parent.join("20260612_020202/meta.json"),
+            "{truncated",
+        )
+        .unwrap();
+        assert!(!has_official_history_unify_backup_for_dir(
+            &ledger_parent,
+            codex_dir_key
+        ));
         // 精确匹配当前目录的代际
         fs::remove_dir_all(ledger_parent.join("20260612_020202")).expect("remove legacy gen");
         let matched = ledger_parent.join("20260612_030303");
-        fs::create_dir_all(&matched).expect("create matched gen");
+        fs::create_dir_all(matched.join("jsonl")).expect("create matched gen");
         fs::write(
             matched.join("meta.json"),
             format!("{{\n  \"codexConfigDir\": \"{codex_dir_key}\"\n}}"),

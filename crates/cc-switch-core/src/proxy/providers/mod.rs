@@ -205,8 +205,8 @@ impl ProviderType {
             }
             AppType::Codex => ProviderType::Codex,
 
-            AppType::OpenCode => ProviderType::Codex,
-            AppType::Dsh | AppType::Agy => return None,
+            AppType::OpenCode | AppType::Dsh => ProviderType::Codex,
+            AppType::Agy => return None,
         };
         Some(provider_type)
     }
@@ -251,14 +251,17 @@ impl std::str::FromStr for ProviderType {
     }
 }
 
+mod dsh;
+pub(crate) use dsh::dsh_responses_upstream;
+
 /// 根据 AppType 获取对应的适配器
 pub fn get_adapter(app_type: &AppType) -> Option<Box<dyn ProviderAdapter>> {
     Some(match app_type {
         AppType::Claude => Box::new(ClaudeAdapter::new()),
         AppType::Codex => Box::new(CodexAdapter::new()),
 
-        AppType::OpenCode => Box::new(CodexAdapter::new()),
-        AppType::Dsh | AppType::Agy => return None,
+        AppType::OpenCode | AppType::Dsh => Box::new(CodexAdapter::new()),
+        AppType::Agy => return None,
     })
 }
 

@@ -298,16 +298,10 @@ pub async fn get_tool_versions(
     tools: Option<Vec<String>>,
     wsl_shell_by_tool: Option<HashMap<String, WslShellPreferenceInput>>,
 ) -> Result<Vec<ToolVersion>, String> {
-    let requested: Vec<&str> = if let Some(tools) = tools.as_ref() {
-        let set: std::collections::HashSet<&str> = tools.iter().map(|s| s.as_str()).collect();
-        VALID_TOOLS
-            .iter()
-            .copied()
-            .filter(|t| set.contains(t))
-            .collect()
-    } else {
-        VALID_TOOLS.to_vec()
-    };
+    let requested = tools
+        .as_deref()
+        .map(normalize_requested_tools)
+        .unwrap_or_else(|| VALID_TOOLS.to_vec());
     use futures::StreamExt;
     let requests: Vec<_> = requested
         .into_iter()
@@ -341,11 +335,14 @@ impl Default for ToolLifecycleCoordinator {
     }
 }
 
+struct ReservedTools {
+    tools: Vec<&'static str>,
+    guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
+    execution: Arc<tokio::sync::Mutex<()>>,
+}
+
 impl ToolLifecycleCoordinator {
-    async fn run<F>(&self, tools: Vec<&'static str>, operation: F) -> Result<(), String>
-    where
-        F: FnOnce(&[&str]) -> Result<(), String> + Send + 'static,
-    {
+    fn reserve(&self, tools: Vec<&'static str>) -> Result<ReservedTools, String> {
         let tool_guards = tools
             .iter()
             .map(|tool| {
@@ -358,7 +355,32 @@ impl ToolLifecycleCoordinator {
                     .map_err(|_| "TOOL_ACTION_IN_PROGRESS".to_string())
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let execution_guard = self.execution.clone().lock_owned().await;
+        Ok(ReservedTools {
+            tools,
+            guards: tool_guards,
+            execution: self.execution.clone(),
+        })
+    }
+
+    async fn run<F>(&self, tools: Vec<&'static str>, operation: F) -> Result<(), String>
+    where
+        F: FnOnce(&[&str]) -> Result<(), String> + Send + 'static,
+    {
+        self.reserve(tools)?.execute(operation).await
+    }
+}
+
+impl ReservedTools {
+    async fn execute<F>(self, operation: F) -> Result<(), String>
+    where
+        F: FnOnce(&[&str]) -> Result<(), String> + Send + 'static,
+    {
+        let Self {
+            tools,
+            guards: tool_guards,
+            execution,
+        } = self;
+        let execution_guard = execution.lock_owned().await;
 
         // 必须把锁移进 blocking 任务：即使等待它的 IPC future 被取消，
         // 子进程仍会继续运行，直到它真正退出前都不能允许下一次写入。
@@ -446,8 +468,11 @@ pub async fn run_tool_lifecycle_action(
             .await;
     }
     let action = ToolLifecycleAction::from_str(&action)?;
+    // Reserve before any expensive probes: two callers for the same tool must not
+    // both pass preflight and eventually perform two sequential updates.
+    let reservation = TOOL_LIFECYCLE.reserve(requested)?;
     if matches!(action, ToolLifecycleAction::Update) {
-        for tool in &requested {
+        for tool in &reservation.tools {
             tool_node_requirement::ensure_update_node(tool).await?;
         }
     }
@@ -458,8 +483,8 @@ pub async fn run_tool_lifecycle_action(
     };
 
     // 排队结束后再探测安装目标，与执行一起持锁，避免读到另一升级的中间状态。
-    TOOL_LIFECYCLE
-        .run(requested, move |tools| {
+    reservation
+        .execute(move |tools| {
             let command_line =
                 build_tool_lifecycle_command(tools, action, wsl_shell_by_tool.as_ref())?;
             run_tool_lifecycle_silently(&command_line, label)
@@ -3004,6 +3029,22 @@ mod tests {
         assert!(futures::poll!(retry.as_mut()).is_pending());
         finish_tx.send(()).unwrap();
         retry.await.unwrap();
+        coordinator.run(vec!["codex"], |_| Ok(())).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lifecycle_coordinator_reserves_before_preflight_without_blocking_other_tools() {
+        let coordinator = ToolLifecycleCoordinator::default();
+        let preflight = coordinator.reserve(vec!["codex"]).unwrap();
+        assert_eq!(
+            coordinator
+                .run(vec!["codex"], |_| panic!("duplicate"))
+                .await
+                .unwrap_err(),
+            "TOOL_ACTION_IN_PROGRESS"
+        );
+        coordinator.run(vec!["claude"], |_| Ok(())).await.unwrap();
+        drop(preflight); // A failed or cancelled preflight never starts a writer.
         coordinator.run(vec!["codex"], |_| Ok(())).await.unwrap();
     }
 

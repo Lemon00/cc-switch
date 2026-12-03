@@ -58,6 +58,11 @@ pub fn model_pools(app: &AppType, members: &[Member]) -> Vec<ModelPool> {
                     })
                     .collect()
             }
+            AppType::Dsh => member
+                .model_ids
+                .iter()
+                .map(|id| (id.clone(), false, 0))
+                .collect(),
             _ => continue,
         };
         for (model, one_m, window) in models {

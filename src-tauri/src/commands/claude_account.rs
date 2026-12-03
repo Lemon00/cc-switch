@@ -28,7 +28,13 @@ pub async fn get_claude_account_quota(
     app_state: tauri::State<'_, crate::store::AppState>,
     account_id: String,
 ) -> Result<crate::services::subscription::ClaudeAccountQuota, String> {
-    crate::services::usage_refresh::claude_quota(&app, &app_state, account_id).await
+    crate::services::usage_refresh::claude_quota(
+        &app,
+        &app_state,
+        account_id,
+        crate::tray::schedule_tray_refresh,
+    )
+    .await
 }
 
 /// Claude Code 默认登录的套餐（没绑账号的官方卡显示）；没登录或凭据里没写时为 `None`。

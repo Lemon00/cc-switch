@@ -4,7 +4,7 @@ use std::path::Path;
 use crate::app_config::AppType;
 use crate::config::write_text_file;
 use crate::error::AppError;
-use crate::prompt::{Prompt, PromptSnapshot, PromptWriteExpectation};
+use crate::prompt::{Prompt, PromptMutationReceipt, PromptSnapshot, PromptWriteExpectation};
 use crate::prompt_files::{
     prompt_file_path, read_text_file, validate_prompt_content,
     CONTENT_WRITE_LOCK as PROMPT_FILE_LOCK,
@@ -120,23 +120,33 @@ impl PromptService {
         prompt: Prompt,
         expected: Option<&PromptWriteExpectation>,
     ) -> Result<(), AppError> {
+        Self::upsert_prompt_with_receipt(state, app, id, prompt, expected).map(|_| ())
+    }
+
+    pub fn upsert_prompt_with_receipt(
+        state: &AppState,
+        app: AppType,
+        id: &str,
+        prompt: Prompt,
+        expected: Option<&PromptWriteExpectation>,
+    ) -> Result<PromptMutationReceipt, AppError> {
         upsert_file_prompt_checked(state, &app, id, prompt, &prompt_file_path(&app)?, expected)
     }
 
     pub fn delete_prompt(state: &AppState, app: AppType, id: &str) -> Result<(), AppError> {
+        Self::delete_prompt_checked(state, app, id, None)
+    }
+
+    pub fn delete_prompt_checked(
+        state: &AppState,
+        app: AppType,
+        id: &str,
+        expected: Option<&Prompt>,
+    ) -> Result<(), AppError> {
         let _guard = PROMPT_FILE_LOCK
             .lock()
             .map_err(|error| AppError::Message(error.to_string()))?;
-        let prompts = state.db.get_prompts(&app)?;
-
-        if let Some(prompt) = prompts.get(id) {
-            if prompt.enabled {
-                return Err(AppError::InvalidInput("无法删除已启用的提示词".to_string()));
-            }
-        }
-
-        state.db.delete_prompt(&app, id)?;
-        Ok(())
+        state.db.delete_inactive_prompt(&app, id, expected)
     }
 
     pub fn enable_prompt(state: &AppState, app: AppType, id: &str) -> Result<(), AppError> {
@@ -144,7 +154,29 @@ impl PromptService {
         enable_file_prompt(state, &app, id, &prompt_file_path(&app)?)
     }
 
+    pub fn enable_prompt_checked(
+        state: &AppState,
+        app: AppType,
+        id: &str,
+        expected: Option<&crate::prompt::PromptSelectionExpectation>,
+    ) -> Result<(), AppError> {
+        Self::enable_prompt_with_receipt(state, app, id, expected).map(|_| ())
+    }
+
+    pub fn enable_prompt_with_receipt(
+        state: &AppState,
+        app: AppType,
+        id: &str,
+        expected: Option<&crate::prompt::PromptSelectionExpectation>,
+    ) -> Result<PromptMutationReceipt, AppError> {
+        enable_file_prompt_checked(state, &app, id, &prompt_file_path(&app)?, expected)
+    }
+
     pub fn import_from_file(state: &AppState, app: AppType) -> Result<String, AppError> {
+        Self::import_record_from_file(state, app).map(|prompt| prompt.id)
+    }
+
+    pub fn import_record_from_file(state: &AppState, app: AppType) -> Result<Prompt, AppError> {
         let content = {
             let file_path = prompt_file_path(&app)?;
             read_text_file(&file_path)?
@@ -166,8 +198,8 @@ impl PromptService {
             updated_at: Some(timestamp),
         };
 
-        Self::upsert_prompt(state, app, &id, prompt)?;
-        Ok(id)
+        Self::upsert_prompt(state, app, &id, prompt.clone())?;
+        Ok(prompt)
     }
 
     pub fn get_current_file_content(app: AppType) -> Result<Option<String>, AppError> {
@@ -319,7 +351,7 @@ fn upsert_file_prompt(
     prompt: Prompt,
     target_path: &Path,
 ) -> Result<(), AppError> {
-    upsert_file_prompt_checked(state, app, id, prompt, target_path, None)
+    upsert_file_prompt_checked(state, app, id, prompt, target_path, None).map(|_| ())
 }
 
 fn check_prompt_expectation(
@@ -345,7 +377,7 @@ fn upsert_file_prompt_checked(
     mut prompt: Prompt,
     target_path: &Path,
     expected: Option<&PromptWriteExpectation>,
-) -> Result<(), AppError> {
+) -> Result<PromptMutationReceipt, AppError> {
     if id != prompt.id {
         return Err(AppError::InvalidInput(
             "Prompt id does not match requested id".to_string(),
@@ -355,7 +387,21 @@ fn upsert_file_prompt_checked(
         .lock()
         .map_err(|error| AppError::Message(error.to_string()))?;
     validate_prompt_content(app, &prompt.content)?;
-    let mut prompts = state.db.get_prompts(app)?;
+    if !prompt.enabled
+        && state.db.save_inactive_if_unselected(
+            app,
+            &prompt,
+            expected.map(|e| e.prompt.as_ref()),
+        )?
+    {
+        return Ok(PromptMutationReceipt {
+            prompt,
+            previous_active: None,
+            file_content: None,
+            file_was_blank: false,
+        });
+    }
+    let mut prompts = state.db.prompt_write_set(app, id)?;
     if let Some(expected) = expected {
         let current = if prompts.get(id).is_some_and(|prompt| prompt.enabled) {
             read_text_file(target_path)?
@@ -373,7 +419,13 @@ fn upsert_file_prompt_checked(
             .try_exists()
             .map_err(|error| AppError::io(target_path, error))?;
     if !prompt.enabled && !clear_live {
-        return state.db.save_prompt(app, &prompt);
+        state.db.save_prompt(app, &prompt)?;
+        return Ok(PromptMutationReceipt {
+            prompt,
+            previous_active: None,
+            file_content: None,
+            file_was_blank: false,
+        });
     }
     // Disabling must preserve the last native contents in the inactive template.
     if clear_live {
@@ -386,7 +438,7 @@ fn upsert_file_prompt_checked(
             {
                 prompt.content = content;
             } else {
-                backfill_live_prompt(&mut prompts, target_path)?;
+                backfill_live_prompt(state, app, &mut prompts, target_path)?;
                 if let Some(previous) = prompts
                     .get(id)
                     .filter(|previous| previous.content != prompt.content)
@@ -399,20 +451,38 @@ fn upsert_file_prompt_checked(
             }
         }
     }
+    let mut previous_active = None;
     if prompt.enabled {
         if !prompts.get(id).is_some_and(|previous| previous.enabled) {
-            backfill_live_prompt(&mut prompts, target_path)?;
+            backfill_live_prompt(state, app, &mut prompts, target_path)?;
         }
         for previous in prompts.values_mut() {
+            if previous.enabled && previous.id != id {
+                previous_active = Some(previous.clone());
+            }
             previous.enabled = false;
         }
+    }
+    if let Some(previous) = previous_active.as_mut() {
+        previous.enabled = false;
     }
     prompts.insert(id.to_string(), prompt.clone());
     crate::sync_utils::write_and_commit(
         target_path,
         || write_text_file(target_path, if clear_live { "" } else { &prompt.content }),
         || state.db.save_prompts(app, &prompts),
-    )
+    )?;
+    let file_content = Some(if clear_live {
+        String::new()
+    } else {
+        prompt.content.clone()
+    });
+    Ok(PromptMutationReceipt {
+        prompt,
+        previous_active,
+        file_content,
+        file_was_blank: false,
+    })
 }
 
 fn enable_file_prompt(
@@ -421,16 +491,43 @@ fn enable_file_prompt(
     id: &str,
     target_path: &Path,
 ) -> Result<(), AppError> {
+    enable_file_prompt_checked(state, app, id, target_path, None).map(|_| ())
+}
+
+fn enable_file_prompt_checked(
+    state: &AppState,
+    app: &AppType,
+    id: &str,
+    target_path: &Path,
+    expected: Option<&crate::prompt::PromptSelectionExpectation>,
+) -> Result<PromptMutationReceipt, AppError> {
     let _guard = PROMPT_FILE_LOCK
         .lock()
         .map_err(|error| AppError::Message(error.to_string()))?;
-    let mut prompts = state.db.get_prompts(app)?;
+    let mut prompts = state.db.prompt_write_set(app, id)?;
     let target = prompts
         .get(id)
         .ok_or_else(|| AppError::InvalidInput(format!("提示词 {id} 不存在")))?;
+    if let Some(exp) = expected {
+        let mut active = prompts.values().filter(|p| p.enabled);
+        if &exp.target != target
+            || active.next() != exp.active.as_ref()
+            || active.next().is_some()
+            || read_text_file(target_path)? != exp.file_content
+        {
+            return Err(AppError::Conflict(
+                "Prompt selection or native file changed; undo was not applied".into(),
+            ));
+        }
+    }
     validate_prompt_content(app, &target.content)?;
 
-    backfill_live_prompt(&mut prompts, target_path)?;
+    let previous_content = read_text_file(target_path)?.unwrap_or_default();
+    backfill_prompt_content(state, app, &mut prompts, &previous_content)?;
+    let previous_id = prompts
+        .iter()
+        .find(|(key, prompt)| key.as_str() != id && prompt.enabled)
+        .map(|(key, _)| key.clone());
     for (key, prompt) in &mut prompts {
         prompt.enabled = key == id;
     }
@@ -440,25 +537,39 @@ fn enable_file_prompt(
         target_path,
         || write_text_file(target_path, content),
         || state.db.save_prompts(app, &prompts),
-    )
+    )?;
+    Ok(PromptMutationReceipt {
+        prompt: prompts[id].clone(),
+        previous_active: previous_id.and_then(|key| prompts.get(&key).cloned()),
+        file_content: Some(content.clone()),
+        file_was_blank: previous_content.trim().is_empty(),
+    })
 }
 
 fn backfill_live_prompt(
+    state: &AppState,
+    app: &AppType,
     prompts: &mut IndexMap<String, Prompt>,
     target_path: &Path,
 ) -> Result<(), AppError> {
     let live_content = read_text_file(target_path)?.unwrap_or_default();
+    backfill_prompt_content(state, app, prompts, &live_content)
+}
+
+fn backfill_prompt_content(
+    state: &AppState,
+    app: &AppType,
+    prompts: &mut IndexMap<String, Prompt>,
+    live_content: &str,
+) -> Result<(), AppError> {
     if !live_content.trim().is_empty() {
         let timestamp = get_unix_timestamp()?;
         if let Some(current) = prompts.values_mut().find(|prompt| prompt.enabled) {
             if current.content != live_content {
-                current.content = live_content;
+                current.content = live_content.to_owned();
                 current.updated_at = Some(timestamp);
             }
-        } else if !prompts
-            .values()
-            .any(|prompt| prompt.content.trim() == live_content.trim())
-        {
+        } else if !state.db.contains_prompt_text(app, &live_content)? {
             let backup_id = format!("backup-{}", uuid::Uuid::new_v4());
             prompts.insert(
                 backup_id.clone(),
@@ -468,7 +579,7 @@ fn backfill_live_prompt(
                         "原始提示词 {}",
                         chrono::Local::now().format("%Y-%m-%d %H:%M")
                     ),
-                    content: live_content,
+                    content: live_content.to_owned(),
                     description: Some("自动备份的原始提示词".to_string()),
                     enabled: false,
                     created_at: Some(timestamp),
@@ -717,6 +828,108 @@ mod tests {
     use crate::prompt::Prompt;
     use indexmap::IndexMap;
     use tempfile::tempdir;
+
+    #[test]
+    fn conditional_selection_rejects_a_later_activation_or_external_file_edit() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("AGENTS.md");
+        let app = AppType::Codex;
+        let state = crate::store::AppState::new(std::sync::Arc::new(
+            crate::database::Database::memory().unwrap(),
+        ));
+        let a = prompt("a", "first", false);
+        let b = prompt("b", "second", true);
+        state.db.save_prompt(&app, &a).unwrap();
+        state.db.save_prompt(&app, &b).unwrap();
+        let expected = crate::prompt::PromptSelectionExpectation {
+            target: a,
+            active: Some(b.clone()),
+            file_content: Some(b.content.clone()),
+        };
+        std::fs::write(&path, "external").unwrap();
+        assert!(matches!(
+            super::enable_file_prompt_checked(&state, &app, "a", &path, Some(&expected)),
+            Err(crate::error::AppError::Conflict(_))
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "external");
+        std::fs::write(&path, &b.content).unwrap();
+        state
+            .db
+            .save_prompt(&app, &prompt("b", "second", false))
+            .unwrap();
+        assert!(matches!(
+            super::enable_file_prompt_checked(&state, &app, "a", &path, Some(&expected)),
+            Err(crate::error::AppError::Conflict(_))
+        ));
+        assert!(!state.db.get_prompts(&app).unwrap()["a"].enabled);
+        state.db.save_prompt(&app, &b).unwrap();
+        super::enable_file_prompt_checked(&state, &app, "a", &path, Some(&expected)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+    }
+
+    #[test]
+    fn selection_receipt_undo_preserves_backfill_and_rejects_later_edits() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("AGENTS.md");
+        let app = AppType::Codex;
+        let state = crate::store::AppState::new(std::sync::Arc::new(
+            crate::database::Database::memory().unwrap(),
+        ));
+        state
+            .db
+            .save_prompt(&app, &prompt("a", "saved", true))
+            .unwrap();
+        state
+            .db
+            .save_prompt(&app, &prompt("b", "next", false))
+            .unwrap();
+        std::fs::write(&path, "external before switch").unwrap();
+        let receipt = super::enable_file_prompt_checked(&state, &app, "b", &path, None).unwrap();
+        let previous = receipt.previous_active.unwrap();
+        assert_eq!(previous.content, "external before switch");
+        assert!(previous.updated_at.is_some());
+        let expected = crate::prompt::PromptSelectionExpectation {
+            target: previous,
+            active: Some(receipt.prompt),
+            file_content: receipt.file_content,
+        };
+        std::fs::write(&path, "external after switch").unwrap();
+        assert!(
+            super::enable_file_prompt_checked(&state, &app, "a", &path, Some(&expected)).is_err()
+        );
+        std::fs::write(&path, "next").unwrap();
+        super::enable_file_prompt_checked(&state, &app, "a", &path, Some(&expected)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "external before switch"
+        );
+
+        std::fs::write(&path, "external before disable").unwrap();
+        let active = state.db.get_prompts(&app).unwrap()["a"].clone();
+        let receipt = super::upsert_file_prompt_checked(
+            &state,
+            &app,
+            "a",
+            crate::prompt::Prompt {
+                enabled: false,
+                ..active
+            },
+            &path,
+            None,
+        )
+        .unwrap();
+        assert_eq!(receipt.prompt.content, "external before disable");
+        let expected = crate::prompt::PromptSelectionExpectation {
+            target: receipt.prompt,
+            active: None,
+            file_content: receipt.file_content,
+        };
+        super::enable_file_prompt_checked(&state, &app, "a", &path, Some(&expected)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "external before disable"
+        );
+    }
 
     #[test]
     fn generic_prompt_activation_rolls_back_file_and_partial_database_changes() {

@@ -62,13 +62,17 @@ export function SkillsStorageSheet({
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const { settings, updateSettings, autoSaveSettings } = useSettings();
-  const { data: installedSkills } = useInstalledSkills();
+  const installed = useInstalledSkills();
   const { data: ccSwitchDirRaw } = useCcSwitchSkillsDir(open);
   const resyncMutation = useResyncSkillsToApps();
   const location: SkillStorageLocation =
     settings?.skillStorageLocation ?? "cc_switch";
   const syncMethod: SkillSyncMethod = settings?.skillSyncMethod ?? "auto";
-  const installedCount = installedSkills?.length ?? 0;
+  // Only a known empty list can skip the migration confirmation.
+  const installedCount =
+    installed.isError || installed.isFetching || installed.isPlaceholderData
+      ? undefined
+      : installed.data?.length;
   const ccSwitchDir = ccSwitchDirRaw
     ? shortenHomePath(ccSwitchDirRaw)
     : DEFAULT_CC_SWITCH_DIR;
@@ -130,7 +134,7 @@ export function SkillsStorageSheet({
   const handleMove = () => {
     if (pendingLocation === location || busy) return;
     // 一个 Skill 都没有时没什么可移动的，直接切换
-    if (installedCount > 0) {
+    if (installedCount !== 0) {
       setConfirmMove(true);
     } else {
       void doMigrate(pendingLocation);
@@ -275,7 +279,11 @@ export function SkillsStorageSheet({
                   id="skills-storage-move-hint"
                   className="m-0 min-w-0 text-caption text-fg-2"
                 >
-                  {t("skills.storageSheet.moveHint", { count: installedCount })}
+                  {installedCount === undefined
+                    ? t("skills.storageSheet.moveHintUnknown")
+                    : t("skills.storageSheet.moveHint", {
+                        count: installedCount,
+                      })}
                 </p>
                 <Button
                   type="button"
@@ -364,10 +372,15 @@ export function SkillsStorageSheet({
       <V7ConfirmDialog
         open={confirmMove}
         danger={false}
-        title={t("skills.storageSheet.moveConfirmTitle", {
-          count: installedCount,
-          path: targetDir,
-        })}
+        title={t(
+          installedCount === undefined
+            ? "skills.storageSheet.moveConfirmUnknown"
+            : "skills.storageSheet.moveConfirmTitle",
+          {
+            count: installedCount,
+            path: targetDir,
+          },
+        )}
         body={t("skills.storageSheet.moveConfirmBody")}
         confirmLabel={t("skills.storageSheet.moveConfirmButton")}
         pending={isMigrating}

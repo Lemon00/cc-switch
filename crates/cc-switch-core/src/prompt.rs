@@ -38,3 +38,25 @@ pub struct PromptSnapshot {
     pub prompts: indexmap::IndexMap<String, Prompt>,
     pub file_content: Option<String>,
 }
+
+/// Exact rows and native contents produced by a write, captured under its lock.
+/// Unlike a later snapshot, this cannot incorporate another writer's changes.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptMutationReceipt {
+    pub prompt: Prompt,
+    pub previous_active: Option<Prompt>,
+    pub file_content: Option<String>,
+    /// Whether enabling replaced an empty or missing native file.
+    pub file_was_blank: bool,
+}
+
+/// Conditions for undoing a selection change, including native edits and
+/// switches made by another UI between the original action and undo.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptSelectionExpectation {
+    pub target: Prompt,
+    pub active: Option<Prompt>,
+    pub file_content: Option<String>,
+}

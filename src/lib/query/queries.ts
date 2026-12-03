@@ -7,16 +7,18 @@ import {
   type AppId,
 } from "@/lib/api";
 import { usageKeys } from "@/lib/query/usage";
-import type { Provider, SessionMeta, Settings, UsageResult } from "@/types";
+import type { Provider, Settings, UsageResult } from "@/types";
 import { extractErrorMessage } from "@/utils/errorUtils";
 import { sortProviderList } from "@/utils/providerSort";
 import {
   focusManager,
+  useQueries,
   useQuery,
   useQueryClient,
   type UseQueryResult,
 } from "@tanstack/react-query";
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
+import { useLastGoodRef } from "./lastGoodReset";
 import { refreshNativeProviderCatalog } from "./providerActions";
 import { usagePollingInterval } from "./polling";
 const sortProviders = (
@@ -97,16 +99,7 @@ export const useProvidersQuery = (
     // 这样可以自动反映后端熔断器自动禁用代理目标的变更
     refetchInterval: enabled && isProxyRunning && !native ? 10000 : false,
   });
-  return {
-    ...query,
-    refetch: async (options) => {
-      if (native)
-        await refreshNativeProviderCatalog(client, appId, {
-          afterChange: true,
-        });
-      return query.refetch(options);
-    },
-  };
+  return query;
 };
 export const useSettingsQuery = (): UseQueryResult<Settings> => {
   return useQuery({
@@ -255,7 +248,6 @@ export const useUsageQuery = (
   // 这样可以避免切换 app 页面时重复触发查询
   const refetchInterval = usagePollingInterval(autoQueryInterval);
   const staleTime = refetchInterval || 5 * 60 * 1000;
-  const queryClient = useQueryClient();
   const queryKey = usageKeys.script(providerId, appId);
   const query = useQuery<UsageResult>({
     queryKey,
@@ -274,31 +266,9 @@ export const useUsageQuery = (
     gcTime: 10 * 60 * 1000, // 缓存保留 10 分钟（组件卸载后）
   });
   // Keep-last-good：失败时在 10 分钟窗口内继续展示上一次成功值（见 resolveDisplayUsage）。
-  const cache = queryClient.getQueryCache();
-  const { queryHash } = queryClient.defaultQueryOptions({ queryKey });
-  const cachedQuery = cache.get(queryHash);
-  const lastGoodRef = useRef<{
-    query: typeof cachedQuery;
-    snap: LastGoodUsage | null;
-  }>({ query: cachedQuery, snap: null });
-  if (lastGoodRef.current.query !== cachedQuery || query.data === undefined) {
-    lastGoodRef.current = { query: cachedQuery, snap: null };
-  }
-  useEffect(
-    () =>
-      cache.subscribe((event) => {
-        if (event.query !== lastGoodRef.current.query) return;
-        // A reset and a fast failed refresh can be batched into one React render.
-        if (
-          event.type === "removed" ||
-          (event.type === "updated" &&
-            event.action.type === "setState" &&
-            event.query.state.data === undefined)
-        ) {
-          lastGoodRef.current.snap = null;
-        }
-      }),
-    [cache],
+  const lastGoodRef = useLastGoodRef<LastGoodUsage>(
+    queryKey,
+    query.data === undefined,
   );
   const { data, lastQueriedAt, lastGood } = resolveDisplayUsage(
     query.data,
@@ -323,12 +293,45 @@ export const useUsageQuery = (
     lastQueriedAt,
   };
 };
-export const useSessionsQuery = () => {
-  return useQuery<SessionMeta[]>({
-    queryKey: ["sessions"],
-    queryFn: async () => sessionsApi.list(),
-    staleTime: 30 * 1000,
+export function useSessionsQuery(providers: readonly AppId[], current: string) {
+  const queries = useQueries({
+    queries: providers.map((id) => ({
+      queryKey: ["sessions", id],
+      queryFn: () => sessionsApi.listSource(id),
+      staleTime: 30000,
+    })),
+    combine: (results) => ({
+      data: results.flatMap((q) => q.data?.sessions ?? []),
+      status: results.map((q) => ({
+        error: q.error ?? q.data?.warning,
+        loading: q.isLoading,
+        hasRows: !!q.data?.sessions.length,
+        refetch: q.refetch,
+      })),
+    }),
   });
-};
+  const { data, status } = queries;
+  const relevant = status.filter(
+    (_, i) => current === "all" || providers[i] === current,
+  );
+  const failure = relevant.find((q) => q.error);
+  return {
+    data,
+    error: failure?.error,
+    isError: !!failure,
+    isLoading:
+      relevant.some((q) => q.loading) && !relevant.some((q) => q.hasRows),
+    failedProviders: providers.filter((_, i) => status[i].error),
+    pendingProviders: providers.filter((_, i) => status[i].loading),
+    refetch: async (onlyFailed = false) => {
+      const refreshed = await Promise.all(
+        relevant.filter((q) => !onlyFailed || q.error).map((q) => q.refetch()),
+      );
+      return {
+        error: refreshed.map((q) => q.error ?? q.data?.warning).find(Boolean),
+      };
+    },
+  };
+}
 // 会话消息查询已迁到 ./sessions（阅读页数据层），这里保留转发给旧调用方
 export { useSessionMessagesQuery } from "./sessions";

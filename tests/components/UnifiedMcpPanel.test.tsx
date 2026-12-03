@@ -36,6 +36,7 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 vi.mock("@/hooks/useMcp", () => ({
+  MCP_SERVERS_QUERY_KEY: ["mcp", "all"],
   MCP_UPSERT_MUTATION_KEY: ["mcp", "upsert"],
   useAllMcpServers: () => ({
     data: mocks.serversMap,
@@ -104,9 +105,10 @@ function makeServer(id: string, overrides: ServerOverrides = {}): McpServer {
 const renderPanel = (
   onBlocked?: (blocked: boolean) => void,
   extra?: React.ReactNode,
+  client = new QueryClient(),
 ) =>
   render(
-    <QueryClientProvider client={new QueryClient()}>
+    <QueryClientProvider client={client}>
       <UnifiedMcpPanel onInteractionBlockedChange={onBlocked} />
       {extra}
     </QueryClientProvider>,
@@ -649,6 +651,39 @@ describe("UnifiedMcpPanel", () => {
     await waitFor(() =>
       expect(mocks.deleteServer).toHaveBeenCalledWith("serena"),
     );
+  });
+  it.each([false, true])(
+    "reuses the settled import snapshot (partial=%s)",
+    async (partial) => {
+      const client = new QueryClient();
+      mocks.importServers.mockImplementationOnce(async () => {
+        client.setQueryData(["mcp", "all"], { added: makeServer("added") });
+        if (partial) throw new Error("one app failed");
+      });
+      renderPanel(undefined, undefined, client);
+      await userEvent.click(
+        screen.getAllByRole("button", { name: "mcpPage.importFromApps" })[0],
+      );
+      expect(
+        await screen.findByText("mcpPage.import.added"),
+      ).toBeInTheDocument();
+      if (partial)
+        expect(screen.getByText("one app failed")).toBeInTheDocument();
+      expect(mocks.refetch).not.toHaveBeenCalled();
+    },
+  );
+  it("does not report zero additions when the catalog retry fails", async () => {
+    mocks.refetch.mockResolvedValueOnce({
+      data: {},
+      isError: true,
+      error: new Error("catalog unavailable"),
+    });
+    renderPanel();
+    await userEvent.click(
+      screen.getAllByRole("button", { name: "mcpPage.importFromApps" })[0],
+    );
+    expect(await screen.findByText("catalog unavailable")).toBeInTheDocument();
+    expect(screen.queryByText("mcpPage.import.none")).not.toBeInTheDocument();
   });
   it("reports which servers an import added", async () => {
     mocks.serversMap = {};

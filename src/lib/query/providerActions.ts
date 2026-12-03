@@ -66,7 +66,7 @@ export function refreshNativeProviderCatalog(
             }
           | undefined;
         try {
-          await providersApi.refresh(app);
+          await providersApi.refresh(app, false);
         } catch (error) {
           failure = { error };
         }

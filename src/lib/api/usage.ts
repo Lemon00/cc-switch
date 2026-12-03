@@ -23,6 +23,12 @@ export const usageApi = {
   query: async (providerId: string, appId: AppId): Promise<UsageResult> => {
     return invoke("queryProviderUsage", { providerId, app: appId });
   },
+  readSnapshot: (providerId: string, appId: AppId, revision: string) =>
+    invoke<UsageResult | null>("read_script_usage_snapshot", {
+      providerId,
+      app: appId,
+      revision,
+    }),
   testScript: async (
     providerId: string,
     appId: AppId,
@@ -47,6 +53,7 @@ export const usageApi = {
     });
   },
   // Proxy usage statistics methods
+  hasUsageRecords: () => invoke<boolean>("has_usage_records"),
   getUsageSummary: async (
     startDate?: number,
     endDate?: number,

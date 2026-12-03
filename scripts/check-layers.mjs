@@ -216,10 +216,15 @@ export function rustEdges(file, text) {
   }
   if (file.startsWith("src-tauri/src/commands/")) {
     for (const m of code.matchAll(
-      /\.\s*db\s*\.\s*(add_to_failover_queue|update_proxy_config_for_app|set_config_snippet|set_config_snippet_cleared)\s*\(/g,
+      /\.\s*(add_to_failover_queue|update_proxy_config_for_app|set_config_snippet|set_config_snippet_cleared)\s*\(/g,
     ))
       add("db." + m[1]);
   }
+  if (
+    file.startsWith("src-tauri/src/services/") &&
+    /\btray\s*::|\b(?:crate|super)\s*::\s*tray\b/.test(code)
+  )
+    add("tray");
   return [...found];
 }
 function* rustFiles(dir) {

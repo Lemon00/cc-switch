@@ -83,7 +83,7 @@ pub fn run(
             plans.push((planned, change.patch));
         }
     }
-    if plans.is_empty() {
+    if plans.is_empty() && target.enable_failover.is_none() {
         commit_target(&target)?;
         return Ok(report);
     }
@@ -110,7 +110,9 @@ pub fn run(
             .map(|((planned, _), staged)| pending_file(planned, staged.clone()))
             .collect(),
         target,
-        published: false,
+        // No files does not mean no publication: enabling failover commits
+        // both SQLite and the device state. Replay even a state-only switch.
+        published: plans.is_empty(),
     };
     if let Err(err) = state::set_pending(store, guard.app(), Some(pending.clone())) {
         discard_all(&staged);
@@ -199,10 +201,16 @@ pub fn run(
         failpoint::hit(&format!("published:{index}"))?;
     }
 
+    // Every planned change may have become a no-op during replanning. The
+    // cross-store target itself still has to be durable before its first write.
+    if pending.target.enable_failover.is_some() && !pending.published {
+        pending.published = true;
+        state::set_pending(store, guard.app(), Some(pending.clone()))?;
+    }
     // 5. 落定状态，再清掉意图。
     commit_target(&pending.target).map_err(|err| {
         AppError::Message(format!(
-            "文件已写入，但状态更新失败，将在下次操作或启动时补完: {err}"
+            "操作已开始提交，但状态更新失败，将在下次操作或启动时补完: {err}"
         ))
     })?;
     failpoint::hit("target")?;
@@ -246,7 +254,15 @@ pub fn recover(
             .collect()
     };
 
-    if !pending.published && !positions.iter().any(|at| matches!(at, At::Planned)) {
+    // A replan can record pre == planned when an external client supplies the
+    // desired bytes. That is not evidence that we started publishing *other*
+    // files. Keep the historical target-only recovery when all entries became
+    // no-ops (older intents may have begun their state commit without a marker).
+    let has_file_changes = pending.files.iter().any(|file| file.pre != file.planned);
+    let evidence_of_publish = pending.files.iter().zip(&positions).any(|(file, at)| {
+        matches!(at, At::Planned) && (!has_file_changes || file.pre != file.planned)
+    });
+    if !pending.published && !evidence_of_publish {
         discard_pending_files(&pending);
         state::set_pending(store, guard.app(), None)?;
         let paths = elsewhere();
@@ -435,6 +451,15 @@ pub fn recover_all(
 }
 
 fn is_permanent_commit_target_failure(err: &AppError) -> bool {
+    if matches!(
+        err,
+        AppError::Localized {
+            key: "failover.target_removed",
+            ..
+        }
+    ) {
+        return true;
+    }
     // Prefer precise markers from set_current_provider / provider lookups.
     // Avoid matching generic English "not found" which can appear in transient I/O.
     let text = err.to_string();
@@ -460,6 +485,15 @@ pub fn commit_target(
         crate::settings::set_current_provider(&app_type, Some(id))?;
         db.set_current_provider(&app_type, id)?;
     }
+    if let Some(enable) = target.enable_failover {
+        let route = target
+            .state
+            .as_ref()
+            .filter(|mode| mode.is_proxy())
+            .and_then(|mode| mode.proxy_route.as_deref())
+            .ok_or_else(|| AppError::InvalidInput("故障转移目标缺少代理路由".into()))?;
+        db.commit_failover_flags(&app.parse()?, true, Some((route, enable.seed_queue)))?;
+    }
     // 模式、写入记录和 Stack 模型在同一次状态文件写入里落定。
     if target.state.is_some() || target.written.is_some() || target.stack.is_some() {
         let mut route_changed = false;
@@ -484,7 +518,9 @@ pub fn commit_target(
         }
     }
     if let Some(mode) = &target.state {
-        mirror_proxy_flag(db, app, mode.is_proxy())?;
+        if target.enable_failover.is_none() {
+            mirror_proxy_flag(db, app, mode.is_proxy())?;
+        }
     }
     Ok(())
 }
@@ -889,6 +925,48 @@ mod tests {
         assert_eq!(*pointer.borrow(), None);
         assert!(fx.temp_files().is_empty());
         assert_eq!(state::pending(&fx.store, &fx.app).unwrap(), None);
+    }
+
+    #[test]
+    fn external_noop_replan_is_not_evidence_that_other_files_were_published() {
+        for (crash, all_noops, should_commit) in [
+            ("published:0", false, false),
+            ("published:1", false, true),
+            ("published:1", true, true),
+        ] {
+            let fx = Fixture::new();
+            let pointer = RefCell::new(None);
+            // Keep an external field so the observed bytes differ from our
+            // initial plan, but re-applying the patch is byte-for-byte a no-op.
+            let external = set_key("new")
+                .apply(&fx.a, Some(br#"{"key":"old","external":true}"#))
+                .unwrap();
+            let bytes = external.clone();
+            failpoint::on_before_publish(Some(Box::new(move |index, path| {
+                if index == 0 || all_noops {
+                    fs::write(path, &bytes).unwrap();
+                }
+            })));
+            failpoint::crash_at(Some(crash));
+            let result = switch(&fx, &pointer);
+            failpoint::on_before_publish(None);
+            failpoint::crash_at(None);
+            assert!(result.is_err());
+            let pending = state::pending(&fx.store, &fx.app).unwrap().unwrap();
+            assert_eq!(pending.files[0].pre, pending.files[0].planned);
+            let outcome = recover_now(&fx, &pointer);
+            assert_eq!(fs::read(&fx.a).unwrap(), external);
+            if should_commit {
+                assert_eq!(outcome, Some(RecoveryOutcome::RolledForward));
+                assert_eq!(fx.read(&fx.b)["key"], "new");
+                assert_eq!(*pointer.borrow(), Some("B".into()));
+            } else {
+                assert_eq!(outcome, Some(RecoveryOutcome::Discarded));
+                assert_eq!(fx.read(&fx.b), json!({"key": "old"}));
+                assert_eq!(*pointer.borrow(), None);
+            }
+            assert!(fx.temp_files().is_empty());
+        }
     }
 
     #[test]

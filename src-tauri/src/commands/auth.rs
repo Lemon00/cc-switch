@@ -62,6 +62,15 @@ pub struct ManagedAuthDeviceCodeResponse {
     pub browser_opened: bool,
 }
 
+fn quota_app(provider: &str) -> AppType {
+    match provider {
+        AUTH_PROVIDER_CODEX_OAUTH => AppType::Codex,
+        AUTH_PROVIDER_AGY_OAUTH => AppType::Agy,
+        AUTH_PROVIDER_CLAUDE_OFFICIAL => AppType::Claude,
+        _ => unreachable!("validated auth provider"),
+    }
+}
+
 fn ensure_auth_provider(auth_provider: &str) -> Result<&'static str, String> {
     match auth_provider {
         AUTH_PROVIDER_CODEX_OAUTH => Ok(AUTH_PROVIDER_CODEX_OAUTH),
@@ -235,10 +244,15 @@ pub async fn auth_poll_for_account(
             let auth_manager = &codex_state.0;
             match auth_manager
                 .poll_for_token(&device_code, || async {
-                    app_state
-                        .operations
-                        .lock_for_app(AppType::Codex.as_str())
-                        .await
+                    (
+                        app_state
+                            .operations
+                            .lock_for_app(AppType::Codex.as_str())
+                            .await,
+                        app_state
+                            .usage_cache
+                            .subscription_identity_change(&AppType::Codex),
+                    )
                 })
                 .await
             {
@@ -262,6 +276,9 @@ pub async fn auth_poll_for_account(
             else {
                 return Ok(None);
             };
+            let _identity = app_state
+                .usage_cache
+                .subscription_identity_change(&AppType::Agy);
             let current = agy_state
                 .0
                 .status()
@@ -277,6 +294,9 @@ pub async fn auth_poll_for_account(
                 .await
                 .map_err(|e| e.to_string())?;
             if account.is_some() {
+                let _identity = app_state
+                    .usage_cache
+                    .subscription_identity_change(&AppType::Claude);
                 // 同一账号重新登录会换掉目录：正在用它的官方卡要把新目录写进 live
                 crate::services::provider::claude_official::refresh_live_after_account_change(
                     app_state.inner(),
@@ -421,6 +441,9 @@ pub async fn auth_remove_account(
     claude_state: State<'_, ClaudeAccountState>,
 ) -> Result<(), String> {
     let auth_provider = ensure_auth_provider(&auth_provider)?;
+    let _identity = app_state
+        .usage_cache
+        .subscription_identity_change(&quota_app(auth_provider));
     match auth_provider {
         AUTH_PROVIDER_CODEX_OAUTH => {
             remove_codex_oauth_account_with_switch_lock(app_state.inner(), &account_id).await
@@ -462,6 +485,7 @@ pub(crate) async fn remove_codex_oauth_account_with_switch_lock(
 
 #[tauri::command(rename_all = "camelCase")]
 pub async fn auth_set_default_account(
+    app_state: State<'_, AppState>,
     auth_provider: String,
     account_id: String,
 
@@ -471,6 +495,9 @@ pub async fn auth_set_default_account(
     _claude_state: State<'_, ClaudeAccountState>,
 ) -> Result<(), String> {
     let auth_provider = ensure_auth_provider(&auth_provider)?;
+    let _identity = app_state
+        .usage_cache
+        .subscription_identity_change(&quota_app(auth_provider));
     match auth_provider {
         AUTH_PROVIDER_CODEX_OAUTH => {
             let auth_manager = &codex_state.0;
@@ -503,6 +530,9 @@ pub async fn auth_logout(
     claude_state: State<'_, ClaudeAccountState>,
 ) -> Result<(), String> {
     let auth_provider = ensure_auth_provider(&auth_provider)?;
+    let _identity = app_state
+        .usage_cache
+        .subscription_identity_change(&quota_app(auth_provider));
     match auth_provider {
         AUTH_PROVIDER_CODEX_OAUTH => logout_codex_oauth_with_switch_lock(app_state.inner()).await,
 

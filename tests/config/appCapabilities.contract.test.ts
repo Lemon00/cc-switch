@@ -37,7 +37,7 @@ describe("application capability contract shared with Rust", () => {
     }
   });
   it("retains narrowed IDs and rejects an incomplete declaration", () => {
-    expectTypeOf<ProxyAppId>().toEqualTypeOf<"claude" | "codex">();
+    expectTypeOf<ProxyAppId>().toEqualTypeOf<"claude" | "codex" | "dsh">();
     expectTypeOf<AdditiveAppId>().toEqualTypeOf<"opencode" | "dsh">();
     const { agy: _agy, ...incomplete } = APP_CAPABILITIES;
     // @ts-expect-error A supported application may not silently lose its capabilities.
