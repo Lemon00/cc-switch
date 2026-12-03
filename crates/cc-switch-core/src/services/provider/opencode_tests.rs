@@ -20,6 +20,34 @@ struct Fixture {
     _dir: tempfile::TempDir,
 }
 
+#[test]
+#[serial]
+fn batch_sync_reports_invalid_provider_while_writing_valid_provider() {
+    let fixture = Fixture::new();
+    for (id, config) in [
+        (
+            "valid",
+            json!({"npm":"@ai-sdk/openai-compatible", "models":{"test-model":{"name":"Test"}}, "options":{"baseURL":"https://example.com/v1","apiKey":"test"}}),
+        ),
+        ("invalid", json!({"options":{"apiKey":"test"}})),
+    ] {
+        fixture
+            .state
+            .db
+            .save_provider(
+                &AppType::OpenCode,
+                &Provider::with_id(id.into(), id.into(), config, None),
+            )
+            .unwrap();
+    }
+    let error =
+        super::live::sync_additive_app_to_live(&fixture.state, &AppType::OpenCode).unwrap_err();
+    assert!(error.to_string().contains("invalid"));
+    assert!(opencode_config::get_providers()
+        .unwrap()
+        .contains_key("valid"));
+}
+
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();

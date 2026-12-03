@@ -48,6 +48,7 @@ import {
   useScrolledFromStart,
 } from "./usageTable";
 interface RequestLogTableProps {
+  attempts?: boolean;
   range: UsageRangeSelection;
   /** 旧接口保留；时间范围由页面顶部的筛选统一控制 */
   rangeLabel?: string;
@@ -131,10 +132,12 @@ export function formatHitPercent(rate: number): string {
 }
 function StatusBadge({
   code,
+  outcome,
   title,
   className,
 }: {
   code: number;
+  outcome?: string;
   title?: string;
   className?: string;
 }) {
@@ -146,11 +149,12 @@ function StatusBadge({
       )}
       title={title || undefined}
     >
-      {code}
+      {outcome ? `${code} · ${outcome}` : code}
     </span>
   );
 }
 export function RequestLogTable({
+  attempts = false,
   range,
   appType: dashboardAppType,
   providerName,
@@ -167,6 +171,7 @@ export function RequestLogTable({
   const { money, usdHint } = useMoneyFormat();
   const [page, setPage] = useState(0);
   const effectiveFilters: LogFilters = {
+    ...(attempts ? { attempts: true } : {}),
     appType:
       dashboardAppType && dashboardAppType !== "all"
         ? dashboardAppType
@@ -209,6 +214,7 @@ export function RequestLogTable({
   } | null>(null);
   // 翻页、换每页条数、换筛选都算换了一屏：多出来的行不是「新来的」，不播进场动画
   const view = JSON.stringify([
+    attempts,
     page,
     pageSize,
     dashboardAppType,
@@ -287,6 +293,7 @@ export function RequestLogTable({
   useEffect(() => {
     setPage(0);
   }, [
+    attempts,
     dashboardAppType,
     providerName,
     model,
@@ -383,7 +390,12 @@ export function RequestLogTable({
     // OpenAI 协议不单报缓存写入，这几个应用的 0 是「不知道」，不是「没写」
     const cacheWriteUnknown = CACHE_INCLUSIVE_APP_TYPES.has(log.appType);
     const hitRate = getRequestCacheHitRate(log);
-    const success = isSuccessStatus(log.statusCode);
+    const failedOutcome =
+      log.outcome && !["completed", "headers_received"].includes(log.outcome);
+    const success = isSuccessStatus(log.statusCode) && !failedOutcome;
+    const outcome = failedOutcome
+      ? t(`usage.trace.${log.outcome}`, { defaultValue: log.outcome })
+      : undefined;
     const cells: Record<
       RequestLogColumnId,
       ReactElement<{
@@ -413,6 +425,7 @@ export function RequestLogTable({
             <StatusBadge
               className="ms-1.5"
               code={log.statusCode}
+              outcome={outcome}
               title={log.errorMessage}
             />
           )}
@@ -576,7 +589,11 @@ export function RequestLogTable({
           {success ? (
             log.statusCode
           ) : (
-            <StatusBadge code={log.statusCode} title={log.errorMessage} />
+            <StatusBadge
+              code={log.statusCode}
+              outcome={outcome}
+              title={log.errorMessage}
+            />
           )}
         </td>
       ),

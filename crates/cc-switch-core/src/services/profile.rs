@@ -172,6 +172,7 @@ impl ProfileService {
         state: &AppState,
         scope: ProfileScope,
     ) -> Result<ProfilePayload, AppError> {
+        let _dataset = crate::dataset::read()?;
         let mut payload = ProfilePayload::default();
         let mcp_servers = state.db.get_all_mcp_servers()?;
         let skills = state.db.get_all_installed_skills()?;
@@ -223,6 +224,7 @@ impl ProfileService {
     /// 创建新项目：只拍发起页所属分组的当前状态，其余分组槽位留 None
     /// （其他应用可能正处于别的项目，不能替用户拍进来）
     pub fn create(state: &AppState, name: &str, scope: ProfileScope) -> Result<Profile, AppError> {
+        let _dataset = crate::dataset::read()?;
         let name = name.trim();
         if name.is_empty() {
             return Err(AppError::InvalidInput("Profile name is empty".to_string()));
@@ -252,6 +254,7 @@ impl ProfileService {
         resnapshot: bool,
         scope: Option<ProfileScope>,
     ) -> Result<Profile, AppError> {
+        let _dataset = crate::dataset::read()?;
         let mut profile = state
             .db
             .get_profile(id)?
@@ -294,12 +297,14 @@ impl ProfileService {
 
     /// 删除项目；若删除的是某分组当前激活项目，一并清除该分组的激活标记
     pub fn delete(state: &AppState, id: &str) -> Result<(), AppError> {
+        let _dataset = crate::dataset::read()?;
         state.db.delete_profile(id)?;
         Ok(())
     }
 
     /// Leaving profile mode also saves the outgoing project's current scope.
     pub fn clear_current(state: &AppState, scope: ProfileScope) -> Result<(), AppError> {
+        let _dataset = crate::dataset::read()?;
         let pending = state.db.get_pending_profile_id(scope.as_str())?.is_some();
         if let Some(id) = state.db.get_current_profile_id(scope.as_str())? {
             if !pending && state.db.get_profile(&id)?.is_some() {
@@ -329,6 +334,7 @@ impl ProfileService {
         profile_id: &str,
         scope: ProfileScope,
     ) -> Result<Vec<String>, AppError> {
+        let _dataset = crate::dataset::read()?;
         let mut warnings = Vec::new();
 
         // Resolve the destination before autosaving: invalid requests must not

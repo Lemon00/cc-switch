@@ -106,6 +106,27 @@ export function buildUsageTrendChartData(
   const spansMultipleDays =
     new Date(startDate * 1000).toDateString() !==
     new Date(endDate * 1000).toDateString();
+  if (!trends?.length) return [];
+  // Construct formatters once per data set, instead of once per point. Keep
+  // them local so a later rebuild still picks up the system time zone.
+  const tooltipFormatter = new Intl.DateTimeFormat(dateLocale, {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    ...(isHourly ? ({ hour: "2-digit", minute: "2-digit" } as const) : {}),
+  });
+  const dateFormatter = new Intl.DateTimeFormat(dateLocale, {
+    ...(!isHourly && spansMultipleYears ? ({ year: "2-digit" } as const) : {}),
+    month: "2-digit",
+    day: "2-digit",
+  });
+  const timeFormatter = isHourly
+    ? new Intl.DateTimeFormat(dateLocale, {
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      })
+    : undefined;
   return (
     trends?.map((stat) => {
       // Daily buckets are local calendar dates; Date("YYYY-MM-DD") uses UTC.
@@ -119,40 +140,15 @@ export function buildUsageTrendChartData(
       // Falling back to ISO keeps categories unique even if the backend
       // returns sparse points that share the same local MM/DD across years.
       const xKey = stat.date;
-      const tooltipLabel = isHourly
-        ? pointDate.toLocaleString(dateLocale, {
-            year: "numeric",
-            month: "2-digit",
-            day: "2-digit",
-            hour: "2-digit",
-            minute: "2-digit",
-          })
-        : pointDate.toLocaleDateString(dateLocale, {
-            year: "numeric",
-            month: "2-digit",
-            day: "2-digit",
-          });
-      const label = isHourly
-        ? spansMultipleDays && pointDate.getHours() === 0
-          ? pointDate.toLocaleDateString(dateLocale, {
-              month: "2-digit",
-              day: "2-digit",
-            })
-          : pointDate.toLocaleTimeString(dateLocale, {
-              hour: "2-digit",
-              minute: "2-digit",
-              hourCycle: "h23",
-            })
-        : spansMultipleYears
-          ? pointDate.toLocaleDateString(dateLocale, {
-              year: "2-digit",
-              month: "2-digit",
-              day: "2-digit",
-            })
-          : pointDate.toLocaleDateString(dateLocale, {
-              month: "2-digit",
-              day: "2-digit",
-            });
+      const validDate = Number.isFinite(pointDate.getTime());
+      const tooltipLabel = validDate
+        ? tooltipFormatter.format(pointDate)
+        : pointDate.toString();
+      const label = validDate
+        ? isHourly && !(spansMultipleDays && pointDate.getHours() === 0)
+          ? timeFormatter!.format(pointDate)
+          : dateFormatter.format(pointDate)
+        : pointDate.toString();
       return {
         xKey,
         rawDate: stat.date,

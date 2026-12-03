@@ -52,6 +52,8 @@ export type ImportResult =
   | {
       type: "provider";
       id: string;
+      activationError?: string | null;
+      warnings?: string[];
     }
   | {
       type: "prompt";

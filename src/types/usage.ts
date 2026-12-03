@@ -6,6 +6,10 @@ export interface TokenUsage {
   cacheCreationTokens: number;
 }
 export interface RequestLog {
+  clientRequestId?: string;
+  attemptNumber?: number;
+  httpStatus?: number;
+  outcome?: string;
   requestId: string;
   providerId: string;
   providerName?: string;
@@ -141,6 +145,7 @@ export interface ModelStats {
   estFirstTokenMedianMs?: number | null;
 }
 export interface LogFilters {
+  attempts?: boolean;
   appType?: string;
   providerName?: string;
   model?: string;

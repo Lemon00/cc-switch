@@ -59,6 +59,7 @@ impl PromptService {
         state: &AppState,
         app: AppType,
     ) -> Result<IndexMap<String, Prompt>, AppError> {
+        let _dataset = crate::dataset::read()?;
         // A restore replaces the DB before projecting it to live files. Keep
         // backfill outside that window, including calls outside the UI command.
         let Ok(_sync_guard) = super::sync_protocol::sync_mutex().try_lock() else {
@@ -143,6 +144,7 @@ impl PromptService {
         id: &str,
         expected: Option<&Prompt>,
     ) -> Result<(), AppError> {
+        let _dataset = crate::dataset::read()?;
         let _guard = PROMPT_FILE_LOCK
             .lock()
             .map_err(|error| AppError::Message(error.to_string()))?;
@@ -177,6 +179,7 @@ impl PromptService {
     }
 
     pub fn import_record_from_file(state: &AppState, app: AppType) -> Result<Prompt, AppError> {
+        let _dataset = crate::dataset::read()?;
         let content = {
             let file_path = prompt_file_path(&app)?;
             read_text_file(&file_path)?
@@ -212,6 +215,7 @@ impl PromptService {
     /// This deliberately does not call `enable_prompt`: restore paths must not
     /// read stale live content and write it back into the freshly imported DB.
     pub fn sync_to_live(state: &AppState, app: AppType) -> Result<(), AppError> {
+        let _dataset = crate::dataset::read()?;
         let _guard = PROMPT_FILE_LOCK
             .lock()
             .map_err(|error| AppError::Message(error.to_string()))?;
@@ -252,6 +256,7 @@ impl PromptService {
         state: &AppState,
         app: AppType,
     ) -> Result<usize, AppError> {
+        let _dataset = crate::dataset::read()?;
         let _guard = PROMPT_FILE_LOCK
             .lock()
             .map_err(|error| AppError::Message(error.to_string()))?;
@@ -311,6 +316,7 @@ fn read_prompt_snapshot(
     app: &AppType,
     target_path: &Path,
 ) -> Result<PromptSnapshot, AppError> {
+    let _dataset = crate::dataset::read()?;
     let _guard = PROMPT_FILE_LOCK
         .lock()
         .map_err(|error| AppError::Message(error.to_string()))?;
@@ -378,6 +384,7 @@ fn upsert_file_prompt_checked(
     target_path: &Path,
     expected: Option<&PromptWriteExpectation>,
 ) -> Result<PromptMutationReceipt, AppError> {
+    let _dataset = crate::dataset::read()?;
     if id != prompt.id {
         return Err(AppError::InvalidInput(
             "Prompt id does not match requested id".to_string(),
@@ -402,6 +409,8 @@ fn upsert_file_prompt_checked(
         });
     }
     let mut prompts = state.db.prompt_write_set(app, id)?;
+    #[cfg(test)]
+    crate::dataset::snapshot_boundary();
     if let Some(expected) = expected {
         let current = if prompts.get(id).is_some_and(|prompt| prompt.enabled) {
             read_text_file(target_path)?
@@ -501,10 +510,13 @@ fn enable_file_prompt_checked(
     target_path: &Path,
     expected: Option<&crate::prompt::PromptSelectionExpectation>,
 ) -> Result<PromptMutationReceipt, AppError> {
+    let _dataset = crate::dataset::read()?;
     let _guard = PROMPT_FILE_LOCK
         .lock()
         .map_err(|error| AppError::Message(error.to_string()))?;
     let mut prompts = state.db.prompt_write_set(app, id)?;
+    #[cfg(test)]
+    crate::dataset::snapshot_boundary();
     let target = prompts
         .get(id)
         .ok_or_else(|| AppError::InvalidInput(format!("提示词 {id} 不存在")))?;
@@ -593,6 +605,51 @@ fn backfill_prompt_content(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[serial_test::serial]
+    fn restore_cannot_replace_dataset_between_prompt_snapshot_and_commit() {
+        let _home = crate::test_support::TestHome::new();
+        let state = std::sync::Arc::new(crate::store::AppState::new(std::sync::Arc::new(
+            crate::database::Database::memory().unwrap(),
+        )));
+        state
+            .db
+            .save_prompt(&AppType::Codex, &prompt("old", "old contents", false))
+            .unwrap();
+        let restored = crate::database::Database::memory().unwrap();
+        restored
+            .save_prompt(
+                &AppType::Codex,
+                &prompt("restored", "backup contents", true),
+            )
+            .unwrap();
+        let sql = restored.export_sql_string().unwrap();
+        let path = _home.path().join("AGENTS.md");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let writer = {
+            let state = state.clone();
+            let path = path.clone();
+            std::thread::spawn(move || {
+                crate::dataset::pause_snapshot(started_tx, resume_rx);
+                super::enable_file_prompt(&state, &AppType::Codex, "old", &path)
+            })
+        };
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(matches!(
+            state.db.import_sql_string(&sql),
+            Err(crate::error::AppError::Conflict(_))
+        ));
+        resume_tx.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+        state.db.import_sql_string(&sql).unwrap();
+        let prompts = state.db.get_prompts(&AppType::Codex).unwrap();
+        assert!(!prompts.contains_key("old"));
+        assert_eq!(prompts["restored"].content, "backup contents");
+    }
+
     #[test]
     fn editor_snapshot_waits_for_sync_without_blocking_the_runtime() {
         if !crate::sync_utils::in_isolated_process(

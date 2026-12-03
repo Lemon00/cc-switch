@@ -380,6 +380,48 @@ describe("RequestLogTable optional columns", () => {
   beforeEach(() => {
     useRequestLogsMock.mockReset();
   });
+  it("shows a failed stream outcome alongside the actual upstream 200", () => {
+    useRequestLogsMock.mockReturnValue({
+      data: {
+        data: [
+          {
+            ...base,
+            requestId: "attempt:stream:0001",
+            appType: "codex",
+            inputTokens: 0,
+            cacheCreationTokens: 0,
+            cacheReadTokens: 0,
+            latencyMs: 1000,
+            statusCode: 200,
+            outcome: "timeout",
+            errorMessage: "stream idle timeout",
+            dataSource: "attempt",
+          },
+        ],
+        total: 1,
+        page: 0,
+        pageSize: 20,
+      },
+      isLoading: false,
+    });
+    render(
+      <RequestLogTable
+        attempts
+        range={{ preset: "today" }}
+        refreshIntervalMs={0}
+        columns={allColumns}
+      />,
+    );
+    expect(screen.getByText("200 · timeout")).toHaveAttribute(
+      "title",
+      "stream idle timeout",
+    );
+    expect(useRequestLogsMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        filters: expect.objectContaining({ attempts: true }),
+      }),
+    );
+  });
   it("shows only the default columns unless told otherwise", () => {
     useRequestLogsMock.mockReturnValue({
       data: { data: [], total: 0, page: 0, pageSize: 20 },

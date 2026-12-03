@@ -41,6 +41,7 @@ impl Database {
         Self::in_savepoint(conn, "initialize_schema", || {
             Self::create_tables_on_conn(conn)?;
             Self::apply_schema_migrations_on_conn(conn)?;
+            super::request_traces::create_tables(conn)?;
             Self::ensure_model_pricing_seeded_on_conn(conn)
         })
     }
@@ -947,6 +948,9 @@ impl Database {
                 old_cb.3,
                 old_cb.4,
             ),
+            // DSH now supports the local proxy too. A singleton database skips
+            // the normal seed above, so seed its new row during conversion.
+            ("dsh", false, false, 3, 60, 120, 4, 2, 60, 0.6, 10),
         ];
 
         // 创建新表

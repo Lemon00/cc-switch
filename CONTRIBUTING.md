@@ -21,7 +21,7 @@ pnpm dev
 
 React 主窗口和托盘面板通过 `src/lib/api/` 调用 Tauri。`src-tauri/` 负责桌面适配；`crates/cc-switch-core/` 保存通用业务、数据库和客户端原生配置；`crates/cc-switch-cli/` 为独立命令行入口。三个 Rust crate 有独立 manifest，根目录没有 Cargo workspace。
 
-前端能力定义见 `src/config/appCapabilities.ts`，展示配置见 `appConfig.tsx`。读取快照和显式原生刷新分开，Query Key、缓存失效与事件清理由公共入口维护。职责和一致性限制见[架构说明](docs/architecture.md)，模块编号见[模块划分](PROJECT_MODULE_REVIEW_PLAN.md)。
+前端能力定义见 `src/config/appCapabilities.ts`，展示配置见 `appConfig.tsx`。读取快照和显式原生刷新分开，Query Key、缓存失效与事件清理由公共入口维护。职责和一致性限制见[架构说明](docs/architecture.md)，模块编号见[模块划分](docs/module-map.md)。
 
 ## 验证
 

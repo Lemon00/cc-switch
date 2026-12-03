@@ -15,6 +15,7 @@ impl ProviderService {
         state: &AppState,
         app_type: AppType,
     ) -> Result<IndexMap<String, Provider>, AppError> {
+        let _dataset = crate::dataset::read()?;
         if !app_type.has_native_provider_catalog() {
             return Self::list(state, app_type);
         }

@@ -1912,6 +1912,23 @@
     "regionLabel": "地区"
   },
   "usage": {
+    "trace": {
+      "attempts": "上游尝试",
+      "attemptsHint": "每次上游尝试单独记录，不计入请求数或费用。仅覆盖开启记录的本地代理流量。",
+      "logsHint": "请求统计包含代理请求与会话导入用量；会话文件无法还原未观测的 HTTP 失败。",
+      "request": "关联请求 ID",
+      "attempt": "尝试序号",
+      "httpStatus": "上游 HTTP 状态",
+      "outcome": "处理结果",
+      "completed": "已完成",
+      "failed": "失败",
+      "headers_received": "已收到响应头",
+      "timeout": "流超时",
+      "read_error": "流读取失败",
+      "upstream_error": "上游流错误",
+      "incomplete": "流提前结束",
+      "cancelled": "客户端取消"
+    },
     "title": "使用统计",
     "subtitle": "查看 AI 模型的使用情况和成本统计",
     "today": "24小时",
@@ -3032,6 +3049,7 @@
     "updatesIncomplete": "没有发现更新，但有 {{count}} 个仓库没有读到"
   },
   "deeplink": {
+    "activationFailed": "已导入，但启用失败。请在供应商列表重试切换。",
     "confirmImport": "确认导入供应商配置",
     "confirmImportDescription": "以下配置将导入到 CC Switch",
     "importPrompt": "导入提示词",

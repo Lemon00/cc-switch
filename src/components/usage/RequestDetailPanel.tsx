@@ -89,7 +89,10 @@ function useDetailSections(request: RequestLog) {
   const isCacheInclusive = request.inputTokens !== freshInput;
   const unpriced = isUnpricedUsage(request);
   const multiplier = parseFiniteNumber(request.costMultiplier);
-  const isProxy = !request.dataSource || request.dataSource === "proxy";
+  const isProxy =
+    !request.dataSource ||
+    request.dataSource === "proxy" ||
+    request.dataSource === "attempt";
   const tps = formatOutputTokensPerSecond(request);
   const estimatedTps = formatEstimatedTokensPerSecond(request);
   const latency = parseFiniteNumber(request.latencyMs);
@@ -151,6 +154,33 @@ function useDetailSections(request: RequestLog) {
     value: request.requestId,
     mono: true,
   });
+  if (request.clientRequestId)
+    basic.push({
+      key: "clientRequestId",
+      label: t("usage.trace.request"),
+      value: request.clientRequestId,
+      mono: true,
+    });
+  if (request.attemptNumber != null)
+    basic.push({
+      key: "attemptNumber",
+      label: t("usage.trace.attempt"),
+      value: request.attemptNumber,
+    });
+  if (request.httpStatus != null)
+    basic.push({
+      key: "httpStatus",
+      label: t("usage.trace.httpStatus"),
+      value: request.httpStatus,
+    });
+  if (request.outcome)
+    basic.push({
+      key: "outcome",
+      label: t("usage.trace.outcome"),
+      value: t(`usage.trace.${request.outcome}`, {
+        defaultValue: request.outcome,
+      }),
+    });
   const tokens: DetailRow[] = [
     {
       key: "fresh",

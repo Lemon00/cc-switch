@@ -48,6 +48,7 @@ pub async fn import_config_from_file(
     let app_state_for_sync = state.inner().clone();
     let db = app_state_for_sync.db.clone();
     run_blocking_with_sync_lock(move || {
+        let _dataset = cc_switch_core::dataset::restore()?;
         let path_buf = PathBuf::from(&filePath);
         let backup_id = {
             // SQL restore replaces the `skills` table. Exclude local Skill
@@ -175,6 +176,7 @@ pub async fn restore_db_backup(
     let app_state_for_sync = state.inner().clone();
     let db = app_state_for_sync.db.clone();
     run_blocking_with_sync_lock(move || {
+        let _dataset = cc_switch_core::dataset::restore()?;
         let restored = {
             let _skill_state_guard = skill_state_write_guard();
             db.restore_from_backup(&filename)?

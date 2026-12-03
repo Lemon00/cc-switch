@@ -469,6 +469,35 @@ describe("UsageDashboard", () => {
       expect(syncButton()).toHaveTextContent("usage.syncStatus.minutesAgo:5"),
     );
   });
+  it("advances the sync label without redrawing the usage data", async () => {
+    const at = Date.now();
+    usageApiMock.getSessionUsageLastSync.mockResolvedValue(at - 40000);
+    // Fire the label clock without the independent 60-second data refresh.
+    const interval = vi.spyOn(window, "setInterval");
+    const next = renderDashboard({ sessionAutoSyncEnabled: false });
+    await waitFor(() =>
+      expect(syncButton()).toHaveTextContent("usage.syncStatus.justNow"),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    const beforeHero = usageHeroMock.mock.calls.length;
+    const beforeTable = requestLogTableMock.mock.calls.length;
+    const clock = interval.mock.calls.find(([, delay]) => delay === 30000)?.[0];
+    expect(clock).toBeTypeOf("function");
+    const advancedNow = vi.spyOn(Date, "now").mockReturnValue(at + 30000);
+    try {
+      act(() => (clock as () => void)());
+      expect(syncButton()).toHaveTextContent("usage.syncStatus.minutesAgo:1");
+      expect(usageHeroMock).toHaveBeenCalledTimes(beforeHero);
+      expect(requestLogTableMock).toHaveBeenCalledTimes(beforeTable);
+    } finally {
+      advancedNow.mockRestore();
+      interval.mockRestore();
+      next.unmount();
+      next.queryClient.clear();
+    }
+  });
   it("prefers a manual sync that is newer than the last background scan", async () => {
     const user = userEvent.setup();
     usageApiMock.getSessionUsageLastSync.mockResolvedValue(
@@ -604,6 +633,16 @@ describe("UsageDashboard", () => {
       "usage-tab-logs",
     );
     logsTab.focus();
+    await user.keyboard("{ArrowRight}");
+    const attemptsTab = screen.getByRole("tab", {
+      name: /^usage\.trace\.attempts/,
+    });
+    expect(attemptsTab).toHaveAttribute("aria-selected", "true");
+    expect(attemptsTab).toHaveFocus();
+    expect(screen.getByRole("tabpanel")).toHaveAttribute(
+      "aria-labelledby",
+      "usage-tab-attempts",
+    );
     await user.keyboard("{ArrowRight}");
     const providersTab = screen.getByRole("tab", {
       name: /^usage\.tabs\.providers/,

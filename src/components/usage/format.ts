@@ -1,4 +1,16 @@
 import type { UsageDisplaySettings } from "@/types";
+// Reuse native Intl objects across table cells; cap retained locales.
+const numberFormatters = new Map<string | undefined, Intl.NumberFormat>();
+function numberFormatter(locale?: string): Intl.NumberFormat {
+  const cached = numberFormatters.get(locale);
+  if (cached) return cached;
+  const formatter = new Intl.NumberFormat(locale);
+  if (numberFormatters.size >= 8) {
+    numberFormatters.delete(numberFormatters.keys().next().value);
+  }
+  numberFormatters.set(locale, formatter);
+  return formatter;
+}
 export function parseFiniteNumber(value: unknown): number | null {
   if (typeof value === "number") {
     return Number.isFinite(value) ? value : null;
@@ -16,7 +28,7 @@ export function fmtInt(
 ): string {
   const num = parseFiniteNumber(value);
   if (num == null) return fallback;
-  return new Intl.NumberFormat(locale).format(Math.trunc(num));
+  return numberFormatter(locale).format(Math.trunc(num));
 }
 /** 用量金额的显示币种。库里一律存美元，只在显示时按 `rate`（1 美元折多少）换算。 */
 /** 界面语言各自的币种（en→USD、zh→CNY、ja→JPY、zh-TW→TWD、tr→TRY），外加欧元 */
@@ -406,7 +418,7 @@ export function formatTokensCompact(value: unknown, locale?: string): string {
   if (num == null) return "--";
   const abs = Math.abs(num);
   if (abs < 10000) {
-    return new Intl.NumberFormat(locale).format(Math.round(num));
+    return numberFormatter(locale).format(Math.round(num));
   }
   const units: Array<[number, string]> = [
     [1e9, "B"],

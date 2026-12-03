@@ -1,6 +1,6 @@
 use super::run_db_task;
 use crate::deeplink::{
-    import_mcp_from_deeplink, import_prompt_from_deeplink, import_provider_from_deeplink,
+    import_mcp_from_deeplink, import_prompt_from_deeplink, import_provider_with_receipt,
     import_skill_from_deeplink, parse_supported_deeplink_url, DeepLinkImportRequest,
     PendingDeepLinkEntry,
 };
@@ -55,11 +55,13 @@ pub async fn import_from_deeplink_unified(
     crate::deeplink::validate_supported_apps(&request).map_err(|e| e.to_string())?;
     run_db_task(&state, move |state| match request.resource.as_str() {
         "provider" => {
-            let provider_id =
-                import_provider_from_deeplink(state, request).map_err(|e| e.to_string())?;
+            let receipt =
+                import_provider_with_receipt(state, request).map_err(|e| e.to_string())?;
             Ok(serde_json::json!({
                 "type": "provider",
-                "id": provider_id
+                "id": receipt.id,
+                "activationError": receipt.activation_error,
+                "warnings": receipt.warnings
             }))
         }
         "prompt" => {

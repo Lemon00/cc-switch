@@ -188,6 +188,14 @@ impl Database {
             log::info!("Rolled up and pruned {deleted} proxy_request_logs (retain={retain_days}d)");
             crate::usage_events::notify_log_recorded();
         }
+        {
+            let conn = lock_conn!(self.conn);
+            conn.execute(
+                "DELETE FROM proxy_attempt_logs WHERE created_at < ?1",
+                [cutoff],
+            )?;
+            conn.execute("DELETE FROM proxy_request_traces WHERE request_id NOT IN (SELECT request_id FROM proxy_request_logs) AND client_request_id NOT IN (SELECT client_request_id FROM proxy_attempt_logs)", [])?;
+        }
         Ok(deleted)
     }
 

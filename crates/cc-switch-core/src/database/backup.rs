@@ -148,6 +148,8 @@ fn import_authorizer(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hoo
 /// Tables whose data rows are skipped when exporting for WebDAV sync.
 const SYNC_SKIP_TABLES: &[&str] = &[
     "proxy_request_logs",
+    "proxy_attempt_logs",
+    "proxy_request_traces",
     "stream_check_logs",
     "provider_health",
     "proxy_live_backup",
@@ -160,6 +162,8 @@ const SYNC_SKIP_TABLES: &[&str] = &[
 /// Excludes ephemeral tables like provider_health that can safely rebuild at runtime.
 const SYNC_PRESERVE_TABLES: &[&str] = &[
     "proxy_request_logs",
+    "proxy_attempt_logs",
+    "proxy_request_traces",
     "stream_check_logs",
     "proxy_live_backup",
     "usage_daily_rollups",
@@ -270,6 +274,7 @@ impl Database {
     where
         F: FnOnce() -> Result<(), AppError>,
     {
+        let _dataset = crate::dataset::restore()?;
         let sql_content = sql_raw.trim_start_matches('\u{feff}');
         if sql_content.len() > MAX_IMPORT_SQL_BYTES {
             return Err(AppError::InvalidInput(
@@ -1170,6 +1175,7 @@ impl Database {
     where
         F: FnOnce(Option<&Path>) -> Result<(), AppError>,
     {
+        let _dataset = crate::dataset::restore()?;
         validate_backup_basename(filename)?;
 
         let backup_file_guard = lock_backup_file_operations()?;

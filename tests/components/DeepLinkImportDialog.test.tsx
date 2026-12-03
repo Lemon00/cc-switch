@@ -239,8 +239,17 @@ describe("DeepLinkImportDialog", () => {
   });
   it("refreshes prompt badges even when the prompt editor is not mounted", async () => {
     const client = new QueryClient();
-    const key = ["prompts", "list", "claude"];
+    const key = ["prompts", "summaries", "claude"];
+    const summaries = vi
+      .fn()
+      .mockResolvedValue({ created: { id: "created", name: "New prompt" } });
     client.setQueryData(key, {});
+    const observer = new QueryObserver(client, {
+      queryKey: key,
+      queryFn: summaries,
+      staleTime: Infinity,
+    });
+    const unsubscribe = observer.subscribe(() => {});
     const importing = vi
       .spyOn(deeplinkApi, "importFromDeeplink")
       .mockResolvedValue({ type: "prompt", id: "created" });
@@ -267,7 +276,9 @@ describe("DeepLinkImportDialog", () => {
         "false",
       ),
     );
-    expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+    expect(summaries).toHaveBeenCalledTimes(1);
+    expect(client.getQueryData(key)).toHaveProperty("created");
+    unsubscribe();
     importing.mockRestore();
     client.clear();
   });
@@ -279,6 +290,35 @@ describe("DeepLinkImportDialog", () => {
     endpoint: "https://example.com/v1",
     apiKey: "test-key",
   };
+  it("refreshes and closes after saving a provider whose activation failed", async () => {
+    const importing = vi
+      .spyOn(deeplinkApi, "importFromDeeplink")
+      .mockResolvedValue({
+        type: "provider",
+        id: "saved-id",
+        activationError: "Native file is locked",
+        warnings: [],
+      });
+    const warning = vi.spyOn(toast, "warning");
+    render(<DeepLinkImportDialog />, { wrapper: Wrapper });
+    act(() => deliverDeepLink({ ...reviewLink, enabled: true }));
+    await userEvent.click(
+      await screen.findByRole("button", { name: "deeplink.import" }),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("deeplink-dialog")).toHaveAttribute(
+        "data-open",
+        "false",
+      ),
+    );
+    expect(warning).toHaveBeenCalledWith(
+      "deeplink.activationFailed",
+      expect.objectContaining({ description: "Native file is locked" }),
+    );
+    expect(importing).toHaveBeenCalledTimes(1);
+    warning.mockRestore();
+    importing.mockRestore();
+  });
   it("blocks import after a failed preview and clears the error for the next link", async () => {
     const merge = vi
       .spyOn(deeplinkApi, "mergeDeeplinkConfig")

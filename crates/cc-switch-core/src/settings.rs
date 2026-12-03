@@ -1141,34 +1141,73 @@ pub fn get_settings_for_frontend() -> AppSettings {
     settings
 }
 
-pub fn update_settings(mut new_settings: AppSettings) -> Result<(), AppError> {
-    new_settings.codex_quota_protection.validate()?;
-    // 与 mutate_settings 同一互斥边界：持锁完成校验后的写盘与缓存发布，避免
-    // 「A 已写盘未更新缓存 / B 写盘并发布 / A 再覆盖缓存」导致磁盘与缓存分叉。
-    let mut guard = settings_store().write().unwrap_or_else(|e| {
-        log::warn!("设置锁已毒化，使用恢复值: {e}");
-        e.into_inner()
-    });
-    new_settings.normalize_paths();
-    save_settings_file(&new_settings)?;
-    *guard = new_settings;
-    Ok(())
+pub fn update_settings(new_settings: AppSettings) -> Result<(), AppError> {
+    // Legacy whole-object callers express changes relative to this process's
+    // snapshot. Rebase only those fields onto the latest disk version.
+    let previous = get_settings();
+    update_settings_with(|current| {
+        let before =
+            serde_json::to_value(&previous).map_err(|source| AppError::JsonSerialize { source })?;
+        let after = serde_json::to_value(&new_settings)
+            .map_err(|source| AppError::JsonSerialize { source })?;
+        let mut merged =
+            serde_json::to_value(current).map_err(|source| AppError::JsonSerialize { source })?;
+        merge_settings_changes(&before, &after, &mut merged);
+        serde_json::from_value(merged).map_err(|e| AppError::Config(e.to_string()))
+    })
+    .map(|_| ())
+}
+
+fn merge_settings_changes(
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+    current: &mut serde_json::Value,
+) {
+    if before == after {
+        return;
+    }
+    if let (Some(before), Some(after), Some(current)) = (
+        before.as_object(),
+        after.as_object(),
+        current.as_object_mut(),
+    ) {
+        for key in before
+            .keys()
+            .chain(after.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            match (before.get(key), after.get(key)) {
+                (Some(old), Some(new)) => merge_settings_changes(
+                    old,
+                    new,
+                    current
+                        .entry(key.clone())
+                        .or_insert(serde_json::Value::Null),
+                ),
+                (None, Some(new)) => {
+                    current.insert(key.clone(), new.clone());
+                }
+                (Some(_), None) => {
+                    current.remove(key);
+                }
+                _ => {}
+            }
+        }
+    } else {
+        *current = after.clone();
+    }
 }
 
 fn mutate_settings<F>(mutator: F) -> Result<(), AppError>
 where
     F: FnOnce(&mut AppSettings),
 {
-    let mut guard = settings_store().write().unwrap_or_else(|e| {
-        log::warn!("设置锁已毒化，使用恢复值: {e}");
-        e.into_inner()
-    });
-    let mut next = guard.clone();
-    mutator(&mut next);
-    next.normalize_paths();
-    save_settings_file(&next)?;
-    *guard = next;
-    Ok(())
+    update_settings_with(|current| {
+        let mut next = current.clone();
+        mutator(&mut next);
+        Ok(next)
+    })
+    .map(|_| ())
 }
 
 pub fn is_codex_third_party_history_provider_bucket_migrated() -> bool {
@@ -1365,7 +1404,18 @@ pub fn update_settings_with(
     let mut guard = settings_store()
         .write()
         .unwrap_or_else(|error| error.into_inner());
-    let previous = guard.clone();
+    let path = AppSettings::settings_path()
+        .ok_or_else(|| AppError::Config("无法获取用户主目录".into()))?;
+    let lock_path = path.with_extension("json.lock");
+    let _disk_guard = crate::settings_lock::acquire(&lock_path)
+        .map_err(|error| AppError::io(&lock_path, error))?;
+    let mut previous = AppSettings::default();
+    if path
+        .try_exists()
+        .map_err(|error| AppError::io(&path, error))?
+    {
+        reload_settings_from_path(&path, &mut previous)?;
+    }
     let mut next = update(&previous)?;
     next.codex_quota_protection.validate()?;
     next.normalize_paths();
@@ -1695,6 +1745,75 @@ pub fn update_s3_sync_status(status: WebDavSyncStatus) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_process_worker() {
+        let Ok(role) = std::env::var("CC_SWITCH_SETTINGS_TEST_ROLE") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(std::env::var_os("CC_SWITCH_TEST_HOME").unwrap());
+        let mut stale = get_settings();
+        fs::write(root.join(format!("ready-{role}")), "").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        while !root.join(format!("write-{role}")).exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if role == "daemon" {
+            mutate_settings(|settings| {
+                settings.current_provider_codex = Some("new-provider".into())
+            })
+            .unwrap();
+            update_webdav_sync_status(WebDavSyncStatus {
+                last_error: Some("test-sync-status".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        } else {
+            stale.language = Some("ja".into());
+            update_settings(stale).unwrap();
+        }
+    }
+
+    #[test]
+    fn separate_processes_preserve_pointer_and_sync_status_when_gui_saves_stale_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_dir = dir.path().join(".cc-switch");
+        fs::create_dir_all(&settings_dir).unwrap();
+        fs::write(settings_dir.join("settings.json"), r#"{"language":"en","webdavSync":{"baseUrl":"https://example.com","username":"user","password":"private"}}"#).unwrap();
+        let spawn = |role| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "settings::tests::settings_process_worker",
+                    "--nocapture",
+                ])
+                .env("CC_SWITCH_SETTINGS_TEST_ROLE", role)
+                .env("CC_SWITCH_TEST_HOME", dir.path())
+                .spawn()
+                .unwrap()
+        };
+        let mut gui = spawn("gui");
+        let mut daemon = spawn("daemon");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        while !dir.path().join("ready-gui").exists() || !dir.path().join("ready-daemon").exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        fs::write(dir.path().join("write-daemon"), "").unwrap();
+        assert!(daemon.wait().unwrap().success());
+        fs::write(dir.path().join("write-gui"), "").unwrap();
+        assert!(gui.wait().unwrap().success());
+        let saved = load_settings_from_path(&settings_dir.join("settings.json")).settings;
+        assert_eq!(saved.language.as_deref(), Some("ja"));
+        assert_eq!(
+            saved.current_provider_codex.as_deref(),
+            Some("new-provider")
+        );
+        let sync = saved.webdav_sync.unwrap();
+        assert_eq!(sync.password, "private");
+        assert_eq!(sync.status.last_error.as_deref(), Some("test-sync-status"));
+    }
 
     #[test]
     fn runtime_reload_preserves_last_good_settings_on_missing_invalid_or_unreadable_file() {

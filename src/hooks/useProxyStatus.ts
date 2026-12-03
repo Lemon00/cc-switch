@@ -14,14 +14,17 @@ import { claudeLoginQueryKeys } from "@/lib/query/providerCache";
 import { extractErrorMessage } from "@/utils/errorUtils";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
+import type { ProxyStatus } from "@/types/proxy";
 /**
  * 代理服务状态管理
  */
-export function useProxyStatus() {
+export function useProxyStatus<
+  TData extends Pick<ProxyStatus, "running"> = ProxyStatus,
+>(select?: (status: ProxyStatus) => TData) {
   const queryClient = useQueryClient();
   const { t } = useTranslation();
   // 查询状态（自动轮询）
-  const { data: status } = useProxyStatusQuery();
+  const { data: status } = useProxyStatusQuery(select);
   // 查询各应用接管状态
   const { data: takeoverStatus } = useProxyTakeoverStatus(false);
   // 启动服务器（总开关：仅启动服务，不接管）

@@ -591,6 +591,7 @@ pub fn write_live_snapshot(app_type: &AppType, provider: &Provider) -> Result<()
 fn sync_all_providers_to_live(state: &AppState, app_type: &AppType) -> Result<(), AppError> {
     let providers = state.db.get_all_providers(app_type)?;
     let mut synced_count = 0usize;
+    let mut failures = Vec::new();
 
     for provider in providers.values() {
         if provider
@@ -608,17 +609,26 @@ fn sync_all_providers_to_live(state: &AppState, app_type: &AppType) -> Result<()
                 app_type,
                 provider.id
             );
+            failures.push(format!("{}: {e}", provider.id));
             continue;
         }
         synced_count += 1;
     }
 
     log::info!("Synced {synced_count} {app_type:?} providers to live config");
-    Ok(())
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(AppError::Message(format!(
+            "部分供应商同步失败: {}",
+            failures.join("; ")
+        )))
+    }
 }
 
 /// 把累加式应用的全部供应商同步到 live，再重投影它的 MCP。
 pub fn sync_additive_app_to_live(state: &AppState, app_type: &AppType) -> Result<(), AppError> {
+    let _dataset = crate::dataset::read()?;
     sync_all_providers_to_live(state, app_type)?;
 
     // 本函数语义是"把这个应用同步到 live"，MCP 重投影也只针对该应用；
@@ -726,6 +736,7 @@ pub fn initialize_dsh_profiles(state: &AppState) -> Result<(), AppError> {
 ///
 /// For additive mode apps (OpenCode), all providers are synced instead of just the current one.
 pub fn sync_current_to_live(state: &AppState) -> Result<(), AppError> {
+    let _dataset = crate::dataset::read()?;
     let mut failures = Vec::new();
     if let Err(error) = initialize_dsh_profiles(state) {
         failures.push(format!("provider/dsh: {error}"));
@@ -839,6 +850,7 @@ pub fn read_live_settings(app_type: AppType) -> Result<Value, AppError> {
 /// Returns `Ok(true)` if a provider was actually imported,
 /// `Ok(false)` if skipped (providers already exist for this app).
 pub fn import_default_config(state: &AppState, app_type: AppType) -> Result<bool, AppError> {
+    let _dataset = crate::dataset::read()?;
     if app_type.is_additive_mode() {
         return Ok(false);
     }
@@ -1008,6 +1020,7 @@ fn finish_live_import(
 }
 
 pub fn import_opencode_providers_from_live(state: &AppState) -> Result<usize, AppError> {
+    let _dataset = crate::dataset::read()?;
     use crate::opencode_config;
     use crate::provider::{OpenCodeConfigFormat, OpenCodeProviderConfig};
     use serde::Deserialize;

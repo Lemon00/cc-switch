@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   SPEED_ESTIMATE_MIN_OUTPUT_TOKENS,
   SPEED_MIN_OUTPUT_TOKENS,
+  fmtInt,
   formatEstimatedTokensPerSecond,
   formatFirstTokenSeconds,
   formatMoney,
@@ -26,6 +27,28 @@ import {
   USD_DISPLAY,
 } from "@/components/usage/format";
 describe("usage format helpers", () => {
+  it("keeps locale grouping and rounding when switching display languages", () => {
+    for (const locale of [
+      undefined,
+      "en-US",
+      "zh-CN",
+      "ja-JP",
+      "tr-TR",
+      "de-DE",
+      "fr-FR",
+      "ar-EG",
+      "hi-IN",
+      "en-US",
+    ]) {
+      expect(fmtInt(-1234567.9, locale)).toBe(
+        new Intl.NumberFormat(locale).format(-1234567),
+      );
+      expect(formatTokensCompact(9876.6, locale)).toBe(
+        new Intl.NumberFormat(locale).format(9877),
+      );
+    }
+    expect(fmtInt(NaN, "en-US", "unknown")).toBe("unknown");
+  });
   it("formats Traditional Chinese token units with Traditional characters", () => {
     expect(formatTokensShort(12345, "zh-TW")).toBe("1.2 萬");
     expect(formatTokensShort(123456789, "zh-Hant", 2)).toBe("1.23 億");

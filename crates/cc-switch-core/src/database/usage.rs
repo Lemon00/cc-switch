@@ -334,6 +334,8 @@ pub struct ModelStats {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogFilters {
+    #[serde(default)]
+    pub attempts: bool,
     pub app_type: Option<String>,
     pub provider_name: Option<String>,
     pub model: Option<String>,
@@ -356,6 +358,14 @@ pub struct PaginatedLogs {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestLogDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_number: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
     pub request_id: String,
     pub provider_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -406,6 +416,10 @@ pub struct RequestLogDetail {
 /// 不需要 provider_name 时（如 backfill）SELECT `NULL AS provider_name` 占位即可。
 fn row_to_request_log_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestLogDetail> {
     Ok(RequestLogDetail {
+        client_request_id: None,
+        attempt_number: None,
+        http_status: None,
+        outcome: None,
         request_id: row.get(0)?,
         provider_id: row.get(1)?,
         provider_name: row.get(2)?,
@@ -905,12 +919,13 @@ fn connection_total_changes(conn: &Connection) -> Result<u64, AppError> {
 
 fn log_count_cache_key(filters: &LogFilters) -> String {
     format!(
-        "{:?}|{:?}|{:?}|{:?}|{:?}",
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{}",
         filters.app_type,
         filters.provider_name,
         filters.model,
         filters.status_code,
-        filters.start_date
+        filters.start_date,
+        filters.attempts
     )
 }
 
@@ -1242,7 +1257,8 @@ impl Database {
         let apps = supported_usage_apps_sql("app_type");
         let sql = format!(
             "SELECT EXISTS(SELECT 1 FROM proxy_request_logs WHERE {apps}
-             UNION ALL SELECT 1 FROM usage_daily_rollups WHERE {apps} AND request_count > 0)"
+             UNION ALL SELECT 1 FROM usage_daily_rollups WHERE {apps} AND request_count > 0
+             UNION ALL SELECT 1 FROM proxy_attempt_logs WHERE {apps})"
         );
         Ok(conn.query_row(&sql, [], |row| row.get(0))?)
     }
@@ -2166,6 +2182,11 @@ impl Database {
             ));
         }
         let conn = lock_conn!(self.conn);
+        let table = if filters.attempts {
+            super::request_traces::ATTEMPT_DETAILS
+        } else {
+            "proxy_request_logs"
+        };
 
         let filter = UsageFilter {
             app_type: filters.app_type.as_deref(),
@@ -2174,12 +2195,11 @@ impl Database {
             pricing: OnceCell::new(),
         };
         let mut conditions = SqlWhere::default();
-        conditions.push_condition(effective_usage_log_filter_for_range(
-            &conn,
-            "l",
-            filters.start_date,
-            filters.end_date,
-        )?);
+        conditions.push_condition(if filters.attempts {
+            supported_usage_apps_sql("l.app_type")
+        } else {
+            effective_usage_log_filter_for_range(&conn, "l", filters.start_date, filters.end_date)?
+        });
         filter.push_to(&conn, &mut conditions, "l", "p")?;
         if let Some(status) = filters.status_code {
             conditions.push("l.status_code = ?", status as i64);
@@ -2194,7 +2214,7 @@ impl Database {
 
         // 获取总数
         let count_sql = format!(
-            "SELECT COUNT(*) FROM proxy_request_logs l
+            "SELECT COUNT(*) FROM {table} l
              LEFT JOIN providers p ON l.provider_id = p.id AND l.app_type = p.app_type
              {where_clause}"
         );
@@ -2237,7 +2257,7 @@ impl Database {
                     l.is_streaming, l.latency_ms, l.first_token_ms, l.duration_ms,
                     l.status_code, l.error_message, l.created_at, l.data_source, l.pricing_model,
                     l.input_token_semantics, l.cache_creation_1h_tokens
-             FROM proxy_request_logs l
+             FROM {table} l
              LEFT JOIN providers p ON l.provider_id = p.id AND l.app_type = p.app_type
              {where_clause}
              ORDER BY l.created_at DESC, l.request_id DESC
@@ -2253,6 +2273,7 @@ impl Database {
 
         for row in rows {
             let mut log = row?;
+            super::request_traces::enrich(&conn, &mut log)?;
             Self::maybe_backfill_log_costs(&conn, &mut log, &mut pricing_cache)?;
             logs.push(log);
         }
@@ -2272,6 +2293,11 @@ impl Database {
     ) -> Result<Option<RequestLogDetail>, AppError> {
         let conn = lock_conn!(self.conn);
 
+        let table = if request_id.starts_with("attempt:") {
+            super::request_traces::ATTEMPT_DETAILS
+        } else {
+            "proxy_request_logs"
+        };
         let detail_pname = provider_name_coalesce("l", "p");
         let supported_apps = supported_usage_apps_sql("l.app_type");
         let detail_sql = format!(
@@ -2282,7 +2308,7 @@ impl Database {
                     l.is_streaming, l.latency_ms, l.first_token_ms, l.duration_ms,
                     l.status_code, l.error_message, l.created_at, l.data_source, l.pricing_model,
                     l.input_token_semantics, l.cache_creation_1h_tokens
-             FROM proxy_request_logs l
+             FROM {table} l
              LEFT JOIN providers p ON l.provider_id = p.id AND l.app_type = p.app_type
              WHERE {supported_apps} AND l.request_id = ?"
         );
@@ -2290,6 +2316,7 @@ impl Database {
 
         match result {
             Ok(mut detail) => {
+                super::request_traces::enrich(&conn, &mut detail)?;
                 let mut pricing_cache = HashMap::new();
                 Self::maybe_backfill_log_costs(&conn, &mut detail, &mut pricing_cache)?;
                 Ok(Some(detail))

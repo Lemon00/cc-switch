@@ -5,6 +5,7 @@ import type {
   AppProxyConfig,
   GlobalProxyConfig,
   ProxyStackWriteError,
+  ProxyStatus,
   ProxyTakeoverStatus,
 } from "@/types/proxy";
 import { extractErrorMessage } from "@/utils/errorUtils";
@@ -17,10 +18,16 @@ export { proxyKeys } from "./proxyKeys";
 /**
  * 获取代理服务器状态
  */
-export function useProxyStatusQuery() {
+export const selectProxyRunningStatus = (status: ProxyStatus) => ({
+  running: status.running,
+});
+export function useProxyStatusQuery<TData = ProxyStatus>(
+  select?: (status: ProxyStatus) => TData,
+) {
   return useQuery({
     queryKey: proxyKeys.status,
     queryFn: () => proxyApi.getProxyStatus(),
+    select,
     // 仅在服务运行时轮询
     refetchInterval: (query) => (query.state.data?.running ? 2000 : false),
     // 保持之前的数据，避免闪烁

@@ -34,6 +34,7 @@ pub struct StreamingTimeoutConfig {
 /// - 日志标签
 /// - Session ID（用于日志关联）
 pub struct RequestContext {
+    pub trace: std::sync::Arc<super::request_trace::RequestTrace>,
     /// 请求开始时间
     pub start_time: Instant,
     /// 应用级代理配置（per-app，包含重试次数和超时配置）
@@ -227,6 +228,10 @@ impl RequestContext {
         };
 
         Ok(Self {
+            trace: super::request_trace::RequestTrace::new(
+                state.db.clone(),
+                super::response_processor::usage_logging_enabled(state),
+            ),
             start_time,
             app_config,
             provider,
@@ -314,6 +319,7 @@ impl RequestContext {
         .stack_request(self.is_stack)
         .failover_chain(self.app_config.auto_failover_enabled)
         .route_revision(self.route_revision)
+        .with_trace(self.trace.clone())
     }
 
     /// 获取 Provider 列表（用于故障转移）

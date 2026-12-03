@@ -1,6 +1,6 @@
 # 项目模块列表与逐模块审查范围
 
-模块编号沿用 2026-11-28 版。2026-12-02 按当前工作树校准 01、02 的范围及相关模块的归属；不代表其余模块已重新评审。本文维护模块编号、代码入口和职责边界，作为后续逐模块分析的索引。当前架构见 [architecture.md](docs/architecture.md)，可复跑测试命令见 [testing.md](docs/testing.md)。当前发行版应用入口收敛为五个客户端（Claude Code、Codex、OpenCode、DeepSeek Harness、Antigravity），AppType 仅保留这五个变体，历史标识由 is_retired 识别，用于跳过旧持久化记录。
+模块编号沿用 2026-11-28 版。2026-12-02 按当前工作树校准 01、02 的范围及相关模块的归属；不代表其余模块已重新评审。本文维护模块编号、代码入口和职责边界，作为后续逐模块分析的索引。当前架构见 [architecture.md](architecture.md)，可复跑测试命令见 [testing.md](testing.md)。当前发行版应用入口收敛为五个客户端（Claude Code、Codex、OpenCode、DeepSeek Harness、Antigravity），AppType 仅保留这五个变体，历史标识由 is_retired 识别，用于跳过旧持久化记录。
 
 本文不维护易过期的审查进度表，也不以历史测试结果宣称当前工作树已通过。每次审查应针对当时的代码和测试，单独说明发现、修复及实际验证范围。
 
@@ -301,7 +301,7 @@
 - `tests/`、`src-tauri/tests/`、源码内测试、MSW 夹具与测试配置。
 - `.github/workflows/layers.yml` 在 PR 运行 `pnpm check:layers`；规则、例外与规则自测分别在 `scripts/check-layers.mjs`、`scripts/layer-exceptions.json`、`scripts/tests/check-layers.test.mjs`。这是静态依赖检查，不代替功能测试。
 - `package.json`、锁文件、`tsconfig*.json`、`vite.config.ts`、`vitest.config.ts`、Tailwind/PostCSS 配置、各 `Cargo.toml`、`rust-toolchain.toml`。
-- `src-tauri/build.rs`、`tauri*.conf.json`、`capabilities/`、`wix/`、平台 manifest/Info.plist，`scripts/`、`.github/workflows/`、`flatpak/`。
+- `src-tauri/build.rs`、`tauri*.conf.json`、`capabilities/`、`wix/`、平台 manifest/Info.plist，`scripts/`、`.github/workflows/`。
 
 **重点：** 键盘和焦点、错误提示可操作性、翻译缺失、日志敏感信息、测试隔离、mock 与真实协议偏离、feature 组合、依赖锁定、打包权限和升级资源。
 
@@ -316,4 +316,4 @@
 
 ## 五、维护与验证
 
-当前职责、共享接口及未解决的一致性边界统一维护在[架构说明](docs/architecture.md)，测试入口统一维护在[测试指南](docs/testing.md)。模块编号用于定位代码，不代表该模块已经审查、修复或通过全部验证。针对本次索引调整的证据与验证范围见 [2026-12-02 模块 01、02 评估](module-review-2026-12-02.md)。
+当前职责、共享接口及未解决的一致性边界统一维护在[架构说明](architecture.md)，测试入口统一维护在[测试指南](testing.md)。模块编号用于定位代码，不代表该模块已经审查、修复或通过全部验证。针对本次索引调整的证据与验证范围见 [2026-12-02 模块 01、02 评估](analysis/module-review-2026-12-02.md)。

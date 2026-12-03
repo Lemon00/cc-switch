@@ -1912,6 +1912,23 @@
     "regionLabel": "Region"
   },
   "usage": {
+    "trace": {
+      "attempts": "Upstream attempts",
+      "attemptsHint": "Each upstream attempt is recorded separately and excluded from request counts and costs. Only local proxy traffic with logging enabled is covered.",
+      "logsHint": "Request statistics include proxy requests and imported session usage. Session files cannot reconstruct unobserved HTTP failures.",
+      "request": "Client request ID",
+      "attempt": "Attempt number",
+      "httpStatus": "Upstream HTTP status",
+      "outcome": "Outcome",
+      "completed": "Completed",
+      "failed": "Failed",
+      "headers_received": "Response headers received",
+      "timeout": "Stream timeout",
+      "read_error": "Stream read failed",
+      "upstream_error": "Upstream stream error",
+      "incomplete": "Incomplete stream",
+      "cancelled": "Client cancelled"
+    },
     "title": "Usage Statistics",
     "subtitle": "View AI model usage and cost statistics",
     "today": "24 Hours",
@@ -3032,6 +3049,7 @@
     "updatesIncomplete": "No updates found, but {{count}} repositories couldn't be read"
   },
   "deeplink": {
+    "activationFailed": "Imported, but activation failed. Retry switching in the provider list.",
     "confirmImport": "Confirm Import Provider",
     "confirmImportDescription": "The following configuration will be imported from deep link into CC Switch",
     "importPrompt": "Import Prompt",

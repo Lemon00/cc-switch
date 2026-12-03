@@ -5,7 +5,12 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
+use tokio::sync::{Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock};
+
+pub struct AppOperationGuard {
+    _app: OwnedMutexGuard<()>,
+    _dataset: Option<OwnedRwLockReadGuard<()>>,
+}
 
 /// 每个应用类型一把互斥锁，保证同一应用的切换操作串行执行。
 ///
@@ -23,7 +28,8 @@ impl AppOperationLocks {
     /// 获取指定应用的切换锁。
     ///
     /// 返回 `OwnedMutexGuard`，持有期间同一 `app_type` 的其他切换会排队等待。
-    pub async fn lock_for_app(&self, app_type: &str) -> OwnedMutexGuard<()> {
+    pub async fn lock_for_app(&self, app_type: &str) -> AppOperationGuard {
+        let dataset = crate::dataset::operation_permit().await;
         let lock = {
             let locks = self.locks.read().await;
             if let Some(lock) = locks.get(app_type) {
@@ -37,7 +43,10 @@ impl AppOperationLocks {
                     .clone()
             }
         };
-        lock.lock_owned().await
+        AppOperationGuard {
+            _app: lock.lock_owned().await,
+            _dataset: dataset,
+        }
     }
 }
 

@@ -67,8 +67,9 @@ import { UsageDateRangePicker } from "./UsageDateRangePicker";
 import { UsageHeatmap } from "./UsageHeatmap";
 import { UsageHero } from "./UsageHero";
 import { UsageSettingsSheet } from "./UsageSettingsSheet";
+import { UsageLastSynced, UsageSyncLabel } from "./UsageSyncStatus";
 import { UsageTrendChart } from "./UsageTrendChart";
-import { fmtInt, formatRelativeTime, getLocaleFromLanguage } from "./format";
+import { fmtInt, getLocaleFromLanguage } from "./format";
 import { getUsageProviderLabel, usageProviderTitle } from "./providerLabel";
 import {
   LOG_PAGE_SIZES,
@@ -94,8 +95,8 @@ const normalizeRefreshInterval = (value: number | undefined) =>
   isRefreshIntervalOption(value) ? value : DEFAULT_REFRESH_INTERVAL_MS;
 const STATUS_CODE_OPTIONS = [200, 400, 401, 429, 500] as const;
 // 页签只放数据视图；显示和定价设置在「用量设置」抽屉里
-type UsageTab = "logs" | "providers" | "models";
-const TABS: UsageTab[] = ["logs", "providers", "models"];
+type UsageTab = "logs" | "attempts" | "providers" | "models";
+const TABS: UsageTab[] = ["logs", "attempts", "providers", "models"];
 /** 记住的时间范围只认预设：自定义的起止日期过几天就不是用户想看的了，选自定义时不改记下的预设 */
 const REMEMBERED_RANGE_PRESETS: UsageRangePreset[] = [
   "today",
@@ -113,15 +114,6 @@ let lastManualSessionSyncAt: number | null = null;
 /** 测试用：重置模块级的上次同步时间。 */
 export function resetUsageSyncClockForTests() {
   lastManualSessionSyncAt = null;
-}
-/** 每 30 秒重渲染一次，让「N 分钟前同步」跟着走。 */
-function useMinuteTicker() {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 30000);
-    return () => window.clearInterval(timer);
-  }, []);
-  return now;
 }
 const LOG_PAGE_SIZE_OPTIONS = LOG_PAGE_SIZES.map(Number);
 const menuContentClass =
@@ -315,7 +307,6 @@ export function UsageDashboard({
   });
   const lastSyncAt = Math.max(lastManualSyncAt ?? 0, lastScanAt ?? 0) || null;
   const [containerRef, measuredWidth] = useElementWidth<HTMLDivElement>();
-  const now = useMinuteTicker();
   // 测量不到（测试环境）按宽窗口排
   const width = measuredWidth || 1000;
   const compact = width < 720;
@@ -474,22 +465,6 @@ export function UsageDashboard({
   } / ${model ?? t("usage.allModels")}`;
   // ── 页头 ─────────────────────────────────────────────────────────────
   // 同步按钮只说一件事：最近一次同步是什么时候；自动扫描关着时悬停提示里说明
-  const syncedLabel = useMemo(() => {
-    if (lastSyncAt == null) return undefined;
-    const minutes = Math.max(0, Math.floor((now - lastSyncAt) / 60000));
-    return minutes < 1
-      ? t("usage.syncStatus.justNow")
-      : t("usage.syncStatus.minutesAgo", { count: minutes });
-  }, [lastSyncAt, now, t]);
-  const syncButtonLabel = syncingSession
-    ? t("usage.syncStatus.syncing")
-    : (syncedLabel ?? t("usage.sessionSync.syncNow"));
-  const drawerSyncedLabel =
-    lastSyncAt == null
-      ? undefined
-      : t("usage.sources.lastSynced", {
-          time: formatRelativeTime(lastSyncAt, t, now),
-        });
   const headerActions = (
     <div className="flex h-8 shrink-0 items-stretch overflow-hidden rounded-control border border-border-strong bg-surface">
       <HoverTip
@@ -512,7 +487,7 @@ export function UsageDashboard({
               syncingSession && "motion-safe:animate-spin",
             )}
           />
-          {syncButtonLabel}
+          <UsageSyncLabel lastSyncAt={lastSyncAt} syncing={syncingSession} />
         </button>
       </HoverTip>
       <HoverTip content={t("usage.settings.title")}>
@@ -697,11 +672,13 @@ export function UsageDashboard({
     refetch,
   );
   const tabCount: Record<UsageTab, number | undefined> = {
+    attempts: undefined,
     logs: logCount.data?.total,
     providers: providerCount.data?.length,
     models: modelCount.data?.length,
   };
   const tabLabel: Record<UsageTab, string> = {
+    attempts: t("usage.trace.attempts"),
     logs: t("usage.requestLogs"),
     providers: t("usage.tabs.providers"),
     models: t("usage.tabs.models"),
@@ -713,7 +690,7 @@ export function UsageDashboard({
   // 工具栏两类入口：左边「筛选」（漏斗图标 + 当前条件，生效时实心底）改的是看哪些行；
   // 竖线右边「显示的列」（纯图标）改的是表怎么显示，是存下来的偏好
   const tabTrailing =
-    tab === "logs" ? (
+    tab === "logs" || tab === "attempts" ? (
       <div className="flex items-center gap-2">
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -802,22 +779,33 @@ export function UsageDashboard({
         id="usage-tabpanel"
         aria-labelledby={`usage-tab-${tab}`}
       >
-        {tab === "logs" && (
-          <RequestLogTable
-            range={range}
-            appType={appType}
-            providerName={providerName}
-            model={model}
-            statusCode={statusCode}
-            refreshIntervalMs={0}
-            onOpenDetail={setDetailRequestId}
-            columns={logColumns}
-            pageSize={logPageSize}
-            pageSizeOptions={LOG_PAGE_SIZE_OPTIONS}
-            onPageSizeChange={(size) =>
-              setLogPageSizeChoice(String(size) as LogPageSize)
-            }
-          />
+        {(tab === "logs" || tab === "attempts") && (
+          <>
+            <p className="px-4 pt-3 text-caption text-fg-3">
+              {t(
+                tab === "attempts"
+                  ? "usage.trace.attemptsHint"
+                  : "usage.trace.logsHint",
+              )}
+            </p>
+            <RequestLogTable
+              key={tab}
+              attempts={tab === "attempts"}
+              range={range}
+              appType={appType}
+              providerName={providerName}
+              model={model}
+              statusCode={statusCode}
+              refreshIntervalMs={0}
+              onOpenDetail={setDetailRequestId}
+              columns={logColumns}
+              pageSize={logPageSize}
+              pageSizeOptions={LOG_PAGE_SIZE_OPTIONS}
+              onPageSizeChange={(size) =>
+                setLogPageSizeChoice(String(size) as LogPageSize)
+              }
+            />
+          </>
         )}
         {tab === "providers" && (
           <ProviderStatsTable
@@ -940,7 +928,11 @@ export function UsageDashboard({
         onSessionAutoSyncEnabledChange={(value) =>
           void onSessionAutoSyncEnabledChange?.(value)
         }
-        syncedLabel={drawerSyncedLabel}
+        syncedLabel={
+          lastSyncAt == null ? undefined : (
+            <UsageLastSynced lastSyncAt={lastSyncAt} />
+          )
+        }
         syncing={syncingSession}
         onSyncNow={() => void runManualSessionSync()}
         onOpenRoutingSettings={onOpenRoutingSettings}

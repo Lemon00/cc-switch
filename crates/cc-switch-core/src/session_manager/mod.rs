@@ -172,12 +172,19 @@ pub fn delete_session(
     let _guard = DELETE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let deleted = delete_session_source(provider_id, session_id, source_path)?;
-    if deleted {
-        cache::global().remove(provider_id, source_path);
-        content::invalidate_project_dir(provider_id, source_path);
+    let result = delete_session_source(provider_id, session_id, source_path);
+    // Even an error can follow removal of the primary file. Invalidate both
+    // representations so retries and scans observe the remaining file.
+    cache::global().remove(provider_id, source_path);
+    content::invalidate_project_dir(provider_id, source_path);
+    if provider_id == "codex" {
+        if let Some(sibling) = crate::codex_rollout_file::sibling(Path::new(source_path)) {
+            let sibling = sibling.to_string_lossy();
+            cache::global().remove(provider_id, &sibling);
+            content::invalidate_project_dir(provider_id, &sibling);
+        }
     }
-    Ok(deleted)
+    result
 }
 
 fn delete_session_source(

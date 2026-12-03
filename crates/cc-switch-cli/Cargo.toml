@@ -14,8 +14,7 @@ path = "src/main.rs"
 cc-switch-core = { path = "../cc-switch-core", default-features = false }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 serde = "1.0"
-# core 用它打日志；CLI 目前没有装 logger（警告走 /dev/null），但依赖要在，
-# 否则 core 的 log::warn 与 CLI 自己的 log::debug 都编不过。
+# 守护进程按 proxy_log 开关安装 logger，沿用 cli-proxy.log 的输出与轮换。
 log = "0.4"
 # 仅 Linux + glibc 用它限制 malloc arena 数量（见 main.rs 的 tune_allocator）；
 # 其他平台不调用，依赖本身跨平台。

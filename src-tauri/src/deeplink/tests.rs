@@ -1424,6 +1424,34 @@ fn import_claude_link(enabled: Option<bool>) -> (AppState, String) {
 
 #[test]
 #[serial_test::serial]
+fn provider_import_returns_saved_id_when_activation_fails_and_switch_retry_is_safe() {
+    let _home = TestHomeGuard::new();
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let path = crate::config::get_claude_settings_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "{broken-json").unwrap();
+    let mut request = parse_deeplink_url(&provider_link("claude", None)).unwrap();
+    request.enabled = Some(true);
+    let receipt = super::import_provider_with_receipt(&state, request).unwrap();
+    assert!(receipt.activation_error.is_some());
+    assert!(state
+        .db
+        .get_provider_by_id(&receipt.id, &AppType::Claude)
+        .unwrap()
+        .is_some());
+    for _ in 0..2 {
+        assert!(
+            crate::services::ProviderService::switch(&state, AppType::Claude, &receipt.id).is_err()
+        );
+        assert_eq!(
+            state.db.get_all_providers(&AppType::Claude).unwrap().len(),
+            1
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial]
 fn test_first_switch_mode_provider_stays_inactive_when_the_toggle_is_off() {
     let _home = TestHomeGuard::new();
 

@@ -147,6 +147,7 @@ struct Attempt<'a> {
 }
 
 pub struct RequestForwarder {
+    trace: Option<Arc<super::request_trace::RequestTrace>>,
     /// 共享的 ProviderRouter（持有熔断器状态）
     router: Arc<ProviderRouter>,
     status: Arc<RwLock<ProxyStatus>>,
@@ -189,6 +190,10 @@ pub struct RequestForwarder {
 }
 
 impl RequestForwarder {
+    pub fn with_trace(mut self, trace: Arc<super::request_trace::RequestTrace>) -> Self {
+        self.trace = Some(trace);
+        self
+    }
     pub(crate) fn route_revision(mut self, revision: u64) -> Self {
         self.route_revision = Some(revision);
         self
@@ -309,6 +314,7 @@ impl RequestForwarder {
         // saturating_add 防止 u32::MAX + 1 溢出。
         let max_attempts = (max_retries as usize).saturating_add(1);
         Self {
+            trace: None,
             router,
             status,
             current_providers,
@@ -1284,6 +1290,45 @@ impl RequestForwarder {
         body: &Value,
         codex_upstream_format_out: &mut Option<CodexUpstreamFormat>,
     ) -> Result<(ProxyResponse, Option<String>, Option<String>), ProxyError> {
+        let started = std::time::Instant::now();
+        let number = self.trace.as_ref().map(|trace| trace.next_attempt());
+        let result = self
+            .forward_attempt(attempt, body, codex_upstream_format_out)
+            .await;
+        if let (Some(trace), Some(number)) = (&self.trace, number) {
+            let status = match &result {
+                Ok((response, _, _)) => response.status().as_u16(),
+                Err(error) => super::request_trace::RequestTrace::error_status(error),
+            };
+            let request_model = body
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            trace
+                .attempt(
+                    number,
+                    attempt.app_type.as_str(),
+                    &attempt.provider.id,
+                    self.last_outbound_model()
+                        .as_deref()
+                        .unwrap_or(request_model),
+                    request_model,
+                    status,
+                    result.as_ref().err(),
+                    started.elapsed().as_millis() as u64,
+                    body.get("stream").and_then(Value::as_bool).unwrap_or(false),
+                )
+                .await;
+        }
+        result
+    }
+
+    async fn forward_attempt(
+        &self,
+        attempt: &Attempt<'_>,
+        body: &Value,
+        codex_upstream_format_out: &mut Option<CodexUpstreamFormat>,
+    ) -> Result<(ProxyResponse, Option<String>, Option<String>), ProxyError> {
         let Attempt {
             app_type,
             method,
@@ -1985,6 +2030,10 @@ impl RequestForwarder {
             Vec::new()
         };
 
+        if let Some(trace) = &self.trace {
+            trace.remember_secrets(&log_secrets);
+        }
+
         let codex_oauth_session_headers =
             if should_send_codex_oauth_session_headers && self.session_client_provided {
                 build_codex_oauth_session_headers(&self.session_id)
@@ -2576,7 +2625,9 @@ impl RequestForwarder {
                 }
                 None => raw.to_vec(),
             };
-            let body_text = String::from_utf8(decoded).ok();
+            let body_text = String::from_utf8(decoded)
+                .ok()
+                .map(|text| crate::redact_known_secrets(&text, &log_secrets));
 
             Err(ProxyError::UpstreamError {
                 status: status_code,
@@ -3146,6 +3197,7 @@ mod tests {
         let db = Arc::new(Database::memory().expect("memory db"));
 
         RequestForwarder {
+            trace: None,
             router: Arc::new(ProviderRouter::new(db.clone())),
             status: Arc::new(RwLock::new(ProxyStatus::default())),
             current_providers: Arc::new(RwLock::new(HashMap::new())),
@@ -6158,6 +6210,87 @@ mod tests {
 
         const SIGNATURE_ERROR: &str =
             "messages.1.content.0: Invalid `signature` in `thinking` block";
+
+        #[tokio::test]
+        async fn request_trace_keeps_429_failover_order_without_counting_attempts_as_usage() {
+            use crate::database::usage::LogFilters;
+            use crate::proxy::request_trace::RequestTrace;
+            for last_status in [None, Some(200), Some(500)] {
+                let db = Arc::new(Database::memory().unwrap());
+                let trace = RequestTrace::new(db.clone(), true);
+                let first = upstream(vec![error(429, "rate limited")]).await;
+                let mut providers = vec![provider("p1", &first)];
+                if let Some(status) = last_status {
+                    let second = upstream(vec![if status == 200 {
+                        ok()
+                    } else {
+                        error(status, "failed")
+                    }])
+                    .await;
+                    providers.push(provider("p2", &second));
+                }
+                let fwd = forwarder(providers.len(), "p1").with_trace(trace.clone());
+                let result = send(&fwd, providers, plain_body()).await;
+                assert_eq!(result.is_ok(), last_status == Some(200));
+                let filters = LogFilters {
+                    attempts: true,
+                    ..Default::default()
+                };
+                let mut logs = db.get_request_logs(&filters, 0, 10).unwrap().data;
+                logs.sort_by_key(|log| log.attempt_number);
+                assert_eq!(logs.len(), if last_status.is_some() { 2 } else { 1 });
+                assert_eq!(logs[0].status_code, 429);
+                assert_eq!(logs[0].provider_id, "p1");
+                assert_eq!(logs[0].model, "claude-sonnet-4-5");
+                assert_eq!(
+                    logs[0].client_request_id.as_deref(),
+                    Some(trace.id.as_str())
+                );
+                if let Some(status) = last_status {
+                    assert_eq!(logs[1].status_code, status);
+                    assert_eq!(logs[1].provider_id, "p2");
+                }
+                assert_eq!(
+                    db.get_request_logs(&LogFilters::default(), 0, 10)
+                        .unwrap()
+                        .total,
+                    0
+                );
+                let summary = db.get_usage_summary(None, None, None, None, None).unwrap();
+                assert_eq!(summary.total_requests, 0);
+                assert_eq!(summary.total_cost, "0.000000");
+            }
+        }
+
+        #[tokio::test]
+        async fn request_trace_records_same_provider_rectifier_retry() {
+            use crate::database::usage::LogFilters;
+            let db = Arc::new(Database::memory().unwrap());
+            let trace = crate::proxy::request_trace::RequestTrace::new(db.clone(), true);
+            let up = upstream(vec![error(400, SIGNATURE_ERROR), ok()]).await;
+            let fwd = forwarder(1, "p1").with_trace(trace);
+            assert!(send(
+                &fwd,
+                vec![provider("p1", &up)],
+                body_with_thinking_signature()
+            )
+            .await
+            .is_ok());
+            let logs = db
+                .get_request_logs(
+                    &LogFilters {
+                        attempts: true,
+                        ..Default::default()
+                    },
+                    0,
+                    10,
+                )
+                .unwrap();
+            assert_eq!(logs.total, 2);
+            assert_eq!(logs.data[0].status_code, 200);
+            assert_eq!(logs.data[1].status_code, 400);
+            assert!(logs.data.iter().all(|log| log.provider_id == "p1"));
+        }
         const BUDGET_ERROR: &str =
             "thinking.budget_tokens: Input should be greater than or equal to 1024";
 

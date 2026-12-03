@@ -56,6 +56,7 @@ use futures::StreamExt;
 #[cfg(test)]
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 /// 单次代理请求体上限（200 MiB），与路由层 `DefaultBodyLimit` 保持一致。
 /// 主 handler 接收原始 `axum::extract::Request` 时 Axum 不会自动检查 `DefaultBodyLimit`，
@@ -416,6 +417,7 @@ fn claude_response_needs_transform(
 ///
 /// 支持 OpenAI Chat Completions 和 Responses API 两种格式的转换
 struct ClaudeUsageLog {
+    trace: Arc<super::request_trace::RequestTrace>,
     model: String,
     request_model: String,
     outbound_model: String,
@@ -446,6 +448,7 @@ fn prepare_claude_usage_log(
         .unwrap_or_else(|| ctx.request_model.clone());
 
     Some(ClaudeUsageLog {
+        trace: ctx.trace.clone(),
         model,
         request_model: ctx.request_model.clone(),
         outbound_model: ctx
@@ -463,7 +466,9 @@ fn prepare_claude_usage_log(
 }
 
 async fn write_claude_usage_log(state: &ProxyState, log: ClaudeUsageLog) {
+    let trace = log.trace.clone();
     log_usage(
+        Some(trace.clone()),
         state,
         &log.provider_id,
         log.app_type,
@@ -572,6 +577,7 @@ async fn handle_claude_transform(
             let status_code = status.as_u16();
             let start_time = ctx.start_time;
             let session_id = ctx.session_id.clone();
+            let trace = ctx.trace.clone();
             let app_type_str = ctx.app_type_str;
             // Gemini 转换出的 message_delta 是最终 usage 快照，按它记账（见 parser 注释）。
             let final_delta_authoritative = api_format == "gemini_native";
@@ -585,7 +591,9 @@ async fn handle_claude_transform(
                     } else {
                         TokenUsage::from_claude_stream_events(&events)
                     };
-                    if let Some(usage) = parsed {
+                    if let Some(usage) = parsed
+                        .or_else(|| (trace.status(status_code) >= 400).then(TokenUsage::default))
+                    {
                         let model = usage
                             .model
                             .clone()
@@ -595,11 +603,13 @@ async fn handle_claude_transform(
                         let state = state.clone();
                         let provider_id = provider_id.clone();
                         let session_id = session_id.clone();
+                        let trace = trace.clone();
                         let request_model = request_model.clone();
                         let outbound_model = fallback_model.clone();
 
                         tokio::spawn(async move {
                             log_usage(
+                                Some(trace.clone()),
                                 &state,
                                 &provider_id,
                                 app_type_str,
@@ -630,7 +640,7 @@ async fn handle_claude_transform(
         let logged_stream = create_logged_passthrough_stream(
             sse_stream,
             "Claude/OpenRouter",
-            usage_collector,
+            usage_collector.map(|collector| collector.with_trace(ctx.trace.clone())),
             timeout_config,
             connection_guard,
         );
@@ -1249,7 +1259,7 @@ async fn handle_codex_native_compaction_response(
     let logged_stream = create_logged_passthrough_stream(
         compaction_stream,
         ctx.tag,
-        usage_collector,
+        usage_collector.map(|collector| collector.with_trace(ctx.trace.clone())),
         ctx.streaming_timeout_config(),
         connection_guard,
     );
@@ -1419,7 +1429,7 @@ async fn handle_codex_late_arguments_repair(
     let logged_stream = create_logged_passthrough_stream(
         repair_stream,
         ctx.tag,
-        usage_collector,
+        usage_collector.map(|collector| collector.with_trace(ctx.trace.clone())),
         ctx.streaming_timeout_config(),
         connection_guard,
     );
@@ -1471,6 +1481,7 @@ async fn handle_codex_chat_to_responses_transform(
             let app_type_str = ctx.app_type_str;
             let start_time = ctx.start_time;
             let session_id = ctx.session_id.clone();
+            let trace = ctx.trace.clone();
 
             Some(SseUsageCollector::new_for_converted_stream(
                 start_time,
@@ -1483,7 +1494,7 @@ async fn handle_codex_chat_to_responses_transform(
                     // 存在（哪怕=0）即返回 Some。缺 nonzero 闸门会让全 0 usage 也被写入：
                     // message_id=None → dedup_request_id 退化为随机 UUID，无法去重，每笔
                     // 请求插入一条无意义空行、虚增请求数。对齐 Claude transform handler 的 skip。
-                    if !usage.has_billable_tokens() {
+                    if !usage.has_billable_tokens() && trace.status(status.as_u16()) < 400 {
                         log::debug!("[Codex] 流式响应 usage 全 0 或缺失，跳过消费记录");
                         return;
                     }
@@ -1499,9 +1510,11 @@ async fn handle_codex_chat_to_responses_transform(
                     let request_model = request_model.clone();
                     let outbound_model = fallback_model.clone();
                     let session_id = session_id.clone();
+                    let trace = trace.clone();
 
                     tokio::spawn(async move {
                         log_usage(
+                            Some(trace.clone()),
                             &state,
                             &provider_id,
                             app_type_str,
@@ -1526,7 +1539,7 @@ async fn handle_codex_chat_to_responses_transform(
         let logged_stream = create_logged_passthrough_stream(
             sse_stream,
             ctx.tag,
-            usage_collector,
+            usage_collector.map(|collector| collector.with_trace(ctx.trace.clone())),
             ctx.streaming_timeout_config(),
             connection_guard,
         );
@@ -1624,9 +1637,11 @@ async fn handle_codex_chat_to_responses_transform(
             let state = state.clone();
             let provider_id = ctx.provider.id.clone();
             let session_id = ctx.session_id.clone();
+            let trace = ctx.trace.clone();
             let latency_ms = ctx.latency_ms();
             async move {
                 log_usage(
+                    Some(trace.clone()),
                     &state,
                     &provider_id,
                     app_type_str,
@@ -1862,9 +1877,11 @@ async fn handle_codex_anthropic_to_responses_transform(
             let state = state.clone();
             let provider_id = ctx.provider.id.clone();
             let session_id = ctx.session_id.clone();
+            let trace = ctx.trace.clone();
             let latency_ms = ctx.latency_ms();
             async move {
                 log_usage(
+                    Some(trace.clone()),
                     &state,
                     &provider_id,
                     app_type_str,
@@ -1927,13 +1944,14 @@ fn build_codex_anthropic_sse_response(
         let app_type_str = ctx.app_type_str;
         let start_time = ctx.start_time;
         let session_id = ctx.session_id.clone();
+        let trace = ctx.trace.clone();
 
         Some(SseUsageCollector::new_for_converted_stream(
             start_time,
             Some(codex_stream_usage_event_filter),
             move |events, first_token_ms| {
                 let usage = TokenUsage::from_codex_stream_events_auto(&events).unwrap_or_default();
-                if !usage.has_billable_tokens() {
+                if !usage.has_billable_tokens() && trace.status(status.as_u16()) < 400 {
                     log::debug!("[Codex] Anthropic streaming response usage is all-zero or missing, skipping usage recording");
                     return;
                 }
@@ -1949,9 +1967,11 @@ fn build_codex_anthropic_sse_response(
                 let request_model = request_model.clone();
                 let outbound_model = fallback_model.clone();
                 let session_id = session_id.clone();
+                let trace = trace.clone();
 
                 tokio::spawn(async move {
                     log_usage(
+                        Some(trace.clone()),
                         &state,
                         &provider_id,
                         app_type_str,
@@ -1976,7 +1996,7 @@ fn build_codex_anthropic_sse_response(
     let logged_stream = create_logged_passthrough_stream(
         sse_stream,
         ctx.tag,
-        usage_collector,
+        usage_collector.map(|collector| collector.with_trace(ctx.trace.clone())),
         ctx.streaming_timeout_config(),
         connection_guard,
     );
@@ -2960,9 +2980,12 @@ async fn log_forward_error(
     error: &ProxyError,
 ) {
     use super::usage::logger::UsageLogger;
+    if !usage_logging_enabled(state) {
+        return;
+    }
 
     let status_code = map_proxy_error_to_status(error);
-    let error_message = get_error_message(error);
+    let error_message = ctx.trace.diagnostic(&get_error_message(error));
     let request_id = uuid::Uuid::new_v4().to_string();
 
     // #7818：错误行的写入同样要拿 Database 的阻塞锁并做磁盘 IO，
@@ -2977,7 +3000,9 @@ async fn log_forward_error(
         .clone()
         .unwrap_or_else(|| request_model.clone());
     let session_id = ctx.session_id.clone();
+    let trace = ctx.trace.clone();
     let latency_ms = ctx.latency_ms();
+    let trace_request_id = request_id.clone();
     let write = tokio::task::spawn_blocking(move || {
         UsageLogger::new(&db).log_error_with_context(
             request_id,
@@ -3000,6 +3025,11 @@ async fn log_forward_error(
     }) {
         log::warn!("记录失败请求日志失败: {e}");
     }
+    let http_status = match error {
+        ProxyError::UpstreamError { status, .. } => Some(*status),
+        _ => None,
+    };
+    trace.bind(trace_request_id, status_code, http_status).await;
 }
 
 /// 记录请求使用量
@@ -3008,6 +3038,7 @@ async fn log_forward_error(
 /// （路由接管映射后的真值，无映射时等于 request_model）。
 #[allow(clippy::too_many_arguments)]
 async fn log_usage(
+    trace: Option<Arc<super::request_trace::RequestTrace>>,
     state: &ProxyState,
     provider_id: &str,
     app_type: &str,
@@ -3039,6 +3070,11 @@ async fn log_usage(
     let model = model.to_string();
     let request_model = request_model.to_string();
     let outbound_model = outbound_model.to_string();
+    let trace_request_id = request_id.clone();
+    let http_status = status_code;
+    let status_code = trace
+        .as_ref()
+        .map_or(status_code, |trace| trace.status(status_code));
     let write = tokio::task::spawn_blocking(move || {
         let logger = UsageLogger::new(&db);
         let pricing_model_source = logger.resolve_pricing_model_source_sync(&app_type);
@@ -3069,6 +3105,11 @@ async fn log_usage(
         )))
     }) {
         log::warn!("[USG-001] 记录使用量失败: {e}");
+    }
+    if let Some(trace) = trace {
+        trace
+            .bind(trace_request_id, status_code, Some(http_status))
+            .await;
     }
 }
 

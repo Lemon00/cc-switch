@@ -19,7 +19,6 @@
 //! 写锁在更里面拿，两把锁不反向嵌套。
 
 use serde_json::{json, Value};
-use tokio::sync::OwnedMutexGuard;
 
 use crate::app_config::AppType;
 use crate::services::provider::claude_direct;
@@ -643,7 +642,7 @@ fn require_proxy_app(app: &AppType) -> Result<(), String> {
 pub async fn lock_settled(
     state: &AppState,
     app: &AppType,
-) -> Result<OwnedMutexGuard<()>, AppError> {
+) -> Result<crate::coordination::AppOperationGuard, AppError> {
     let guard = state.operations.lock_for_app(app.as_str()).await;
     operation::settle(&state.db, app.as_str()).map_err(|error| {
         AppError::localized(
@@ -665,7 +664,7 @@ pub async fn lock_settled(
 pub fn lock_settled_blocking(
     state: &AppState,
     app: &AppType,
-) -> Result<Option<OwnedMutexGuard<()>>, AppError> {
+) -> Result<Option<crate::coordination::AppOperationGuard>, AppError> {
     if !app.has_route_mode() {
         return Ok(None);
     }
@@ -1070,7 +1069,7 @@ pub async fn detach_app(state: &AppState, app: &AppType) -> Result<(), String> {
 /// restored. Roll back completed detaches with the original routing selection.
 pub async fn prepare_directory_restart(
     state: &AppState,
-) -> Result<Vec<OwnedMutexGuard<()>>, String> {
+) -> Result<Vec<crate::coordination::AppOperationGuard>, String> {
     // Hold through process restart: a competing attach must not rewrite the live file
     // between a successful detach and the listener shutting down.
     let mut guards = Vec::with_capacity(PROXY_APPS.len());

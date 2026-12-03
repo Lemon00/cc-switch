@@ -10,6 +10,9 @@ use crate::store::AppState;
 /// MCP 相关业务逻辑（v3.7.0 统一结构）
 pub struct McpService;
 
+// The complete snapshot/project/commit boundary, also used by restore projection.
+static MCP_PROJECTION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 「重新同步到各应用」里单个应用的结果
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,7 +44,9 @@ impl McpService {
         Self::upsert_server(state, server)
     }
 
-    pub async fn lock_live_sync_apps(state: &AppState) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+    pub async fn lock_live_sync_apps(
+        state: &AppState,
+    ) -> Vec<crate::coordination::AppOperationGuard> {
         // Shared records can still own retired deployments. Match McpWritePlan's full
         // write set, including cleanup, rather than the product's visible app list.
         let mut apps: Vec<_> = AppType::persisted().filter(AppType::supports_mcp).collect();
@@ -56,6 +61,10 @@ impl McpService {
 
     /// 添加或更新 MCP 服务器
     pub fn upsert_server(state: &AppState, server: McpServer) -> Result<(), AppError> {
+        let _dataset = crate::dataset::read()?;
+        let _projection = MCP_PROJECTION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if server.id.trim().is_empty() || server.id.chars().any(char::is_control) {
             return Err(AppError::McpValidation(
                 "MCP 服务器 ID 不能为空或包含控制字符".into(),
@@ -124,6 +133,10 @@ impl McpService {
 
     /// 删除 MCP 服务器
     pub fn delete_server(state: &AppState, id: &str) -> Result<bool, AppError> {
+        let _dataset = crate::dataset::read()?;
+        let _projection = MCP_PROJECTION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // 读不出来的行只删库里这一行：不知道它往各应用写过什么，不碰 live，也不写回任何东西。
         if state.db.delete_unreadable_mcp_server(id)? {
             return Ok(true);
@@ -160,6 +173,10 @@ impl McpService {
         app: AppType,
         enabled: bool,
     ) -> Result<(), AppError> {
+        let _dataset = crate::dataset::read()?;
+        let _projection = MCP_PROJECTION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if !app.supports_mcp() {
             return Err(AppError::McpValidation(format!(
                 "{} 不支持由 CC Switch 管理 MCP",
@@ -235,7 +252,13 @@ impl McpService {
     /// 应用的 MCP 状态陈旧。全部跑完后若有失败，聚合成一个错误上报，
     /// 保留调用方的可见性。
     pub fn sync_all_enabled(state: &AppState) -> Result<(), AppError> {
+        let _dataset = crate::dataset::read()?;
+        let _projection = MCP_PROJECTION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let servers = Self::get_all_servers(state)?;
+        #[cfg(test)]
+        crate::dataset::snapshot_boundary();
 
         let mut failures: Vec<String> = Vec::new();
         for app in Self::live_sync_apps() {
@@ -259,10 +282,16 @@ impl McpService {
     /// 定向重投影，避免把无关应用的失败面（如 ~/.claude.json 坏 JSON）
     /// 牵连进目标应用的关键路径。
     pub fn sync_enabled_for_app(state: &AppState, app: &AppType) -> Result<(), AppError> {
+        let _dataset = crate::dataset::read()?;
+        let _projection = MCP_PROJECTION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if !app.supports_mcp() {
             return Ok(());
         }
         let servers = Self::get_all_servers(state)?;
+        #[cfg(test)]
+        crate::dataset::snapshot_boundary();
         Self::project_servers_to_app(&servers, app)
     }
 
@@ -389,6 +418,10 @@ impl McpService {
     /// [已废弃] 同步启用的 MCP 到指定应用（兼容旧 API）
     #[deprecated(since = "3.7.0", note = "Use sync_all_enabled instead")]
     pub fn sync_enabled(state: &AppState, app: AppType) -> Result<(), AppError> {
+        let _dataset = crate::dataset::read()?;
+        let _projection = MCP_PROJECTION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let servers = Self::get_all_servers(state)?;
 
         for server in servers.values() {
@@ -405,6 +438,10 @@ impl McpService {
     /// 已存在的服务器只启用该应用，不覆盖其他字段。导入只读 live 配置，
     /// 不反向写回任何应用；显式编辑、启用/禁用或手动同步时再写回。
     pub fn import_from_app(state: &AppState, app: &AppType) -> Result<usize, AppError> {
+        let _dataset = crate::dataset::read()?;
+        let _projection = MCP_PROJECTION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let read_live: fn(&mut MultiAppConfig) -> Result<usize, AppError> = match app {
             AppType::Claude => mcp::import_from_claude,
             AppType::Codex => mcp::import_from_codex,
@@ -500,6 +537,48 @@ mod tests {
         settings::{self, AppSettings},
     };
     use std::sync::Arc;
+
+    #[test]
+    #[serial_test::serial]
+    fn snapshot_projection_serializes_with_toggle() {
+        let _settings = TestSettings::new();
+        let state = Arc::new(AppState::new(Arc::new(Database::memory().unwrap())));
+        McpService::upsert_server(&state, server(true)).unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let projection = {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                crate::dataset::pause_snapshot(started_tx, resume_rx);
+                McpService::sync_enabled_for_app(&state, &AppType::Codex)
+            })
+        };
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let toggle = {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                let result = McpService::toggle_app(&state, "example", AppType::Codex, false);
+                done_tx.send(()).unwrap();
+                result
+            })
+        };
+        assert!(done_rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_err());
+        resume_tx.send(()).unwrap();
+        projection.join().unwrap().unwrap();
+        toggle.join().unwrap().unwrap();
+        assert!(
+            !state.db.get_all_mcp_servers().unwrap()["example"]
+                .apps
+                .codex
+        );
+        let live = std::fs::read_to_string(crate::codex_config::get_codex_config_path()).unwrap();
+        assert!(!live.contains("mcp_servers.example"), "{live}");
+    }
 
     struct TestSettings {
         directory: tempfile::TempDir,

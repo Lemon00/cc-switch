@@ -288,16 +288,27 @@ export function DeepLinkImportDialog() {
             }
           }
           await refreshTrayMenu();
-          toast.success(t("deeplink.importSuccess"), {
-            description: t("deeplink.importSuccessDescription", {
-              name: request.name,
-            }),
-            closeButton: true,
-          });
+          if (result.activationError) {
+            toast.warning(t("deeplink.activationFailed"), {
+              description: result.activationError,
+              closeButton: true,
+            });
+          } else if (result.warnings?.length) {
+            toast.warning(t("deeplink.importSuccess"), {
+              description: result.warnings.join("; "),
+              closeButton: true,
+            });
+          } else
+            toast.success(t("deeplink.importSuccess"), {
+              description: t("deeplink.importSuccessDescription", {
+                name: request.name,
+              }),
+              closeButton: true,
+            });
         } else if (result.type === "prompt") {
           // Header badges/counts use Query; the prompt editor also keeps a local draft.
           if (request.app) {
-            const queryKey = promptKeys.list(request.app);
+            const queryKey = promptKeys.all;
             await queryClient.cancelQueries({ queryKey });
             await queryClient.invalidateQueries({ queryKey });
           }

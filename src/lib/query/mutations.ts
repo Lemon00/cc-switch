@@ -273,7 +273,10 @@ export const useDeleteSessionMutation = () => {
             }),
       );
     },
-    onError: (error: Error) => {
+    onError: async (error: Error) => {
+      await invalidateQueriesAfterChange(queryClient, {
+        queryKey: ["sessions"],
+      });
       const detail = extractErrorMessage(error) || t("common.unknown");
       toast.error(
         t("sessionManager.deleteFailed", {

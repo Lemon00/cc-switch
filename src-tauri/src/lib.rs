@@ -1084,7 +1084,7 @@ pub async fn run_exit_cleanup_once(app_handle: &tauri::AppHandle) {
 /// Only a successful prepare consumes the exit coordinator. Keep the permits until re-exec.
 async fn prepare_directory_restart(
     app: &tauri::AppHandle,
-) -> Result<Vec<tokio::sync::OwnedMutexGuard<()>>, String> {
+) -> Result<Vec<cc_switch_core::coordination::AppOperationGuard>, String> {
     crate::init_status::wait_for_startup().await;
     let mut permits = None;
     EXIT_CLEANUP_COORD

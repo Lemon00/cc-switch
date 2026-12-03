@@ -47,6 +47,7 @@ use cc_switch_core::{
 
 use cc_switch_core::{config, frontend_apps, AppState, AppType, ProviderService};
 
+mod diagnostics;
 mod provider_display;
 mod tui;
 
@@ -1481,6 +1482,14 @@ fn cmd_proxy(state: &AppState, app: AppType, args: &[String]) {
 /// 由 cli.json 的 proxy_log 开关决定（默认不写）。
 /// 退出（SIGTERM / Ctrl-C）时主动停代理并清掉自己的 pid 文件。
 fn run_proxy_daemon(state: &AppState, app: AppType) {
+    diagnostics::install(
+        proxy_log_enabled(),
+        state
+            .db
+            .get_log_config()
+            .map(|config| config.to_level_filter())
+            .unwrap_or(log::LevelFilter::Info),
+    );
     if app != AppType::Codex {
         err("后台代理只适用于 codex；agy 不走代理，请用 agy launch");
     }

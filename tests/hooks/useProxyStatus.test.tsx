@@ -4,7 +4,12 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useProxyStatus } from "@/hooks/useProxyStatus";
-import { proxyKeys } from "@/lib/query/proxy";
+import {
+  proxyKeys,
+  selectProxyRunningStatus,
+  useProxyStatusQuery,
+} from "@/lib/query/proxy";
+import type { ProxyStatus } from "@/types/proxy";
 import { createTestQueryClient } from "../utils/testQueryClient";
 const toastSuccessMock = vi.fn();
 const toastErrorMock = vi.fn();
@@ -87,6 +92,47 @@ describe("useProxyStatus", () => {
     expect(proxyKeys.takeoverStatus).toEqual(["proxyTakeoverStatus"]);
     expect(proxyKeys.globalConfig).toEqual(["globalProxyConfig"]);
     expect(proxyKeys.appConfig("claude")).toEqual(["appProxyConfig", "claude"]);
+  });
+  it("updates metrics without redrawing running-only observers, but still reports stops", async () => {
+    const { wrapper, queryClient } = createWrapper();
+    const renders = vi.fn();
+    const selected = renderHook(
+      () => {
+        const status = useProxyStatus(selectProxyRunningStatus);
+        renders(status.isRunning);
+        return status;
+      },
+      { wrapper },
+    );
+    const full = renderHook(() => useProxyStatusQuery().data, { wrapper });
+    await waitFor(() => expect(selected.result.current.isRunning).toBe(false));
+    await waitFor(() => expect(full.result.current).toBeDefined());
+    const initial = full.result.current!;
+    await act(async () => {
+      queryClient.setQueryData(proxyKeys.status, { ...initial, running: true });
+    });
+    await waitFor(() => expect(selected.result.current.isRunning).toBe(true));
+    const count = renders.mock.calls.length;
+    await act(async () => {
+      queryClient.setQueryData<ProxyStatus>(proxyKeys.status, (old) => ({
+        ...old!,
+        uptime_seconds: 42,
+        total_requests: 7,
+      }));
+    });
+    await waitFor(() => expect(full.result.current?.total_requests).toBe(7));
+    expect(full.result.current?.uptime_seconds).toBe(42);
+    expect(renders).toHaveBeenCalledTimes(count);
+    await act(async () => {
+      queryClient.setQueryData(proxyKeys.status, {
+        ...initial,
+        running: false,
+      });
+    });
+    await waitFor(() => expect(selected.result.current.isRunning).toBe(false));
+    selected.unmount();
+    full.unmount();
+    queryClient.clear();
   });
   it("shows interpolated address and port after proxy server starts", async () => {
     const { wrapper } = createWrapper();

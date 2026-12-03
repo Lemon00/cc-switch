@@ -28,6 +28,7 @@ pub mod model_mapper;
 pub mod opaque_state_rectifier;
 pub mod provider_router;
 pub mod providers;
+pub mod request_trace;
 pub mod response_processor;
 pub mod server;
 pub mod session;

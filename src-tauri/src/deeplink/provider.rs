@@ -25,6 +25,22 @@ pub fn import_provider_from_deeplink(
     state: &AppState,
     request: DeepLinkImportRequest,
 ) -> Result<String, AppError> {
+    import_provider_with_receipt(state, request).map(|receipt| receipt.id)
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderImportReceipt {
+    pub id: String,
+    pub activation_error: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+pub fn import_provider_with_receipt(
+    state: &AppState,
+    request: DeepLinkImportRequest,
+) -> Result<ProviderImportReceipt, AppError> {
+    let _dataset = cc_switch_core::dataset::read()?;
     // Verify this is a provider request
     if request.resource != "provider" {
         return Err(AppError::InvalidInput(format!(
@@ -110,12 +126,13 @@ pub fn import_provider_from_deeplink(
         merged_request.enabled.unwrap_or(false)
     };
 
-    if activate || additive {
+    if additive {
         ProviderService::add(state, app_type.clone(), provider, activate)?;
     } else {
         ProviderService::add_without_switching(state, app_type.clone(), provider)?;
     }
 
+    let mut warnings = Vec::new();
     // Add extra endpoints as custom endpoints (skip first one as it's the primary)
     for ep in all_endpoints.iter().skip(1) {
         let normalized = ep.trim().trim_end_matches('/').to_string();
@@ -126,6 +143,10 @@ pub fn import_provider_from_deeplink(
                 &provider_id,
                 normalized.clone(),
             ) {
+                warnings.push(format!(
+                    "Additional endpoint: {}",
+                    crate::error_for_log(&e.to_string())
+                ));
                 log::warn!(
                     "Failed to add custom endpoint '{}': {e}",
                     crate::url_for_log(&normalized)
@@ -135,12 +156,22 @@ pub fn import_provider_from_deeplink(
     }
 
     // If enabled=true, set as current provider. Antigravity 没有「启用」，只导入。
-    if !additive && activate && app_type != AppType::Agy {
-        ProviderService::switch(state, app_type.clone(), &provider_id)?;
-        log::info!("Provider '{provider_id}' set as current for {app_type:?}");
-    }
-
-    Ok(provider_id)
+    let activation_error = if !additive && activate && app_type != AppType::Agy {
+        match ProviderService::switch(state, app_type.clone(), &provider_id) {
+            Ok(result) => {
+                warnings.extend(result.warnings);
+                None
+            }
+            Err(error) => Some(crate::error_for_log(&error.to_string())),
+        }
+    } else {
+        None
+    };
+    Ok(ProviderImportReceipt {
+        id: provider_id,
+        activation_error,
+        warnings,
+    })
 }
 
 fn new_provider_id(app_type: &AppType, name: &str) -> String {

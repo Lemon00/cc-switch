@@ -1886,15 +1886,15 @@ pub fn delete_session(_root: &Path, path: &Path, session_id: &str) -> Result<boo
         )
     })?;
     // 压缩 / 解压的瞬间两种形态可能并存，只删一份会话会从另一份复活。
-    // 主文件已删：sibling 清理失败只 warn，避免假失败且不清缓存。
+    // A partial delete must remain retryable through the surviving sibling.
     if let Some(sibling) = codex_rollout_file::sibling(path) {
         match std::fs::remove_file(&sibling) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => log::warn!(
-                "Codex session deleted but sibling cleanup failed for {}: {e}",
-                sibling.display()
-            ),
+            Err(e) => return Err(format!(
+                "会话仅部分删除 (Session partially deleted). Deleted: {}. Remaining: {}. Retry deletion: {e}",
+                path.display(), sibling.display()
+            )),
         }
     }
 
@@ -2353,6 +2353,32 @@ mod tests {
 
         assert!(!compressed.exists());
         assert!(!plain.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delete_reports_surviving_locked_copy_and_allows_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempdir().unwrap();
+        let id = "019cc369-bd7c-7891-b371-7b20b4fe0b18";
+        let plain = temp.path().join(format!("rollout-{id}.jsonl"));
+        write_codex_session(&plain, id, "hello");
+        let bytes = std::fs::read(&plain).unwrap();
+        let compressed = compress_like_codex(&plain);
+        std::fs::write(&plain, bytes).unwrap();
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&compressed)
+            .unwrap();
+        let error = delete_session(temp.path(), &plain, id).unwrap_err();
+        assert!(error.contains("partially deleted"));
+        assert!(error.contains(&compressed.display().to_string()));
+        assert!(!plain.exists());
+        assert!(compressed.exists());
+        drop(locked);
+        assert!(delete_session(temp.path(), &compressed, id).unwrap());
+        assert!(!compressed.exists());
     }
 
     #[test]

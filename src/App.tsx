@@ -70,6 +70,7 @@ import {
 import { isLinux, isMac, isWindows } from "@/lib/platform";
 import { isNativeOpencodeConfig } from "@/lib/providerConfig";
 import { useProvidersQuery, useSettingsQuery } from "@/lib/query";
+import { selectProxyRunningStatus } from "@/lib/query/proxy";
 import { resetQueriesAfterRestore } from "@/lib/query/invalidation";
 import { invalidateProfileCaches } from "@/lib/query/profiles";
 import {
@@ -284,7 +285,9 @@ function App() {
       }
     }
   }, [activeApp, currentView]);
-  const { isRunning: isProxyRunning, takeoverStatus } = useProxyStatus();
+  const { isRunning: isProxyRunning, takeoverStatus } = useProxyStatus(
+    selectProxyRunningStatus,
+  );
   const modeAppId = isModeAppId(activeApp) ? activeApp : null;
   // 换了应用、新面板还没报上来时为 undefined：表单按应用实际生效的模式
   const currentModeView =

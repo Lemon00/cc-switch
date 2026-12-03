@@ -46,11 +46,15 @@ where
     Project: FnOnce() -> Result<(), AppError> + Send + 'static,
 {
     let guard = crate::services::sync_protocol::sync_mutex().lock().await;
+    let permit = cc_switch_core::dataset::restore_permit()?;
     let result = {
         let _suppression = crate::services::auto_sync::SuppressionGuard::<B>::new();
-        download.await?
+        cc_switch_core::dataset::in_restore(&permit, download).await?
     };
-    let projection = run_blocking_with_sync_guard(guard, project).await;
+    let projection = run_blocking_with_sync_guard(guard, move || {
+        cc_switch_core::dataset::project_restored(permit, project)
+    })
+    .await;
     Ok((result, projection))
 }
 
@@ -197,10 +201,12 @@ mod tests {
         let waiter = tokio::spawn(run_download_with_sync_lock::<B, _, _, _>(
             async {
                 assert!(crate::services::auto_sync::is_suppressed::<B>());
+                assert!(cc_switch_core::dataset::read().is_ok());
                 Ok(())
             },
             move || {
                 assert!(!crate::services::auto_sync::is_suppressed::<B>());
+                assert!(cc_switch_core::dataset::read().is_ok());
                 started_tx.send(()).unwrap();
                 release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                 Ok(())
@@ -213,10 +219,12 @@ mod tests {
         waiter.abort();
         assert!(waiter.await.unwrap_err().is_cancelled());
         assert!(sync_mutex().try_lock().is_err());
+        assert!(cc_switch_core::dataset::read().is_err());
         release_tx.send(()).unwrap();
         let _guard = tokio::time::timeout(Duration::from_secs(2), sync_mutex().lock())
             .await
             .expect("projection must release the lock after finishing");
+        assert!(cc_switch_core::dataset::read().is_ok());
     }
 
     #[tokio::test]

@@ -29,6 +29,7 @@ pub mod codex_usage_reset;
 pub mod dao;
 pub mod icon_sanitizer;
 pub mod migration;
+pub mod request_traces;
 pub mod schema;
 pub mod sql_helpers;
 pub mod usage;

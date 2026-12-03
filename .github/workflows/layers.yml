@@ -14,7 +14,38 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm check:layers
-      - name: Check locale contracts and release manifest fixtures (no build)
-        run: |
-          pnpm exec vitest run tests/i18n/resourceCoverage.test.ts tests/config/localeCoverage.test.ts
-          pnpm test:scripts
+      - run: pnpm typecheck
+      - name: Frontend behavior regressions
+        run: pnpm exec vitest run --maxWorkers=1 --minWorkers=1
+      - name: Release script regressions
+        run: pnpm test:scripts
+
+  core:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Core behavior, restore isolation, settings and proxy regressions
+        run: cargo test --manifest-path crates/cc-switch-core/Cargo.toml --jobs 2 -- --test-threads=1
+      - name: Core without session monitoring
+        run: cargo check --manifest-path crates/cc-switch-core/Cargo.toml --no-default-features --jobs 2
+      - name: CLI behavior and diagnostics
+        run: cargo test --locked --manifest-path crates/cc-switch-cli/Cargo.toml --jobs 2 -- --test-threads=1
+
+  desktop:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        features: ["", "--no-default-features"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev
+      - name: Desktop feature compilation
+        run: cargo check --locked --manifest-path src-tauri/Cargo.toml ${{ matrix.features }} --jobs 2
+      - name: Desktop deep-link and restore regressions
+        if: matrix.features == ''
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --jobs 2 -- deeplink::tests commands::sync_support::tests --test-threads=1

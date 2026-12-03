@@ -16,6 +16,76 @@ const day = (isoDate: string) =>
     totalCost: "0.01",
   }) as const;
 describe("buildUsageTrendChartData (#6302)", () => {
+  it.each([false, true])(
+    "keeps the invalid-date fallback without throwing (hourly: %s)",
+    (isHourly) => {
+      const points = buildUsageTrendChartData(
+        [{ ...day("2026-11-01"), date: "invalid-date" }],
+        {
+          isHourly,
+          dateLocale: "en-US",
+          startDate: new Date(2026, 10, 1).getTime() / 1000,
+          endDate: new Date(2026, 10, 2).getTime() / 1000,
+        },
+      );
+      expect(points).toHaveLength(1);
+      expect(points[0].xKey).toBe("invalid-date");
+      expect(points[0].label).toBe("Invalid Date");
+      expect(points[0].tooltipLabel).toBe("Invalid Date");
+    },
+  );
+  it.each(["en-US", "zh-CN", "zh-TW", "ja-JP", "tr-TR"])(
+    "preserves native date and time formatting for %s",
+    (dateLocale) => {
+      const dates = [new Date(2026, 10, 1, 0), new Date(2026, 10, 1, 13, 30)];
+      for (const isHourly of [false, true]) {
+        const points = buildUsageTrendChartData(
+          dates
+            .map((date) => day(date.toISOString().slice(0, 10)))
+            .map((point, index) => ({
+              ...point,
+              date: dates[index].toISOString(),
+            })),
+          {
+            isHourly,
+            dateLocale,
+            startDate: +dates[0] / 1000,
+            endDate: +dates[1] / 1000,
+          },
+        );
+        points.forEach((point, index) => {
+          const date = dates[index];
+          expect(point.label).toBe(
+            isHourly
+              ? date.toLocaleTimeString(dateLocale, {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                  hourCycle: "h23",
+                })
+              : date.toLocaleDateString(dateLocale, {
+                  month: "2-digit",
+                  day: "2-digit",
+                }),
+          );
+          expect(point.tooltipLabel).toBe(
+            isHourly
+              ? date.toLocaleString(dateLocale, {
+                  year: "numeric",
+                  month: "2-digit",
+                  day: "2-digit",
+                  hour: "2-digit",
+                  minute: "2-digit",
+                })
+              : date.toLocaleDateString(dateLocale, {
+                  year: "numeric",
+                  month: "2-digit",
+                  day: "2-digit",
+                }),
+          );
+        });
+      }
+    },
+  );
   it("interprets daily bucket strings as local calendar dates", () => {
     const points = buildUsageTrendChartData(
       [{ ...day("2026-11-25"), date: "2026-11-25" }],

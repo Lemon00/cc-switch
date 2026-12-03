@@ -688,7 +688,7 @@ fn migration_from_v3_8_schema_v1_to_current_schema_v3() {
         "skills migration snapshot should preserve legacy app mapping"
     );
 
-    // 缺失代理配置的旧库只补当前支持的 Claude/Codex 默认项。
+    // 缺失代理配置的旧库补齐当前支持本地代理的应用。
     let proxy_apps: Vec<String> = conn
         .prepare("SELECT app_type FROM proxy_config ORDER BY app_type")
         .unwrap()
@@ -696,7 +696,12 @@ fn migration_from_v3_8_schema_v1_to_current_schema_v3() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(proxy_apps, ["claude", "codex"]);
+    let mut expected_apps: Vec<_> = AppType::all()
+        .filter(AppType::supports_local_proxy)
+        .map(|app| app.as_str().to_owned())
+        .collect();
+    expected_apps.sort();
+    assert_eq!(proxy_apps, expected_apps);
 
     // model_pricing 应具备默认数据（迁移时会 seed）
     let pricing_rows: i64 = conn

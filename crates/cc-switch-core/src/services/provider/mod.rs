@@ -179,7 +179,7 @@ pub struct ProviderService;
 fn lock_native_provider_operations(
     state: &AppState,
     app_type: &AppType,
-) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+) -> Option<crate::coordination::AppOperationGuard> {
     matches!(app_type, AppType::Dsh | AppType::OpenCode | AppType::Agy)
         .then(|| futures::executor::block_on(state.operations.lock_for_app(app_type.as_str())))
 }
@@ -5005,6 +5005,7 @@ impl ProviderService {
         app_type: AppType,
         provider: Provider,
     ) -> Result<bool, AppError> {
+        let _dataset = crate::dataset::read()?;
         if app_type.is_additive_mode() {
             return Self::add(state, app_type, provider, false);
         }
@@ -5025,6 +5026,7 @@ impl ProviderService {
         provider: Provider,
         add_to_live: bool,
     ) -> Result<bool, AppError> {
+        let _dataset = crate::dataset::read()?;
         if !app_type.capabilities().live_providers {
             return Self::add_without_switching(state, app_type, provider);
         }
@@ -5263,6 +5265,7 @@ impl ProviderService {
         add_to_live: bool,
         editor: Option<EditorSave>,
     ) -> Result<bool, AppError> {
+        let _dataset = crate::dataset::read()?;
         match (app_type, editor) {
             (AppType::Claude, Some(editor)) => {
                 Self::add_claude_from_editor(state, provider, editor)
@@ -5297,6 +5300,7 @@ impl ProviderService {
         editor: Option<EditorSave>,
         expected: Option<&Provider>,
     ) -> Result<bool, AppError> {
+        let _dataset = crate::dataset::read()?;
         let _script_identity = state
             .usage_cache
             .script_identity_change(&app_type, &provider.id);
@@ -5545,6 +5549,7 @@ impl ProviderService {
         original_id: Option<&str>,
         provider: Provider,
     ) -> Result<bool, AppError> {
+        let _dataset = crate::dataset::read()?;
         Self::update_checked(state, app_type, original_id, provider, None)
     }
 
@@ -5872,6 +5877,7 @@ impl ProviderService {
     }
 
     pub fn delete(state: &AppState, app_type: AppType, id: &str) -> Result<(), AppError> {
+        let _dataset = crate::dataset::read()?;
         let _script_identity = state.usage_cache.script_identity_change(&app_type, id);
         let _native_guard = lock_native_provider_operations(state, &app_type);
         if !app_type.capabilities().live_providers {
@@ -6088,6 +6094,7 @@ impl ProviderService {
     /// - 直连模式：切换式应用只替换客户端文件里的关键字段（不回填），文件和指针在同一个
     ///   操作里提交；累加式应用按各自的规则写入。
     pub fn switch(state: &AppState, app_type: AppType, id: &str) -> Result<SwitchResult, AppError> {
+        let _dataset = crate::dataset::read()?;
         if !app_type.capabilities().live_providers {
             return Err(AppError::InvalidInput(format!(
                 "{} only supports the provider catalog",

@@ -414,6 +414,7 @@ type UsageCallbackWithTiming = Arc<dyn Fn(Vec<Value>, Option<u64>) + Send + Sync
 #[derive(Clone)]
 pub struct SseUsageCollector {
     inner: Arc<SseUsageCollectorInner>,
+    trace: Option<Arc<super::request_trace::RequestTrace>>,
 }
 
 /// 流式 usage 事件上限，防止异常上游撑爆内存。
@@ -428,9 +429,20 @@ struct SseUsageCollectorInner {
     /// 观察的流是不是转换层合成的（上游格式与客户端格式不同）。
     converted_stream: bool,
     finished: AtomicBool,
+    expects_terminal: AtomicBool,
+    saw_terminal: AtomicBool,
 }
 
 impl SseUsageCollector {
+    pub fn with_trace(mut self, trace: Arc<super::request_trace::RequestTrace>) -> Self {
+        self.trace = Some(trace);
+        self
+    }
+    fn fail(&self, outcome: &str, status: u16, message: &str) {
+        if let Some(trace) = &self.trace {
+            trace.fail(outcome, status, message);
+        }
+    }
     /// 创建使用量收集器；`should_collect` 用来在 hot path 跳过与 usage 无关的事件。
     pub fn new(
         start_time: std::time::Instant,
@@ -462,6 +474,7 @@ impl SseUsageCollector {
     ) -> Self {
         let on_complete: UsageCallbackWithTiming = Arc::new(callback);
         Self {
+            trace: None,
             inner: Arc::new(SseUsageCollectorInner {
                 events: Mutex::new(Vec::new()),
                 first_output_time: OnceLock::new(),
@@ -470,6 +483,8 @@ impl SseUsageCollector {
                 should_collect,
                 converted_stream,
                 finished: AtomicBool::new(false),
+                expects_terminal: AtomicBool::new(false),
+                saw_terminal: AtomicBool::new(false),
             }),
         }
     }
@@ -487,6 +502,33 @@ impl SseUsageCollector {
     /// usage 的事件，上游的开头事件不带 usage 时，首个被收下的就是结尾的
     /// completed，生成时长被压到几毫秒，TPS 随之虚高。
     pub fn observe_data(&self, event_name: Option<&str>, data: &str) {
+        // Inspect termination before the usage/output filters: error and stop
+        // events often contain neither tokens nor visible output.
+        if data.trim() == "[DONE]" {
+            self.inner.saw_terminal.store(true, Ordering::Relaxed);
+        } else if let Ok(value) = serde_json::from_str::<Value>(data) {
+            let kind = value
+                .get("type")
+                .and_then(Value::as_str)
+                .or(event_name)
+                .unwrap_or("");
+            if kind.starts_with("response.") || kind.starts_with("message_") {
+                self.inner.expects_terminal.store(true, Ordering::Relaxed);
+            }
+            if matches!(
+                kind,
+                "message_stop" | "response.completed" | "response.incomplete"
+            ) {
+                self.inner.saw_terminal.store(true, Ordering::Relaxed);
+            }
+            if kind == "error"
+                || kind == "response.failed"
+                || value.get("error").is_some_and(|e| !e.is_null())
+            {
+                self.inner.saw_terminal.store(true, Ordering::Relaxed);
+                self.fail("upstream_error", 502, &value.to_string());
+            }
+        }
         if self.inner.first_output_time.get().is_some() {
             return;
         }
@@ -514,6 +556,10 @@ impl SseUsageCollector {
     pub async fn finish(&self) {
         if self.inner.finished.swap(true, Ordering::SeqCst) {
             return;
+        }
+
+        if let Some(trace) = &self.trace {
+            trace.finish_attempt().await;
         }
 
         let events = {
@@ -679,6 +725,9 @@ impl SseUsageFinishGuard {
 impl Drop for SseUsageFinishGuard {
     fn drop(&mut self) {
         if let Some(collector) = self.collector.take() {
+            if !collector.inner.finished.load(Ordering::SeqCst) {
+                collector.fail("cancelled", 499, "Client stopped consuming the response");
+            }
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
                     collector.finish().await;
@@ -725,68 +774,76 @@ pub fn create_usage_collector(
     let stream_parser = parser_config.stream_parser;
     let model_extractor = parser_config.model_extractor;
     let session_id = ctx.session_id.clone();
+    let trace = ctx.trace.clone();
 
-    Some(SseUsageCollector::new(
-        start_time,
-        parser_config.stream_event_filter,
-        move |events, first_token_ms| {
-            if let Some(usage) = stream_parser(&events) {
-                let model = model_extractor(&events, &fallback_model);
-                let latency_ms = start_time.elapsed().as_millis() as u64;
+    Some(
+        SseUsageCollector::new(
+            start_time,
+            parser_config.stream_event_filter,
+            move |events, first_token_ms| {
+                if let Some(usage) = stream_parser(&events) {
+                    let model = model_extractor(&events, &fallback_model);
+                    let latency_ms = start_time.elapsed().as_millis() as u64;
 
-                let state = state.clone();
-                let provider_id = provider_id.clone();
-                let session_id = session_id.clone();
-                let request_model = request_model.clone();
-                let outbound_model = fallback_model.clone();
+                    let state = state.clone();
+                    let provider_id = provider_id.clone();
+                    let session_id = session_id.clone();
+                    let trace = trace.clone();
+                    let request_model = request_model.clone();
+                    let outbound_model = fallback_model.clone();
 
-                tokio::spawn(async move {
-                    log_usage_internal(
-                        &state,
-                        &provider_id,
-                        app_type_str,
-                        &model,
-                        &request_model,
-                        &outbound_model,
-                        usage,
-                        latency_ms,
-                        first_token_ms,
-                        true, // is_streaming
-                        status_code,
-                        Some(session_id),
-                    )
-                    .await;
-                });
-            } else {
-                let model = model_extractor(&events, &fallback_model);
-                let latency_ms = start_time.elapsed().as_millis() as u64;
-                let state = state.clone();
-                let provider_id = provider_id.clone();
-                let session_id = session_id.clone();
-                let request_model = request_model.clone();
-                let outbound_model = fallback_model.clone();
+                    tokio::spawn(async move {
+                        log_usage_internal(
+                            Some(trace.clone()),
+                            &state,
+                            &provider_id,
+                            app_type_str,
+                            &model,
+                            &request_model,
+                            &outbound_model,
+                            usage,
+                            latency_ms,
+                            first_token_ms,
+                            true, // is_streaming
+                            status_code,
+                            Some(session_id),
+                        )
+                        .await;
+                    });
+                } else {
+                    let model = model_extractor(&events, &fallback_model);
+                    let latency_ms = start_time.elapsed().as_millis() as u64;
+                    let state = state.clone();
+                    let provider_id = provider_id.clone();
+                    let session_id = session_id.clone();
+                    let trace = trace.clone();
+                    let request_model = request_model.clone();
+                    let outbound_model = fallback_model.clone();
 
-                tokio::spawn(async move {
-                    log_usage_internal(
-                        &state,
-                        &provider_id,
-                        app_type_str,
-                        &model,
-                        &request_model,
-                        &outbound_model,
-                        TokenUsage::default(),
-                        latency_ms,
-                        first_token_ms,
-                        true, // is_streaming
-                        status_code,
-                        Some(session_id),
-                    )
-                    .await;
-                });
-                log::debug!("[{tag}] 流式响应缺少 usage 统计，跳过消费记录");
-            }
-        },
-    ))
+                    tokio::spawn(async move {
+                        log_usage_internal(
+                            Some(trace.clone()),
+                            &state,
+                            &provider_id,
+                            app_type_str,
+                            &model,
+                            &request_model,
+                            &outbound_model,
+                            TokenUsage::default(),
+                            latency_ms,
+                            first_token_ms,
+                            true, // is_streaming
+                            status_code,
+                            Some(session_id),
+                        )
+                        .await;
+                    });
+                    log::debug!("[{tag}] 流式响应缺少 usage 统计，跳过消费记录");
+                }
+            },
+        )
+        .with_trace(ctx.trace.clone()),
+    )
 }
 
 /// 异步记录使用量
@@ -818,9 +875,11 @@ fn spawn_log_usage(
         .unwrap_or_else(|| ctx.request_model.clone());
     let latency_ms = ctx.latency_ms();
     let session_id = ctx.session_id.clone();
+    let trace = ctx.trace.clone();
 
     tokio::spawn(async move {
         log_usage_internal(
+            Some(trace.clone()),
             &state,
             &provider_id,
             &app_type_str,
@@ -854,6 +913,7 @@ pub fn usage_logging_enabled(state: &ProxyState) -> bool {
 /// 映射后的 Y 而非客户端别名 X，按 X 计价会用错定价表行。
 #[allow(clippy::too_many_arguments)]
 async fn log_usage_internal(
+    trace: Option<Arc<super::request_trace::RequestTrace>>,
     state: &ProxyState,
     provider_id: &str,
     app_type: &str,
@@ -890,6 +950,11 @@ async fn log_usage_internal(
     let model = model.to_string();
     let request_model = request_model.to_string();
     let outbound_model = outbound_model.to_string();
+    let trace_request_id = request_id.clone();
+    let http_status = status_code;
+    let status_code = trace
+        .as_ref()
+        .map_or(status_code, |trace| trace.status(status_code));
     let write = tokio::task::spawn_blocking(move || {
         let logger = UsageLogger::new(&db);
         let pricing_model_source = logger.resolve_pricing_model_source_sync(&app_type);
@@ -920,6 +985,11 @@ async fn log_usage_internal(
         )))
     }) {
         log::warn!("[USG-001] 记录使用量失败: {e}");
+    }
+    if let Some(trace) = trace {
+        trace
+            .bind(trace_request_id, status_code, Some(http_status))
+            .await;
     }
 }
 
@@ -1031,6 +1101,7 @@ pub fn create_logged_passthrough_stream(
                             // 超时
                             let timeout_type = if is_first_chunk { "首字节" } else { "静默期" };
                             log::error!("[{tag}] 流式响应{}超时 ({}秒)", timeout_type, duration.as_secs());
+                            if let Some(c) = &collector { c.fail("timeout", 504, &format!("流式响应{timeout_type}超时")); }
                             yield Err(std::io::Error::other(format!("流式响应{timeout_type}超时")));
                             break;
                         }
@@ -1065,11 +1136,16 @@ pub fn create_logged_passthrough_stream(
                 }
                 Some(Err(e)) => {
                     log::error!("[{tag}] 流错误: {e}");
+                    if let Some(c) = &collector { c.fail("read_error", 502, &e.to_string()); }
                     yield Err(std::io::Error::other(e.to_string()));
                     break;
                 }
                 None => {
-                    // 流正常结束
+                    if let Some(c) = &collector {
+                        if c.inner.expects_terminal.load(Ordering::Relaxed) && !c.inner.saw_terminal.load(Ordering::Relaxed) {
+                            c.fail("incomplete", 502, "Upstream closed the stream before its terminal event");
+                        }
+                    }
                     break;
                 }
             }
@@ -1135,6 +1211,112 @@ fn format_headers(headers: &HeaderMap) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn stream_terminal_results_preserve_http_status_partial_usage_and_single_request() {
+        use crate::database::usage::LogFilters;
+        use futures::{stream, StreamExt};
+        for (kind, status) in [
+            ("read_error", 502),
+            ("timeout", 504),
+            ("cancelled", 499),
+            ("upstream_error", 502),
+            ("incomplete", 502),
+            ("completed", 200),
+        ] {
+            let (state, ctx) = non_streaming_fixture(AppType::Claude, true).await;
+            let number = ctx.trace.next_attempt();
+            ctx.trace
+                .attempt(
+                    number,
+                    "claude",
+                    &ctx.provider.id,
+                    "upstream-model",
+                    "client-alias",
+                    200,
+                    None,
+                    1,
+                    true,
+                )
+                .await;
+            let collector = create_usage_collector(
+                &ctx,
+                &state,
+                200,
+                &super::super::handler_config::CLAUDE_PARSER_CONFIG,
+            );
+            let usage = Bytes::from_static(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"partial\",\"model\":\"upstream-model\",\"usage\":{\"input_tokens\":12,\"output_tokens\":0}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":3}}\n\n");
+            let tail: std::pin::Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> = match kind {
+                "timeout" | "cancelled" => Box::pin(stream::pending()),
+                "read_error" => Box::pin(stream::iter([Err(std::io::Error::other("connection reset"))])),
+                "upstream_error" => Box::pin(stream::iter([Ok(Bytes::from_static(b"event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"Bearer hidden-credential\"}}\n\n"))])),
+                "completed" => Box::pin(stream::iter([Ok(Bytes::from_static(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"))])),
+                _ => Box::pin(stream::empty()),
+            };
+            let mut output = Box::pin(create_logged_passthrough_stream(
+                stream::iter([Ok(usage)]).chain(tail),
+                "test",
+                collector,
+                StreamingTimeoutConfig {
+                    first_byte_timeout: 1,
+                    idle_timeout: 1,
+                },
+                None,
+            ));
+            assert!(output.next().await.unwrap().is_ok());
+            if kind != "cancelled" {
+                while output.next().await.is_some() {}
+            }
+            drop(output);
+            let log = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let logs = state
+                        .db
+                        .get_request_logs(&LogFilters::default(), 0, 10)
+                        .unwrap();
+                    if let Some(log) = logs.data.into_iter().find(|log| log.outcome.is_some()) {
+                        break log;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("final usage log");
+            assert_eq!(log.status_code, status, "{kind}");
+            assert_eq!(log.http_status, Some(200), "{kind}");
+            assert_eq!(log.outcome.as_deref(), Some(kind));
+            assert_eq!((log.input_tokens, log.output_tokens), (12, 3));
+            assert!(!log
+                .error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("hidden-credential"));
+            let attempts = state
+                .db
+                .get_request_logs(
+                    &LogFilters {
+                        attempts: true,
+                        ..Default::default()
+                    },
+                    0,
+                    10,
+                )
+                .unwrap();
+            assert_eq!(attempts.total, 1);
+            assert_eq!(attempts.data[0].status_code, 200);
+            assert_eq!(attempts.data[0].outcome.as_deref(), Some(kind));
+            let summary = state
+                .db
+                .get_usage_summary(None, None, None, None, None)
+                .unwrap();
+            assert_eq!(summary.total_requests, 1);
+            assert_eq!(summary.total_input_tokens, 12);
+            assert_eq!(
+                summary.success_rate,
+                if status == 200 { 100.0 } else { 0.0 }
+            );
+        }
+    }
+
     async fn non_streaming_fixture(app: AppType, logging: bool) -> (ProxyState, RequestContext) {
         let db = Arc::new(Database::memory().unwrap());
         let provider = crate::provider::Provider::with_id(
@@ -2039,6 +2221,7 @@ mod tests {
         };
 
         log_usage_internal(
+            None,
             &state,
             "provider-1",
             app_type,
@@ -2107,6 +2290,7 @@ mod tests {
         // 路由接管场景：客户端请求 req-model（$2/M），代理实际发出 outbound-model
         // （$4/M），上游回显 resp-model。「按请求计价」必须锚定实际发出的模型。
         log_usage_internal(
+            None,
             &state,
             "provider-3",
             app_type,
@@ -2185,6 +2369,7 @@ mod tests {
 
         let writer = tokio::spawn(async move {
             log_usage_internal(
+                None,
                 &state,
                 "provider-busy",
                 app_type,

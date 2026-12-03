@@ -21,6 +21,7 @@ mod composition;
 pub mod config;
 pub mod coordination;
 pub mod database;
+pub mod dataset;
 pub mod dsh_config;
 pub mod error;
 pub mod events;
@@ -48,6 +49,7 @@ pub mod services;
 #[cfg(feature = "session-monitor")]
 pub mod session_manager;
 pub mod settings;
+mod settings_lock;
 pub mod skill_model;
 pub mod startup;
 pub mod store;
@@ -65,13 +67,16 @@ pub fn block_on<F: std::future::Future + Send>(f: F) -> F::Output
 where
     F::Output: Send,
 {
+    let access = dataset::access();
     std::thread::scope(|s| {
         s.spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("core block_on runtime")
-                .block_on(f)
+            dataset::inherit(access, || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("core block_on runtime")
+                    .block_on(f)
+            })
         })
         .join()
         .expect("core block_on thread")
@@ -96,6 +101,25 @@ pub fn error_for_log(error: &str) -> String {
 }
 
 const MIN_KNOWN_SECRET_LEN: usize = 8;
+
+/// Shared final boundary for diagnostic sinks and persisted transport errors.
+pub fn diagnostic_text(text: &str) -> String {
+    static SECRETS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static URLS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let secrets = SECRETS.get_or_init(|| regex::Regex::new(r#"(?i)(?:bearer\s+[^\s\"',;]+|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|password|secret)(?:\"|')?\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|(?:(?:bearer|basic)\s+)?[^\s,;]+)|\bsk-[a-zA-Z0-9_-]+)"#).expect("diagnostic secret pattern"));
+    let urls = URLS.get_or_init(|| {
+        regex::Regex::new(r#"https?://[^\s\"'<>]+"#).expect("diagnostic URL pattern")
+    });
+    let clean = error_for_log(text);
+    let clean = urls.replace_all(&clean, |captures: &regex::Captures<'_>| {
+        redact_url_for_log(&captures[0])
+    });
+    secrets
+        .replace_all(&clean, "[REDACTED]")
+        .chars()
+        .take(4096)
+        .collect()
+}
 
 pub fn redact_known_secrets(text: &str, known_secrets: &[String]) -> String {
     redact_known_secrets_with_min_length(text, known_secrets, MIN_KNOWN_SECRET_LEN)
@@ -237,6 +261,32 @@ pub use startup::initialize_common_config_snippets;
 #[cfg(test)]
 mod log_redaction_tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_authorization_redacts_scheme_and_credential() {
+        for authorization in [
+            "Authorization: Bearer private-token",
+            "authorization=Basic cHJpdmF0ZTpwdw==",
+            r#""Authorization": "Bearer private-token""#,
+            "'Authorization': 'Bearer private-token'",
+            "Bearer private-token",
+        ] {
+            let output = diagnostic_text(&format!(
+                "upstream 429: {authorization} api_key=private-key https://user:pass@example.com/path?token=private-query"
+            ));
+            assert!(output.starts_with("upstream 429:"));
+            assert!(output.ends_with("https://example.com/path"));
+            for secret in [
+                "private-token",
+                "private-key",
+                "private-query",
+                "cHJpdmF0ZTpwdw==",
+                "user:pass",
+            ] {
+                assert!(!output.contains(secret), "credential leaked: {output}");
+            }
+        }
+    }
 
     #[test]
     fn malformed_urls_never_fall_back_to_logging_credentials() {

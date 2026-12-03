@@ -33,7 +33,7 @@ interface UsageSettingsSheetProps {
   sessionAutoSyncEnabled: boolean;
   onSessionAutoSyncEnabledChange?: (next: boolean) => void;
   /** 「刚刚同步」「N 分钟前同步」；还没手动同步过时为空 */
-  syncedLabel?: string;
+  syncedLabel?: ReactNode;
   syncing: boolean;
   onSyncNow: () => void;
   /** 打开设置 → 本地路由（「记录请求用量」开关在那里） */
@@ -205,7 +205,8 @@ export function UsageSettingsSheet({
                     })}
                   </li>
                   <li>
-                    {syncedLabel ? `${cadence} · ${syncedLabel}` : cadence}
+                    {cadence}
+                    {syncedLabel && <> · {syncedLabel}</>}
                   </li>
                   <li>{t("usage.sources.unsupported")}</li>
                 </ul>

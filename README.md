@@ -22,7 +22,7 @@
 
 应用实现、配置、MCP、Skills、会话和用量仅支持以上五个客户端。本地路由与 Stack 面向 Claude Code、Codex 和 DeepSeek Harness。旧数据库中的其他应用记录不再参与运行或统计；打开旧数据库不会主动删除这些历史记录。五个客户端使用的上游模型、API 协议与供应商支持独立于客户端范围。
 
-Antigravity 的第三方 Key 卡通过卡片「打开终端」使用；CLI 会话支持删除，IDE、ACP 会话仍需在原应用处理。源码范围与历史数据处理见[五应用清理说明](docs/five-app-code-scope.md)。
+Antigravity 的第三方 Key 卡通过卡片「打开终端」使用；CLI 会话支持删除，IDE、ACP 会话仍需在原应用处理。客户端范围与职责划分见[模块地图](docs/module-map.md)。
 
 ## 安装
 
@@ -45,7 +45,7 @@ pnpm dev
 pnpm test:unit
 ```
 
-Rust 核心、桌面层和 CLI 使用三个独立 Cargo manifest。测试隔离、针对模块的命令及编译方法见[测试指南](docs/testing.md)；职责划分见[架构说明](docs/architecture.md)和[模块地图](PROJECT_MODULE_REVIEW_PLAN.md)。
+Rust 核心、桌面层和 CLI 使用三个独立 Cargo manifest。测试隔离、针对模块的命令及编译方法见[测试指南](docs/testing.md)；职责划分见[架构说明](docs/architecture.md)和[模块地图](docs/module-map.md)。
 
 ## 来源与许可
 

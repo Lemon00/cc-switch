@@ -30,6 +30,7 @@ import {
   useAppMode,
   useProxyStack,
   useProxyStatusQuery,
+  selectProxyRunningStatus,
   useSetProxyStackMember,
 } from "@/lib/query/proxy";
 import { toast } from "@/lib/toast";
@@ -132,7 +133,7 @@ export function SwitchModePanel({
   useEffect(() => {
     onViewChange?.(app, view);
   }, [app, view, onViewChange]);
-  const { data: proxyStatus } = useProxyStatusQuery();
+  const { data: proxyStatus } = useProxyStatusQuery(selectProxyRunningStatus);
   const serviceRunning = proxyStatus?.running ?? false;
   const { data: settings } = useSettingsQuery();
   const hasFailover = isProxyAppId(app);

@@ -4,7 +4,10 @@ import type { AppId } from "@/lib/api";
 import type { ManagedAuthProvider } from "@/lib/api/auth";
 import * as authApi from "@/lib/api/auth";
 import { proxyApi } from "@/lib/api/proxy";
-import { useProxyStatusQuery } from "@/lib/query/proxy";
+import {
+  selectProxyRunningStatus,
+  useProxyStatusQuery,
+} from "@/lib/query/proxy";
 import { useUsageSummary } from "@/lib/query/usage";
 import type { AppMode } from "@/types/proxy";
 import type { UsageRangeSelection } from "@/types/usage";
@@ -21,7 +24,7 @@ const MANAGED_AUTH_PROVIDERS: ManagedAuthProvider[] = ["codex_oauth"];
  * 侧栏需要的状态：每个应用的模式标签和提醒、今日花费与 Token、授权中心是否有账号要重新登录。
  */
 export function useSidebarStatus() {
-  const { data: proxyStatus } = useProxyStatusQuery();
+  const { data: proxyStatus } = useProxyStatusQuery(selectProxyRunningStatus);
   // 和应用页的模式行同一份数据（["providers", app, "mode"]），进出模式时一起刷新
   const modeQueries = useQueries({
     queries: MODE_APP_IDS.map((app) => ({
