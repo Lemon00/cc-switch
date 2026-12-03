@@ -705,16 +705,18 @@ pub fn sync_current_provider_for_app_respecting_mode(
 /// Populate newly encountered DSH profiles with managed providers and enabled MCP servers.
 /// The native writer records completion locally so later native deletions remain intentional.
 pub fn initialize_dsh_profiles(state: &AppState) -> Result<(), AppError> {
+    let aggregation = crate::dsh_config::aggregation_attached()?;
     let providers = state
         .db
         .get_all_providers(&AppType::Dsh)?
         .into_iter()
         .filter(|(_, provider)| {
-            provider
-                .meta
-                .as_ref()
-                .and_then(|meta| meta.live_config_managed)
-                == Some(true)
+            !aggregation
+                && provider
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.live_config_managed)
+                    == Some(true)
         })
         .map(|(id, provider)| (id, provider.settings_config))
         .collect();

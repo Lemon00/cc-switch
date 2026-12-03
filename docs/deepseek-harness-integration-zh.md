@@ -4,9 +4,13 @@ DeepSeek Harness 的应用 ID 为 `dsh`，命令为 `dsh`，npm 包为 `@deepsee
 
 ## 本地路由与模型聚合
 
-在供应商页选择路由或聚合模式后，CC Switch 向目标 profile 写入独立的 `cc-switch-router` 节点，保留其他原生供应商。路由模式发布当前路由供应商的模型，聚合模式发布已加入成员的模型池。默认模型仍由 DeepSeek Harness 原生界面管理；要使用本地代理，需在原生客户端选择该路由节点下的模型。
+在供应商页选择路由或聚合模式后，CC Switch 向目标 profile 写入 `cc-switch-router` 节点。路由模式保留直连供应商，发布当前路由供应商的模型；聚合模式先将原生供应商读回 CC Switch，再从 profile 移除直连供应商节点，只发布已加入成员的模型池。公共模型合并为 `group/模型名`，独有模型保留账号前缀。默认模型仍由 DeepSeek Harness 原生界面管理；要使用本地代理，需在原生客户端选择 CC Switch 下的模型。
 
-路由凭据、profile 文件和模式状态使用同一恢复记录。部分写入或状态提交失败后，下次操作或启动会尝试补完；已经被外部修改的文件保留外部内容。退出路由时移除受管路由节点。正在使用的路由供应商不能删除，即使其保存的配置已损坏。操作方法见[聚合模式指南](guides/aggregation-mode-guide-zh.md)和[故障转移](user-manual/zh/4-proxy/4.3-failover.md)。
+聚合期间添加、编辑或删除账号会更新 CC Switch 保存的配置，刷新列表和初始化 profile 不会重新写入直连节点。退出聚合或关闭 CC Switch 时，按最新保存的配置恢复已添加的直连供应商，并保留进入聚合时各 profile 的账号范围；新增账号和新初始化的 profile 沿用统一添加行为。未添加的档案和已移除、已删除的账号不会被恢复。DeepSeek 官方登录由独立的原生插件管理，登录状态保持不变。
+
+进入聚合前和聚合期间刷新列表时，都会检查各 profile 的同名供应商配置是否一致、原生条目能否完整恢复；不兼容时会提示对应账号和文件，并保留已保存的恢复配置。未在 CC Switch 显式修改的 API Key 继续使用原生凭据引用，退出时不会覆盖原生文件中已轮换或已删除的凭据。
+
+路由凭据、profile 文件、模式状态，以及设备本地的 `$DSH_HOME/.cc-switch-aggregation-restore.json` 恢复信息使用同一操作记录；恢复信息只记录 profile 归属、凭据引用和指纹，不保存明文 Key，恢复直连后移除。部分写入或状态提交失败后，下次操作或启动会尝试补完；已经被外部修改的文件保留外部内容。退出路由时移除受管路由节点。正在使用的路由供应商不能删除，即使其保存的配置已损坏。操作方法见[聚合模式指南](guides/aggregation-mode-guide-zh.md)和[故障转移](user-manual/zh/4-proxy/4.3-failover.md)。
 
 ## 安装、升级与卸载
 
@@ -98,6 +102,7 @@ Skills 复用现有应用同步、导入、更新和迁移机制，并启用副�
 
 ```bash
 cargo test --manifest-path crates/cc-switch-core/Cargo.toml --lib dsh -- --test-threads=1
+cargo test --manifest-path crates/cc-switch-core/Cargo.toml --test dsh_aggregation_restore -- --test-threads=1
 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib dsh -- --test-threads=1
 cargo test --locked --manifest-path src-tauri/Cargo.toml --test dsh_commands -- --test-threads=1
 ```

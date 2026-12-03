@@ -5,9 +5,11 @@
 use crate::config::{atomic_write_private, get_home_dir};
 use crate::error::AppError;
 use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use serde_yaml::Value as Yaml;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -127,6 +129,196 @@ pub fn credentials_path() -> PathBuf {
 pub(crate) const ROUTER_ID: &str = "cc-switch-router";
 const ROUTER_KEY_REF: &str = "CC_SWITCH_DSH_CC_SWITCH_ROUTER";
 
+fn aggregation_restore_path() -> PathBuf {
+    data_dir().join(".cc-switch-aggregation-restore.json")
+}
+
+/// Device-local restoration metadata, published with the native files in the mode journal.
+/// Provider contents remain in SQLite; credential fingerprints never contain the key itself.
+#[derive(Default, Serialize, Deserialize)]
+struct AggregationRestore {
+    profiles: BTreeSet<PathBuf>,
+    providers: BTreeMap<String, DirectProviderRestore>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct DirectProviderRestore {
+    profiles: BTreeSet<PathBuf>,
+    credential: Option<CredentialFingerprint>,
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+struct CredentialFingerprint {
+    reference: String,
+    key_hash: String,
+}
+
+impl CredentialFingerprint {
+    fn of(config: &Value) -> Option<Self> {
+        let reference = config.get("apiKeyEnv")?.as_str()?.to_owned();
+        if reference.is_empty() {
+            return None;
+        }
+        let key = config
+            .pointer("/options/apiKey")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        Some(Self {
+            reference,
+            key_hash: crate::live::engine::sha256_hex(key.as_bytes()),
+        })
+    }
+}
+
+impl AggregationRestore {
+    fn read(text: &str) -> Result<Self, AppError> {
+        if text.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        serde_json::from_str(text).map_err(|error| {
+            AppError::Config(format!(
+                "Invalid DeepSeek Harness aggregation restore record: {error}"
+            ))
+        })
+    }
+
+    fn text(&self) -> Result<String, AppError> {
+        serde_json::to_string(self).map_err(|error| AppError::Config(error.to_string()))
+    }
+
+    fn capture(&mut self, path: &Path, id: &str, config: &Value) {
+        let provider = self.providers.entry(id.to_owned()).or_default();
+        provider.profiles.insert(path_identity(path));
+        provider.credential = CredentialFingerprint::of(config);
+    }
+
+    fn includes(&self, path: &Path, id: &str) -> bool {
+        let path = path_identity(path);
+        // New accounts and newly initialized profiles retain the normal add-to-all behavior.
+        !self.profiles.contains(&path)
+            || self
+                .providers
+                .get(id)
+                .is_none_or(|provider| provider.profiles.contains(&path))
+    }
+
+    fn config(&self, id: &str, config: &Value) -> Value {
+        let mut config = config.clone();
+        if self
+            .providers
+            .get(id)
+            .and_then(|provider| provider.credential.as_ref())
+            .is_some_and(|original| Some(original) == CredentialFingerprint::of(&config).as_ref())
+        {
+            // No explicit key edit: restore the reference, letting DSH resolve its current
+            // value. Do not recreate a removed key or overwrite a rotation in the native store.
+            config["options"]["apiKey"] = json!("");
+        }
+        config
+    }
+}
+
+/// Direct provider rows stay in CC Switch while the aggregate owns the native catalog.
+pub(crate) fn aggregation_attached() -> Result<bool, AppError> {
+    let view =
+        crate::mode::state::stack_view(&crate::live::engine::DeviceStore::for_device(), "dsh")?;
+    Ok(view.enabled && view.mode_state.attached)
+}
+
+/// Read back native edits before replacing the direct catalog. The database remains
+/// the source for restoring direct mode, including accounts added or edited in Stack.
+/// The caller holds the DSH operation lock.
+pub(crate) fn sync_direct_providers(db: &crate::database::Database) -> Result<(), AppError> {
+    let paths = read_paths();
+    let texts = paths
+        .iter()
+        .map(|path| read_text(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    let credentials = read_text(&credentials_path())?;
+    let mut native = IndexMap::new();
+    for (path, text) in paths.iter().zip(&texts) {
+        for (id, config) in providers_from_text(text, &credentials)
+            .map_err(|error| with_profile_path(path, error))?
+        {
+            native.entry(id).or_insert(config);
+        }
+    }
+    let saved = db.get_all_providers(&crate::app::AppType::Dsh)?;
+    let mut changes = Vec::new();
+    if !aggregation_attached()? {
+        for (id, row) in &saved {
+            if !native.contains_key(id)
+                && row.meta.as_ref().and_then(|meta| meta.live_config_managed) == Some(true)
+            {
+                let mut row = row.clone();
+                row.meta.as_mut().unwrap().live_config_managed = Some(false);
+                changes.push(row);
+            }
+        }
+    }
+    for (id, config) in native {
+        let source = texts
+            .iter()
+            .position(|text| existing_provider_node(text, &id).is_ok_and(|node| node.is_some()))
+            .unwrap_or(0);
+        ensure_provider_copies_agree(&paths, source, &texts, &id)?;
+        ensure_provider_restorable(&paths[source], &texts[source], &id, &config, &credentials)?;
+        let name = config.get("name").and_then(Value::as_str).unwrap_or(&id);
+        let mut row = saved.get(&id).cloned().unwrap_or_else(|| {
+            crate::provider::Provider::with_id(id.clone(), name.into(), config.clone(), None)
+        });
+        row.name = name.into();
+        row.settings_config = config;
+        row.meta
+            .get_or_insert_with(Default::default)
+            .live_config_managed = Some(true);
+        changes.push(row);
+    }
+    db.save_providers(&crate::app::AppType::Dsh, &changes)
+}
+
+/// Aggregation may remove a native node only when the saved row can reproduce it.
+/// Import normalization can otherwise discard duplicate models or unsupported fields.
+fn ensure_provider_restorable(
+    path: &Path,
+    text: &str,
+    id: &str,
+    config: &Value,
+    credentials: &str,
+) -> Result<(), AppError> {
+    let unsafe_restore = |reason: String| {
+        AppError::localized(
+            "dsh.aggregation_restore_unsafe",
+            format!(
+                "无法完整恢复 {} 中的供应商 '{id}'，未改写聚合配置：{reason}",
+                path.display()
+            ),
+            format!(
+                "Provider '{id}' in {} cannot be fully restored; aggregation files were not changed: {reason}",
+                path.display()
+            ),
+        )
+    };
+    let (_, restored) = native_provider(id, config, credentials)
+        .map_err(|error| unsafe_restore(error.to_string()))?;
+    let mut restored =
+        serde_yaml::to_value(restored).map_err(|error| unsafe_restore(error.to_string()))?;
+    let original = existing_provider_node(text, id)?.ok_or_else(|| external_edit_conflict(path))?;
+    // The editor supplies the id as a default display name when native omits it.
+    if original.get("displayName").is_none() {
+        restored
+            .as_mapping_mut()
+            .unwrap()
+            .remove(Yaml::from("displayName"));
+    }
+    if restored != original {
+        return Err(unsafe_restore(
+            "Native provider fields would change on restoration".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn is_router_node(id: &str, node: &Yaml) -> bool {
     id == ROUTER_ID
         && node["apiKeyEnv"].as_str() == Some(ROUTER_KEY_REF)
@@ -148,7 +340,7 @@ pub(crate) fn write_router(
     op: &str,
     config: Option<&Value>,
     target: crate::mode::state::PendingTarget,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     use crate::live::engine::{digest, LiveFile};
     use crate::live::patch::{Guarded, WholeFile};
     use crate::mode::operation::{AppWrite, FileChange};
@@ -156,6 +348,20 @@ pub(crate) fn write_router(
     // Recover before reading the native files. Once publication begins, keep
     // files and state in the same journal instead of rolling back only YAML.
     let write = AppWrite::begin(db, "dsh")?;
+    let was_aggregation = aggregation_attached()?;
+    let aggregation = config.is_some()
+        && match &target.stack {
+            Some(stack) => stack.enabled,
+            None => {
+                crate::mode::state::stack(&crate::live::engine::DeviceStore::for_device(), "dsh")?
+                    .enabled
+            }
+        };
+    let direct = if aggregation || was_aggregation {
+        db.get_all_providers(&crate::app::AppType::Dsh)?
+    } else {
+        IndexMap::new()
+    };
     if config.is_some() {
         ensure_providers_not_shadowed(&home_patch_path())?;
     }
@@ -164,10 +370,15 @@ pub(crate) fn write_router(
         .filter(|path| config.is_some() || path.exists())
         .collect();
     if paths.is_empty() {
-        return write.run(op, &[], target).map(|_| ());
+        return write
+            .run(op, &[], target)
+            .map(|report| !report.changed.is_empty());
     }
     let mut files = vec![credentials_path()];
     files.extend(paths.iter().cloned());
+    if aggregation || was_aggregation {
+        files.push(aggregation_restore_path());
+    }
     let mut lock_order: Vec<_> = files.iter().collect();
     lock_order.sort();
     let _guards: Vec<_> = lock_order
@@ -191,6 +402,14 @@ pub(crate) fn write_router(
         })
         .collect::<Result<_, _>>()?;
     let next = (|| {
+        let mut restoration = if was_aggregation {
+            AggregationRestore::read(texts.last().unwrap())?
+        } else {
+            AggregationRestore {
+                profiles: paths.iter().map(|path| path_identity(path)).collect(),
+                ..Default::default()
+            }
+        };
         let mut credentials = credential_document_from(&texts[0])?;
         let key = &credentials["refs"][ROUTER_KEY_REF];
         let token = crate::live::project::claude::PROXY_TOKEN_PLACEHOLDER;
@@ -229,22 +448,61 @@ pub(crate) fn write_router(
                     path.display()
                 )));
             }
-            let updated = update_provider(text, ROUTER_ID, native.clone(), false)?;
+            let mut updated = update_provider(text, ROUTER_ID, native.clone(), false)?;
+            if aggregation {
+                // A late external edit must be read back before it can be removed.
+                for (id, config) in providers_from_text(text, &texts[0])? {
+                    if direct
+                        .get(&id)
+                        .is_none_or(|row| row.settings_config != config)
+                    {
+                        return Err(external_edit_conflict(path));
+                    }
+                    ensure_provider_restorable(path, text, &id, &config, &texts[0])?;
+                    restoration.capture(path, &id, &config);
+                    updated = update_provider(&updated, &id, None, false)?;
+                }
+            } else if was_aggregation {
+                for (id, row) in &direct {
+                    if row.meta.as_ref().and_then(|meta| meta.live_config_managed) != Some(true)
+                        || !restoration.includes(path, id)
+                        || existing_provider_node(&updated, id)?.is_some()
+                    {
+                        continue;
+                    }
+                    let config = restoration.config(id, &row.settings_config);
+                    let (credentials, node) = native_provider(id, &config, &next[0])?;
+                    next[0] = credentials;
+                    updated = update_provider(&updated, id, Some(node.clone()), false)?;
+                    updated = restore_headless_credentials(path, &updated, &node, &next[0])?;
+                }
+            }
             next.push(match &native {
                 Some(node) => restore_headless_credentials(path, &updated, node, &next[0])?,
                 None => updated,
             });
         }
+        if aggregation || was_aggregation {
+            next.push(if aggregation {
+                restoration.text()?
+            } else {
+                String::new()
+            });
+        }
         Ok(next)
     })()
     .map_err(|error| name_invalid_profile(&files, &texts, error))?;
+    let restore_index = (aggregation || was_aggregation).then_some(files.len() - 1);
     let patches: Vec<_> = previous
         .iter()
         .zip(&texts)
         .zip(next)
-        .map(|((before, text), next)| Guarded {
+        .enumerate()
+        .map(|(index, ((before, text), next))| Guarded {
             expected_pre: digest(before.as_deref()),
-            then: if text == &next && before.is_none() {
+            then: if (restore_index == Some(index) && !aggregation)
+                || (text == &next && before.is_none())
+            {
                 WholeFile::Delete
             } else {
                 WholeFile::Write(next.into_bytes())
@@ -259,7 +517,9 @@ pub(crate) fn write_router(
             patch,
         })
         .collect();
-    write.run(op, &changes, target).map(|_| ())
+    write
+        .run(op, &changes, target)
+        .map(|report| !report.changed.is_empty())
 }
 
 fn read_text(path: &Path) -> Result<String, AppError> {
@@ -866,8 +1126,15 @@ fn get_providers_from(
     path: &Path,
     credentials_path: &Path,
 ) -> Result<IndexMap<String, Value>, AppError> {
-    let entry = provider_entry(&read_text(path)?)?;
-    let credentials = credential_document(credentials_path)?;
+    providers_from_text(&read_text(path)?, &read_text(credentials_path)?)
+}
+
+fn providers_from_text(
+    text: &str,
+    credentials_text: &str,
+) -> Result<IndexMap<String, Value>, AppError> {
+    let entry = provider_entry(text)?;
+    let credentials = credential_document_from(credentials_text)?;
     let mut result = IndexMap::new();
     for (key, native) in entry["config"]["providers"].as_mapping().unwrap() {
         let id = key
@@ -1080,6 +1347,51 @@ pub fn save_and_commit<T>(
     }
     if config.is_some() {
         ensure_providers_not_shadowed(&home_patch_path())?;
+    }
+    if aggregation_attached()? {
+        if let Some(config) = &config {
+            validate_provider(id, config)?;
+        }
+        let mut paths: Vec<_> = target_paths()
+            .into_iter()
+            .filter(|path| path.exists())
+            .collect();
+        let authoritative = authoritative_index(&paths);
+        let profile_count = paths.len();
+        paths.push(aggregation_restore_path());
+        // Explicit edits supersede a recreated direct node. Remove it in the same
+        // rollback-protected change as the DB save, so readback cannot undo the edit.
+        return edit_files_and_commit(
+            &paths,
+            |texts| {
+                let profile_paths = &paths[..profile_count];
+                let profile_texts = &texts[..profile_count];
+                if create && config.is_some() {
+                    ensure_provider_key_is_free(profile_paths, profile_texts, id)?;
+                } else {
+                    ensure_provider_copies_agree(profile_paths, authoritative, profile_texts, id)?;
+                }
+                let mut restoration = AggregationRestore::read(&texts[profile_count])?;
+                if config.is_none() || create {
+                    // A later add with the same id is a new account, with new credentials
+                    // and normal add-to-all scope, not the removed account's snapshot.
+                    restoration.providers.remove(id);
+                } else if let Some(provider) = restoration.providers.get_mut(id) {
+                    for (path, text) in profile_paths.iter().zip(profile_texts) {
+                        if existing_provider_node(text, id)?.is_some() {
+                            provider.profiles.insert(path_identity(path));
+                        }
+                    }
+                }
+                let mut next = profile_texts
+                    .iter()
+                    .map(|text| update_provider(text, id, None, false))
+                    .collect::<Result<Vec<_>, _>>()?;
+                next.push(restoration.text()?);
+                Ok(next)
+            },
+            commit,
+        );
     }
     save_paths_and_commit(
         &target_paths(),
@@ -1299,24 +1611,26 @@ fn ensure_provider_copies_agree(
     texts: &[String],
     id: &str,
 ) -> Result<(), AppError> {
-    let Some(source) = texts
+    let mut source = texts
         .get(authoritative)
         .map(|text| existing_provider_node(text, id))
         .transpose()?
         .flatten()
-    else {
-        return Ok(());
-    };
+        .map(|node| (authoritative, node));
     for (index, text) in texts.iter().enumerate() {
-        if index == authoritative {
+        let Some(copy) = existing_provider_node(text, id)? else {
             continue;
-        }
-        if existing_provider_node(text, id)?.is_some_and(|copy| copy != source) {
-            return Err(diverged_provider_error(
-                id,
-                paths.get(index),
-                paths.get(authoritative),
-            ));
+        };
+        if let Some((source_index, node)) = &source {
+            if copy != *node {
+                return Err(diverged_provider_error(
+                    id,
+                    paths.get(index),
+                    paths.get(*source_index),
+                ));
+            }
+        } else {
+            source = Some((index, copy));
         }
     }
     Ok(())
@@ -1478,7 +1792,12 @@ fn native_provider(
             config.get("name").cloned().unwrap_or(json!(id)),
         );
         object.insert("baseURL".into(), config["options"]["baseURL"].clone());
-        if let Some(headers) = config.pointer("/options/headers") {
+        if let Some(headers) = config.pointer("/options/headers").filter(|headers| {
+            config.get("headers").is_some()
+                || !headers
+                    .as_object()
+                    .is_some_and(|headers| headers.is_empty())
+        }) {
             object.insert("headers".into(), headers.clone());
         }
         let mut models = vec![];

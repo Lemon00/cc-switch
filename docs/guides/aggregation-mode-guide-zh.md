@@ -8,7 +8,7 @@
 
 过去，想换一家供应商，通常要先回到 CC Switch 主界面或者托盘切换，再返回客户端继续工作。CC Switch 4.0 新增的**聚合模式**，让这件事可以直接在客户端里完成：把多家供应商的模型放进同一个模型列表，在应用内无感切换，选哪个模型，请求就发给对应的供应商。
 
-聚合模式支持 **Claude Code、Codex 和 DeepSeek Harness**。下文以 Claude Code 和 Codex 为例；DeepSeek Harness 启用聚合后，在模型列表中选择 **CC Switch** 下的模型。原有供应商和官方登录账号仍然直连。
+聚合模式支持 **Claude Code、Codex 和 DeepSeek Harness**。下文以 Claude Code 和 Codex 为例；DeepSeek Harness 启用聚合后，原生配置中的直连供应商节点会移除，在模型列表中选择 **CC Switch** 下的模型。账号配置保留在 CC Switch，退出聚合时按最新配置恢复直连节点；官方登录状态保持不变。
 
 ## 在 Codex 里直接选择多家模型
 

@@ -12,6 +12,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 mod content;
 mod editing;
 mod providers;
+mod routing;
 
 fn panel(title: impl Into<String>, theme: &Theme, focus: bool) -> Block<'static> {
     Block::bordered()

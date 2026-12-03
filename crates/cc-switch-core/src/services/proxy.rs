@@ -57,6 +57,65 @@ pub fn proxy_origin(host: &str, listen_port: u16) -> String {
 }
 
 impl ProxyService {
+    /// Verify the configured listener through CC Switch's status contract, including
+    /// its bound address and port. A TCP connection or a generic health response is
+    /// insufficient: another program may own the port. This also recognizes a
+    /// desktop-owned proxy without requiring the CLI daemon's PID file.
+    pub async fn listener_ready(&self) -> Result<bool, String> {
+        let config = self
+            .db
+            .get_global_proxy_config()
+            .await
+            .map_err(|error| error.to_string())?;
+        if config.listen_port == 0 {
+            return Ok(false);
+        }
+        let address = config.listen_address.trim().trim_matches(['[', ']']);
+        let address = if address.eq_ignore_ascii_case("localhost") || address.is_empty() {
+            "127.0.0.1"
+        } else {
+            address
+        };
+        let Ok(listen_ip) = address.parse::<std::net::IpAddr>() else {
+            return Ok(false);
+        };
+        let url = format!("{}/status", proxy_origin(address, config.listen_port));
+        // Listener verification must not use an outbound/environment proxy or
+        // accept a redirect to a different service. Bound both time and body size.
+        let client = crate::proxy::http_client::direct_no_redirect_client()?;
+        let mut request = client.get(&url).timeout(std::time::Duration::from_secs(1));
+        if !listen_ip.is_unspecified() && !listen_ip.to_canonical().is_loopback() {
+            // A separately started daemon may have just generated the LAN token.
+            // Read its persisted value instead of relying on this process's cache.
+            if crate::config::get_app_config_dir()
+                .join("settings.json")
+                .try_exists()
+                .map_err(|error| error.to_string())?
+            {
+                crate::settings::reload_settings().map_err(|error| error.to_string())?;
+            }
+            if let Some(token) = crate::settings::get_settings().proxy_lan_token {
+                request = request.header("x-cc-switch-token", token);
+            }
+        }
+        let Ok(response) = request.send().await else {
+            return Ok(false);
+        };
+        if response.status() != reqwest::StatusCode::OK {
+            return Ok(false);
+        }
+        let Ok(body) = crate::proxy::http_client::read_body_with_limit(response, 64 * 1024).await
+        else {
+            return Ok(false);
+        };
+        let Ok(status) = serde_json::from_slice::<ProxyStatus>(&body) else {
+            return Ok(false);
+        };
+        Ok(status.running
+            && status.port == config.listen_port
+            && status.address.parse::<std::net::IpAddr>().ok() == Some(listen_ip))
+    }
+
     pub async fn save_app_parameters(
         state: &crate::store::AppState,
         mut config: AppProxyConfig,

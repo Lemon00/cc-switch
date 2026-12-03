@@ -376,7 +376,7 @@ fn build_https_only_client(proxy_url: Option<&str>) -> Result<Client, String> {
     build_client_from(base_builder().https_only(true), proxy_url)
 }
 
-fn direct_no_redirect_client() -> Result<Client, String> {
+pub(crate) fn direct_no_redirect_client() -> Result<Client, String> {
     if let Some(client) = DIRECT_NO_REDIRECT_CLIENT.get() {
         return Ok(client.clone());
     }

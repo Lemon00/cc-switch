@@ -2,7 +2,7 @@
 
 面向多种 AI 编程客户端的桌面配置与管理工具，基于 React、TypeScript、Tauri 和 Rust。此仓库由 `Lemon00/cc-switch` 独立维护，版本从 **1.0.0** 重新开始。
 
-[用户手册](docs/user-manual/zh/README.md) · [1.0.2 发布说明（待发布）](docs/release-notes/v1.0.2-zh.md) · [文档索引](docs/README.md) · [贡献指南](CONTRIBUTING.md)
+[用户手册](docs/user-manual/zh/README.md) · [1.0.3 发布说明](docs/release-notes/v1.0.3-zh.md) · [文档索引](docs/README.md) · [贡献指南](CONTRIBUTING.md)
 
 ## 功能
 

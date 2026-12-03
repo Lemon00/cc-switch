@@ -369,6 +369,166 @@ fn provider_save_roundtrip_uses_core_editor_and_preserves_live_changes() {
     assert!(!cc_switch_core::agy_config::settings_path().exists());
 
     exercise_management_forms(&state);
+    exercise_proxy_configuration_and_members();
+}
+
+fn exercise_proxy_configuration_and_members() {
+    use cc_switch_core::mode::controller;
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let mut alpha = row();
+    alpha.id = "alpha".into();
+    let mut beta = row();
+    beta.id = "beta".into();
+    for provider in [&alpha, &beta] {
+        state.db.save_provider(&AppType::Codex, provider).unwrap();
+    }
+    ProviderService::switch(&state, AppType::Codex, "alpha").unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    cc_switch_core::block_on(async {
+        let mut config = state.db.get_global_proxy_config().await.unwrap();
+        config.listen_port = port;
+        state.db.update_global_proxy_config(config).await.unwrap();
+    });
+    let mut form = proxy::listener(&state).unwrap();
+    form.fields[1].value = if port == 24001 { "24002" } else { "24001" }.into();
+    assert!(form.save(&state).unwrap_err().contains("先停止代理"));
+    assert_eq!(
+        cc_switch_core::block_on(state.db.get_global_proxy_config())
+            .unwrap()
+            .listen_port,
+        port
+    );
+
+    let other_app =
+        cc_switch_core::block_on(state.db.get_proxy_config_for_app(&AppType::Claude)).unwrap();
+    let mut parameters = proxy::parameters(&state, &AppType::Codex).unwrap();
+    parameters.fields[0].value = "8".into();
+    parameters.save(&state).unwrap();
+    assert_eq!(
+        cc_switch_core::block_on(state.db.get_proxy_config_for_app(&AppType::Codex))
+            .unwrap()
+            .max_retries,
+        8
+    );
+    assert_eq!(
+        serde_json::to_value(
+            cc_switch_core::block_on(state.db.get_proxy_config_for_app(&AppType::Claude)).unwrap()
+        )
+        .unwrap(),
+        serde_json::to_value(other_app).unwrap()
+    );
+
+    let mut outbound = proxy::outbound(&state).unwrap();
+    outbound.fields[0].value = "ftp://invalid.example".into();
+    assert!(outbound.save(&state).is_err());
+    assert!(state.db.get_global_proxy_url().unwrap().is_none());
+    outbound.fields[0].value = "http://127.0.0.1:1080".into();
+    outbound.save(&state).unwrap();
+    assert_eq!(
+        state.db.get_global_proxy_url().unwrap().as_deref(),
+        Some("http://127.0.0.1:1080")
+    );
+    assert_eq!(
+        cc_switch_core::proxy::http_client::get_current_proxy_url(),
+        state.db.get_global_proxy_url().unwrap()
+    );
+    let mut clear = proxy::outbound(&state).unwrap();
+    clear.fields[0].value.clear();
+    clear.save(&state).unwrap();
+
+    for provider in [&alpha, &beta] {
+        let provider = state
+            .db
+            .get_provider_by_id(&provider.id, &AppType::Codex)
+            .unwrap()
+            .unwrap();
+        actions::execute(
+            Action::StackMember {
+                provider,
+                enabled: true,
+            },
+            &state,
+            &AppType::Codex,
+        )
+        .unwrap();
+    }
+    actions::execute(
+        Action::MoveStack {
+            members: vec!["alpha".into(), "beta".into()],
+            provider_id: "beta".into(),
+            up: true,
+        },
+        &state,
+        &AppType::Codex,
+    )
+    .unwrap();
+    let view = controller::stack_views(&state, &AppType::Codex).unwrap();
+    assert_eq!(
+        view.members
+            .iter()
+            .map(|m| m.provider_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["beta", "alpha"]
+    );
+
+    // An occupied external listener proves the controller never tries to bind in the TUI process.
+    cc_switch_core::block_on(controller::enter_files_with_route(
+        &state,
+        &AppType::Codex,
+        true,
+        Some("alpha"),
+    ))
+    .unwrap();
+    assert!(!cc_switch_core::block_on(state.proxy_service.is_running()));
+    let alpha = state
+        .db
+        .get_provider_by_id("alpha", &AppType::Codex)
+        .unwrap()
+        .unwrap();
+    assert!(actions::execute(
+        Action::StackMember {
+            provider: alpha,
+            enabled: false
+        },
+        &state,
+        &AppType::Codex
+    )
+    .err()
+    .unwrap()
+    .contains("默认供应商不能移除"));
+    let beta = state
+        .db
+        .get_provider_by_id("beta", &AppType::Codex)
+        .unwrap()
+        .unwrap();
+    actions::execute(
+        Action::StackMember {
+            provider: beta,
+            enabled: false,
+        },
+        &state,
+        &AppType::Codex,
+    )
+    .unwrap();
+    assert_eq!(
+        controller::stack_views(&state, &AppType::Codex)
+            .unwrap()
+            .members
+            .len(),
+        1
+    );
+    cc_switch_core::block_on(controller::exit(&state, &AppType::Codex)).unwrap();
+    drop(listener);
+    form.save(&state).unwrap();
+    assert_eq!(
+        cc_switch_core::block_on(state.db.get_global_proxy_config())
+            .unwrap()
+            .listen_port
+            .to_string(),
+        form.fields[1].value
+    );
 }
 
 fn exercise_management_forms(state: &AppState) {
@@ -610,7 +770,10 @@ fn navigation_filter_and_confirmation_target_visible_item() {
 fn all_pages_render_at_terminal_sizes_without_exposing_credentials() {
     let mut app = app();
     app.draft = None;
-    for page in Page::NAV.into_iter().chain([Page::Discover, Page::Repos]) {
+    for page in Page::NAV
+        .into_iter()
+        .chain([Page::Discover, Page::Repos, Page::Aggregation])
+    {
         app.page = page;
         for (width, height) in [(120, 36), (88, 24), (80, 24), (48, 12), (10, 3)] {
             for nav in [true, false] {
@@ -647,6 +810,152 @@ fn all_pages_render_at_terminal_sizes_without_exposing_credentials() {
 }
 
 #[test]
+fn proxy_forms_validate_ranges_merge_external_changes_and_mask_credentials() {
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let mut listener = proxy::listener(&state).unwrap();
+    let form::Kind::Listener(original) = listener.kind.clone() else {
+        panic!()
+    };
+    listener.fields[1].value = "24001".into();
+    let mut concurrent = original.clone();
+    concurrent.enable_logging = !concurrent.enable_logging;
+    concurrent.listen_address = "::1".into();
+    let next = proxy::listener_value(&listener, concurrent.clone()).unwrap();
+    assert_eq!(next.listen_address, "::1");
+    assert_eq!(next.enable_logging, concurrent.enable_logging);
+    assert_eq!(next.listen_port, 24001);
+    concurrent.listen_port = 24002;
+    assert!(proxy::listener_value(&listener, concurrent).is_err());
+    for invalid in ["0", "65536", "abc", "-1"] {
+        listener.fields[1].value = invalid.into();
+        assert!(proxy::listener_value(&listener, original.clone()).is_err());
+    }
+    listener.fields[1].value = "24001".into();
+    listener.fields[0].value = "https://localhost".into();
+    assert!(proxy::listener_value(&listener, original).is_err());
+
+    let mut params = proxy::parameters(&state, &AppType::Codex).unwrap();
+    let form::Kind::ProxyParameters(original) = params.kind.clone() else {
+        panic!()
+    };
+    let mut concurrent = original.clone();
+    concurrent.circuit_failure_threshold = 17;
+    concurrent.max_retries = 7;
+    params.fields[2].value = "0".into();
+    let next = proxy::parameter_value(&params, concurrent).unwrap();
+    assert_eq!(next.max_retries, 7);
+    assert_eq!(next.streaming_idle_timeout, 0);
+    assert_eq!(next.circuit_failure_threshold, 17);
+    for (index, invalid) in [
+        (0, "11"),
+        (1, "0"),
+        (1, "121"),
+        (2, "59"),
+        (2, "601"),
+        (3, "1201"),
+    ] {
+        let mut invalid_form = params.clone();
+        invalid_form.fields[index].value = invalid.into();
+        assert!(proxy::parameter_value(&invalid_form, original.clone()).is_err());
+    }
+
+    state
+        .db
+        .set_global_proxy_url(Some("socks5://user:secret@127.0.0.1:1080"))
+        .unwrap();
+    let mut app = app();
+    app.draft = None;
+    app.page = Page::Proxy;
+    app.form = Some(proxy::outbound(&state).unwrap());
+    for open_editor in [false, true] {
+        if open_editor {
+            app.key(key(KeyCode::Enter), &state).unwrap();
+        }
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| ui::draw(frame, &app)).unwrap();
+        let output: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(!output.contains("secret"));
+        assert!(output.contains("********"));
+    }
+    app.key(key(KeyCode::F(2)), &state).unwrap();
+    assert!(app.editor.as_ref().unwrap().reveal);
+}
+
+#[test]
+fn aggregation_navigation_filters_members_and_confirms_mode_changes() {
+    use cc_switch_core::mode::stack::{StackMemberView, StackView};
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let mut app = app();
+    app.draft = None;
+    app.key(key(KeyCode::Char('g')), &state).unwrap();
+    assert_eq!(app.page, Page::Aggregation);
+    assert_eq!(app.nav_index, Page::Proxy.nav_index());
+    app.pending = None;
+    let mut other = row();
+    other.id = "other".into();
+    other.name = "Other member".into();
+    app.providers.push(other);
+    app.data.stack = Some(StackView {
+        active: true,
+        members: vec![StackMemberView {
+            provider_id: "other".into(),
+            model_ids: vec!["other/model".into()],
+            route: true,
+            member_models: 1,
+        }],
+        ..Default::default()
+    });
+    assert_eq!(app.visible(), vec![1, 0]);
+    app.key(key(KeyCode::Char('v')), &state).unwrap();
+    assert!(app.viewer.as_ref().unwrap().text.contains("other/model"));
+    app.key(key(KeyCode::Esc), &state).unwrap();
+    app.key(key(KeyCode::Char(' ')), &state).unwrap();
+    assert!(matches!(
+        &app.confirm,
+        Some(Confirm::Action(
+            _,
+            Action::StackMember { enabled: false, .. }
+        ))
+    ));
+    app.key(key(KeyCode::Char('n')), &state).unwrap();
+    app.filter = "test".into();
+    assert_eq!(app.visible(), vec![0]);
+    app.key(key(KeyCode::Enter), &state).unwrap();
+    app.key(key(KeyCode::Char('y')), &state).unwrap();
+    assert!(
+        matches!(&app.pending, Some(Action::Cli(args)) if args == &["proxy", "mode", "aggregation", "test"])
+    );
+    app.pending = None;
+    app.key(key(KeyCode::Esc), &state).unwrap();
+    app.key(key(KeyCode::Esc), &state).unwrap();
+    assert_eq!(app.page, Page::Proxy);
+    for page in [Page::Proxy, Page::Aggregation] {
+        assert!(!keymap::bindings(page, &AppType::Agy)
+            .iter()
+            .any(|b| matches!(
+                b.intent,
+                Intent::AggregateMode | Intent::ToggleMember | Intent::ProxyListener
+            )));
+    }
+    app.page = Page::Providers;
+    app.pending = None;
+    app.selected = 1;
+    app.key(key(KeyCode::Char('t')), &state).unwrap();
+    assert!(
+        matches!(&app.pending, Some(Action::CheckProvider(provider)) if provider.id == "other")
+    );
+    app.pending = None;
+    app.key(key(KeyCode::Char('m')), &state).unwrap();
+    assert!(matches!(&app.pending, Some(Action::FetchModels(provider)) if provider.id == "other"));
+}
+
+#[test]
 fn export_tui_preview_when_requested() {
     let Some(output) = std::env::var_os("CC_SWITCH_TUI_RENDER_DIR") else {
         return;
@@ -667,9 +976,30 @@ fn export_tui_preview_when_requested() {
         app.providers.push(p);
     }
     app.data.proxy = "监听地址       127.0.0.1:15721\n后台状态       未运行\n用量记录       关闭\n代理日志       关闭".into();
+    app.data.mode = Some(cc_switch_core::mode::controller::AppModeView {
+        mode: "stack",
+        attached: true,
+        route_provider_id: Some("test".into()),
+        direct_provider_id: Some("test".into()),
+    });
+    app.data.stack = Some(cc_switch_core::mode::stack::StackView {
+        active: true,
+        members: ["test", "backup"]
+            .iter()
+            .map(|id| cc_switch_core::mode::stack::StackMemberView {
+                provider_id: (*id).into(),
+                model_ids: vec!["group/shared-model".into()],
+                route: *id == "test",
+                member_models: 2,
+            })
+            .collect(),
+        ..Default::default()
+    });
     for (name, page) in [
         ("home", Page::Home),
         ("providers", Page::Providers),
+        ("proxy", Page::Proxy),
+        ("aggregation", Page::Aggregation),
         ("mcp", Page::Mcp),
     ] {
         app.page = page;

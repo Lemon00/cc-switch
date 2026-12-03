@@ -4,17 +4,8 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     match app.page {
         Page::Home => home(frame, area, app, theme),
         Page::Providers => super::providers::render(frame, area, app, theme),
-        Page::Proxy => frame.render_widget(
-            Paragraph::new(
-                app.data
-                    .proxy
-                    .lines()
-                    .map(|s| Line::raw(clean(s)))
-                    .collect::<Vec<_>>(),
-            )
-            .wrap(Wrap { trim: false }),
-            area,
-        ),
+        Page::Proxy => super::routing::proxy(frame, area, app, theme),
+        Page::Aggregation => super::routing::aggregation(frame, area, app, theme),
         Page::Config => config(frame, area, theme),
         Page::Settings => settings(frame, area, app, theme),
         _ => listing(frame, area, app, theme),

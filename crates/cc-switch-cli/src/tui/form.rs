@@ -13,16 +13,18 @@ pub(super) struct Field {
     pub multiline: bool,
     pub toggle: bool,
     pub readonly: bool,
+    pub secret: bool,
 }
 
 impl Field {
-    fn text(label: &str, value: impl Into<String>) -> Self {
+    pub(super) fn text(label: &str, value: impl Into<String>) -> Self {
         Self {
             label: label.into(),
             value: value.into(),
             multiline: false,
             toggle: false,
             readonly: false,
+            secret: false,
         }
     }
 
@@ -56,6 +58,9 @@ pub(super) enum Kind {
         original: Option<SkillRepo>,
     },
     Zip,
+    Listener(cc_switch_core::proxy_config::GlobalProxyConfig),
+    ProxyParameters(cc_switch_core::proxy_config::AppProxyConfig),
+    Outbound(Option<String>),
 }
 
 #[derive(Clone)]
@@ -68,7 +73,7 @@ pub(super) struct Form {
 }
 
 impl Form {
-    fn new(title: &str, fields: Vec<Field>, kind: Kind) -> Self {
+    pub(super) fn new(title: &str, fields: Vec<Field>, kind: Kind) -> Self {
         let base = fields.iter().map(|f| f.value.clone()).collect();
         Self {
             title: title.into(),
@@ -306,6 +311,9 @@ impl Form {
                     .map_err(|e| e.to_string())?;
             }
             Kind::Zip => return Err("ZIP 安装需要指定应用".into()),
+            Kind::Listener(_) | Kind::ProxyParameters(_) | Kind::Outbound(_) => {
+                return super::proxy::save(self, state);
+            }
         }
         Ok("已保存".into())
     }

@@ -179,9 +179,14 @@ pub struct ProviderService;
 fn lock_native_provider_operations(
     state: &AppState,
     app_type: &AppType,
-) -> Option<crate::coordination::AppOperationGuard> {
-    matches!(app_type, AppType::Dsh | AppType::OpenCode | AppType::Agy)
-        .then(|| futures::executor::block_on(state.operations.lock_for_app(app_type.as_str())))
+) -> Result<Option<crate::coordination::AppOperationGuard>, AppError> {
+    if app_type == &AppType::Dsh {
+        // Recover a published mode transition before inspecting native membership
+        // or deciding whether this mutation should write direct provider nodes.
+        return crate::mode::controller::lock_settled_blocking(state, app_type);
+    }
+    Ok(matches!(app_type, AppType::OpenCode | AppType::Agy)
+        .then(|| futures::executor::block_on(state.operations.lock_for_app(app_type.as_str()))))
 }
 
 /// Result of a provider switch operation, including any non-fatal warnings
@@ -4843,6 +4848,10 @@ impl ProviderService {
         provider_id: &str,
         live_config_managed: Option<bool>,
     ) -> Result<bool, AppError> {
+        if app_type == &AppType::Dsh && crate::dsh_config::aggregation_attached()? {
+            return Ok(live_config_managed == Some(true)
+                || crate::dsh_config::provider_key_exists(provider_id)?);
+        }
         if live_config_managed == Some(false) {
             Ok(provider_exists_in_live_config(app_type, provider_id).unwrap_or(false))
         } else {
@@ -5012,7 +5021,7 @@ impl ProviderService {
         let mut provider = provider;
         Self::prepare_new_provider(&app_type, &mut provider)?;
         // 和切换互斥：等着的切换不能看到只存了一半的行
-        let _native_guard = lock_native_provider_operations(state, &app_type);
+        let _native_guard = lock_native_provider_operations(state, &app_type)?;
         let _switch_guard = crate::mode::controller::lock_settled_blocking(state, &app_type)?;
         EditorSaveKind::Add.validate_target(state, &app_type, &provider.id)?;
         state.db.save_provider(&app_type, &provider)?;
@@ -5030,7 +5039,7 @@ impl ProviderService {
         if !app_type.capabilities().live_providers {
             return Self::add_without_switching(state, app_type, provider);
         }
-        let _native_guard = lock_native_provider_operations(state, &app_type);
+        let _native_guard = lock_native_provider_operations(state, &app_type)?;
 
         let mut provider = provider;
         Self::prepare_new_provider(&app_type, &mut provider)?;
@@ -5567,8 +5576,9 @@ impl ProviderService {
         let _original_script_identity = original_id
             .filter(|id| *id != provider.id)
             .map(|id| state.usage_cache.script_identity_change(&app_type, id));
-        let _native_guard =
-            (!app_type.has_route_mode()).then(|| lock_native_provider_operations(state, &app_type));
+        let _native_guard = (!app_type.has_route_mode())
+            .then(|| lock_native_provider_operations(state, &app_type))
+            .transpose()?;
         let mut provider = provider;
 
         let original_id = original_id.unwrap_or(provider.id.as_str()).to_string();
@@ -5879,15 +5889,12 @@ impl ProviderService {
     pub fn delete(state: &AppState, app_type: AppType, id: &str) -> Result<(), AppError> {
         let _dataset = crate::dataset::read()?;
         let _script_identity = state.usage_cache.script_identity_change(&app_type, id);
-        let _native_guard = lock_native_provider_operations(state, &app_type);
+        let _native_guard = lock_native_provider_operations(state, &app_type)?;
         if !app_type.capabilities().live_providers {
             let _guard = crate::mode::controller::lock_settled_blocking(state, &app_type)?;
             return state.db.delete_provider(&app_type, id);
         }
         if matches!(app_type, AppType::Dsh) {
-            // The native guard already holds the app operation lock. Finish any
-            // published switch before deciding whether this row is still used.
-            crate::mode::operation::settle(&state.db, app_type.as_str())?;
             if crate::mode::current::mode_state(&app_type).routes_to(id) {
                 return Err(AppError::Message(
                     "Switch the active route before deleting this provider".into(),
@@ -6025,7 +6032,7 @@ impl ProviderService {
         app_type: AppType,
         id: &str,
     ) -> Result<(), AppError> {
-        let _native_guard = lock_native_provider_operations(state, &app_type);
+        let _native_guard = lock_native_provider_operations(state, &app_type)?;
         let _switch_guard = matches!(app_type, AppType::OpenCode)
             .then(|| crate::mode::controller::lock_settled_blocking(state, &app_type))
             .transpose()?;
@@ -6134,7 +6141,7 @@ impl ProviderService {
         app_type: AppType,
         id: &str,
     ) -> Result<SwitchResult, AppError> {
-        let _native_guard = lock_native_provider_operations(state, &app_type);
+        let _native_guard = lock_native_provider_operations(state, &app_type)?;
 
         // Antigravity 的卡只作用于它打开的终端，没有「启用」（见 agy_config 模块说明）。
         if app_type == AppType::Agy {

@@ -1,6 +1,6 @@
 # 项目文档
 
-本文档索引对应当前工作树（`package.json` 预定版本 1.0.2，版本信息核对日期 2026-12-03）。版本号不代表工作树已发布，也不代表所有平台都已验收。
+本文档索引对应当前工作树（`package.json` 版本 1.0.3，版本信息核对日期 2026-12-03）。安装包发布状态以仓库 Release 为准，版本号不代表所有平台都已验收。
 
 ## 使用 CC Switch
 
@@ -26,7 +26,7 @@
 
 ## 发布说明与项目政策
 
-[1.0.2 发布说明（待发布）](release-notes/v1.0.2-zh.md) · [1.0.0 发布说明](release-notes/v1.0.0-zh.md) · [CHANGELOG](../CHANGELOG.md)。仅维护独立版本记录，当前用法以用户手册为准。
+[1.0.3 发布说明](release-notes/v1.0.3-zh.md) · [1.0.2 发布说明](release-notes/v1.0.2-zh.md) · [1.0.0 发布说明](release-notes/v1.0.0-zh.md) · [CHANGELOG](../CHANGELOG.md)。仅维护独立版本记录，当前用法以用户手册为准。
 
 [安全报告](../SECURITY.md) · [支持渠道](../SUPPORT.md) · [行为准则](../CODE_OF_CONDUCT.md)
 

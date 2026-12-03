@@ -12,8 +12,8 @@
 //! | 换路由 | 契约没变就不碰；变了先改写客户端 | 路由、契约 |
 //!
 //! 四个应用的客户端文件都经写入引擎写，只改关键字段（和独有字段），文件和模式状态在
-//! 同一个操作里提交，崩溃后按 pending 前滚。进入代理前不回填：直连供应商的行不会因为
-//! 进出代理而改变。
+//! 同一个操作里提交，崩溃后按 pending 前滚。DSH 进入聚合前先读回原生供应商，退出时
+//! 按保存的账号配置恢复直连节点。
 //!
 //! 调用方持有这个应用的代理切换锁（`AppOperationLocks::lock_for_app`）；写引擎的应用
 //! 写锁在更里面拿，两把锁不反向嵌套。
@@ -440,9 +440,17 @@ async fn write_proxy_with_effects(
                     crate::dsh_config::ROUTER_ID
                 ));
             }
-            let members = published_members(state, app, &stack, route)?;
-            let config = super::dsh::router_config(&proxy_url, route, &members, stack.enabled);
-            let key = crate::live::engine::sha256_hex(&serde_json::to_vec(&config).map_err(err)?);
+            if stack.enabled {
+                crate::dsh_config::sync_direct_providers(&state.db).map_err(err)?;
+            }
+            let route =
+                provider(state, app, &route.id)?.ok_or("DeepSeek Harness route was removed")?;
+            let members = published_members(state, app, &stack, &route)?;
+            let config = super::dsh::router_config(&proxy_url, &route, &members, stack.enabled);
+            let key = crate::live::engine::sha256_hex(
+                &serde_json::to_vec(&json!({"config": config, "exclusiveCatalog": stack.enabled}))
+                    .map_err(err)?,
+            );
             let unchanged = !force && live_now.has_contract(&key);
             target.contract = Some(Contract {
                 version: super::contract::CONTRACT_VERSION,
@@ -450,13 +458,13 @@ async fn write_proxy_with_effects(
                 exclusive: Default::default(),
             });
             let pending = pending(target);
-            if unchanged {
+            if unchanged && !stack.enabled {
                 commit_state(state, app, &pending)?;
+                true
             } else {
-                crate::dsh_config::write_router(&state.db, op_name, Some(&config), pending)
-                    .map_err(err)?;
+                !crate::dsh_config::write_router(&state.db, op_name, Some(&config), pending)
+                    .map_err(err)?
             }
-            unchanged
         }
         AppType::Claude => {
             let members = published_members(state, app, &stack, route)?;
@@ -532,7 +540,7 @@ fn write_direct(
     match app {
         AppType::Dsh if attached => {
             crate::dsh_config::write_router(&state.db, op_name, None, pending_target)
-                .map_err(err)?
+                .map_err(err)?;
         }
         AppType::Dsh => commit_state(state, app, &pending_target)?,
         AppType::Claude => {
@@ -690,7 +698,7 @@ pub async fn enter_with_route(
     stack_mode: bool,
     route: Option<&str>,
 ) -> Result<(), String> {
-    let result = try_enter_with_route(state, app, stack_mode, route).await;
+    let result = try_enter_with_route(state, app, stack_mode, route, true).await;
     if let Err(error) = &result {
         log::error!(
             "[MODE] {} 进入{}模式失败（路由目标 {}）: {}",
@@ -703,11 +711,25 @@ pub async fn enter_with_route(
     result
 }
 
+/// Enter using a proxy owned by another process (for example the CLI daemon).
+/// The caller must ensure that the configured listener is ready before calling.
+/// This uses the same locking, validation and file transaction as `enter_with_route`,
+/// but never starts or stops a server in the calling process.
+pub async fn enter_files_with_route(
+    state: &AppState,
+    app: &AppType,
+    stack_mode: bool,
+    route: Option<&str>,
+) -> Result<(), String> {
+    try_enter_with_route(state, app, stack_mode, route, false).await
+}
+
 async fn try_enter_with_route(
     state: &AppState,
     app: &AppType,
     stack_mode: bool,
     route: Option<&str>,
+    manage_server: bool,
 ) -> Result<(), String> {
     require_proxy_app(app)?;
     if stack_mode && !stack::supports_stack(app) {
@@ -730,11 +752,15 @@ async fn try_enter_with_route(
                 }
                 None => None,
             };
-            enter_locked(state, app, op::ENTER, Some(stack_mode), explicit).await
+            if manage_server {
+                enter_locked(state, app, op::ENTER, Some(stack_mode), explicit).await
+            } else {
+                enter_files_locked(state, app, op::ENTER, Some(stack_mode), explicit).await
+            }
         }
         Err(error) => Err(error.to_string()),
     };
-    if result.is_err() {
+    if manage_server && result.is_err() {
         stop_server_if_unused(state).await;
     }
     result
@@ -752,6 +778,16 @@ async fn enter_locked(
     if !state.proxy_service.is_running().await {
         state.proxy_service.start().await?;
     }
+    enter_files_locked(state, app, op_name, stack_mode, explicit_route).await
+}
+
+async fn enter_files_locked(
+    state: &AppState,
+    app: &AppType,
+    op_name: &str,
+    stack_mode: Option<bool>,
+    explicit_route: Option<Provider>,
+) -> Result<(), String> {
     let mode = current::mode_state(app);
     let saved_route = match explicit_route {
         Some(route) => Some(route),
@@ -2595,10 +2631,25 @@ mod mode_tests {
             home.saved.push(("DSH_HOME", std::env::var_os("DSH_HOME")));
             std::env::set_var("DSH_HOME", home.dir.path().join("dsh"));
             let db = Database::memory().unwrap();
-            let route = Provider::with_id("route".into(), "Route".into(), json!({}), None);
+            let route = Provider::with_id(
+                "route".into(),
+                "Route".into(),
+                json!({
+                    "api":"openai-responses", "options":{"baseURL":"https://route.example/v1","apiKey":"route-key"},
+                    "models":{"model-a":{"name":"A"}}
+                }),
+                None,
+            );
             db.save_provider(&AppType::Dsh, &route).unwrap();
+            dsh_config::set_provider("route", route.settings_config.clone()).unwrap();
+            fs::write(dsh_config::profile_path("web"), "[]\n").unwrap();
+            dsh_config::sync_direct_providers(&db).unwrap();
             let config = json!({"api":"openai-responses", "options":{"baseURL":"http://127.0.0.1:15721/dsh/v1", "apiKey":crate::live::project::claude::PROXY_TOKEN_PLACEHOLDER}, "models":{"model-a":{"name":"A"}}});
             let target = PendingTarget {
+                stack: Some(StackState {
+                    enabled: true,
+                    ..Default::default()
+                }),
                 state: Some(ModeState {
                     mode: Some(Mode::Proxy),
                     attached: true,
@@ -2627,7 +2678,7 @@ mod mode_tests {
             let store = DeviceStore::for_device();
             let pending = state::pending(&store, "dsh").unwrap().unwrap();
             assert!(pending.published);
-            assert_eq!(pending.files.len(), dsh_config::target_paths().len() + 1);
+            assert_eq!(pending.files.len(), dsh_config::target_paths().len() + 2);
             db.conn
                 .lock()
                 .unwrap()
@@ -2636,6 +2687,7 @@ mod mode_tests {
             operation::settle(&db, "dsh").unwrap();
             assert!(!operation::has_pending("dsh"));
             assert_eq!(mode(&AppType::Dsh), target.state.unwrap());
+            assert!(dsh_config::get_providers().unwrap().is_empty());
             assert_eq!(
                 db.get_proxy_flags_sync(&AppType::Dsh),
                 (true, failure == "failover")
@@ -2648,6 +2700,10 @@ mod mode_tests {
             assert!(fs::read_to_string(dsh_config::credentials_path())
                 .unwrap()
                 .contains(crate::live::project::claude::PROXY_TOKEN_PLACEHOLDER));
+            let rotated = fs::read_to_string(dsh_config::credentials_path())
+                .unwrap()
+                .replace("route-key", "rotated-key");
+            fs::write(dsh_config::credentials_path(), rotated).unwrap();
 
             // Exiting has the same partial-commit risk: don't restore the
             // router after the device state has already detached it.
@@ -2670,6 +2726,15 @@ mod mode_tests {
             assert_eq!(mode(&AppType::Dsh), direct.state.unwrap());
             assert!(!db.get_proxy_flags_sync(&AppType::Dsh).0);
             assert!(!operation::has_pending("dsh"));
+            assert!(dsh_config::get_providers().unwrap().contains_key("route"));
+            assert_eq!(
+                dsh_config::get_providers().unwrap()["route"]["options"]["apiKey"],
+                "rotated-key"
+            );
+            let web: serde_yaml::Value =
+                serde_yaml::from_str(&fs::read_to_string(dsh_config::profile_path("web")).unwrap())
+                    .unwrap();
+            assert!(web[0]["config"]["providers"].get("route").is_none());
         }
     }
 
@@ -2774,7 +2839,7 @@ mod mode_tests {
                 assert!(catalog.contains(name));
             }
         }
-        assert_eq!(dsh_config::get_providers().unwrap(), native);
+        assert!(dsh_config::get_providers().unwrap().is_empty());
         let port = state.proxy_service.get_status().await.unwrap().port;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let send = |model: &str| {
@@ -2802,6 +2867,7 @@ mod mode_tests {
         enter_with_route(&state, &app, false, Some("primary"))
             .await
             .unwrap();
+        assert_eq!(dsh_config::get_providers().unwrap(), native);
         queue::set_enabled(&state, "dsh", true, |_| {})
             .await
             .unwrap();
@@ -2813,6 +2879,372 @@ mod mode_tests {
         assert!(!dsh_config::router_present());
         assert_eq!(dsh_config::get_providers().unwrap(), native);
         upstream.abort();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn dsh_aggregation_replaces_direct_catalog_and_restores_saved_edits() {
+        use crate::dsh_config;
+
+        let mut home = Home::new();
+        home.saved.push(("DSH_HOME", std::env::var_os("DSH_HOME")));
+        std::env::set_var("DSH_HOME", home.dir.path().join("dsh"));
+        let row = |id: &str| {
+            Provider::with_id(
+                id.into(),
+                id.into(),
+                json!({
+                    "name": id, "api": "openai-responses",
+                    "options": {"baseURL": "https://example.test/v1", "apiKey": format!("key-{id}")},
+                    "models": {"shared": {"name": "Shared"}}
+                }),
+                None,
+            )
+        };
+        let rows = [row("primary"), row("backup"), row("draft")];
+        for provider in &rows[..2] {
+            dsh_config::set_provider(&provider.id, provider.settings_config.clone()).unwrap();
+        }
+        // A native-only account must survive the round trip as well.
+        dsh_config::set_provider("native", row("native").settings_config).unwrap();
+        for path in dsh_config::target_paths() {
+            let text = fs::read_to_string(&path).unwrap();
+            fs::write(
+                path,
+                format!("{text}- id: other\n  config: {{value: !!js process.env.USER_VALUE}}\n"),
+            )
+            .unwrap();
+        }
+        let app = AppType::Dsh;
+        let state = state_with(app.clone(), &rows, "primary").await;
+        enter_with_route(&state, &app, true, Some("primary"))
+            .await
+            .unwrap();
+        set_stack_member(&state, &app, "backup", true)
+            .await
+            .unwrap();
+        let assert_aggregate_only = || {
+            for path in dsh_config::target_paths() {
+                let text = fs::read_to_string(path).unwrap();
+                let entry = dsh_config::entries(&text)
+                    .unwrap()
+                    .into_iter()
+                    .find(|entry| entry["id"].as_str() == Some("llm-pi-ai"))
+                    .unwrap();
+                let providers = entry["config"]["providers"].as_mapping().unwrap();
+                assert_eq!(providers.len(), 1);
+                assert!(providers.contains_key(serde_yaml::Value::from(dsh_config::ROUTER_ID)));
+                assert!(text.contains("value: !!js process.env.USER_VALUE"));
+            }
+            assert!(dsh_config::get_providers().unwrap().is_empty());
+        };
+        assert_aggregate_only();
+        let saved = ProviderService::refresh(&state, app.clone()).unwrap();
+        assert_eq!(
+            saved["primary"].meta.as_ref().unwrap().live_config_managed,
+            Some(true)
+        );
+        assert!(saved.contains_key("native"));
+        let mut edited = saved["primary"].clone();
+        edited.settings_config["options"]["apiKey"] = json!("rotated-key");
+        edited.settings_config["models"]["new-model"] = json!({"name":"New"});
+        ProviderService::update(&state, app.clone(), None, edited).unwrap();
+        ProviderService::add(&state, app.clone(), row("added"), true).unwrap();
+        ProviderService::remove_from_live_config(&state, app.clone(), "native").unwrap();
+        set_stack_member(&state, &app, "backup", false)
+            .await
+            .unwrap();
+        ProviderService::delete(&state, app.clone(), "backup").unwrap();
+        // Discovering a new profile and refreshing must not republish direct accounts.
+        let headless = dsh_config::profile_path("headless");
+        fs::create_dir_all(headless.parent().unwrap()).unwrap();
+        fs::write(
+            &headless,
+            "- id: other\n  config: {value: !!js process.env.USER_VALUE}\n",
+        )
+        .unwrap();
+        ProviderService::refresh(&state, app.clone()).unwrap();
+        assert_aggregate_only();
+        assert!(fs::read_to_string(dsh_config::config_path())
+            .unwrap()
+            .contains("primary/new-model"));
+
+        detach_app(&state, &app).await.unwrap();
+        let direct = dsh_config::get_providers().unwrap();
+        assert_eq!(direct.len(), 2);
+        assert!(direct.contains_key("added"));
+        assert_eq!(direct["primary"]["options"]["apiKey"], "rotated-key");
+        assert!(direct["primary"]["models"].get("new-model").is_some());
+        assert!(!dsh_config::router_present());
+        attach_files(&state, &app).await.unwrap();
+        assert_aggregate_only();
+        exit(&state, &app).await.unwrap();
+        assert_eq!(dsh_config::get_providers().unwrap(), direct);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn dsh_aggregation_preserves_native_conflicts_and_external_edits() {
+        use crate::dsh_config;
+        let mut home = Home::new();
+        home.saved.push(("DSH_HOME", std::env::var_os("DSH_HOME")));
+        std::env::set_var("DSH_HOME", home.dir.path().join("dsh"));
+        let route = Provider::with_id(
+            "route".into(),
+            "Route".into(),
+            json!({
+                "api":"openai-responses", "options":{"baseURL":"https://original.example/v1","apiKey":"test"},
+                "models":{"shared":{"name":"Shared"}}
+            }),
+            None,
+        );
+        dsh_config::set_provider("route", route.settings_config.clone()).unwrap();
+        let desktop = dsh_config::profile_path("desktop");
+        let original = fs::read_to_string(&desktop).unwrap();
+        let external = original.replace("original.example", "external.example");
+        fs::write(&desktop, &external).unwrap();
+        let app = AppType::Dsh;
+        let state = state_with(app.clone(), &[route], "route").await;
+        assert!(enter_with_route(&state, &app, true, Some("route"))
+            .await
+            .is_err());
+        assert_eq!(fs::read_to_string(&desktop).unwrap(), external);
+        assert_eq!(
+            fs::read_to_string(dsh_config::profile_path("web")).unwrap(),
+            original
+        );
+        assert!(!dsh_config::router_present());
+
+        fs::write(&desktop, &original).unwrap();
+        enter_with_route(&state, &app, true, Some("route"))
+            .await
+            .unwrap();
+        // A native user can recreate a direct node while aggregation is active.
+        // Exiting must preserve it instead of overwriting it with the saved row.
+        fs::write(&desktop, &external).unwrap();
+        exit(&state, &app).await.unwrap();
+        assert!(fs::read_to_string(&desktop)
+            .unwrap()
+            .contains("external.example"));
+        assert!(fs::read_to_string(dsh_config::profile_path("web"))
+            .unwrap()
+            .contains("original.example"));
+    }
+
+    fn dsh_test_provider(id: &str) -> Provider {
+        Provider::with_id(
+            id.into(),
+            id.into(),
+            json!({
+                "name":id, "api":"openai-responses",
+                "options":{"baseURL":"https://example.test/v1","apiKey":format!("key-{id}")},
+                "models":{"shared":{"name":"Shared"}}
+            }),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn dsh_aggregation_provider_mutations_settle_interrupted_transitions() {
+        use crate::dsh_config;
+        let mut home = Home::new();
+        home.saved.push(("DSH_HOME", std::env::var_os("DSH_HOME")));
+        std::env::set_var("DSH_HOME", home.dir.path().join("dsh"));
+        let rows = [dsh_test_provider("primary"), dsh_test_provider("backup")];
+        for row in &rows {
+            dsh_config::set_provider(&row.id, row.settings_config.clone()).unwrap();
+        }
+        let app = AppType::Dsh;
+        let state = state_with(app.clone(), &rows, "primary").await;
+
+        failpoint::crash_at(Some("published:0"));
+        let result = enter_with_route(&state, &app, true, Some("primary")).await;
+        failpoint::crash_at(None);
+        assert!(result.is_err());
+        assert!(operation::has_pending("dsh"));
+        ProviderService::add(&state, app.clone(), dsh_test_provider("added"), true).unwrap();
+        assert!(!operation::has_pending("dsh"));
+        assert!(dsh_config::aggregation_attached().unwrap());
+        assert!(dsh_config::get_providers().unwrap().is_empty());
+
+        failpoint::crash_at(Some("published:0"));
+        let result = exit(&state, &app).await;
+        failpoint::crash_at(None);
+        assert!(result.is_err());
+        assert!(operation::has_pending("dsh"));
+        ProviderService::remove_from_live_config(&state, app.clone(), "backup").unwrap();
+        assert!(!operation::has_pending("dsh"));
+        let native = dsh_config::get_providers().unwrap();
+        assert!(native.contains_key("primary"));
+        assert!(native.contains_key("added"));
+        assert!(!native.contains_key("backup"));
+
+        failpoint::crash_at(Some("published:0"));
+        let result = enter_with_route(&state, &app, true, Some("primary")).await;
+        failpoint::crash_at(None);
+        assert!(result.is_err());
+        ProviderService::switch(&state, app.clone(), "primary").unwrap();
+        assert!(!operation::has_pending("dsh"));
+        assert!(dsh_config::aggregation_attached().unwrap());
+        assert!(dsh_config::get_providers().unwrap().is_empty());
+        exit(&state, &app).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn dsh_aggregation_rejects_native_configs_that_cannot_be_restored() {
+        use crate::dsh_config;
+        for change in ["protocol", "models", "duplicate-model"] {
+            let mut home = Home::new();
+            home.saved.push(("DSH_HOME", std::env::var_os("DSH_HOME")));
+            std::env::set_var("DSH_HOME", home.dir.path().join("dsh"));
+            let route = dsh_test_provider("route");
+            dsh_config::set_provider("route", route.settings_config.clone()).unwrap();
+            let path = dsh_config::profile_path("desktop");
+            let mut entries: serde_yaml::Value =
+                serde_yaml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            let providers = &mut entries[0]["config"]["providers"];
+            let mut native = providers["route"].clone();
+            match change {
+                "protocol" => native["api"] = serde_yaml::Value::from("unsupported-api"),
+                "models" => native["models"] = serde_yaml::Value::Sequence(vec![]),
+                _ => {
+                    let mut duplicate = native["models"][0].clone();
+                    duplicate["name"] = serde_yaml::Value::from("Second occurrence");
+                    native["models"].as_sequence_mut().unwrap().push(duplicate);
+                }
+            }
+            providers["native"] = native;
+            let original = serde_yaml::to_string(&entries).unwrap();
+            fs::write(&path, &original).unwrap();
+            let credentials = fs::read(dsh_config::credentials_path()).unwrap();
+            let web = fs::read(dsh_config::profile_path("web")).unwrap();
+            let app = AppType::Dsh;
+            let state = state_with(app.clone(), &[route], "route").await;
+            let result = enter_with_route(&state, &app, true, Some("route")).await;
+            assert!(result.is_err(), "{change}");
+            let error = result.unwrap_err();
+            assert!(error.contains("native"), "{error}");
+            assert!(error.contains("desktop"), "{error}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            assert_eq!(
+                fs::read(dsh_config::credentials_path()).unwrap(),
+                credentials
+            );
+            assert_eq!(fs::read(dsh_config::profile_path("web")).unwrap(), web);
+            assert!(!dsh_config::router_present());
+            assert!(!operation::has_pending("dsh"));
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn dsh_aggregation_explicit_edit_replaces_recreated_direct_node() {
+        use crate::dsh_config;
+        let mut home = Home::new();
+        home.saved.push(("DSH_HOME", std::env::var_os("DSH_HOME")));
+        std::env::set_var("DSH_HOME", home.dir.path().join("dsh"));
+        let route = dsh_test_provider("route");
+        dsh_config::set_provider("route", route.settings_config.clone()).unwrap();
+        let native = fs::read_to_string(dsh_config::config_path()).unwrap();
+        let app = AppType::Dsh;
+        let state = state_with(app.clone(), &[route], "route").await;
+        enter_with_route(&state, &app, true, Some("route"))
+            .await
+            .unwrap();
+        // Another writer (or an older CC Switch version) republishes the old direct node.
+        fs::write(dsh_config::profile_path("desktop"), &native).unwrap();
+        let mut edited = state.db.get_provider_by_id("route", &app).unwrap().unwrap();
+        edited.settings_config["options"]["apiKey"] = json!("rotated-key");
+        edited.settings_config["models"]["new-model"] = json!({"name":"New"});
+        state.db.conn.lock().unwrap().execute_batch(
+            "CREATE TRIGGER reject_dsh_edit BEFORE UPDATE ON providers WHEN NEW.app_type = 'dsh' BEGIN SELECT RAISE(ABORT, 'injected save failure'); END;"
+        ).unwrap();
+        assert!(ProviderService::update(&state, app.clone(), None, edited.clone()).is_err());
+        assert_eq!(
+            fs::read_to_string(dsh_config::profile_path("desktop")).unwrap(),
+            native
+        );
+        assert_eq!(
+            state
+                .db
+                .get_provider_by_id("route", &app)
+                .unwrap()
+                .unwrap()
+                .settings_config["options"]["apiKey"],
+            "key-route"
+        );
+        state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER reject_dsh_edit")
+            .unwrap();
+        // Creation must still reject a native collision while aggregation is active.
+        let mut committed = false;
+        assert!(dsh_config::save_and_commit(
+            "route",
+            Some(edited.settings_config.clone()),
+            true,
+            || {
+                committed = true;
+                Ok(())
+            }
+        )
+        .is_err());
+        assert!(!committed);
+        // The display profile has no direct copy; disagreement between the other
+        // profiles must still be detected before an explicit edit removes them.
+        let headless = dsh_config::profile_path("headless");
+        fs::create_dir_all(headless.parent().unwrap()).unwrap();
+        let external = native.replace("example.test", "external.test");
+        fs::write(&headless, &external).unwrap();
+        assert!(ProviderService::update(&state, app.clone(), None, edited.clone()).is_err());
+        assert_eq!(fs::read_to_string(&headless).unwrap(), external);
+        fs::write(&headless, &native).unwrap();
+        ProviderService::update(&state, app.clone(), None, edited).unwrap();
+        let saved = ProviderService::refresh(&state, app.clone()).unwrap();
+        assert_eq!(
+            saved["route"].settings_config["options"]["apiKey"],
+            "rotated-key"
+        );
+        assert!(saved["route"].settings_config["models"]
+            .get("new-model")
+            .is_some());
+        assert!(dsh_config::get_providers().unwrap().is_empty());
+        exit(&state, &app).await.unwrap();
+        let restored = dsh_config::get_providers().unwrap();
+        assert_eq!(restored["route"]["options"]["apiKey"], "rotated-key");
+        assert!(restored["route"]["models"].get("new-model").is_some());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn dsh_aggregation_preserves_native_model_and_provider_extensions() {
+        use crate::dsh_config;
+        let mut home = Home::new();
+        home.saved.push(("DSH_HOME", std::env::var_os("DSH_HOME")));
+        std::env::set_var("DSH_HOME", home.dir.path().join("dsh"));
+        let mut route = dsh_test_provider("route");
+        route.settings_config["options"]["headers"] = json!({"X-Custom":"value"});
+        route.settings_config["customExtension"] = json!({"keep":true});
+        route.settings_config["models"]["shared"] = json!({
+            "name":"Shared", "reasoningEfforts":{"off":null,"high":"high"},
+            "modalities":{"input":["text","image"]}, "limit":{"context":131072,"output":8192},
+            "customExtension":{"keep":true}
+        });
+        route.settings_config["models"]["plain"] = json!({"name":"Plain","reasoning":false});
+        dsh_config::set_provider("route", route.settings_config.clone()).unwrap();
+        let original = dsh_config::get_providers().unwrap();
+        let app = AppType::Dsh;
+        let state = state_with(app.clone(), &[route], "route").await;
+        enter_with_route(&state, &app, true, Some("route"))
+            .await
+            .unwrap();
+        exit(&state, &app).await.unwrap();
+        assert_eq!(dsh_config::get_providers().unwrap(), original);
     }
 
     fn claude(id: &str, url: &str, extra: Value) -> Provider {

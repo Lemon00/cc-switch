@@ -37,6 +37,18 @@ pub(super) enum Action {
     UpdateSkill(InstalledSkill),
     DeleteRepo(SkillRepo),
     Backup,
+    StackMember {
+        provider: Provider,
+        enabled: bool,
+    },
+    MoveStack {
+        members: Vec<String>,
+        provider_id: String,
+        up: bool,
+    },
+    AdoptCatalog,
+    CheckProvider(Provider),
+    FetchModels(Provider),
 }
 
 impl Action {
@@ -62,6 +74,10 @@ impl Action {
             Self::InstallSkill(_) => "下载并安装技能",
             Self::UpdateSkill(_) => "更新技能",
             Self::Backup => "创建数据库备份",
+            Self::StackMember { .. } | Self::MoveStack { .. } => "更新聚合成员",
+            Self::AdoptCatalog => "更新聚合模型目录",
+            Self::CheckProvider(_) => "测试供应商连通性",
+            Self::FetchModels(_) => "获取供应商模型列表",
         }
     }
 }
@@ -141,6 +157,123 @@ pub(super) fn execute(action: Action, state: &AppState, app: &AppType) -> Result
         Action::Refresh => {
             reload_settings()?;
             "已刷新".into()
+        }
+        Action::CheckProvider(provider) => {
+            same(
+                &call!(state.db.get_provider_by_id(&provider.id, app)),
+                &provider,
+            )?;
+            let text = super::provider_tools::check(&provider, app)?;
+            return Ok(Effect {
+                message: text.clone(),
+                discovered: None,
+                view: Some((format!("{} · 连通性测试", provider.name), text)),
+            });
+        }
+        Action::FetchModels(provider) => {
+            same(
+                &call!(state.db.get_provider_by_id(&provider.id, app)),
+                &provider,
+            )?;
+            let text = super::provider_tools::models(&provider, app)?;
+            return Ok(Effect {
+                message: text.clone(),
+                discovered: None,
+                view: Some((format!("{} · 可用模型", provider.name), text)),
+            });
+        }
+        Action::StackMember { provider, enabled } => {
+            let _guard = super::super::lock_proxy_control(
+                &super::super::app_dir().join("cli-control.lock"),
+            )?;
+            same(
+                &call!(state.db.get_provider_by_id(&provider.id, app)),
+                &provider,
+            )?;
+            let notice =
+                cc_switch_core::block_on(cc_switch_core::mode::controller::set_stack_member(
+                    state,
+                    app,
+                    &provider.id,
+                    enabled,
+                ))
+                .map_err(|e| {
+                    if e.partial {
+                        format!("部分配置已写入，请刷新后重试以完成同步：{}", e.message)
+                    } else {
+                        e.message
+                    }
+                })?;
+            format!(
+                "{}聚合成员：{}{}",
+                if enabled { "已加入" } else { "已移出" },
+                provider.name,
+                notice
+                    .map(|n| format!("\n{}", super::proxy::notice_text(n)))
+                    .unwrap_or_default()
+            )
+        }
+        Action::MoveStack {
+            mut members,
+            provider_id,
+            up,
+        } => {
+            let _guard = super::super::lock_proxy_control(
+                &super::super::app_dir().join("cli-control.lock"),
+            )?;
+            let current = cc_switch_core::mode::controller::stack_views(state, app)?;
+            if current
+                .members
+                .iter()
+                .map(|m| &m.provider_id)
+                .ne(members.iter())
+            {
+                return Err("聚合成员已被其他窗口修改，请刷新后重试".into());
+            }
+            let index = members
+                .iter()
+                .position(|id| id == &provider_id)
+                .ok_or("请先将供应商加入聚合")?;
+            let next = if up {
+                index.saturating_sub(1)
+            } else {
+                (index + 1).min(members.len() - 1)
+            };
+            members.swap(index, next);
+            let updates = members
+                .into_iter()
+                .enumerate()
+                .map(
+                    |(sort_index, id)| cc_switch_core::services::ProviderSortUpdate {
+                        id,
+                        sort_index,
+                    },
+                )
+                .collect();
+            call!(ProviderService::update_sort_order(
+                state,
+                app.clone(),
+                updates
+            ));
+            cc_switch_core::block_on(cc_switch_core::mode::controller::sync_stack_order(
+                state, app,
+            ))
+            .map_err(|e| format!("排序已保存，但聚合目录更新失败，请重试排序：{e}"))?;
+            "聚合成员顺序已更新（与供应商排序共用）".into()
+        }
+        Action::AdoptCatalog => {
+            let _guard = super::super::lock_proxy_control(
+                &super::super::app_dir().join("cli-control.lock"),
+            )?;
+            let notice = cc_switch_core::block_on(
+                cc_switch_core::mode::controller::adopt_codex_stack_catalog(state),
+            )?;
+            format!(
+                "已采用聚合模型目录；已运行的 Codex 请重启{}",
+                notice
+                    .map(|n| format!("\n{}", super::proxy::notice_text(n)))
+                    .unwrap_or_default()
+            )
         }
         Action::SaveProvider(draft) => {
             draft.save(state)?;

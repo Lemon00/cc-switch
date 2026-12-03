@@ -88,6 +88,7 @@ fn help() -> String {
         "    # 其余可选项：--effort-value-mode passthrough|low_high|deepseek|openrouter|zen",
         "    #             --output-format auto|reasoning_content|reasoning|reasoning_details|think_tags",
         "  cc-switch-cli --app codex proxy show",
+        "  cc-switch-cli --app codex proxy mode direct|route|aggregation [provider-id]  # 切换直连 / 路由 / 聚合模式",
         "  cc-switch-cli --app codex proxy enable    # 启动后台代理，并按当前路由重写客户端配置（含模型目录）",
         "  cc-switch-cli --app codex proxy disable   # 停止后台代理，并把客户端配置指回直连",
         "  cc-switch-cli --app codex proxy usage [on|off]  # 默认 off，仅对本 CLI 代理生效",
@@ -964,6 +965,8 @@ fn validate_command_args(args: &[String]) -> Result<(), String> {
         | ["proxy", "show" | "enable" | "disable" | "usage" | "log"] => Ok(()),
         ["proxy", command] if *command == PROXY_DAEMON_CMD => Ok(()),
         ["proxy", "usage" | "log", "on" | "off"] => Ok(()),
+        ["proxy", "mode", "direct" | "route" | "aggregation"]
+        | ["proxy", "mode", "route" | "aggregation", _] => Ok(()),
         ["launch", _, ..] => parse_launch_flags(&args[2..]).map(|_| ()),
         ["agy", "launch", _, ..] => parse_launch_flags(&args[3..]).map(|_| ()),
         ["use", _, flags @ ..] | ["provider", "switch", _, flags @ ..]
@@ -1076,10 +1079,9 @@ fn cmd_switch(state: &AppState, app: AppType, id: &str, attach: bool) {
     }
 }
 
-/// 代理端口上是不是已经有人在服务。GUI 内嵌的代理和本 CLI 的守护进程用同一个端口，
-/// 只看 pid 文件会漏掉「GUI 正在跑」这种情况，进而拉起一个抢同一端口的守护进程
-/// （bind 失败，切换刚成功就报一串启动失败）。
-fn proxy_port_serving(rt: &tokio::runtime::Runtime, state: &AppState) -> bool {
+/// Detect any occupied listener, including unrelated programs. This is only an
+/// occupancy check; attaching clients requires `ProxyService::listener_ready`.
+fn proxy_port_in_use(rt: &tokio::runtime::Runtime, state: &AppState) -> bool {
     let Ok(cfg) = rt.block_on(state.proxy_service.get_config()) else {
         return false;
     };
@@ -1087,8 +1089,9 @@ fn proxy_port_serving(rt: &tokio::runtime::Runtime, state: &AppState) -> bool {
         return false;
     }
     let host = match cfg.listen_address.trim() {
-        "" | "0.0.0.0" | "::" | "[::]" => "127.0.0.1",
-        other => other,
+        "" | "0.0.0.0" => "127.0.0.1",
+        "::" | "[::]" => "::1",
+        other => other.trim_start_matches('[').trim_end_matches(']'),
     };
     let Ok(addrs) = (host, cfg.listen_port).to_socket_addrs() else {
         return false;
@@ -1096,6 +1099,29 @@ fn proxy_port_serving(rt: &tokio::runtime::Runtime, state: &AppState) -> bool {
     addrs
         .into_iter()
         .any(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok())
+}
+
+fn ensure_proxy_ready(
+    rt: &tokio::runtime::Runtime,
+    state: &AppState,
+    app: &AppType,
+) -> Result<(), String> {
+    if rt.block_on(state.proxy_service.listener_ready())? {
+        return Ok(());
+    }
+    if proxy_port_in_use(rt, state) {
+        return Err(
+            "配置端口已被占用，但未通过 CC Switch 代理状态检查；请检查占用程序或代理状态".into(),
+        );
+    }
+    if running_proxy_pid().is_some() {
+        return Err("CLI 代理进程存在，但配置端口未就绪；请先停止代理，再启动".into());
+    }
+    start_proxy_daemon(app, proxy_log_enabled())?;
+    if !rt.block_on(state.proxy_service.listener_ready())? {
+        return Err("后台代理已启动，但未通过 CC Switch 代理状态检查；请检查代理状态".into());
+    }
+    Ok(())
 }
 
 /// 路由 / 聚合模式下，CC Switch 没运行时客户端文件是分离回直连的那一份：切换供应商只落定
@@ -1121,14 +1147,7 @@ fn ensure_client_live(state: &AppState, app: &AppType) -> Result<(), String> {
             return Err(format!("建运行时失败，客户端配置未更新: {e}"));
         }
     };
-    if running_proxy_pid().is_none() && !proxy_port_serving(&rt, state) {
-        match start_proxy_daemon(app, proxy_log_enabled()) {
-            Ok(pid) => println!("后台代理已启动（pid {pid}）"),
-            Err(e) => {
-                return Err(format!("拉起后台代理失败，客户端配置未更新: {e}"));
-            }
-        }
-    }
+    ensure_proxy_ready(&rt, state, app)?;
     // 已接上时客户端文件本来就指着代理，只差代理在跑。
     if attached {
         return Ok(());
@@ -1400,8 +1419,72 @@ fn cmd_agy_launch(state: &AppState, id: &str, args: &[String]) {
     }
 }
 
+fn set_proxy_mode(
+    state: &AppState,
+    app: &AppType,
+    mode: &str,
+    route: Option<&str>,
+) -> Result<(), String> {
+    if *app != AppType::Codex {
+        return Err("CLI 模式切换只适用于 codex；agy 不走代理".into());
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    if mode == "direct" {
+        return rt.block_on(cc_switch_core::mode::controller::exit(state, app));
+    }
+    if !matches!(mode, "route" | "aggregation") {
+        return Err("模式必须为 direct / route / aggregation".into());
+    }
+    let view = cc_switch_core::mode::controller::app_mode_view(state, app)?;
+    // An omitted route may outlive its provider after returning to direct mode.
+    // Only that remembered selection may fall back; explicit IDs remain strict.
+    let remembered_route = match view.route_provider_id.as_deref() {
+        Some(id) if route.is_none() => state
+            .db
+            .get_provider_by_id(id, app)
+            .map_err(|e| e.to_string())?
+            .map(|_| id),
+        _ => None,
+    };
+    let route = route
+        .or(remembered_route)
+        .or(view.direct_provider_id.as_deref())
+        .ok_or("请先添加并选择一个供应商")?;
+    state
+        .db
+        .get_provider_by_id(route, app)
+        .map_err(|e| e.to_string())?
+        .ok_or("路由供应商已不存在，请刷新后重新选择")?;
+    ensure_proxy_ready(&rt, state, app)?;
+    rt.block_on(cc_switch_core::mode::controller::enter_files_with_route(
+        state,
+        app,
+        mode == "aggregation",
+        Some(route),
+    ))
+}
+
 fn cmd_proxy(state: &AppState, app: AppType, args: &[String]) {
     match args.first().map(|s| s.as_str()) {
+        Some("mode") => {
+            let mode = args[1].as_str();
+            set_proxy_mode(state, &app, mode, args.get(2).map(String::as_str))
+                .unwrap_or_else(|e| err(&e));
+            println!(
+                "已切换到{}模式",
+                match mode {
+                    "direct" => "直连",
+                    "route" => "路由",
+                    _ => "聚合",
+                }
+            );
+            if mode != "direct" {
+                println!("后台代理已就绪，客户端配置已更新；已运行的 Codex 请重启以加载模型目录");
+            }
+        }
         Some("show") => {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1420,10 +1503,15 @@ fn cmd_proxy(state: &AppState, app: AppType, args: &[String]) {
                             "  后台状态: {}",
                             match running_proxy_pid() {
                                 Some(pid) => format!("运行中（pid {pid}）"),
-                                None if proxy_port_serving(&rt, state) => format!(
-                                    "{}:{} 已在服务（通常是 GUI 在跑，本 CLI 没拉起守护进程）",
-                                    cfg.listen_address, cfg.listen_port
-                                ),
+                                None if rt
+                                    .block_on(state.proxy_service.listener_ready())
+                                    .unwrap_or(false) =>
+                                    format!(
+                                        "{}:{} 已在服务（通常是 GUI 在跑，本 CLI 没拉起守护进程）",
+                                        cfg.listen_address, cfg.listen_port
+                                    ),
+                                None if proxy_port_in_use(&rt, state) =>
+                                    "端口被占用，但未通过 CC Switch 代理状态检查".to_string(),
                                 None => "未运行".to_string(),
                             }
                         );
@@ -1569,6 +1657,9 @@ mod tests {
         for args in [
             vec!["proxy", "usage", "onn"],
             vec!["proxy", "disable", "--typo"],
+            vec!["proxy", "mode", "typo"],
+            vec!["proxy", "mode", "direct", "provider"],
+            vec!["proxy", "mode", "aggregation", "id", "extra"],
             vec!["provider", "list", "extra"],
             vec!["launch", "id", "--exce"],
             vec!["tui", "extra"],
@@ -1582,6 +1673,9 @@ mod tests {
             vec!["proxy", "usage"],
             vec!["tui"],
             vec!["proxy", "usage", "on"],
+            vec!["proxy", "mode", "direct"],
+            vec!["proxy", "mode", "route", "id"],
+            vec!["proxy", "mode", "aggregation"],
             vec!["use", "id", "--no-attach"],
             vec!["launch", "id", "--", "--exec"],
         ] {

@@ -5,6 +5,8 @@ mod editor;
 mod form;
 mod keymap;
 mod provider;
+mod provider_tools;
+mod proxy;
 mod settings;
 #[cfg(test)]
 mod tests;
@@ -54,6 +56,7 @@ struct App {
     app_index: usize,
     providers: Vec<Provider>,
     selected: usize,
+    selection_after_refresh: Option<String>,
     current: String,
     page: Page,
     nav_index: usize,
@@ -92,6 +95,7 @@ impl App {
             app_index,
             providers: vec![],
             selected: 0,
+            selection_after_refresh: None,
             current: String::new(),
             page: Page::Home,
             nav_index: 0,
@@ -207,6 +211,28 @@ impl App {
                 || id.to_lowercase().contains(&query)
         };
         match self.page {
+            Page::Aggregation => {
+                if self.app() != AppType::Codex {
+                    return vec![];
+                }
+                let mut indexes: Vec<_> = self
+                    .providers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| matches(&p.name, &p.id))
+                    .map(|(i, _)| i)
+                    .collect();
+                if let Some(stack) = &self.data.stack {
+                    indexes.sort_by_key(|&i| {
+                        stack
+                            .members
+                            .iter()
+                            .position(|m| m.provider_id == self.providers[i].id)
+                            .unwrap_or(usize::MAX)
+                    });
+                }
+                indexes
+            }
             Page::Providers => self
                 .providers
                 .iter()
@@ -393,7 +419,8 @@ impl App {
                     if field.toggle {
                         field.value = (field.value != "true").to_string();
                     } else {
-                        self.editor = Some(TextEditor::new(&field.value, field.multiline, false));
+                        self.editor =
+                            Some(TextEditor::new(&field.value, field.multiline, field.secret));
                         self.status.clear();
                     }
                 }
@@ -449,6 +476,7 @@ impl App {
             KeyCode::Esc if matches!(self.page, Page::Discover | Page::Repos) => {
                 return self.go(Page::Skills)
             }
+            KeyCode::Esc if self.page == Page::Aggregation => return self.go(Page::Proxy),
             KeyCode::Esc => {
                 self.nav_focus = true;
                 return Ok(());
@@ -549,6 +577,31 @@ impl App {
                 return Ok(());
             }
             Providers => return self.go(Page::Providers),
+            Aggregation => return self.go(Page::Aggregation),
+            ProxyListener | ProxyParameters | OutboundProxy => {
+                self.form = Some(match intent {
+                    ProxyListener => proxy::listener(state)?,
+                    ProxyParameters => proxy::parameters(state, &self.app())?,
+                    _ => proxy::outbound(state)?,
+                });
+                return Ok(());
+            }
+            DirectMode | RouteMode | AggregateMode => {
+                let (mode, label) = match intent {
+                    DirectMode => ("direct", "直连"),
+                    RouteMode => ("route", "路由"),
+                    _ => ("aggregation", "聚合"),
+                };
+                self.confirm_action(
+                    format!("切换到{label}模式并更新 Codex 配置？路由 / 聚合会确保后台代理运行；切回直连保留聚合名单。"),
+                    Action::Cli(vec!["proxy".into(), "mode".into(), mode.into()]),
+                );
+                return Ok(());
+            }
+            AdoptCatalog => {
+                self.confirm_action("改用 CC Switch 生成的聚合模型目录？会清除当前供应商指定的其他 model_catalog_json 路径。", Action::AdoptCatalog);
+                return Ok(());
+            }
             Repos => return self.go(Page::Repos),
             Discover => {
                 self.go(Page::Discover)?;
@@ -600,6 +653,70 @@ impl App {
             _ => {}
         }
         match self.page {
+            Page::Aggregation => {
+                if let Some(index) = index {
+                    let provider = self.providers[index].clone();
+                    let stack = self
+                        .data
+                        .stack
+                        .as_ref()
+                        .ok_or("聚合状态尚未加载，请按 r 刷新")?;
+                    let member = stack.members.iter().find(|m| m.provider_id == provider.id);
+                    match intent {
+                        ToggleMember => {
+                            let enabled = member.is_none();
+                            self.confirm_action(
+                                format!(
+                                    "将「{}」{}聚合名单并更新模型目录？",
+                                    provider.name,
+                                    if enabled { "加入" } else { "移出" }
+                                ),
+                                Action::StackMember { provider, enabled },
+                            );
+                        }
+                        Activate => self.confirm_action(
+                            format!(
+                                "将「{}」设为聚合默认供应商，并进入聚合模式？",
+                                provider.name
+                            ),
+                            Action::Cli(vec![
+                                "proxy".into(),
+                                "mode".into(),
+                                "aggregation".into(),
+                                provider.id,
+                            ]),
+                        ),
+                        Edit => {
+                            self.viewer = Some(Viewer {
+                                title: format!("{} · 聚合模型", provider.name),
+                                text: member.map(|m| format!("供应商：{}\n账号模型数：{}\n默认供应商：{}\n\n发布的模型 ID：\n{}", provider.id, m.member_models, if m.route { "是" } else { "否" }, m.model_ids.join("\n")))
+                                    .unwrap_or_else(|| "此供应商尚未加入聚合，Space 加入".into()),
+                                scroll: 0,
+                            });
+                        }
+                        MoveUp | MoveDown => {
+                            if !self.filter.is_empty() {
+                                return Err("请先按 Esc 清除搜索，再调整成员顺序".into());
+                            }
+                            if member.is_none() {
+                                return Err("请先将供应商加入聚合".into());
+                            }
+                            let members = stack
+                                .members
+                                .iter()
+                                .map(|m| m.provider_id.clone())
+                                .collect();
+                            self.selection_after_refresh = Some(provider.id.clone());
+                            self.queue(Action::MoveStack {
+                                members,
+                                provider_id: provider.id,
+                                up: intent == MoveUp,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
             Page::Providers => match intent {
                 New => self.draft = Some(ProviderDraft::create(state, self.app(), None)?),
                 Import => {
@@ -609,6 +726,13 @@ impl App {
                     if let Some(index) = index {
                         let provider = self.providers[index].clone();
                         match intent {
+                            CheckProvider | FetchModels => {
+                                self.queue(if intent == CheckProvider {
+                                    Action::CheckProvider(provider)
+                                } else {
+                                    Action::FetchModels(provider)
+                                });
+                            }
                             Edit => {
                                 self.draft =
                                     Some(ProviderDraft::open(state, self.app(), &provider.id)?)
@@ -783,6 +907,15 @@ impl App {
             self.status.push('\n');
             self.status.push_str(&self.data.warnings.join("\n"));
             self.error = true;
+        }
+        if let Some(id) = self.selection_after_refresh.take() {
+            if let Some(index) = self
+                .visible()
+                .iter()
+                .position(|&i| self.providers[i].id == id)
+            {
+                self.selected = index;
+            }
         }
         self.selected = self.selected.min(self.visible().len().saturating_sub(1));
     }

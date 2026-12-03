@@ -1,5 +1,6 @@
 //! Core services only. GUI-only services stay in the GUI crate.
 
+pub mod agy_models;
 pub mod auto_sync;
 pub mod claude_account;
 pub mod codex_oauth_models;
@@ -20,6 +21,7 @@ pub mod session_usage;
 #[cfg(feature = "session-monitor")]
 pub mod session_usage_codex;
 pub mod skill;
+pub mod stream_check;
 pub mod subscription;
 pub mod subscription_agy;
 pub mod usage_cache;

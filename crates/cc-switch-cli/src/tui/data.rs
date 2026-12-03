@@ -16,6 +16,7 @@ pub(super) enum Page {
     Discover,
     Repos,
     Proxy,
+    Aggregation,
     Usage,
     Config,
     Settings,
@@ -43,7 +44,8 @@ impl Page {
             Self::Skills => "技能",
             Self::Discover => "技能 › 发现",
             Self::Repos => "技能 › 仓库",
-            Self::Proxy => "代理",
+            Self::Proxy => "代理与聚合",
+            Self::Aggregation => "代理 › 聚合成员",
             Self::Usage => "用量与日志",
             Self::Config => "配置与备份",
             Self::Settings => "CLI 设置",
@@ -51,6 +53,9 @@ impl Page {
     }
 
     pub fn nav_index(self) -> usize {
+        if self == Self::Aggregation {
+            return 5;
+        }
         Self::NAV.iter().position(|p| *p == self).unwrap_or(4)
     }
 
@@ -58,6 +63,7 @@ impl Page {
         matches!(
             self,
             Self::Providers
+                | Self::Aggregation
                 | Self::Mcp
                 | Self::Prompts
                 | Self::Skills
@@ -76,6 +82,8 @@ pub(super) struct Data {
     pub usage: Option<UsageSummary>,
     pub logs: Option<PaginatedLogs>,
     pub proxy: String,
+    pub mode: Option<cc_switch_core::mode::controller::AppModeView>,
+    pub stack: Option<cc_switch_core::mode::stack::StackView>,
     pub warnings: Vec<String>,
 }
 
@@ -151,6 +159,35 @@ impl Data {
             } else {
                 "Antigravity 使用独立启动配置，不经过 CLI 代理。".into()
             };
+        }
+        if *app == AppType::Codex && matches!(page, Page::Home | Page::Proxy | Page::Aggregation) {
+            load!(
+                mode,
+                "模式",
+                cc_switch_core::mode::controller::app_mode_view(state, app).map(Some)
+            );
+            load!(
+                stack,
+                "聚合",
+                if page == Page::Aggregation {
+                    cc_switch_core::block_on(
+                        cc_switch_core::mode::controller::stack_view_with_clients(state, app),
+                    )
+                } else {
+                    cc_switch_core::mode::controller::stack_views(state, app)
+                }
+                .map(Some)
+            );
+        }
+        if page == Page::Proxy {
+            match state.db.get_global_proxy_url() {
+                Ok(url) => data.proxy.push_str(if url.is_some() {
+                    "\n全局出站代理：已配置（o 编辑，F2 显示地址）"
+                } else {
+                    "\n全局出站代理：未配置（o 编辑）"
+                }),
+                Err(error) => data.warnings.push(format!("出站代理：{error}")),
+            }
         }
         data
     }

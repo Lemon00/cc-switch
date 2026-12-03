@@ -23,6 +23,19 @@ pub(super) enum Intent {
     PreviousPage,
     NextPage,
     Providers,
+    Aggregation,
+    DirectMode,
+    RouteMode,
+    AggregateMode,
+    ProxyListener,
+    ProxyParameters,
+    OutboundProxy,
+    ToggleMember,
+    MoveUp,
+    MoveDown,
+    AdoptCatalog,
+    CheckProvider,
+    FetchModels,
 }
 
 pub(super) struct Binding {
@@ -59,10 +72,15 @@ pub(super) fn bindings(page: Page, app: &AppType) -> Vec<Binding> {
                 Activate,
             );
             add(KeyCode::Char('e'), "e", "编辑", Edit);
+            add(KeyCode::Char('t'), "t", "连通性测试", CheckProvider);
+            add(KeyCode::Char('m'), "m", "获取模型", FetchModels);
             add(KeyCode::Char('a'), "a", "新增", New);
             add(KeyCode::Char('c'), "c", "复制", Copy);
             add(KeyCode::Char('d'), "d", "删除", Delete);
             add(KeyCode::Char('i'), "i", "导入本机", Import);
+            if *app == AppType::Codex {
+                add(KeyCode::Char('g'), "g", "聚合管理", Aggregation);
+            }
         }
         Page::Mcp | Page::Prompts => {
             add(KeyCode::Enter, "Enter", "编辑", Edit);
@@ -92,8 +110,27 @@ pub(super) fn bindings(page: Page, app: &AppType) -> Vec<Binding> {
             add(KeyCode::Char('f'), "f", "发现技能", Discover);
         }
         Page::Proxy if *app == AppType::Codex => {
+            add(KeyCode::Char('g'), "g", "聚合成员", Aggregation);
+            add(KeyCode::Char('a'), "a", "聚合模式", AggregateMode);
+            add(KeyCode::Char('t'), "t", "路由模式", RouteMode);
+            add(KeyCode::Char('d'), "d", "直连模式", DirectMode);
+            add(KeyCode::Char('e'), "e", "监听配置", ProxyListener);
+            add(KeyCode::Char('p'), "p", "请求参数", ProxyParameters);
+            add(KeyCode::Char('o'), "o", "出站代理", OutboundProxy);
             add(KeyCode::Char('s'), "s", "启动代理", StartProxy);
             add(KeyCode::Char('x'), "x", "停止代理", StopProxy);
+        }
+        Page::Proxy => add(KeyCode::Char('o'), "o", "全局出站代理", OutboundProxy),
+        Page::Aggregation if *app == AppType::Codex => {
+            add(KeyCode::Char(' '), "Space", "加入/移出", ToggleMember);
+            add(KeyCode::Enter, "Enter", "设为聚合默认", Activate);
+            add(KeyCode::Char('a'), "a", "聚合模式", AggregateMode);
+            add(KeyCode::Char('t'), "t", "路由模式", RouteMode);
+            add(KeyCode::Char('d'), "d", "直连模式", DirectMode);
+            add(KeyCode::Char('v'), "v", "模型详情", Edit);
+            add(KeyCode::Char('K'), "K", "成员上移", MoveUp);
+            add(KeyCode::Char('J'), "J", "成员下移", MoveDown);
+            add(KeyCode::Char('c'), "c", "采用聚合目录", AdoptCatalog);
         }
         Page::Usage => {
             add(KeyCode::Enter, "Enter", "请求详情", Edit);

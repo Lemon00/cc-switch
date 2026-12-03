@@ -40,6 +40,8 @@ pub(super) fn form(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
                         } else {
                             "○ 关闭".into()
                         }
+                    } else if f.secret && !f.value.is_empty() {
+                        "********".into()
                     } else if f.multiline {
                         format!("{} 行 · Enter 编辑", f.value.lines().count())
                     } else if f.value.is_empty() {
@@ -180,11 +182,12 @@ pub(super) fn help(app: &App) -> String {
     }
     text.push_str("\n导航\n  Tab / ← →  菜单与内容之间切换焦点\n  ↑ ↓ / j k  选择项目；Home / End 跳到首尾\n  1–9        直接打开对应页面\n  [ ]        切换应用\n  /          搜索名称或 ID；Enter 保留搜索，Esc 清除\n  !          查看完整操作结果\n  q / Ctrl+C 退出；未保存的修改需要确认\n\n编辑\n  ↑ ↓ / Tab  选择字段，Enter 编辑\n  单行 Enter、多行 Ctrl+S：应用字段到草稿\n  返回字段列表后 Ctrl+S：保存完整配置\n  Ctrl+U 清空字段；支持终端粘贴；API Key 默认隐藏，F2 显示\n  原始 JSON/TOML 可能包含凭据，仅在主动打开时显示\n\n");
     match app.page {
-        Page::Providers => text.push_str("Codex：Enter 切换供应商，e 编辑。新增第一家供应商可能成为当前供应商。TOML 的全局设置影响所有供应商，已有 Codex 进程需要重新启动。代理推理参数使用 codexChatReasoning JSON。\nAntigravity：Enter 暂时离开 TUI 并启动 agy，退出后返回。卡片只影响本次启动。\n"),
+        Page::Providers => text.push_str("Codex：Enter 切换供应商，e 编辑。新增第一家供应商可能成为当前供应商。TOML 的全局设置影响所有供应商，已有 Codex 进程需要重新启动。代理推理参数使用 codexChatReasoning JSON。\nAntigravity：Enter 暂时离开 TUI 并启动 agy，退出后返回。卡片只影响本次启动。\n\nt 测试地址连通性，显示响应头耗时、HTTP 状态和错误原因；不会发送模型生成请求。401 / 403 / 5xx 仍表示地址可达，不代表鉴权或模型可用。m 获取模型列表，Codex API 卡片请求模型接口；Antigravity 读取本机 agy models。官方 Codex 登录卡片请在 Codex 内查看账号模型。获取列表不会修改模型字段，返回后可按 e 编辑。\n"),
         Page::Mcp => text.push_str("MCP 连接配置支持 stdio（command、args、env）和 HTTP/SSE（type、url、headers）。新增默认停用；Space 仅切换当前应用。编辑保留其他应用开关，删除会从所有应用移除。\n"),
         Page::Prompts => text.push_str("提示词保存为模板，Space 启用或停用并同步当前应用的提示词文件。启用新模板会保留原生内容的备份。先停用才能删除。编辑时检测数据库及原生文件冲突。\n"),
         Page::Skills | Page::Discover | Page::Repos => text.push_str("技能：f 从启用的 GitHub 仓库发现，g 管理仓库，a 从本地 ZIP 安装。安装后启用于当前应用。Space 切换当前应用，s 同步，u 更新，d 从所有应用卸载。下载失败可按 ! 查看详情。\n"),
-        Page::Proxy | Page::Settings => text.push_str("代理起停复用 CLI 的 proxy enable / disable。只管理 CLI 自己启动的后台进程，不能停止桌面端的代理。用量记录和日志开关仅影响 CLI 后台代理，修改后需停止并重新启动。\n"),
+        Page::Proxy | Page::Aggregation => text.push_str("a 进入聚合、t 进入路由、d 恢复直连；进入代理模式前确保独立后台代理就绪，退出 TUI 后继续运行。s / x 启停 CLI 后台代理，x 分离客户端但保留模式与聚合名单；不会停止桌面端代理。\n\ng 打开聚合成员，Space 加入/移出，Enter 设为默认并进入聚合，v 查看模型 ID。默认成员需先换默认后才能移除。K / J 调整顺序（与供应商排序共用）；c 改用聚合模型目录。变更模型后已运行的 Codex 可能需要重启。\n\ne 编辑监听 IP/端口：先停止并分离客户端，再保存；p 编辑 Codex 重试与超时；o 编辑全局 HTTP/HTTPS/SOCKS5/SOCKS5H 出站代理，URL 默认隐藏，F2 显示，留空清除显式设置。出站代理影响全局请求，已运行的代理需重启。\n"),
+        Page::Settings => text.push_str("用量记录和日志开关仅影响 CLI 后台代理，修改后需停止并重新启动。代理页可配置监听地址、出站代理和请求参数，也可进入聚合管理。\n"),
         Page::Usage => text.push_str("按当前应用查询数据库已有用量及请求日志，每页 50 条，逗号/句号翻页。此入口不扫描客户端会话文件。记录开关在 CLI 设置中。\n"),
         Page::Config => text.push_str("b 使用核心 SQLite 一致性快照创建备份，位置在共享配置目录的 backups 下。\n"),
         _ => {}
