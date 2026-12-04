@@ -15,7 +15,25 @@ pnpm vitest run tests/components/DeepLinkImportDialog.test.tsx
 pnpm typecheck
 ```
 
-[vitest.config.ts](../vitest.config.ts) 收集 `src/` 与 `tests/` 中的 `*.test.*` 和 `*.spec.*`，默认使用 jsdom。[setupGlobals.ts](../tests/setupGlobals.ts) 和 [setupTests.ts](../tests/setupTests.ts) 准备环境；`tests/msw/tauriMocks.ts` 将 Tauri 调用接到测试用传输，MSW handlers 提供响应。组件测试并不启动真实 WebView。
+[vitest.config.ts](../vitest.config.ts) 保存公共配置，[vitest.workspace.ts](../vitest.workspace.ts) 将 `src/` 与 `tests/` 中的 `*.test.*` 和 `*.spec.*` 分为互不重叠的两组。`logic` 组使用 Node 环境，不加载浏览器和界面 mock；未匹配纯逻辑清单的测试进入 `ui` 组，使用 jsdom。[setupGlobals.ts](../tests/setupGlobals.ts) 和 [setupTests.ts](../tests/setupTests.ts) 为 `ui` 准备环境；`tests/msw/tauriMocks.ts` 将 Tauri 调用接到测试用传输，MSW handlers 提供响应。组件测试并不启动真实 WebView。
+
+| 场景                                   | 命令                                                                  | 验证范围                          |
+| -------------------------------------- | --------------------------------------------------------------------- | --------------------------------- |
+| 一批修改完成、测试公共配置变更或发布前 | `pnpm test:unit`                                                      | 两组全部用例                      |
+| 只检查纯逻辑组                         | `pnpm test:unit:logic`                                                | workspace 清单内的纯逻辑测试      |
+| 只检查界面与浏览器相关组               | `pnpm test:unit:ui`                                                   | 其余组件、hook、接口及集成测试    |
+| 修改已知源文件后的快速反馈             | `pnpm test:unit:related src/utils/deepClone.ts`                       | Vitest 根据导入关系找到的关联测试 |
+| 反复修改同一模块                       | `pnpm test:unit:watch tests/components/DeepLinkImportDialog.test.tsx` | 指定文件的监听与重跑              |
+
+开发中先跑相关用例和受影响模块，一批修改完成后再做完整回归。`related` 依赖可分析的导入关系，不能保证发现动态路径、字符串引用或跨语言依赖；修改公共测试初始化、配置、共享夹具、依赖版本或无法明确影响范围时，应运行完整前端回归。没有匹配到关联测试时不能据此认定验证通过。
+
+关联测试会包含间接调用方；像 `deepClone` 这样的公共函数可能关联很多界面文件，不保证筛选后很小。已知对应测试时优先传明确的文件或目录，需要仅检查某组时可显式追加 `--project logic` 或 `--project ui`，并说明这属于部分验证。
+
+新增纯逻辑测试时核对 workspace 的匹配范围；需要 `window`、DOM、浏览器存储或公共 Tauri mock 的测试必须留在 `ui` 组，不能只依据 `.ts` 后缀判断。新增项目或调整分组后，核对完整运行收集到的文件和用例，避免重复执行或漏跑。公共配置不放项目专用的 `include` / `setupFiles` 数组，防止配置继承时数组追加导致组间混入。
+
+测试使用 Vitest 内置 esbuild 的自动 JSX 转换，不加载生产构建的 React 插件；生产构建配置保持独立。保留进程池与测试隔离，默认最多 2 个 worker，避免 DOM 密集测试在本机高并发下争抢资源；不同机器可通过 CLI 覆盖，例如 `pnpm test:unit --maxWorkers=4 --minWorkers=1`，调整前后须实测速度与稳定性。首次优化的基准、验证范围及限制见 [测试提速记录](analysis/test-performance-2026-12-04.md)。
+
+测量时顺序执行候选配置，不同时运行其他测试或重型编译。日常验证也避免重复启动全量任务；资源竞争既可能拖慢执行，也可能让本来能通过的异步用例超时。
 
 异步读取的回归应覆盖迟到结果、应用切换、卸载、失败后重试和写入后刷新；使用真实 QueryClient 的测试可验证缓存失效与取消行为，而不只断言 mock 被调用。
 
@@ -56,6 +74,14 @@ cargo test --locked --manifest-path crates/cc-switch-cli/Cargo.toml --test outbo
 涉及进程环境、全局设置缓存或共享目录的 Rust 用例使用串行执行。测试夹具必须创建自身依赖的配置、应用安装目录并恢复环境；例如深链接夹具显式写入默认设置，Antigravity MCP 落盘用例先创建隔离安装目录。缺失文件应留给专门的失败场景测试，不应靠真实用户配置补齐。不要为运行测试修改 shell 的 `HOME` 或 `USERPROFILE`；需要改变这些变量的用例由自身 guard 管理。
 
 GNU 宿主工具链和 DLL/清单问题见 [Windows GNU 构建](windows-gnu-build.md)。共享 `CARGO_TARGET_DIR` 时 Cargo 会等待其他任务的构建锁；不要并发启动重复编译，也不要删除正在使用的锁文件。
+
+### Rust 的日常反馈与耗时诊断
+
+- 日常修改优先选 crate、测试目标和过滤器；例如仅检查 core 的 Codex 配置时，使用 `cargo test --manifest-path crates/cc-switch-core/Cargo.toml --lib codex_config:: -- --test-threads=1`。仍须先设置隔离的 `CC_SWITCH_TEST_HOME`。
+- 合并一次修改内的相关过滤器，避免每修一个小问题就反复启动完整编译和全量测试。一批修改完成后按受影响层级运行完整回归。
+- 分开记录 Cargo 的 `Finished ... in` 构建耗时与 `test result ... finished in` 执行耗时。测试过滤器减少运行用例，但不保证减少对应测试目标的编译工作。
+- 重用稳定的构建目录、工具链、feature 和编译参数；不要为了每次验证新建构建目录或清理缓存。测试数据目录保持隔离，与可复用的编译缓存分开。
+- 保留共享环境、全局缓存和目录相关用例的串行约束。只有在夹具隔离得到验证后，才考虑单独给独立用例增加并发。
 
 ## 模块 13：托盘、深链接与平台集成
 

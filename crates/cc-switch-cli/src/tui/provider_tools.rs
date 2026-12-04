@@ -1,5 +1,5 @@
 use cc_switch_core::provider::Provider;
-use cc_switch_core::proxy::providers::{CodexAdapter, ProviderAdapter};
+use cc_switch_core::proxy::providers::{ClaudeAdapter, CodexAdapter, ProviderAdapter};
 use cc_switch_core::services::model_fetch::{self, FetchedModel};
 use cc_switch_core::services::stream_check::{HealthStatus, StreamCheckConfig, StreamCheckService};
 use cc_switch_core::AppType;
@@ -22,12 +22,24 @@ fn redact_credentials(provider: &Provider, error: &str) -> String {
         .map(|a| a.api_key.as_str())
         .into_iter()
         .collect();
+    let settings = provider_settings(provider);
     secrets.extend(
-        provider
-            .settings_config
-            .pointer("/env/GEMINI_API_KEY")
-            .and_then(|v| v.as_str()),
+        [
+            "/env/GEMINI_API_KEY",
+            "/env/ANTHROPIC_AUTH_TOKEN",
+            "/env/ANTHROPIC_API_KEY",
+            "/env/OPENROUTER_API_KEY",
+            "/options/apiKey",
+            "/settings/apiKey",
+        ]
+        .into_iter()
+        .filter_map(|path| settings.pointer(path).and_then(|value| value.as_str())),
     );
+    for path in ["/headers", "/options/headers"] {
+        if let Some(headers) = settings.pointer(path).and_then(|value| value.as_object()) {
+            secrets.extend(headers.values().filter_map(|value| value.as_str()));
+        }
+    }
     if let Some(headers) = provider
         .meta
         .as_ref()
@@ -54,7 +66,14 @@ pub(super) fn check(provider: &Provider, app: &AppType) -> Result<String, String
         app,
         provider,
         &StreamCheckConfig::default(),
-        None,
+        if *app == AppType::Dsh {
+            provider_settings(provider)
+                .pointer("/options/baseURL")
+                .and_then(|value| value.as_str())
+                .map(str::to_owned)
+        } else {
+            None
+        },
     ))
     .map_err(|e| safe_error(provider, &e.to_string()))?;
     let label = match result.status {
@@ -73,6 +92,16 @@ pub(super) fn check(provider: &Provider, app: &AppType) -> Result<String, String
     }
 }
 
+fn provider_settings(provider: &Provider) -> &serde_json::Value {
+    cc_switch_core::opencode_config::provider_fragment(
+        &provider.id,
+        &provider.settings_config,
+        provider.opencode_config_format(),
+    )
+    .map(|(settings, _)| settings)
+    .unwrap_or(&provider.settings_config)
+}
+
 async fn fetch(provider: &Provider, app: &AppType) -> Result<Vec<FetchedModel>, String> {
     if *app == AppType::Agy {
         let field = |path| {
@@ -89,41 +118,137 @@ async fn fetch(provider: &Provider, app: &AppType) -> Result<Vec<FetchedModel>, 
         .await;
     }
     if is_official(provider, app) {
-        return Err("Codex 官方登录卡片的模型由 Codex 账号管理，请在 Codex 中查看；此入口获取 API 供应商模型".into());
+        return Err(format!(
+            "{} 官方登录卡片的模型由账号管理，请在客户端中查看；此入口获取 API 供应商模型",
+            if *app == AppType::Codex {
+                "Codex"
+            } else {
+                app.as_str()
+            }
+        ));
     }
-    let adapter = CodexAdapter::new();
-    let base_url = adapter
-        .extract_base_url(provider)
-        .map_err(|e| e.to_string())?;
-    let auth = adapter.extract_auth(provider);
-    let api_key = auth
-        .as_ref()
-        .map(|a| a.api_key.as_str())
-        .unwrap_or_default();
+    let settings = provider_settings(provider);
+    let native_opencode = *app == AppType::OpenCode
+        && cc_switch_core::opencode_config::provider_format(
+            settings,
+            provider.opencode_config_format(),
+        ) == cc_switch_core::provider::OpenCodeConfigFormat::V2;
+    let (base_url, api_key) = if app.is_additive_mode() {
+        let options = settings.get(if native_opencode {
+            "settings"
+        } else {
+            "options"
+        });
+        let field = |key| {
+            options
+                .and_then(|options| options.get(key))
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let base_url = field("baseURL");
+        if base_url.trim().is_empty() {
+            return Err(
+                "请先配置供应商的 API 地址，再获取远端模型；已声明的模型可在模型配置 JSON 中查看"
+                    .into(),
+            );
+        }
+        (base_url, field("apiKey"))
+    } else {
+        let adapter: Box<dyn ProviderAdapter> = if *app == AppType::Claude {
+            Box::new(ClaudeAdapter::new())
+        } else {
+            Box::new(CodexAdapter::new())
+        };
+        let base_url = adapter
+            .extract_base_url(provider)
+            .map_err(|error| error.to_string())?;
+        let api_key = adapter
+            .extract_auth(provider)
+            .map(|auth| auth.api_key)
+            .unwrap_or_default();
+        (base_url, api_key)
+    };
     let meta = provider.meta.as_ref();
-    let format = match meta.and_then(|m| m.api_format.as_deref()) {
+    let declared_format = if *app == AppType::Claude {
+        Some(cc_switch_core::proxy::providers::get_claude_api_format(
+            provider,
+        ))
+    } else {
+        meta.and_then(|m| m.api_format.as_deref()).or_else(|| {
+            settings
+                .get("package")
+                .or_else(|| settings.get("npm"))
+                .or_else(|| settings.get("api"))
+                .and_then(|value| value.as_str())
+        })
+    };
+    let format = match declared_format {
         Some("gemini_native" | "@ai-sdk/google" | "google-generative-ai") => {
             Some("google-generative-ai")
         }
+        Some("anthropic" | "anthropic-messages" | "@ai-sdk/anthropic") => {
+            Some("anthropic-messages")
+        }
+        None if *app == AppType::Claude => Some("anthropic-messages"),
         _ => None,
     };
-    let headers: Option<BTreeMap<String, String>> = meta
-        .and_then(|m| m.local_proxy_request_overrides.as_ref())
-        .map(|overrides| {
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    if format == Some("anthropic-messages") {
+        headers.insert("anthropic-version".into(), "2023-06-01".into());
+    }
+    if *app == AppType::Claude {
+        let adapter = ClaudeAdapter::new();
+        if let Some(auth) = adapter.extract_auth(provider) {
+            for (name, value) in adapter
+                .get_auth_headers(&auth)
+                .map_err(|error| error.to_string())?
+            {
+                headers.insert(
+                    name.to_string(),
+                    value
+                        .to_str()
+                        .map_err(|error| error.to_string())?
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    if app.is_additive_mode() {
+        let path = if native_opencode {
+            "/headers"
+        } else {
+            "/options/headers"
+        };
+        if let Some(native_headers) = settings.pointer(path).and_then(|value| value.as_object()) {
+            headers.extend(native_headers.iter().filter_map(|(name, value)| {
+                value
+                    .as_str()
+                    .map(|value| (name.trim().to_ascii_lowercase(), value.to_owned()))
+            }));
+        }
+    }
+    // HTTP names are case-insensitive; explicit overrides win over native headers.
+    if let Some(overrides) = meta.and_then(|m| m.local_proxy_request_overrides.as_ref()) {
+        headers.extend(
             overrides
                 .headers
                 .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect()
-        });
+                .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.clone())),
+        );
+    }
     model_fetch::fetch_models(
         &base_url,
-        api_key,
+        if *app == AppType::Claude {
+            ""
+        } else {
+            &api_key
+        },
         meta.and_then(|m| m.is_full_url).unwrap_or(false),
         None,
         meta.and_then(|m| m.custom_user_agent_header().ok().flatten()),
         format,
-        headers.as_ref(),
+        Some(&headers),
     )
     .await
 }
@@ -274,6 +399,161 @@ mod tests {
         assert!(models(&provider, &AppType::Codex)
             .unwrap_err()
             .contains("Codex"));
+    }
+
+    #[test]
+    fn additional_apps_use_native_endpoints_credentials_and_model_protocols() {
+        for app in [AppType::Claude, AppType::OpenCode, AppType::Dsh] {
+            let (base, worker) = serve("200 OK", r#"{"data":[{"id":"native-model"}]}"#);
+            let settings = match app {
+                AppType::Claude => {
+                    json!({"env":{"ANTHROPIC_BASE_URL":base,"ANTHROPIC_API_KEY":"native-secret"}})
+                }
+                AppType::OpenCode => {
+                    json!({"package":"@ai-sdk/openai-compatible","settings":{"baseURL":base,"apiKey":"native-secret"}})
+                }
+                _ => {
+                    json!({"api":"openai-responses","options":{"baseURL":base,"apiKey":"native-secret"}})
+                }
+            };
+            let provider = Provider::with_id("native".into(), "Native".into(), settings, None);
+            assert!(models(&provider, &app).unwrap().contains("native-model"));
+            let request = worker.join().unwrap().to_lowercase();
+            assert!(
+                request.starts_with("get /v1/models http/1.1"),
+                "{app}: {request}"
+            );
+            assert!(
+                request.contains(if app == AppType::Claude {
+                    "x-api-key: native-secret"
+                } else {
+                    "authorization: bearer native-secret"
+                }),
+                "{app}: {request}"
+            );
+            assert!(
+                !safe_error(&provider, "request native-secret failed").contains("native-secret")
+            );
+            let (base, worker) = serve("403 Forbidden", "{}");
+            let mut provider = provider;
+            match app {
+                AppType::Claude => {
+                    provider.settings_config["env"]["ANTHROPIC_BASE_URL"] = json!(base)
+                }
+                AppType::OpenCode => provider.settings_config["settings"]["baseURL"] = json!(base),
+                _ => provider.settings_config["options"]["baseURL"] = json!(base),
+            }
+            assert!(check(&provider, &app).unwrap().contains("403"));
+            assert!(!worker.join().unwrap().contains("native-secret"));
+        }
+    }
+
+    #[test]
+    fn additive_model_discovery_preserves_native_headers_overrides_and_redaction() {
+        for (app, native) in [
+            (AppType::OpenCode, true),
+            (AppType::OpenCode, false),
+            (AppType::Dsh, false),
+        ] {
+            for overridden in [false, true] {
+                let make_provider = |base: &str| {
+                    let headers = json!({
+                        "Authorization":"Bearer native-header-secret",
+                        "x-tenant":"native-tenant-secret",
+                        "User-Agent":"native-client"
+                    });
+                    let options = json!({
+                        "baseURL":base,
+                        "apiKey":if overridden { "unused-api-key" } else { "" }
+                    });
+                    let settings = if native {
+                        json!({"package":"@ai-sdk/openai-compatible","settings":options,"headers":headers})
+                    } else {
+                        let mut options = options;
+                        options["headers"] = headers;
+                        if app == AppType::OpenCode {
+                            json!({"npm":"@ai-sdk/openai-compatible","options":options})
+                        } else {
+                            json!({"api":"openai-responses","options":options})
+                        }
+                    };
+                    let mut provider =
+                        Provider::with_id("native".into(), "Native".into(), settings, None);
+                    if overridden {
+                        provider.meta = Some(
+                            serde_json::from_value(json!({
+                                "localProxyRequestOverrides":{"headers":{
+                                    "AUTHORIZATION":"Bearer override-header-secret",
+                                    "X-Tenant":"override-tenant-secret"
+                                }}
+                            }))
+                            .unwrap(),
+                        );
+                    }
+                    provider
+                };
+                let (base, worker) = serve(
+                    "200 OK",
+                    r#"{"data":[{"id":"native-model","owned_by":"native-tenant-secret"}]}"#,
+                );
+                let text = models(&make_provider(&base), &app).unwrap();
+                assert!(text.contains("native-model"));
+                assert!(!text.contains("native-tenant-secret"));
+                let request = worker.join().unwrap().to_lowercase();
+                assert!(request.starts_with("get /v1/models http/1.1"));
+                assert!(
+                    request.contains(if overridden {
+                        "authorization: bearer override-header-secret"
+                    } else {
+                        "authorization: bearer native-header-secret"
+                    }),
+                    "{app}: {request}"
+                );
+                assert!(
+                    request.contains(if overridden {
+                        "x-tenant: override-tenant-secret"
+                    } else {
+                        "x-tenant: native-tenant-secret"
+                    }),
+                    "{app}: {request}"
+                );
+                assert_eq!(request.matches("authorization:").count(), 1);
+                assert_eq!(request.matches("x-tenant:").count(), 1);
+                assert!(request.contains("user-agent: native-client"));
+                assert!(!request.contains("unused-api-key"));
+                let (base, worker) = serve(
+                    "401 Unauthorized",
+                    "Bearer native-header-secret native-tenant-secret Bearer override-header-secret override-tenant-secret",
+                );
+                let error = models(&make_provider(&base), &app).unwrap_err();
+                worker.join().unwrap();
+                assert!(error.contains("401"));
+                assert!(!error.contains("native-header-secret"));
+                assert!(!error.contains("native-tenant-secret"));
+                if overridden {
+                    assert!(!error.contains("override-header-secret"));
+                    assert!(!error.contains("override-tenant-secret"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn claude_token_models_use_native_bearer_auth() {
+        let (base, worker) = serve("200 OK", r#"{"data":[{"id":"claude-model"}]}"#);
+        let provider = Provider::with_id(
+            "claude".into(),
+            "Claude".into(),
+            json!({"env":{"ANTHROPIC_BASE_URL":base,"ANTHROPIC_AUTH_TOKEN":"bearer-secret"}}),
+            None,
+        );
+        assert!(models(&provider, &AppType::Claude)
+            .unwrap()
+            .contains("claude-model"));
+        let request = worker.join().unwrap().to_lowercase();
+        assert!(request.contains("authorization: bearer bearer-secret"));
+        assert!(request.contains("anthropic-version: 2023-06-01"));
+        assert!(!request.contains("x-api-key:"));
     }
 
     #[test]

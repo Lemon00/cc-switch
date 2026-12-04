@@ -1,3 +1,10 @@
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { APP_DISPLAY_NAME, AppGlyph } from "@/components/shell/AppGlyph";
 import { AppPageHeader } from "@/components/shell/AppPageHeader";
 import { Button } from "@/components/ui/button";
@@ -54,6 +61,7 @@ import {
   getSessionKey,
   groupSessionsByProject,
   groupSessionsByTime,
+  isArchivedSession,
   isSessionAppId,
   SESSION_APP_IDS,
   SESSION_SOURCE_PATHS,
@@ -67,6 +75,7 @@ const GROUP_MODE_STORAGE_KEY = "cc-switch.sessionManager.groupMode";
 // 换了新键：旧的 collapsedProjects 记的是「收起了哪些」，语义相反，直接弃用。
 const EXPANDED_STORAGE_KEY = "cc-switch.sessionManager.expandedProjects";
 type AppFilter = SessionAppId | "all";
+type ArchiveFilter = "all" | "archived" | "unarchived";
 type GroupMode = "time" | "project";
 type DeleteSource = "row" | "reader" | "bar";
 const readGroupMode = (): GroupMode => {
@@ -142,6 +151,8 @@ export function SessionManagerPage({
     isSessionAppId(appId) ? appId : "claude",
   );
   const [query, setQuery] = useState("");
+  const [archiveFilter, setArchiveFilter] = useState<ArchiveFilter>("all");
+  const activeArchiveFilter = appFilter === "codex" ? archiveFilter : "all";
   const [groupMode, setGroupMode] = useState<GroupMode>(readGroupMode);
   const [expanded, setExpanded] = useState<Set<string>>(readExpanded);
   const [readerKey, setReaderKey] = useState<string | null>(null);
@@ -196,6 +207,18 @@ export function SessionManagerPage({
       ),
     [sessions, availableApps],
   );
+  const archiveScopedSessions = useMemo(
+    () =>
+      activeArchiveFilter === "all"
+        ? scopedSessions
+        : scopedSessions.filter(
+            (session) =>
+              session.providerId === "codex" &&
+              isArchivedSession(session) ===
+                (activeArchiveFilter === "archived"),
+          ),
+    [scopedSessions, activeArchiveFilter],
+  );
   const counts = useMemo(() => {
     const map = new Map<string, number>();
     scopedSessions.forEach((session) =>
@@ -212,7 +235,7 @@ export function SessionManagerPage({
     [availableApps, counts],
   );
   const { search: searchSessions } = useSessionSearch({
-    sessions: scopedSessions,
+    sessions: archiveScopedSessions,
     providerFilter: appFilter,
   });
   const trimmedQuery = query.trim();
@@ -277,12 +300,12 @@ export function SessionManagerPage({
   const isDeleting = deleteSessionMutation.isPending || isBatchDeleting;
   // 选择里去掉已经不存在的会话
   useEffect(() => {
-    const valid = new Set(sessions.map(getSessionKey));
+    const valid = new Set(archiveScopedSessions.map(getSessionKey));
     setSelectedKeys((current) => {
       const next = new Set([...current].filter((key) => valid.has(key)));
       return next.size === current.size ? current : next;
     });
-  }, [sessions]);
+  }, [archiveScopedSessions]);
   const terminalName = useMemo(() => {
     if (!isMac()) return null;
     const value = settings?.preferredTerminal || "terminal";
@@ -403,11 +426,11 @@ export function SessionManagerPage({
   };
   const selectedSessions = useMemo(
     () =>
-      sessions.filter(
+      archiveScopedSessions.filter(
         (session) =>
           selectedKeys.has(getSessionKey(session)) && canDeleteSession(session),
       ),
-    [sessions, selectedKeys],
+    [archiveScopedSessions, selectedKeys],
   );
   const matchKeys = useMemo(
     () => new Set(matches.map(getSessionKey)),
@@ -573,6 +596,11 @@ export function SessionManagerPage({
   const appName = (app: string) =>
     isSessionAppId(app) ? APP_DISPLAY_NAME[app] : app;
   const showAppIcon = appFilter === "all";
+  const archiveLabels = {
+    all: t("sessionManager.allArchiveStates", { defaultValue: "全部状态" }),
+    archived: t("sessionManager.archived", { defaultValue: "已归档" }),
+    unarchived: t("sessionManager.unarchived", { defaultValue: "未归档" }),
+  };
   const totalCount = scopedSessions.length;
   const currentCount =
     appFilter === "all" ? totalCount : (counts.get(appFilter) ?? 0);
@@ -858,6 +886,17 @@ export function SessionManagerPage({
         />
       );
     }
+    if (activeArchiveFilter !== "all") {
+      return (
+        <EmptyState
+          title={t("sessionManager.noArchiveMatches", {
+            defaultValue: "没有符合此归档状态的会话",
+          })}
+          action={archiveLabels.all}
+          onAction={() => setArchiveFilter("all")}
+        />
+      );
+    }
     return (
       <EmptyState
         title={
@@ -1009,7 +1048,7 @@ export function SessionManagerPage({
             readerSession && "hidden",
           )}
         >
-          <div className="flex shrink-0 items-center gap-2 px-6 pt-3.5">
+          <div className="flex shrink-0 flex-wrap items-center gap-2 px-6 pt-3.5">
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button
@@ -1096,7 +1135,7 @@ export function SessionManagerPage({
               </DropdownMenuContent>
             </DropdownMenu>
 
-            <div className="relative min-w-0 flex-1">
+            <div className="relative min-w-32 flex-1">
               <SearchField
                 id="session-search"
                 ref={searchRef}
@@ -1122,6 +1161,33 @@ export function SessionManagerPage({
                   : ""}
               </span>
             </div>
+
+            {appFilter === "codex" && (
+              <Select
+                value={archiveFilter}
+                onValueChange={(value: ArchiveFilter) =>
+                  setArchiveFilter(value)
+                }
+              >
+                <SelectTrigger
+                  aria-label={t("sessionManager.archiveStatus", {
+                    defaultValue: "归档状态",
+                  })}
+                  className="h-8 w-auto max-w-48 gap-2"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {(["all", "archived", "unarchived"] as const).map(
+                    (status) => (
+                      <SelectItem key={status} value={status}>
+                        {archiveLabels[status]}
+                      </SelectItem>
+                    ),
+                  )}
+                </SelectContent>
+              </Select>
+            )}
 
             <SegmentedControl<GroupMode>
               aria-label={t("sessionManager.groupBy", {
@@ -1175,7 +1241,10 @@ export function SessionManagerPage({
                 className={linkButton}
                 onClick={() =>
                   setSelectedKeys((current) => {
-                    const next = new Set(current);
+                    const next =
+                      activeArchiveFilter === "all"
+                        ? new Set(current)
+                        : new Set<string>();
                     matches
                       .filter(canDeleteSession)
                       .forEach((session) => next.add(getSessionKey(session)));
@@ -1326,6 +1395,15 @@ export function SessionManagerPage({
 
       <SessionDeleteDialog
         targets={deleteTargets}
+        archiveSelection={
+          appFilter === "codex" && deleteSourceRef.current === "bar"
+            ? {
+                status: archiveLabels[activeArchiveFilter],
+                query: trimmedQuery,
+                hiddenCount: hiddenSelected,
+              }
+            : undefined
+        }
         pending={isDeleting}
         onConfirm={() => void handleDeleteConfirm()}
         onCancel={cancelDelete}

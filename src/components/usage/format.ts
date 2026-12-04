@@ -39,6 +39,7 @@ export const DISPLAY_CURRENCIES = [
   "JPY",
   "TWD",
   "TRY",
+  "THB",
 ] as const;
 export type DisplayCurrency = (typeof DISPLAY_CURRENCIES)[number];
 /**
@@ -48,7 +49,7 @@ export type DisplayCurrency = (typeof DISPLAY_CURRENCIES)[number];
 export const DEFAULT_EXCHANGE_RATES: Record<
   Exclude<DisplayCurrency, "USD">,
   number
-> = { CNY: 6.8, EUR: 0.87, JPY: 158, TWD: 32, TRY: 48 };
+> = { CNY: 6.8, EUR: 0.87, JPY: 158, TWD: 32, TRY: 48, THB: 33.5 };
 /** 汇率来源：自动获取（每日更新）或手动填写 */
 export const RATE_SOURCES = ["auto", "manual"] as const;
 export type RateSource = (typeof RATE_SOURCES)[number];
@@ -142,6 +143,7 @@ const CURRENCY_SYMBOL: Record<DisplayCurrency, string> = {
   JPY: "¥",
   TWD: "NT$",
   TRY: "₺",
+  THB: "฿",
 };
 /** 日元面额大（1 美元约 158 日元），同一处少显示两位小数：$0.0012 → ¥0.19 */
 const FEWER_DIGITS: Partial<Record<DisplayCurrency, number>> = { JPY: 2 };

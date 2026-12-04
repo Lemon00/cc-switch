@@ -12,11 +12,18 @@ use crate::services::subscription::SubscriptionQuota;
 
 #[derive(Default)]
 pub struct UsageCache {
+    agy_query: tokio::sync::Mutex<Option<NativeQuotaQuery>>,
     subscription: RwLock<Subscriptions>,
     codex_oauth: RwLock<HashMap<String, SubscriptionQuota>>,
     /// 绑了账号的 Claude 官方卡，按授权中心的账号 id 存（和 Codex 托管账号一样不进应用级缓存）
     claude_account: RwLock<HashMap<String, SubscriptionQuota>>,
     script: RwLock<Scripts>,
+}
+
+pub struct NativeQuotaQuery {
+    pub identity: String,
+    pub at: std::time::Instant,
+    pub result: Result<SubscriptionQuota, String>,
 }
 
 #[derive(Default)]
@@ -104,6 +111,23 @@ impl Drop for SubscriptionIdentityChange<'_> {
     }
 }
 impl UsageCache {
+    pub fn subscription_generation(&self, app: &AppType) -> u64 {
+        self.subscription
+            .read()
+            .ok()
+            .and_then(|state| state.apps.get(app).map(|slot| slot.invalid_through))
+            .unwrap_or_default()
+    }
+
+    pub fn accepts_subscription(&self, app: &AppType, ticket: u64) -> bool {
+        self.subscription
+            .read()
+            .is_ok_and(|state| state.accepts(app, ticket))
+    }
+    pub fn agy_query_cache(&self) -> &tokio::sync::Mutex<Option<NativeQuotaQuery>> {
+        &self.agy_query
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -143,7 +167,7 @@ impl UsageCache {
         let Some(slot) = w.apps.get_mut(app) else {
             return SubscriptionPublication::Invalidated;
         };
-        if ticket <= slot.invalid_through {
+        if ticket <= slot.invalid_through || slot.writers != 0 {
             return SubscriptionPublication::Invalidated;
         }
         if let Some((revision, newer)) = &slot.cached {

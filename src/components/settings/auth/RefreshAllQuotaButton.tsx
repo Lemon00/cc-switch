@@ -1,3 +1,4 @@
+import { requestAgyQuotaRefresh } from "@/lib/query/subscription";
 import { DSH_ACCOUNT_STATUS_KEY } from "@/lib/query/dshAccount";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -33,12 +34,18 @@ export function RefreshAllQuotaButton() {
       variant="quiet"
       size="regular"
       disabled={fetching}
-      onClick={() =>
+      onClick={() => {
+        for (const query of queryClient
+          .getQueryCache()
+          .findAll({ queryKey: ["agy_oauth", "quota"], type: "active" })) {
+          const id = query.queryKey[2];
+          if (typeof id === "string") requestAgyQuotaRefresh(queryClient, id);
+        }
         void queryClient.refetchQueries({
           type: "active",
           predicate: isAccountQuotaQuery,
-        })
-      }
+        });
+      }}
     >
       <RefreshCw
         className={cn("h-4 w-4", fetching && "motion-safe:animate-spin")}

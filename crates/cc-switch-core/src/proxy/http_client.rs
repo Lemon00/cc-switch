@@ -6,11 +6,13 @@
 use reqwest::Client;
 use std::env;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 /// 全局 HTTP 客户端实例
 static CLIENT_CONFIG_LOCK: Mutex<()> = Mutex::new(());
+static CLIENT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 static GLOBAL_CLIENT: OnceLock<RwLock<Client>> = OnceLock::new();
 
@@ -191,6 +193,7 @@ pub fn apply_proxy(proxy_url: Option<&str>) -> Result<(), String> {
         .get_or_init(|| RwLock::new(None))
         .write()
         .map_err(|_| "HTTP proxy URL lock poisoned")? = effective_url.map(str::to_owned);
+    CLIENT_GENERATION.fetch_add(1, Ordering::Relaxed);
     log::info!(
         "[GlobalProxy] Configured: {}",
         effective_url
@@ -422,6 +425,33 @@ pub fn forwarding_snapshot(url: &str) -> Result<(Option<String>, Client), String
         .lock()
         .map_err(|_| "HTTP configuration lock poisoned")?;
     Ok((get_current_proxy_url(), no_redirect_locked()?))
+}
+
+/// Build a forwarding candidate using the current system proxy snapshot.
+/// Keep the existing pools until a refused connection succeeds with this one.
+pub(crate) fn system_proxy_candidate() -> Option<(Client, u64)> {
+    let _guard = CLIENT_CONFIG_LOCK.lock().ok()?;
+    if get_current_proxy_url().is_some() {
+        return None;
+    }
+    let generation = CLIENT_GENERATION.load(Ordering::Relaxed);
+    Some((build_no_redirect_client(None).ok()?, generation))
+}
+
+pub(crate) fn adopt_system_proxy_candidate(candidate: Client, generation: u64) {
+    let Ok(_guard) = CLIENT_CONFIG_LOCK.lock() else {
+        return;
+    };
+    if get_current_proxy_url().is_some() || CLIENT_GENERATION.load(Ordering::Relaxed) != generation
+    {
+        return;
+    }
+    // This pool carries custom authentication headers, so the candidate must
+    // retain the forwarding client's no-redirect policy.
+    if set_or_replace_client(&NO_REDIRECT_CLIENT, candidate).is_ok() {
+        CLIENT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        log::info!("[GlobalProxy] Refreshed system proxy for forwarding");
+    }
 }
 
 /// 只走 https 的客户端（跳转到 http 直接报错），代理设置与全局客户端一致。

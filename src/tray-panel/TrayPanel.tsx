@@ -55,9 +55,9 @@ type Tab = "config" | "usage";
 const TAB_KEY = "cc-switch-tray-tab";
 /** 主界面保存语言用的键 */
 const LANGUAGE_KEY = "language";
-const MAIN_MAX_HEIGHT = 620;
 /** 使用固定画布时，窗口在一次弹出里的最大高度 */
 const CANVAS_MAX_HEIGHT = 760;
+const MAIN_MAX_HEIGHT = CANVAS_MAX_HEIGHT;
 /** 分开摆时窗口四周留的透明边距，给卡片的阴影（系统窗口阴影已关掉） */
 const SHADOW_MARGIN = 16;
 const SUB_MAX_HEIGHT = 540;

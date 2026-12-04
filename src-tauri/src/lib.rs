@@ -31,6 +31,8 @@ mod lifecycle;
 mod lightweight;
 #[cfg(target_os = "linux")]
 mod linux_fix;
+#[cfg(target_os = "linux")]
+mod linux_window_geometry;
 pub use cc_switch_core::live;
 
 pub use cc_switch_core::mcp;
@@ -413,6 +415,15 @@ pub fn run() {
         });
     }
 
+    #[cfg(target_os = "linux")]
+    {
+        builder = builder.plugin(linux_window_geometry::init());
+    }
+    let window_state = tauri_plugin_window_state::Builder::default()
+        .with_state_flags(window_state_flags())
+        .with_denylist(&[tray_panel::PANEL_LABEL]);
+    #[cfg(target_os = "linux")]
+    let window_state = window_state.skip_initial_state("main");
     let builder = builder
         // 注册 deep-link 插件（处理 macOS AppleEvent 和其他平台的深链接）
         .plugin(tauri_plugin_deep_link::init())
@@ -473,12 +484,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_store::Builder::new().build())
-        .plugin(
-            tauri_plugin_window_state::Builder::default()
-                .with_state_flags(window_state_flags())
-                .with_denylist(&[tray_panel::PANEL_LABEL])
-                .build(),
-        )
+        .plugin(window_state.build())
         .setup(|app| {
             let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -596,6 +602,7 @@ pub fn run() {
             commands::ensure_codex_official_provider,
             commands::get_claude_config_status,
             commands::get_config_status,
+            commands::get_agy_desktop_status,
             commands::get_claude_code_config_path,
             commands::get_config_dir,
             commands::open_config_folder,
@@ -929,6 +936,11 @@ pub fn run() {
             commands::auth_logout,
             commands::agy_account_is_running,
             commands::agy_account_quota,
+            commands::agy_account_last_quota,
+            commands::agy_account_import_current,
+            commands::agy_account_open_login_terminal,
+            commands::agy_account_open_desktop,
+            commands::agy_account_submit_paste,
             commands::claude_account_submit_paste,
             commands::get_claude_account_quota,
             commands::get_claude_default_plan,
@@ -1067,6 +1079,9 @@ pub async fn run_exit_cleanup_once(app_handle: &tauri::AppHandle) {
     let result = EXIT_CLEANUP_COORD
         .get_or_init(lifecycle::ExitCleanup::default)
         .try_run(async {
+            if let Some(agy) = app_handle.try_state::<AgyAccountState>() {
+                agy.0.abandon_pending_logins().await;
+            }
             if let Some(state) = app_handle.try_state::<store::AppState>() {
                 let detached = crate::mode::controller::detach_all_checked(state.inner()).await;
                 finish_exit_tombstones().await;
@@ -1094,6 +1109,9 @@ async fn prepare_directory_restart(
             permits =
                 Some(crate::mode::controller::prepare_directory_restart(state.inner()).await?);
             startup::stop_background_jobs();
+            if let Some(agy) = app.try_state::<AgyAccountState>() {
+                agy.0.abandon_pending_logins().await;
+            }
             finish_exit_tombstones().await;
             Ok::<(), String>(())
         })
@@ -1483,12 +1501,17 @@ fn classify_exit_request(code: Option<i32>) -> ExitRequestAction {
 // ============================================================
 
 fn window_state_flags() -> StateFlags {
-    StateFlags::POSITION | StateFlags::SIZE | StateFlags::MAXIMIZED
+    let flags = StateFlags::POSITION | StateFlags::MAXIMIZED;
+    #[cfg(not(target_os = "linux"))]
+    let flags = flags | StateFlags::SIZE;
+    flags
 }
 
 /// 当前应用的退出路径会拦截 `ExitRequested` 并最终直接 `std::process::exit(0)`，
 /// 这里需要在真正结束进程前手动落盘，避免 window-state 插件的默认退出钩子被绕过。
 pub fn save_window_state_before_exit(app_handle: &tauri::AppHandle) {
+    #[cfg(target_os = "linux")]
+    linux_window_geometry::save(app_handle);
     if let Err(err) = app_handle.save_window_state(window_state_flags()) {
         log::error!("退出前保存窗口状态失败: {err}");
     } else {

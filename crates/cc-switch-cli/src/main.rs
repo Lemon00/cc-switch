@@ -102,7 +102,7 @@ fn help() -> String {
         "  cc-switch-cli --app agy launch <id> --exec -- --model foo  # 透传额外 agy 参数",
         "",
         "通用:",
-        "  cc-switch-cli [--app codex|agy] tui  # 供应商、MCP、提示词、技能、代理与用量管理",
+        "  cc-switch-cli [--app claude|codex|opencode|dsh|agy] tui  # TUI 独立白名单，默认开放五种应用",
         "  cc-switch-cli version / --version / -V",
         "  cc-switch-cli config path",
     ]
@@ -463,8 +463,8 @@ fn wait_for_daemon_ready(
 /// 在代理就绪后接上、在代理停掉后分离。这样常驻进程不必写用户配置，也避免父进程
 /// 和守护进程同时 attach。开库放在起/停之后，配置接入或分离失败时返回非零退出码。
 fn cmd_proxy_control(app: AppType, action: &str) {
-    if app != AppType::Codex {
-        err("proxy enable / disable 只适用于 codex；agy 不走代理");
+    if !app.supports_local_proxy() {
+        err("当前应用不支持本地路由服务");
     }
     if action == "enable" {
         if let Some(pid) = running_proxy_pid() {
@@ -545,7 +545,15 @@ fn cmd_proxy_control(app: AppType, action: &str) {
                 .build()
             {
                 Ok(rt) => {
-                    match rt.block_on(cc_switch_core::mode::controller::detach_app(&state, &app)) {
+                    let detached = if rt
+                        .block_on(state.proxy_service.listener_ready())
+                        .unwrap_or(false)
+                    {
+                        rt.block_on(cc_switch_core::mode::controller::detach_app(&state, &app))
+                    } else {
+                        rt.block_on(cc_switch_core::mode::controller::detach_all_checked(&state))
+                    };
+                    match detached {
                         Ok(()) => println!("客户端配置已分离（指回直连）"),
                         Err(e) => err(&format!("客户端配置分离失败: {e}")),
                     }
@@ -721,17 +729,7 @@ fn try_open_state() -> Result<Arc<AppState>, String> {
 }
 
 fn parse_app(args: &[String]) -> (AppType, Vec<String>) {
-    // P4：应用选择配置化。文件缺失/解析失败时 load_whitelist 仍回退默认，
-    // 但显式写空的列表不再被悄悄替换（见 frontend_apps::load_whitelist）。
-    let whitelist = frontend_apps::load_whitelist("cli");
-    if whitelist.is_empty() {
-        err(&format!(
-            "CLI 应用白名单为空：{} 的 cli 一项里没有可识别的应用名",
-            frontend_apps::whitelist_path().display()
-        ));
-    }
-    // 默认应用取白名单第一项（默认配置下就是 codex）。
-    let mut app = whitelist[0].clone();
+    let mut selected = None;
     let mut rest: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -747,23 +745,65 @@ fn parse_app(args: &[String]) -> (AppType, Vec<String>) {
                 .unwrap_or_else(|| err("--app 后面要跟应用名"));
             let parsed = frontend_apps::parse_app_name(v)
                 .unwrap_or_else(|| err(&format!("不支持的应用名 {v}")));
-            if !whitelist.contains(&parsed) {
-                let allowed = whitelist
-                    .iter()
-                    .map(|a| a.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                err(&format!(
-                    "应用 {} 不在 CLI 白名单里（{} 的 cli 一项），当前允许：{allowed}",
-                    parsed.as_str(),
-                    frontend_apps::whitelist_path().display()
-                ));
-            }
-            app = parsed;
+            selected = Some(parsed);
             i += 2;
         } else {
             rest.push(args[i].clone());
             i += 1;
+        }
+    }
+    let frontend = if matches!(
+        rest.first().map(String::as_str),
+        Some("tui" | "__tui-action")
+    ) {
+        "tui"
+    } else {
+        "cli"
+    };
+    let daemon = rest
+        .iter()
+        .map(String::as_str)
+        .eq(["proxy", PROXY_DAEMON_CMD]);
+    let whitelist = if daemon {
+        AppType::all()
+            .filter(AppType::supports_local_proxy)
+            .collect()
+    } else {
+        frontend_apps::load_whitelist(frontend)
+    };
+    let Some(default) = whitelist.first() else {
+        err(&format!(
+            "{} 应用白名单为空：{} 的 {frontend} 一项里没有可识别的应用名",
+            frontend.to_uppercase(),
+            frontend_apps::whitelist_path().display()
+        ));
+    };
+    let app = selected.unwrap_or_else(|| default.clone());
+    if !whitelist.contains(&app) {
+        let allowed = whitelist
+            .iter()
+            .map(AppType::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        err(&format!(
+            "应用 {} 不在 {} 白名单里（{} 的 {frontend} 一项），当前允许：{allowed}",
+            app.as_str(),
+            frontend.to_uppercase(),
+            frontend_apps::whitelist_path().display()
+        ));
+    }
+    if rest.first().map(String::as_str) == Some("__tui-action") {
+        rest.remove(0);
+        let operation: Vec<_> = rest.iter().map(String::as_str).collect();
+        if !matches!(
+            operation.as_slice(),
+            ["provider", "switch", _]
+                | ["proxy", "show" | "enable" | "disable"]
+                | ["proxy", "mode", "direct" | "route" | "aggregation"]
+                | ["proxy", "mode", "route" | "aggregation", _]
+                | ["launch", _, "--exec"]
+        ) {
+            err("无效的 TUI 操作");
         }
     }
     (app, rest)
@@ -880,7 +920,7 @@ fn main() {
     match args[0].as_str() {
         "provider" => cmd_provider(&state, app, &args[1..]),
         "use" => {
-            if app != AppType::Codex {
+            if app == AppType::Agy {
                 err("agy 不支持 switch：卡片只作用于它打开的终端，请用 `agy launch <id>`");
             }
             let id = args
@@ -1027,7 +1067,7 @@ fn cmd_provider(state: &AppState, app: AppType, args: &[String]) {
             }
         }
         Some("switch") => {
-            if app != AppType::Codex {
+            if app == AppType::Agy {
                 err("agy 不支持 switch：卡片只作用于它打开的终端，请用 `agy launch <id>`");
             }
             let id = args
@@ -1154,7 +1194,8 @@ fn ensure_client_live(state: &AppState, app: &AppType) -> Result<(), String> {
     }
     match rt.block_on(cc_switch_core::mode::controller::attach_files(state, app)) {
         Ok(()) => println!(
-            "已接上代理：config.toml 与 cc-switch-model-catalog.json 已按当前路由 / 聚合重写"
+            "已接上代理：{} 客户端配置已按当前路由 / 聚合更新",
+            app.as_str()
         ),
         Err(e) => return Err(format!("接上客户端配置失败: {e}")),
     }
@@ -1425,8 +1466,8 @@ fn set_proxy_mode(
     mode: &str,
     route: Option<&str>,
 ) -> Result<(), String> {
-    if *app != AppType::Codex {
-        return Err("CLI 模式切换只适用于 codex；agy 不走代理".into());
+    if !app.has_route_mode() {
+        return Err("当前应用不支持本地路由模式".into());
     }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1482,7 +1523,7 @@ fn cmd_proxy(state: &AppState, app: AppType, args: &[String]) {
                 }
             );
             if mode != "direct" {
-                println!("后台代理已就绪，客户端配置已更新；已运行的 Codex 请重启以加载模型目录");
+                println!("后台代理已就绪，客户端配置已更新；请重启已运行的客户端以加载新配置");
             }
         }
         Some("show") => {
@@ -1495,7 +1536,7 @@ fn cmd_proxy(state: &AppState, app: AppType, args: &[String]) {
                         println!("代理配置（数据库当前值）:");
                         println!("  监听: {}:{}", cfg.listen_address, cfg.listen_port);
                         println!(
-                            "  应用: {}（本 CLI 的 codex 代理由 proxy enable 后台运行；agy 不走代理）",
+                            "  应用: {}（监听端口由接入应用共享，供应商与路由按应用独立）",
                             app.as_str()
                         );
                         // GUI 内嵌的代理也占同一个端口，只看 pid 文件会误报“未运行”。
@@ -1578,8 +1619,8 @@ fn run_proxy_daemon(state: &AppState, app: AppType) {
             .map(|config| config.to_level_filter())
             .unwrap_or(log::LevelFilter::Info),
     );
-    if app != AppType::Codex {
-        err("后台代理只适用于 codex；agy 不走代理，请用 agy launch");
+    if !app.supports_local_proxy() {
+        err("当前应用不支持本地路由服务");
     }
     let pid = std::process::id();
 
@@ -1595,7 +1636,7 @@ fn run_proxy_daemon(state: &AppState, app: AppType) {
         cc_switch_core::services::s3_auto_sync::S3AutoSync,
     >(state.db.clone(), event_sink);
     println!(
-        "启动 codex 后台代理（pid {pid}；用量记录: {}，仅对本进程生效）",
+        "启动共享本地路由服务（pid {pid}；用量记录: {}，仅对本进程生效）",
         if enabled { "开" } else { "关" }
     );
     let rt = match tokio::runtime::Builder::new_multi_thread()

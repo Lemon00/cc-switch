@@ -39,7 +39,17 @@ pub(crate) struct Summary {
 
 impl Summary {
     pub fn new(provider: &Provider, app: &AppType) -> Self {
-        let settings = &provider.settings_config;
+        let settings = if *app == AppType::OpenCode {
+            cc_switch_core::opencode_config::provider_fragment(
+                &provider.id,
+                &provider.settings_config,
+                provider.opencode_config_format(),
+            )
+            .map(|(settings, _)| settings)
+            .unwrap_or(&provider.settings_config)
+        } else {
+            &provider.settings_config
+        };
         let (endpoint, model) = if *app == AppType::Codex {
             let config = settings
                 .get("config")
@@ -69,6 +79,41 @@ impl Summary {
                 .unwrap_or("")
                 .to_owned();
             (endpoint, model)
+        } else if *app == AppType::Claude {
+            (
+                settings
+                    .pointer("/env/ANTHROPIC_BASE_URL")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+                settings
+                    .pointer("/env/ANTHROPIC_MODEL")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        } else if app.is_additive_mode() {
+            let native = *app == AppType::OpenCode
+                && cc_switch_core::opencode_config::provider_format(
+                    settings,
+                    provider.opencode_config_format(),
+                ) == cc_switch_core::provider::OpenCodeConfigFormat::V2;
+            (
+                settings
+                    .pointer(if native {
+                        "/settings/baseURL"
+                    } else {
+                        "/options/baseURL"
+                    })
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+                settings
+                    .get("models")
+                    .and_then(|value| value.as_object())
+                    .map(|models| models.keys().cloned().collect::<Vec<_>>().join(", "))
+                    .unwrap_or_default(),
+            )
         } else {
             (
                 settings
@@ -94,12 +139,20 @@ impl Summary {
         } else {
             // An address can itself contain credentials; never display those
             // in a passive summary. The explicit editor still has the original.
-            let secrets: Vec<_> = ["/auth/OPENAI_API_KEY", "/env/GEMINI_API_KEY"]
-                .iter()
-                .filter_map(|path| settings.pointer(path).and_then(|v| v.as_str()))
-                .filter(|v| !v.is_empty())
-                .map(str::to_owned)
-                .collect();
+            let secrets: Vec<_> = [
+                "/auth/OPENAI_API_KEY",
+                "/env/GEMINI_API_KEY",
+                "/env/ANTHROPIC_AUTH_TOKEN",
+                "/env/ANTHROPIC_API_KEY",
+                "/env/OPENROUTER_API_KEY",
+                "/settings/apiKey",
+                "/options/apiKey",
+            ]
+            .iter()
+            .filter_map(|path| settings.pointer(path).and_then(|v| v.as_str()))
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .collect();
             cc_switch_core::redact_url_for_log_with_secrets(endpoint.trim(), &secrets)
         };
         Self {

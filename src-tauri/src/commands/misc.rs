@@ -1538,7 +1538,7 @@ fn claude_terminal_launch(
     provider_name: &str,
     drops: &crate::services::provider::SwitchDrops,
 ) -> Result<ProviderLaunch, String> {
-    let config_file = unique_temp_path(&format!("claude_{provider_id}"), "json");
+    let config_file = unique_temp_path(&format!("claude_{}", provider_id), "json");
     write_claude_config(&config_file, env_vars, provider_name, drops)?;
     let config_name = config_file
         .file_name()
@@ -7039,3 +7039,10 @@ mod tests {
         assert_eq!(unc_env.as_deref(), Some(r"\\server\共享\repo"));
     }
 }
+
+#[path = "native_login_terminal.rs"]
+mod native_login_terminal;
+#[cfg(windows)]
+pub(crate) use native_login_terminal::launch_terminal_command_with_exit_file;
+#[cfg(not(windows))]
+pub(crate) use native_login_terminal::launch_terminal_running_with_exit_file;

@@ -1,10 +1,15 @@
-import { render, screen, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render as rtlRender, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AgyOAuthSection } from "@/components/providers/forms/AgyOAuthSection";
 const mocks = vi.hoisted(() => ({
   useManagedAuth: vi.fn(),
   openExternal: vi.fn(),
+  importCurrent: vi.fn(),
+  submitPaste: vi.fn(),
+  openDesktop: vi.fn(),
+  openTerminal: vi.fn(),
 }));
 vi.mock("@/components/providers/forms/hooks/useManagedAuth", () => ({
   useManagedAuth: mocks.useManagedAuth,
@@ -24,6 +29,13 @@ vi.mock("@/lib/api", async (importOriginal) => {
   return {
     ...actual,
     settingsApi: { ...actual.settingsApi, openExternal: mocks.openExternal },
+    authApi: {
+      ...actual.authApi,
+      agyAccountImportCurrent: mocks.importCurrent,
+      agyAccountSubmitPaste: mocks.submitPaste,
+      agyAccountOpenDesktop: mocks.openDesktop,
+      agyAccountOpenLoginTerminal: mocks.openTerminal,
+    },
   };
 });
 const baseAuth = () => ({
@@ -58,6 +70,12 @@ describe("AgyOAuthSection", () => {
   beforeEach(() => {
     mocks.useManagedAuth.mockReset();
     mocks.openExternal.mockReset();
+    mocks.importCurrent
+      .mockReset()
+      .mockResolvedValue(account("a", "a@example.com"));
+    mocks.submitPaste.mockReset().mockResolvedValue(undefined);
+    mocks.openDesktop.mockReset().mockResolvedValue(undefined);
+    mocks.openTerminal.mockReset().mockResolvedValue(undefined);
   });
   it("marks the account agy is signed in with and switches from the menu", async () => {
     const auth = baseAuth();
@@ -70,13 +88,15 @@ describe("AgyOAuthSection", () => {
     render(<AgyOAuthSection />);
     expect(mocks.useManagedAuth).toHaveBeenCalledWith("agy_oauth");
     const current = screen.getByText("a@example.com").parentElement!;
-    expect(within(current).getByText("agy 在用")).toBeInTheDocument();
+    expect(within(current).getByText("Antigravity 在用")).toBeInTheDocument();
     // 当前那个号的菜单里没有「切换」，另一个号有
     await userEvent.click(
       screen.getByRole("button", { name: "b@example.com 的更多操作" }),
     );
     await userEvent.click(
-      await screen.findByRole("menuitem", { name: "切换 agy 到这个账号" }),
+      await screen.findByRole("menuitem", {
+        name: "切换 Antigravity 到这个账号",
+      }),
     );
     expect(auth.setDefaultAccount).toHaveBeenCalledWith("b");
   });
@@ -98,7 +118,7 @@ describe("AgyOAuthSection", () => {
     mocks.useManagedAuth.mockReturnValue(auth);
     render(<AgyOAuthSection />);
     expect(
-      screen.getByText(/已在浏览器打开 Antigravity 的登录页/),
+      screen.getByText(/已在浏览器打开 Google 登录页/),
     ).toBeInTheDocument();
     expect(
       screen.queryByText("在浏览器中输入验证码："),
@@ -109,6 +129,70 @@ describe("AgyOAuthSection", () => {
     expect(mocks.openExternal).toHaveBeenCalledWith(
       "https://accounts.google.com/o/oauth2/v2/auth?x=1",
     );
+  });
+  it("imports an uncollected native login only after the user requests it", async () => {
+    const auth = {
+      ...baseAuth(),
+      authStatus: { uncollected_login: "a@example.com" },
+    };
+    mocks.useManagedAuth.mockReturnValue(auth);
+    render(<AgyOAuthSection />);
+    expect(mocks.importCurrent).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "收录当前账号" }));
+    expect(mocks.importCurrent).toHaveBeenCalledTimes(1);
+    expect(auth.refetchStatus).toHaveBeenCalled();
+  });
+  it.each(["desktop", "terminal"])(
+    "reopens the native %s login without an empty browser URL",
+    async (surface) => {
+      const auth = {
+        ...baseAuth(),
+        isPolling: true,
+        isAddingAccount: true,
+        pollingState: "polling",
+        deviceCode: {
+          device_code: "flow",
+          verification_uri: "",
+          login_surface: surface,
+        },
+      };
+      mocks.useManagedAuth.mockReturnValue(auth);
+      render(<AgyOAuthSection />);
+      await userEvent.click(
+        screen.getByRole("button", {
+          name: surface === "desktop" ? "打开 Antigravity" : "重新打开终端",
+        }),
+      );
+      expect(
+        surface === "desktop" ? mocks.openDesktop : mocks.openTerminal,
+      ).toHaveBeenCalledTimes(1);
+      expect(mocks.openExternal).not.toHaveBeenCalled();
+    },
+  );
+  it("submits a pasted authorization code to its ACP flow", async () => {
+    mocks.useManagedAuth.mockReturnValue({
+      ...baseAuth(),
+      isPolling: true,
+      isAddingAccount: true,
+      pollingState: "polling",
+      deviceCode: {
+        device_code: "acp:flow",
+        verification_uri: "https://accounts.google.com/authorize",
+        login_surface: "acp",
+      },
+    });
+    render(<AgyOAuthSection />);
+    const submit = screen.getByRole("button", { name: "提交" });
+    expect(submit).toBeDisabled();
+    await userEvent.type(
+      screen.getByRole("textbox", { name: "授权代码或回调地址" }),
+      " code-123 ",
+    );
+    await userEvent.click(submit);
+    expect(mocks.submitPaste).toHaveBeenCalledWith("acp:flow", "code-123");
+    expect(
+      await screen.findByText("已提交，正在完成登录…"),
+    ).toBeInTheDocument();
   });
   it("shows quota for every account that can still sign in", () => {
     const auth = baseAuth();
@@ -123,7 +207,16 @@ describe("AgyOAuthSection", () => {
     const quotas = screen
       .getAllByTestId("agy-quota")
       .map((el) => el.textContent);
-    // 不只是 agy 在用的号，其他号也查；登录失效的不查
+    // 不只是 Antigravity 在用的号，其他号也查；登录失效的不查
     expect(quotas).toEqual(["a", "c"]);
   });
 });
+
+function render(ui: React.ReactNode) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  return rtlRender(
+    <QueryClientProvider client={client}>{ui}</QueryClientProvider>,
+  );
+}

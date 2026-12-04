@@ -303,6 +303,7 @@ function subscriptionAccountQuota(
     isFetching: boolean;
     refetch: () => unknown;
   },
+  manualSnapshot = false,
 ) {
   return function SubscriptionAccountQuota({
     accountId,
@@ -321,13 +322,17 @@ function subscriptionAccountQuota(
     return (
       <AccountQuotaColumn
         login={login}
-        state={subscriptionQuotaState(
-          t,
-          quota,
-          loading,
-          i18n.language,
-          display,
-        )}
+        state={
+          subscriptionQuotaState(t, quota, loading, i18n.language, display) ??
+          (manualSnapshot
+            ? {
+                kind: "note",
+                text: t("authCenter.agy.noQuotaSnapshot", {
+                  defaultValue: "尚无额度快照，请在当前账号上刷新。",
+                }),
+              }
+            : null)
+        }
         queriedAt={quota?.queriedAt ?? null}
         loading={loading}
         onRefresh={() => void refetch()}
@@ -337,7 +342,10 @@ function subscriptionAccountQuota(
 }
 
 /** Antigravity 账号的剩余额度（agy_account_quota(accountId)，不用先切号） */
-export const AgyAccountQuota = subscriptionAccountQuota(useAgyAccountQuota);
+export const AgyAccountQuota = subscriptionAccountQuota(
+  useAgyAccountQuota,
+  true,
+);
 /** Claude 官方账号的订阅额度（get_claude_account_quota(accountId)，不用先切号） */
 export const ClaudeAccountQuota = subscriptionAccountQuota(
   useClaudeAccountQuota,

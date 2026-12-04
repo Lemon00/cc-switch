@@ -13,7 +13,10 @@
     "format": "prettier --write \"src/**/*.{js,jsx,ts,tsx,css,json}\"",
     "format:check": "prettier --check \"src/**/*.{js,jsx,ts,tsx,css,json}\"",
     "test:unit": "vitest run",
-    "test:scripts": "node --test scripts/tests/release-manifests.test.mjs",
+    "test:unit:logic": "vitest run --project logic",
+    "test:unit:ui": "vitest run --project ui",
+    "test:unit:related": "vitest related --run",
+    "test:scripts": "node --test scripts/tests/release-manifests.test.mjs scripts/tests/build-tui-windows.test.mjs",
     "test:unit:watch": "vitest watch",
     "check:layers": "node --test scripts/tests/check-layers.test.mjs && node scripts/check-layers.mjs"
   },

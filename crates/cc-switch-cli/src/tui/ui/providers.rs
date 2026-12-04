@@ -3,6 +3,40 @@ use crate::provider_display::Summary;
 use cc_switch_core::{provider::Provider, AppType};
 
 pub(super) fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let area = if app.app().has_route_mode() && area.height >= 6 {
+        let chunks = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).split(area);
+        let mode = app
+            .data
+            .mode
+            .as_ref()
+            .map(|mode| super::super::proxy::mode_label(mode.mode))
+            .unwrap_or("未加载 · r 刷新");
+        let members = app
+            .data
+            .stack
+            .as_ref()
+            .map(|stack| format!(" · {} 家聚合成员", stack.members.len()))
+            .unwrap_or_default();
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::styled(
+                    fit(
+                        &format!("使用模式：{mode}{members}"),
+                        chunks[0].width as usize,
+                    ),
+                    Style::default().fg(theme.accent),
+                ),
+                Line::raw(fit(
+                    "A 聚合 · T 路由 · D 直连 · g 聚合成员",
+                    chunks[0].width as usize,
+                )),
+            ]),
+            chunks[0],
+        );
+        chunks[1]
+    } else {
+        area
+    };
     let visible = app.visible();
     if visible.is_empty() {
         empty(
@@ -51,6 +85,53 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     }
 }
 
+fn status(provider: &Provider, app: &App) -> &'static str {
+    if app.app() == AppType::Agy {
+        return "";
+    }
+    if let Some(stack) = app.data.stack.as_ref().filter(|stack| stack.active) {
+        return match stack
+            .members
+            .iter()
+            .find(|member| member.provider_id == provider.id)
+        {
+            Some(member) if member.route => "● 聚合默认",
+            Some(_) => "● 已加入聚合",
+            None => "○ 未加入聚合",
+        };
+    }
+    if app.app().is_additive_mode()
+        && !app
+            .data
+            .mode
+            .as_ref()
+            .is_some_and(|mode| mode.mode != "direct")
+    {
+        return if provider
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.live_config_managed)
+            == Some(true)
+        {
+            "● 已同步"
+        } else {
+            ""
+        };
+    }
+    let current = app
+        .data
+        .mode
+        .as_ref()
+        .filter(|mode| mode.mode != "direct")
+        .and_then(|mode| mode.route_provider_id.as_deref())
+        .unwrap_or(&app.current);
+    if provider.id == current {
+        "● 当前"
+    } else {
+        ""
+    }
+}
+
 fn list(
     frame: &mut Frame,
     area: Rect,
@@ -83,7 +164,6 @@ fn list(
     for (row, &index) in visible[start..end].iter().enumerate() {
         let provider = &app.providers[index];
         let chosen = start + row == selected;
-        let active = app.app() != AppType::Agy && provider.id == app.current;
         let rect = Rect {
             y: chunks[1].y + row as u16 * row_height,
             height: row_height.min(chunks[1].height),
@@ -101,7 +181,12 @@ fn list(
                 ..rect
             },
         );
-        let badge = if active { " ● 当前 " } else { "" };
+        let status = status(provider, app);
+        let badge = if status.is_empty() {
+            String::new()
+        } else {
+            format!(" {status} ")
+        };
         let name_width = (rect.width as usize).saturating_sub(3 + badge.width());
         let name = crate::provider_display::pad(&fit(&provider.name, name_width), name_width);
         let name_style = if chosen {
@@ -185,10 +270,12 @@ fn detail(frame: &mut Frame, area: Rect, provider: &Provider, app: &App, theme: 
     } else {
         let status = if app.app() == AppType::Agy {
             "独立启动配置"
-        } else if provider.id == app.current {
-            "● 当前使用"
-        } else {
+        } else if app.app().is_additive_mode() && status(provider, app).is_empty() {
+            "○ 待同步"
+        } else if status(provider, app).is_empty() {
             "○ 待切换"
+        } else {
+            status(provider, app)
         };
         let mut lines = vec![
             Line::styled(

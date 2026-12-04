@@ -133,6 +133,10 @@ fn merge_sync_step(
 /// 手动同步和 Codex 重建共享，避免 tokio Mutex 重入。
 pub fn sync_all_unlocked(db: &Database) -> SessionSyncResult {
     let mut result = SessionSyncResult::default();
+    if let Err(error) = super::session_usage_failure::prepare_error_backfill(db) {
+        result.errors.push(error.to_string());
+        return result;
+    }
     merge_sync_step(&mut result, "Claude", sync_claude_session_logs(db));
     merge_sync_step(
         &mut result,
@@ -744,6 +748,7 @@ fn sync_single_file(
 
     let mut read_error: Option<String> = None;
     let mut messages = HashMap::<String, (ParsedAssistantUsage, Option<EstimatedTiming>)>::new();
+    let mut failures = HashMap::new();
     let mut current_session_id: Option<String> = None;
 
     loop {
@@ -795,6 +800,66 @@ fn sync_single_file(
             Some(m) => m,
             None => continue,
         };
+
+        if value
+            .get("isApiErrorMessage")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            use super::session_usage_failure::{FailureEntry, SessionFailure};
+            let identity = message
+                .get("id")
+                .or_else(|| value.get("uuid"))
+                .and_then(serde_json::Value::as_str);
+            let timestamp = value
+                .get("timestamp")
+                .and_then(serde_json::Value::as_str)
+                .and_then(parse_timestamp_millis);
+            let text = message
+                .get("content")
+                .and_then(serde_json::Value::as_array)
+                .map(|blocks| {
+                    blocks
+                        .iter()
+                        .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| {
+                    value
+                        .get("error")
+                        .map_or("API error".into(), |e| e.to_string())
+                });
+            if let (Some(id), Some(timestamp), Some(failure)) = (
+                identity,
+                timestamp,
+                SessionFailure::from_value(
+                    &serde_json::json!({"message":text,"error":value.get("error")}),
+                ),
+            ) {
+                let request_id = format!(
+                    "{}{}",
+                    crate::proxy::usage::parser::SESSION_REQUEST_ID_PREFIX,
+                    id
+                );
+                failures.insert(
+                    request_id.clone(),
+                    FailureEntry {
+                        request_id,
+                        model: message
+                            .get("model")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|model| !model.starts_with('<'))
+                            .unwrap_or("unknown")
+                            .to_string(),
+                        session_id: current_session_id.clone().unwrap_or_default(),
+                        created_at: timestamp / 1000,
+                        failure,
+                    },
+                );
+            }
+        }
 
         let msg_id = match message.get("id").and_then(|v| v.as_str()) {
             Some(id) => id.to_string(),
@@ -950,6 +1015,7 @@ fn sync_single_file(
     // 只在这次持有连接锁的文件事务内复用定价（含未找到的模型）。
     // 下一文件/下一轮新建缓存，事务之间的定价更新或新增立即可见。
     let mut pricing_cache = SessionPricingCache::default();
+    let mut changed_requests = std::collections::HashSet::new();
 
     for (msg, timing) in messages.values() {
         let request_id = format!(
@@ -958,14 +1024,33 @@ fn sync_single_file(
             msg.message_id
         );
 
-        match upsert_session_log_entry_on_conn(&tx, &request_id, msg, *timing, &mut pricing_cache) {
+        match upsert_session_log_entry_with_failure(&tx, &request_id, msg, *timing, &mut pricing_cache, failures.contains_key(&request_id)) {
             // 补全已有的行也算进 imported：数据变了，界面要跟着刷新
-            Ok(SessionRowOutcome::Inserted | SessionRowOutcome::Updated) => imported += 1,
+            Ok(SessionRowOutcome::Inserted | SessionRowOutcome::Updated) => {
+                imported += 1;
+                changed_requests.insert(request_id);
+            }
             Ok(SessionRowOutcome::Skipped) => skipped += 1,
             Err(e) => {
                 log::warn!("[SESSION-SYNC] 插入失败 ({}): {e}", msg.message_id);
                 skipped += 1;
             }
+        }
+    }
+
+    for entry in failures.values() {
+        if super::session_usage_failure::write_failure(
+            &tx,
+            "claude",
+            "session_log",
+            "_session",
+            entry,
+        )? {
+            if changed_requests.insert(entry.request_id.clone()) {
+                imported += 1;
+            }
+        } else {
+            skipped += 1;
         }
     }
 
@@ -1201,6 +1286,7 @@ fn refresh_session_log_entry_on_conn(
     stored: &StoredSessionRow,
     dedup_key: &DedupKey,
     pricing_cache: &mut SessionPricingCache,
+    is_failure: bool,
 ) -> Result<SessionRowOutcome, AppError> {
     if stored.data_source != "session_log" {
         crate::database::usage::remember_session_request(conn, "session_log", request_id)?;
@@ -1230,7 +1316,7 @@ fn refresh_session_log_entry_on_conn(
 
     // 入库时用量还是中间值，对不上路由服务记的那一行；补全后对上了，说明这次
     // 请求路由服务已经记过，先前入库的这一行是重复的
-    if has_matching_proxy_usage_log(conn, dedup_key)? {
+    if !is_failure && has_matching_proxy_usage_log(conn, dedup_key)? {
         crate::database::usage::remember_session_request(conn, "session_log", request_id)?;
         conn.execute(
             "DELETE FROM proxy_request_logs WHERE request_id = ?1",
@@ -1274,12 +1360,24 @@ fn refresh_session_log_entry_on_conn(
 ///
 /// 调用方持有连接锁（通常在事务内）。`timing` 是按日志时间戳估出来的
 /// 请求耗时（含首字等待）和首字时间，估不出来传 None。
+#[cfg(test)]
 fn upsert_session_log_entry_on_conn(
     conn: &rusqlite::Connection,
     request_id: &str,
     msg: &ParsedAssistantUsage,
     timing: Option<EstimatedTiming>,
     pricing_cache: &mut SessionPricingCache,
+) -> Result<SessionRowOutcome, AppError> {
+    upsert_session_log_entry_with_failure(conn, request_id, msg, timing, pricing_cache, false)
+}
+
+fn upsert_session_log_entry_with_failure(
+    conn: &rusqlite::Connection,
+    request_id: &str,
+    msg: &ParsedAssistantUsage,
+    timing: Option<EstimatedTiming>,
+    pricing_cache: &mut SessionPricingCache,
+    is_failure: bool,
 ) -> Result<SessionRowOutcome, AppError> {
     let created_at = msg
         .timestamp
@@ -1315,10 +1413,11 @@ fn upsert_session_log_entry_on_conn(
             &stored,
             &dedup_key,
             pricing_cache,
+            is_failure,
         );
     }
     if crate::database::usage::archived_session_request_exists(conn, "session_log", request_id)?
-        || has_matching_proxy_usage_log(conn, &dedup_key)?
+        || (!is_failure && has_matching_proxy_usage_log(conn, &dedup_key)?)
     {
         crate::database::usage::remember_session_request(conn, "session_log", request_id)?;
         return Ok(SessionRowOutcome::Skipped);
@@ -1417,6 +1516,38 @@ pub fn get_data_source_breakdown(db: &Database) -> Result<Vec<DataSourceSummary>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_api_errors_survive_zero_usage_and_preserve_billed_tokens() -> Result<(), AppError> {
+        use serde_json::json;
+        let db = Database::memory()?;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("errors.jsonl");
+        let rows: Vec<_> = [401, 403, 429, 500, 529]
+            .into_iter()
+            .enumerate()
+            .map(|(index, status)| {
+                json!({
+            "type":"assistant","sessionId":"session-1","timestamp":"2026-12-04T06:12:06Z",
+            "isApiErrorMessage":true,"error":"server_error",
+            "message":{"id":format!("error-{index}"),"model":"<synthetic>",
+                "usage":{"input_tokens":if index==0 {10} else {0},"output_tokens":0},
+                "content":[{"type":"text","text":format!("API Error: {status} request failed")}]} })
+            })
+            .collect();
+        fs::write(
+            &path,
+            rows.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
+        assert_eq!(sync_with_cursor(&db, &path)?.imported, 5);
+        assert_eq!(db.get_request_logs(&Default::default(), 0, 100)?.total, 5);
+        let detail = db.get_request_detail("session:error-0")?.unwrap();
+        assert_eq!(detail.status_code, 401);
+        assert_eq!(detail.input_tokens, 10);
+        assert_eq!(sync_with_cursor(&db, &path)?.imported, 0);
+        Ok(())
+    }
 
     #[test]
     fn session_cache_ttl_is_persisted_for_later_pricing() -> Result<(), AppError> {

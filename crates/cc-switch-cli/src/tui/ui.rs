@@ -1,4 +1,4 @@
-use super::{data::Page, keymap, provider::FIELDS, settings::LABELS, theme::Theme, App, Confirm};
+use super::{data::Page, keymap, settings::LABELS, theme::Theme, App, Confirm};
 use crate::provider_display::{clean, fit};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -227,10 +227,28 @@ fn header(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let title_width = if area.width >= 70 { 22 } else { 13 };
+    let app_label = |app_type: &cc_switch_core::AppType| match app_type {
+        cc_switch_core::AppType::Claude => "Claude",
+        cc_switch_core::AppType::Codex => "Codex",
+        cc_switch_core::AppType::OpenCode => "OpenCode",
+        cc_switch_core::AppType::Dsh => "DeepSeek Harness",
+        cc_switch_core::AppType::Agy => "Antigravity",
+    };
+    let tabs_width: usize = app
+        .apps
+        .iter()
+        .map(|app_type| app_label(app_type).width() + 4)
+        .sum();
     let chunks = Layout::horizontal([
         Constraint::Length(title_width),
         Constraint::Min(20),
-        Constraint::Length(if area.width >= 90 { 29 } else { 0 }),
+        Constraint::Length(
+            if inner.width as usize >= title_width as usize + tabs_width + 29 {
+                29
+            } else {
+                0
+            },
+        ),
     ])
     .split(inner);
     let title = if area.width >= 70 {
@@ -244,11 +262,10 @@ fn header(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     );
     let mut spans = vec![];
     for (index, app_type) in app.apps.iter().enumerate() {
-        let label = match app_type {
-            cc_switch_core::AppType::Codex => "Codex",
-            cc_switch_core::AppType::Agy => "Antigravity",
-            _ => app_type.as_str(),
-        };
+        if tabs_width > chunks[1].width as usize && index != app.app_index {
+            continue;
+        }
+        let label = app_label(app_type);
         spans.push(Span::styled(
             format!(" {label} "),
             if index == app.app_index {
@@ -258,6 +275,12 @@ fn header(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
             },
         ));
         spans.push(Span::raw("  "));
+    }
+    if tabs_width > chunks[1].width as usize {
+        spans.push(Span::styled(
+            format!("{}/{} [ ]", app.app_index + 1, app.apps.len()),
+            Style::default().fg(theme.muted),
+        ));
     }
     frame.render_widget(
         Paragraph::new(Line::from(spans)).alignment(Alignment::Center),
@@ -272,6 +295,8 @@ fn header(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
             .unwrap_or("未选择");
         let label = if app.app() == cc_switch_core::AppType::Agy {
             "独立启动配置".into()
+        } else if app.app().is_additive_mode() {
+            "供应商配置可并存".into()
         } else {
             format!("当前 · {}", fit(name, 18))
         };

@@ -40,6 +40,11 @@ const clearableSettings = new Set<keyof Settings>([
   "preferredTerminal",
 ]);
 export const settingsApi = {
+  getAgyDesktopStatus: (): Promise<{
+    installed: boolean;
+    version: string | null;
+    installPath: string | null;
+  }> => invoke("get_agy_desktop_status"),
   async get(): Promise<Settings> {
     return await invoke<Settings>("get_settings");
   },

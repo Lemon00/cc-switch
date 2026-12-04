@@ -67,9 +67,13 @@ impl Fixture {
     }
 
     fn command(&self, args: &[&str]) -> Result<String, String> {
+        self.command_for("codex", args)
+    }
+
+    fn command_for(&self, app: &str, args: &[&str]) -> Result<String, String> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cc-switch-cli"));
         command
-            .args(["--app", "codex"])
+            .args(["--app", app])
             .args(args)
             .env("CC_SWITCH_TEST_HOME", self.home.path())
             .env("CC_SWITCH_CONFIG_DIR", self.home.path().join(".cc-switch"))
@@ -119,6 +123,92 @@ impl Drop for Fixture {
             }
         }
     }
+}
+
+#[test]
+fn tui_workers_share_listener_but_keep_routes_separate_and_detach_all_on_stop() {
+    let _guard = FIXTURE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let fixture = Fixture::new();
+    let config_dir = fixture.home.path().join(".cc-switch");
+    let read_modes = || -> Value {
+        serde_json::from_slice(&fs::read(config_dir.join("live-state.json")).unwrap()).unwrap()
+    };
+    for app in [AppType::Claude, AppType::Dsh, AppType::OpenCode] {
+        let settings = match app {
+            AppType::Claude => {
+                json!({"env":{"ANTHROPIC_BASE_URL":"https://claude.invalid","ANTHROPIC_AUTH_TOKEN":"claude-key","ANTHROPIC_MODEL":"shared-model"}})
+            }
+            AppType::Dsh => {
+                json!({"api":"openai-responses","options":{"baseURL":"https://dsh.invalid/v1","apiKey":"dsh-key"},"models":{"shared-model":{}}})
+            }
+            _ => {
+                json!({"package":"@ai-sdk/openai-compatible","settings":{"baseURL":"https://opencode.invalid/v1","apiKey":"opencode-key"},"models":{"shared-model":{}}})
+            }
+        };
+        let provider = Provider::with_id("native-test".into(), "Native".into(), settings, None);
+        fixture.db.save_provider(&app, &provider).unwrap();
+        fixture
+            .command_for(
+                app.as_str(),
+                &["__tui-action", "provider", "switch", "native-test"],
+            )
+            .unwrap();
+    }
+    fs::write(
+        config_dir.join("frontend-apps.json"),
+        r#"{"cli":["codex"],"tui":["claude","dsh","opencode"]}"#,
+    )
+    .unwrap();
+    fixture
+        .command_for(
+            "claude",
+            &[
+                "__tui-action",
+                "proxy",
+                "mode",
+                "aggregation",
+                "native-test",
+            ],
+        )
+        .unwrap();
+    let pid = fs::read_to_string(config_dir.join("cli-proxy.pid")).unwrap();
+    fixture
+        .command_for(
+            "dsh",
+            &["__tui-action", "proxy", "mode", "route", "native-test"],
+        )
+        .unwrap();
+    fixture
+        .command(&["proxy", "mode", "aggregation", "alpha"])
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(config_dir.join("cli-proxy.pid")).unwrap(),
+        pid
+    );
+    let modes = read_modes();
+    for app in ["claude", "codex", "dsh"] {
+        assert_eq!(modes["apps"][app]["attached"], true, "{app}: {modes}");
+    }
+    assert_eq!(modes["apps"]["claude"]["proxy_route"], "native-test");
+    assert_eq!(modes["apps"]["codex"]["proxy_route"], "alpha");
+    assert_eq!(modes["apps"]["dsh"]["proxy_route"], "native-test");
+    assert_ne!(modes["apps"]["dsh"]["stack"]["enabled"], true);
+    assert!(fixture
+        .command_for("opencode", &["__tui-action", "proxy", "mode", "route"])
+        .unwrap_err()
+        .contains("不支持本地路由"));
+    fixture
+        .command_for("dsh", &["__tui-action", "proxy", "disable"])
+        .unwrap();
+    assert!(!config_dir.join("cli-proxy.pid").exists());
+    let modes = read_modes();
+    for app in ["claude", "codex", "dsh"] {
+        assert_ne!(modes["apps"][app]["attached"], true, "{app}: {modes}");
+    }
+    assert_eq!(modes["apps"]["claude"]["stack"]["enabled"], true);
+    assert_eq!(modes["apps"]["codex"]["stack"]["enabled"], true);
 }
 
 #[test]

@@ -3219,7 +3219,13 @@ impl SkillService {
             ));
         }
 
-        let branch = Self::try_repo_branches(repo, temp_path, |url| {
+        // HEAD is the repository's actual default branch, not an alias for main/master.
+        // Resolve before download and retain it in discovered URLs/cache entries.
+        let mut resolved_repo = repo.clone();
+        if repo.branch.is_empty() || repo.branch.eq_ignore_ascii_case("HEAD") {
+            resolved_repo.branch = self.resolve_default_branch(repo).await?;
+        }
+        let branch = Self::try_repo_branches(&resolved_repo, temp_path, |url| {
             let directory = Arc::clone(&temp_dir);
             async move { self.download_and_extract(&url, directory).await }
         })
@@ -3228,6 +3234,39 @@ impl SkillService {
             Arc::try_unwrap(temp_dir).map_err(|_| anyhow!("Archive directory is still in use"))?,
             branch,
         ))
+    }
+
+    fn default_branch_from_metadata(body: &[u8]) -> Result<String> {
+        let value: serde_json::Value = serde_json::from_slice(body)?;
+        let branch = value["default_branch"]
+            .as_str()
+            .filter(|branch| !branch.is_empty() && !branch.eq_ignore_ascii_case("HEAD"))
+            .filter(|branch| Self::is_valid_git_branch(branch))
+            .ok_or_else(|| anyhow!("Repository did not return a valid default branch"))?;
+        Ok(branch.to_owned())
+    }
+
+    async fn resolve_default_branch(&self, repo: &SkillRepo) -> Result<String> {
+        Self::validate_repo_ref(&repo.owner, &repo.name, &repo.branch)?;
+        let client = crate::proxy::http_client::get();
+        let mut response = client
+            .get(format!(
+                "https://api.github.com/repos/{}/{}",
+                repo.owner, repo.name
+            ))
+            .header(reqwest::header::USER_AGENT, SKILL_DOWNLOAD_USER_AGENT)
+            .timeout(DOWNLOAD_STALL_TIMEOUT)
+            .send()
+            .await?
+            .error_for_status()?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if body.len().saturating_add(chunk.len()) > 1024 * 1024 {
+                return Err(anyhow!("Repository metadata exceeds size limit"));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Self::default_branch_from_metadata(&body)
     }
 
     /// 依次尝试「配置分支 → main → master」，返回第一个下载成功的分支。
@@ -4531,6 +4570,17 @@ pub fn migrate_skills_to_ssot(db: &Arc<Database>) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_default_branch_metadata_values() {
+        assert_eq!(
+            SkillService::default_branch_from_metadata(br#"{"default_branch":"develop"}"#).unwrap(),
+            "develop"
+        );
+        for value in ["", "HEAD", "../main", "x%2fy"] {
+            let body = serde_json::json!({"default_branch":value}).to_string();
+            assert!(SkillService::default_branch_from_metadata(body.as_bytes()).is_err());
+        }
+    }
 
     /// 没开开发者模式时 `create_symlink` 退回目录联接；检测、校验和删除都按 std 把 junction
     /// 当符号链接的语义写，这里直接建一个 junction 锁住这些前提。

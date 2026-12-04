@@ -18,6 +18,20 @@ use std::path::{Path, PathBuf};
 
 pub mod native_models;
 
+fn api_failure(row: &Value) -> Option<super::session_usage_failure::SessionFailure> {
+    use super::session_usage_failure::SessionFailure;
+    if !matches!(row["type"].as_str(), Some("PLANNER_RESPONSE" | "ERROR_MESSAGE")) {
+        return None;
+    }
+    let failure = row.get("error").and_then(SessionFailure::from_value)?;
+    // ERROR_MESSAGE is also used for tool failures; a status in tool output does
+    // not make it an API request. Native transport errors carry this prefix.
+    if row["type"] == "ERROR_MESSAGE" && !failure.message.to_ascii_lowercase().starts_with("api error") {
+        return None;
+    }
+    Some(failure)
+}
+
 struct AgySyncCursorUpdate<'a> {
     key: &'a str,
     modified: i64,
@@ -26,7 +40,15 @@ struct AgySyncCursorUpdate<'a> {
 }
 
 pub fn sync_agy_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
-    sync_agy_usage_from_files(db, agy::transcript_files())
+    let mut files = agy::transcript_files();
+    let mut seen: std::collections::HashSet<_> =
+        files.iter().map(|(session, _)| session.clone()).collect();
+    files.extend(
+        agy::native_usage_files()
+            .into_iter()
+            .filter(|(session, _)| seen.insert(session.clone())),
+    );
+    sync_agy_usage_from_files(db, files)
 }
 
 fn sync_agy_usage_from_files(
@@ -59,36 +81,64 @@ fn sync_agy_usage_from_files(
         let modified = metadata_modified_nanos(&metadata);
         let size = metadata.len() as i64;
         let native_state = native_models::native_state_fingerprint(&path);
+        let parser_state = format!("v5:{native_state}");
         if cursor.is_some_and(|c| {
             c.last_modified == modified
                 && c.last_byte_offset == Some(size)
-                && c.parser_state.as_deref() == Some(native_state.as_str())
+                && c.parser_state.as_deref() == Some(parser_state.as_str())
         }) {
             continue;
         }
-        match agy::records(&path) {
-            Ok(rows) => {
-                let sync_cursor = AgySyncCursorUpdate {
-                    key: &cursor_key,
-                    modified,
-                    size,
-                    native_state: &native_state,
-                };
-                match import_records_with_cursor(
-                    db,
-                    &session_id,
-                    &rows,
-                    Some(&path),
-                    Some(sync_cursor),
-                ) {
-                    Ok((imported, skipped)) => {
-                        result.imported += imported;
-                        result.skipped += skipped;
-                    }
-                    Err(e) => result.errors.push(format!("Antigravity {session_id}: {e}")),
-                }
+        let transcript = (path.extension().is_none_or(|ext| ext != "db")).then_some(path.as_path());
+        let rows = match transcript.map(agy::records).transpose() {
+            Ok(rows) => rows.unwrap_or_default(),
+            Err(error) => {
+                result.errors.push(error);
+                continue;
             }
-            Err(e) => result.errors.push(e),
+        };
+        let exported = rows
+            .iter()
+            .filter_map(|row| row["step_index"].as_u64())
+            .collect();
+        let native = native_models::native_database_path(&path).and_then(|database| {
+            database
+                .map(|database| native_models::missing_usage(&database, &session_id, &exported))
+                .transpose()
+        });
+        let (recovered, stable) = match native {
+            Ok(recovered) if native_state == native_models::native_state_fingerprint(&path) => {
+                (recovered.unwrap_or_default(), true)
+            }
+            Ok(_) => {
+                result.deferred_files += 1;
+                (Vec::new(), false)
+            }
+            Err(error) => {
+                log::debug!("Antigravity {session_id}: cannot recover native usage: {error}");
+                result.deferred_files += 1;
+                (Vec::new(), false)
+            }
+        };
+        let sync_cursor = stable.then_some(AgySyncCursorUpdate {
+            key: &cursor_key,
+            modified,
+            size,
+            native_state: &parser_state,
+        });
+        match import_records_with_cursor(
+            db,
+            &session_id,
+            &rows,
+            transcript,
+            &recovered,
+            sync_cursor,
+        ) {
+            Ok((imported, skipped)) => {
+                result.imported += imported;
+                result.skipped += skipped;
+            }
+            Err(e) => result.errors.push(format!("Antigravity {session_id}: {e}")),
         }
     }
     Ok(result)
@@ -140,7 +190,7 @@ fn import_records(
     rows: &[Value],
     transcript: Option<&Path>,
 ) -> Result<(u32, u32), AppError> {
-    import_records_with_cursor(db, session, rows, transcript, None)
+    import_records_with_cursor(db, session, rows, transcript, &[], None)
 }
 
 fn import_records_with_cursor(
@@ -148,6 +198,7 @@ fn import_records_with_cursor(
     session: &str,
     rows: &[Value],
     transcript: Option<&Path>,
+    recovered: &[native_models::RecoveredStep],
     sync_cursor: Option<AgySyncCursorUpdate<'_>>,
 ) -> Result<(u32, u32), AppError> {
     // step_index 顺序决定模型归属：先按顺序扫一遍切换事件，再给每个响应打上当时的模型。
@@ -163,7 +214,10 @@ fn import_records_with_cursor(
             if let Some(model) = row["content"].as_str().and_then(model_from_settings_change) {
                 current_model = Some(model);
             }
-        } else if row["type"] == "PLANNER_RESPONSE" {
+        } else if matches!(
+            row["type"].as_str(),
+            Some("PLANNER_RESPONSE" | "ERROR_MESSAGE")
+        ) {
             if let Some(model) = &current_model {
                 model_by_step.entry(step).or_insert_with(|| model.clone());
             }
@@ -205,37 +259,72 @@ fn import_records_with_cursor(
         }
     }
 
-    let mut conn = lock_conn!(db.conn);
-    let tx = conn.transaction()?;
-    let mut pricing_cache = HashMap::new();
-    let (mut imported, mut skipped) = (0, 0);
-    for row in rows {
-        if row["type"] != "PLANNER_RESPONSE" || row["status"] != "DONE" {
-            continue;
+    timing_by_step.extend(
+        recovered
+            .iter()
+            .filter_map(|step| Some((step.index, step.generation.timing?))),
+    );
+    let exported = rows.iter().filter_map(|row| {
+        if row["type"] != "PLANNER_RESPONSE" || (row["status"] != "DONE" && api_failure(row).is_none()) {
+            return None;
         }
-        let Some(step) = row["step_index"].as_u64() else {
-            continue;
-        };
-        let token = |name: &str| {
+        let step = row["step_index"].as_u64()?;
+        let tokens = [
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+        ]
+        .map(|name| {
             row[name]
                 .as_u64()
                 .and_then(|v| i64::try_from(v).ok())
                 .unwrap_or(0)
-        };
-        let input = token("input_tokens");
-        let output = token("output_tokens");
-        let cache = token("cache_read_tokens");
-        let write = token("cache_write_tokens");
+        });
+        Some((
+            step,
+            tokens,
+            known_model(row),
+            agy::timestamp(row).unwrap_or(0) / 1000,
+            false,
+        ))
+    });
+    let native_only = recovered.iter().map(|step| {
+        (
+            step.index,
+            step.tokens.map(|tokens| tokens as i64),
+            step.generation.model.as_deref(),
+            step.timestamp_ms / 1000,
+            true,
+        )
+    });
+
+    let mut conn = lock_conn!(db.conn);
+    let tx = conn.transaction()?;
+    let mut pricing_cache = HashMap::new();
+    let failures: HashMap<_, _> = ordered.iter().filter_map(|row| Some((row["step_index"].as_u64()?, api_failure(row)?))).collect();
+    let mut usage_steps = std::collections::HashSet::new();
+    let (mut imported, mut skipped) = (0, 0);
+    for (step, [input, output, cache, write], recorded_model, created_at, recovered_only) in
+        exported.chain(native_only)
+    {
         if input == 0 && output == 0 && cache == 0 && write == 0 {
             continue;
         }
+        usage_steps.insert(step);
+        let status = failures.get(&step).map_or(200, |failure| failure.status);
+        let error_message = failures.get(&step).map(|failure| failure.message.as_str());
         let id = format!("agy:{session}:{step}");
         // Persist a tombstone with the row so retention never imports pruned history again.
         let fresh = tx
             .prepare_cached("INSERT OR IGNORE INTO session_usage_dedup(data_source,request_id,semantic_id,has_entry_id) VALUES ('agy_session',?1,?1,1)")?
             .execute([&id])?;
         // `model` 存 ID（对得上定价和其它应用的统计），`request_model` 留显示名。
-        let display = known_model(row)
+        if fresh == 0 && recovered_only {
+            skipped += 1;
+            continue;
+        }
+        let display = recorded_model
             .map(str::to_string)
             .or_else(|| model_by_step.get(&step).cloned())
             .unwrap_or_else(|| "unknown".to_string());
@@ -269,8 +358,8 @@ fn import_records_with_cursor(
             // If retention already removed it, its tombstone still forbids resurrection.
             // Timing is only ever filled in: an unreadable native database keeps what was stored.
             let changed = tx
-                .prepare_cached("UPDATE proxy_request_logs SET model=?2,request_model=?7,input_tokens=?3,output_tokens=?4,cache_read_tokens=?5,cache_creation_tokens=?6,input_cost_usd=?8,output_cost_usd=?9,cache_read_cost_usd=?10,cache_creation_cost_usd=?11,total_cost_usd=?12,latency_ms=CASE WHEN ?13>0 THEN ?13 ELSE latency_ms END,first_token_ms=COALESCE(?14,first_token_ms) WHERE request_id=?1 AND (model!=?2 OR request_model!=?7 OR input_tokens!=?3 OR output_tokens!=?4 OR cache_read_tokens!=?5 OR cache_creation_tokens!=?6 OR total_cost_usd!=?12 OR (?13>0 AND latency_ms!=?13) OR (?14 IS NOT NULL AND first_token_ms IS NOT ?14))")?
-                .execute(params![id,model,input,output,cache,write,display,input_cost,output_cost,cache_cost,write_cost,total_cost,latency_ms,first_token_ms])?;
+                .prepare_cached("UPDATE proxy_request_logs SET model=?2,request_model=?7,input_tokens=?3,output_tokens=?4,cache_read_tokens=?5,cache_creation_tokens=?6,input_cost_usd=?8,output_cost_usd=?9,cache_read_cost_usd=?10,cache_creation_cost_usd=?11,total_cost_usd=?12,latency_ms=CASE WHEN ?13>0 THEN ?13 ELSE latency_ms END,first_token_ms=COALESCE(?14,first_token_ms),status_code=?15,error_message=?16 WHERE request_id=?1 AND (model!=?2 OR request_model!=?7 OR input_tokens!=?3 OR output_tokens!=?4 OR cache_read_tokens!=?5 OR cache_creation_tokens!=?6 OR total_cost_usd!=?12 OR (?13>0 AND latency_ms!=?13) OR (?14 IS NOT NULL AND first_token_ms IS NOT ?14) OR status_code!=?15 OR error_message IS NOT ?16)")?
+                .execute(params![id,model,input,output,cache,write,display,input_cost,output_cost,cache_cost,write_cost,total_cost,latency_ms,first_token_ms,status,error_message])?;
             imported += changed as u32;
             skipped += u32::from(changed == 0);
             continue;
@@ -282,10 +371,35 @@ fn import_records_with_cursor(
             request_id,provider_id,app_type,model,request_model,input_tokens,output_tokens,
             cache_read_tokens,cache_creation_tokens,input_cost_usd,output_cost_usd,
             cache_read_cost_usd,cache_creation_cost_usd,total_cost_usd,latency_ms,first_token_ms,status_code,
-            session_id,provider_type,is_streaming,cost_multiplier,created_at,data_source,input_token_semantics
-        ) VALUES (?1,'_agy_session','agy',?2,?10,?3,?4,?5,?6,?11,?12,?13,?14,?15,?16,?17,200,?7,'agy_session',1,'1',?8,'agy_session',?9)")?
-        .execute(params![id, model, input, output, cache, write, session, agy::timestamp(row).unwrap_or(0)/1000, INPUT_TOKEN_SEMANTICS_FRESH, display, input_cost, output_cost, cache_cost, write_cost, total_cost, latency_ms, first_token_ms])?;
+            session_id,provider_type,is_streaming,cost_multiplier,created_at,data_source,input_token_semantics,error_message
+        ) VALUES (?1,'_agy_session','agy',?2,?10,?3,?4,?5,?6,?11,?12,?13,?14,?15,?16,?17,?18,?7,'agy_session',1,'1',?8,'agy_session',?9,?19)")?
+        .execute(params![id, model, input, output, cache, write, session, created_at, INPUT_TOKEN_SEMANTICS_FRESH, display, input_cost, output_cost, cache_cost, write_cost, total_cost, latency_ms, first_token_ms,status,error_message])?;
         imported += 1;
+    }
+    for row in &ordered {
+        use super::session_usage_failure::{write_failure, FailureEntry};
+        let (Some(step), Some(timestamp)) = (row["step_index"].as_u64(), agy::timestamp(row))
+        else {
+            continue;
+        };
+        if usage_steps.contains(&step) { continue; }
+        let Some(failure) = failures.get(&step).cloned() else { continue; };
+        let display = known_model(row)
+            .map(str::to_owned)
+            .or_else(|| model_by_step.get(&step).cloned())
+            .unwrap_or_else(|| "unknown".into());
+        let entry = FailureEntry {
+            request_id: format!("agy:{session}:{step}"),
+            model: model_id_of(&display),
+            session_id: session.into(),
+            created_at: timestamp / 1000,
+            failure,
+        };
+        if write_failure(&tx, "agy", "agy_session", "_agy_session", &entry)? {
+            imported += 1;
+        } else {
+            skipped += 1;
+        }
     }
     if let Some(cursor) = sync_cursor {
         let parser_state = native_ok.then_some(cursor.native_state);
@@ -343,6 +457,134 @@ fn known_model(row: &Value) -> Option<&str> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn agy_imports_api_errors_but_not_failed_tools() {
+        let db = Database::memory().unwrap();
+        let rows = vec![
+            json!({"step_index":1,"type":"ERROR_MESSAGE","status":"DONE","created_at":"2026-12-04T06:12:06Z",
+                "error":"API error (attempt 1): UNAVAILABLE (code 503): No capacity"}),
+            json!({"step_index":2,"type":"ERROR_MESSAGE","status":"DONE","created_at":"2026-12-04T06:12:07Z",
+                "error":"API error (attempt 2): request failed: EOF"}),
+            json!({"step_index":3,"type":"ERROR_MESSAGE","status":"DONE","created_at":"2026-12-04T06:12:08Z","error":"file not found"}),
+            json!({"step_index":4,"type":"GENERIC","status":"ERROR","created_at":"2026-12-04T06:12:09Z","error":"status: 500 from tool"}),
+        ];
+        assert_eq!(import_records(&db, "test", &rows, None).unwrap(), (2, 0));
+        let detail = db.get_request_detail("agy:test:1").unwrap().unwrap();
+        assert_eq!(detail.status_code, 503);
+        assert_eq!(detail.input_tokens, 0);
+        assert_eq!(
+            db.get_request_detail("agy:test:2")
+                .unwrap()
+                .unwrap()
+                .status_code,
+            0
+        );
+        assert!(db.get_request_detail("agy:test:3").unwrap().is_none());
+        assert_eq!(import_records(&db, "test", &rows, None).unwrap(), (0, 2));
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM proxy_request_logs", [])
+            .unwrap();
+        assert_eq!(import_records(&db, "test", &rows, None).unwrap(), (0, 2));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn sync_agy_usage_recovers_completed_steps_missing_from_the_export() {
+        if crate::config::sqlite_unsupported_in_temp_dir() {
+            return;
+        }
+        let home = crate::test_support::TestHome::new();
+        let root = home.path().join(".gemini/antigravity-cli");
+        let conversations = root.join("conversations");
+        let logs = root.join("brain/partial/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&conversations).unwrap();
+        let transcript = logs.join("transcript_full.jsonl");
+        let exported = json!({
+            "step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+            "input_tokens": 21, "output_tokens": 3
+        });
+        std::fs::write(&transcript, format!("{exported}\n")).unwrap();
+
+        let native = native_models::write_test_database(
+            &conversations.join("partial.db"),
+            &[
+                (1, 0, "gemini-4-argon"),
+                (2, 1, "gemini-4-argon"),
+                (3, 2, "gemini-4-argon"),
+                (4, 3, "gemini-4-argon"),
+                (5, 4, "gemini-4-argon"),
+            ],
+        );
+        for (step, generation, status, origin) in [
+            (1, 0, 3, ""),
+            (2, 1, 3, ""),
+            (3, 2, 2, ""),
+            (4, 3, 3, "21b06a6b-4e97-41ba-8b29-84dbc4ee6880"),
+            (5, 4, 3, ""),
+        ] {
+            native_models::set_test_step_usage(&native, step, generation, status, origin);
+        }
+        drop(native);
+        let native_only = native_models::write_test_database(
+            &conversations.join("native-only.db"),
+            &[(1, 0, "gemini-4-argon")],
+        );
+        native_models::set_test_step_usage(&native_only, 1, 0, 3, "");
+        drop(native_only);
+
+        let db = Database::memory().unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO session_usage_dedup (data_source,request_id,semantic_id,has_entry_id)
+             VALUES ('agy_session','agy:partial:5','agy:partial:5',1)",
+                [],
+            )
+            .unwrap();
+        let first = sync_agy_usage(&db).unwrap();
+        assert_eq!(
+            (first.files_scanned, first.imported, first.skipped),
+            (2, 3, 1)
+        );
+        assert!(first.errors.is_empty());
+        assert_eq!(first.deferred_files, 0);
+        let counts = |id: &str| -> (String, i64, i64, i64, i64) {
+            db.conn.lock().unwrap().query_row(
+                "SELECT model,input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens
+                 FROM proxy_request_logs WHERE request_id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            ).unwrap()
+        };
+        assert_eq!(counts("agy:partial:1").1, 21);
+        let expected = ("gemini-4-argon".into(), 60, 7, 20, 8);
+        assert_eq!(counts("agy:partial:2"), expected);
+        assert_eq!(counts("agy:native-only:1"), expected);
+        assert_eq!(sync_agy_usage(&db).unwrap().imported, 0);
+
+        let late = json!({
+            "step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE",
+            "input_tokens": 63, "output_tokens": 7
+        });
+        std::fs::write(&transcript, format!("{exported}\n{late}\n")).unwrap();
+        assert_eq!(sync_agy_usage(&db).unwrap().imported, 1);
+        assert_eq!(counts("agy:partial:2").1, 63);
+        assert_eq!(sync_agy_usage(&db).unwrap().imported, 0);
+        let total: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM proxy_request_logs", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(total, 3);
+    }
 
     #[test]
     fn native_models_backfill_unknown_rows_without_changing_tokens_or_deduplication() {

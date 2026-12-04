@@ -150,6 +150,8 @@ export interface LogFilters {
   providerName?: string;
   model?: string;
   statusCode?: number;
+  /** 状态码类别（首位数字）：4 匹配 400–499；与 statusCode 同时给时取交集 */
+  statusClass?: number;
   startDate?: number;
   endDate?: number;
 }

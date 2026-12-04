@@ -17,11 +17,13 @@ pub async fn get_subscription_quota(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     tool: String,
+    force: Option<bool>,
 ) -> Result<SubscriptionQuota, String> {
     crate::services::usage_refresh::subscription_quota(
         &app,
         &state,
         tool,
+        force.unwrap_or(false),
         crate::tray::schedule_tray_refresh,
     )
     .await

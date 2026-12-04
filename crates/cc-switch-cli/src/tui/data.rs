@@ -44,8 +44,8 @@ impl Page {
             Self::Skills => "技能",
             Self::Discover => "技能 › 发现",
             Self::Repos => "技能 › 仓库",
-            Self::Proxy => "代理与聚合",
-            Self::Aggregation => "代理 › 聚合成员",
+            Self::Proxy => "本地路由",
+            Self::Aggregation => "供应商 › 聚合成员",
             Self::Usage => "用量与日志",
             Self::Config => "配置与备份",
             Self::Settings => "CLI 设置",
@@ -54,7 +54,7 @@ impl Page {
 
     pub fn nav_index(self) -> usize {
         if self == Self::Aggregation {
-            return 5;
+            return Self::Providers.nav_index();
         }
         Self::NAV.iter().position(|p| *p == self).unwrap_or(4)
     }
@@ -82,6 +82,7 @@ pub(super) struct Data {
     pub usage: Option<UsageSummary>,
     pub logs: Option<PaginatedLogs>,
     pub proxy: String,
+    pub outbound_proxy: Option<bool>,
     pub mode: Option<cc_switch_core::mode::controller::AppModeView>,
     pub stack: Option<cc_switch_core::mode::stack::StackView>,
     pub warnings: Vec<String>,
@@ -153,14 +154,15 @@ impl Data {
             );
         }
         if matches!(page, Page::Home | Page::Proxy) {
-            data.proxy = if *app == AppType::Codex {
+            data.proxy = if app.supports_local_proxy() {
                 super::actions::capture_cli(app, &["proxy".into(), "show".into()])
                     .unwrap_or_else(|e| format!("读取失败：{e}"))
             } else {
-                "Antigravity 使用独立启动配置，不经过 CLI 代理。".into()
+                format!("{} 使用原生配置，不经过本地路由。", app.as_str())
             };
         }
-        if *app == AppType::Codex && matches!(page, Page::Home | Page::Proxy | Page::Aggregation) {
+        if app.supports_stack() && matches!(page, Page::Home | Page::Providers | Page::Aggregation)
+        {
             load!(
                 mode,
                 "模式",
@@ -179,15 +181,15 @@ impl Data {
                 .map(Some)
             );
         }
-        if page == Page::Proxy {
-            match state.db.get_global_proxy_url() {
-                Ok(url) => data.proxy.push_str(if url.is_some() {
-                    "\n全局出站代理：已配置（o 编辑，F2 显示地址）"
-                } else {
-                    "\n全局出站代理：未配置（o 编辑）"
-                }),
-                Err(error) => data.warnings.push(format!("出站代理：{error}")),
-            }
+        if page == Page::Config {
+            load!(
+                outbound_proxy,
+                "出站代理",
+                state
+                    .db
+                    .get_global_proxy_url()
+                    .map(|url| Some(url.is_some()))
+            );
         }
         data
     }

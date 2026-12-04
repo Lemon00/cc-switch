@@ -14,6 +14,7 @@
 //! - `event_msg` (type=token_count) → 提取累计 token 用量，计算 delta
 //! - `token_usage_record` → 随后的 token_count last 为 0 时补记这次用量
 
+use super::session_usage_failure::{write_failure, FailureEntry, SessionFailure};
 use crate::codex_config::get_codex_config_dir;
 use crate::codex_rollout_file;
 use crate::database::sql_helpers::INPUT_TOKEN_SEMANTICS_TOTAL;
@@ -232,7 +233,15 @@ const LINE_HEAD_BYTES: usize = 512;
 
 fn is_usage_line(line: &str) -> bool {
     if line.contains("\"event_msg\"") {
-        return line.contains("\"token_count\"") || line.contains("\"thread_settings_applied\"");
+        return [
+            "\"token_count\"",
+            "\"thread_settings_applied\"",
+            "\"task_started\"",
+            "\"task_complete\"",
+            "\"error\"",
+        ]
+        .iter()
+        .any(|kind| line.contains(kind));
     }
     line.contains("\"turn_context\"")
         || line.contains("\"session_meta\"")
@@ -491,6 +500,7 @@ struct ParsedCodexFile {
     token_events: Vec<ParsedTokenEvent>,
     /// `token_usage_record` 后面紧跟 last 全 0 的 `token_count` 时补记的用量。
     usage_record_events: Vec<ParsedTokenEvent>,
+    failure_events: Vec<(i64, FailureEntry)>,
     line_offset: i64,
     /// Bytes actually read, including an incomplete final record. Persisted in
     /// `last_byte_offset` only to detect file changes, never used as a seek
@@ -1200,6 +1210,8 @@ fn parse_codex_file_with_index(
     let mut event_index = 0u32;
     let mut token_events = Vec::new();
     let mut usage_record_events = Vec::new();
+    let mut failure_events = Vec::new();
+    let mut current_turn_id: Option<String> = None;
     let mut pending_usage: Option<PendingUsageRecord> = None;
     let mut line_offset = 0i64;
     let mut observed_bytes = 0i64;
@@ -1364,6 +1376,40 @@ fn parse_codex_file_with_index(
                 let Some(payload) = value.get("payload") else {
                     continue;
                 };
+                let kind = payload.get("type").and_then(serde_json::Value::as_str);
+                if kind == Some("task_started") {
+                    current_turn_id = non_empty_string(payload.get("turn_id"));
+                    continue;
+                }
+                let error = match kind {
+                    Some("task_complete") => payload.get("error"),
+                    Some("error") => Some(payload),
+                    _ => None,
+                };
+                if let Some(failure) = error.and_then(SessionFailure::from_value) {
+                    if let Some(timestamp) = parse_timestamp(value.get("timestamp")) {
+                        // Old fork layouts replay parent events before the child meta timestamp.
+                        let inherited = matches!(parent, ParentResolution::Parent(_))
+                            && root_timestamp.is_none_or(|cutoff| timestamp <= cutoff);
+                        if !inherited {
+                            let session_id = meta_thread_id
+                                .as_ref()
+                                .or(root_thread_id.as_ref())
+                                .cloned()
+                                .unwrap_or_default();
+                            let turn_id = non_empty_string(payload.get("turn_id"))
+                                .or_else(|| current_turn_id.clone())
+                                .unwrap_or_else(|| format!("line{line_offset}"));
+                            failure_events.push((line_offset, FailureEntry {
+                                request_id: format!("{CODEX_THREAD_REQUEST_ID_PREFIX}:{session_id}:error:{turn_id}"),
+                                model: current_model.clone(), session_id,
+                                created_at: timestamp.timestamp(), failure,
+                            }));
+                        }
+                    }
+                    timer = RequestTimer::default();
+                    continue;
+                }
                 if payload.get("type").and_then(serde_json::Value::as_str)
                     == Some("thread_settings_applied")
                 {
@@ -1572,6 +1618,7 @@ fn parse_codex_file_with_index(
         parent,
         token_events,
         usage_record_events,
+        failure_events,
         line_offset,
         observed_bytes: compressed_size
             .and_then(|size| i64::try_from(size).ok())
@@ -2277,7 +2324,7 @@ fn sync_single_codex_file(
         thread_id_from_filename(file_path),
         Some(rollout_index),
     )?;
-    if !parsed.has_billable_tokens {
+    if !parsed.has_billable_tokens && parsed.failure_events.is_empty() {
         update_codex_sync_state(db, &file_path_str, file_modified, &parsed)?;
         return Ok(CodexFileSyncResult::default());
     }
@@ -2299,6 +2346,9 @@ fn sync_single_codex_file(
     }
 
     let replay_prefix = match &parsed.parent {
+        // Failure events were already bounded by the fork timestamp. They do not
+        // need a parent token timeline (which may never have contained any usage).
+        ParentResolution::Parent(_) if !parsed.has_billable_tokens => 0,
         ParentResolution::None | ParentResolution::Continuation { .. } => 0,
         ParentResolution::Deferred(reason) => {
             let pending_reason = if let Some(meta_id) = parsed.meta_thread_id.as_deref() {
@@ -2442,9 +2492,7 @@ fn sync_single_codex_file(
     // ID 只承担 request_id 去重键（event_index 按物理文件计数，不能改用
     // 前置 ID）。
     let session_thread_id = parsed.meta_thread_id.as_deref().unwrap_or(root_thread_id);
-    let batch_count = to_insert.len().div_ceil(CODEX_INSERT_BATCH_SIZE);
-    for (batch_index, batch) in to_insert.chunks(CODEX_INSERT_BATCH_SIZE).enumerate() {
-        let is_last_batch = batch_index + 1 == batch_count;
+    for batch in to_insert.chunks(CODEX_INSERT_BATCH_SIZE) {
         let conn = lock_conn!(db.conn);
         let tx = conn
             .unchecked_transaction()
@@ -2474,11 +2522,6 @@ fn sync_single_codex_file(
                 }
             }
         }
-        if is_last_batch {
-            // 游标推进与最后一批数据同事务提交：中途崩溃时两者一起回滚，
-            // 不会出现"游标已推进但数据缺失"的丢数据窗口。
-            update_codex_sync_state_on_conn(&tx, &file_path_str, file_modified, &parsed)?;
-        }
         tx.commit()
             .map_err(|e| AppError::Database(format!("提交 Codex 会话写入事务失败: {e}")))?;
 
@@ -2487,9 +2530,22 @@ fn sync_single_codex_file(
         result.suspected_duplicates = result.suspected_duplicates.saturating_add(batch_suspected);
     }
 
-    if to_insert.is_empty() {
-        update_codex_sync_state(db, &file_path_str, file_modified, &parsed)?;
+    // Advance only after failures are committed too. A failed final transaction
+    // can replay successful batches safely through their stable request IDs.
+    let conn = lock_conn!(db.conn);
+    let tx = conn.unchecked_transaction()?;
+    for (offset, entry) in &parsed.failure_events {
+        if *offset <= last_offset {
+            continue;
+        }
+        if write_failure(&tx, "codex", "codex_session", "_codex_session", entry)? {
+            result.imported += 1;
+        } else {
+            result.skipped += 1;
+        }
     }
+    update_codex_sync_state_on_conn(&tx, &file_path_str, file_modified, &parsed)?;
+    tx.commit()?;
     Ok(result)
 }
 
@@ -2641,6 +2697,56 @@ fn find_codex_pricing(conn: &rusqlite::Connection, model_id: &str) -> Option<Mod
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_errors_import_without_tokens_and_backfill_consumed_files() -> Result<(), AppError> {
+        use serde_json::json;
+        let db = Database::memory()?;
+        let dir = tempfile::tempdir().unwrap();
+        let thread = "12345678-1234-1234-1234-123456789abc";
+        let path = rollout_path(dir.path(), thread);
+        let mut rows = vec![
+            session_meta(thread),
+            json!({"type":"turn_context","payload":{"model":"gpt-test"}}),
+        ];
+        for (index, status) in [400, 401, 403, 404, 408, 422, 429, 500, 502, 503, 504, 530]
+            .iter()
+            .enumerate()
+        {
+            rows.push(json!({"timestamp":"2026-12-04T06:12:06.336Z","type":"event_msg","payload":{
+                "type":"task_complete","turn_id":format!("turn-{index}"),"last_agent_message":null,
+                "error":{"message":format!("exceeded retry limit, last status: {status}, request id: request-{index}"),
+                    "codex_error_info":{"response_too_many_failed_attempts":{"http_status_code":status}}}}}));
+        }
+        // A user quoting a 429 and a successful task completion are not API errors.
+        rows.push(json!({"timestamp":"2026-12-04T06:12:07Z","type":"response_item","payload":{"type":"message","role":"user","content":"status: 429"}}));
+        rows.push(json!({"timestamp":"2026-12-04T06:12:08Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"ok","error":null}}));
+        write_jsonl(&path, &rows);
+        let parsed = parse_codex_file(&path, Some(thread.into()))?;
+        assert_eq!(parsed.failure_events.len(), 12);
+        // This is the old importer having already consumed the file, with no error rows.
+        update_codex_sync_state(
+            &db,
+            path.to_str().unwrap(),
+            metadata_modified_nanos(&fs::metadata(&path).unwrap()),
+            &parsed,
+        )?;
+        assert_eq!(sync_test_file(&db, &path, &[&path])?.imported, 0);
+        super::super::session_usage_failure::prepare_error_backfill(&db)?;
+        assert_eq!(sync_test_file(&db, &path, &[&path])?.imported, 12);
+        let logs = db.get_request_logs(&Default::default(), 0, 100)?;
+        assert_eq!(logs.total, 12);
+        for row in logs.data {
+            assert!(row.status_code >= 400);
+            assert_eq!(row.input_tokens + row.output_tokens, 0);
+            assert_eq!(row.total_cost_usd.parse::<f64>().unwrap(), 0.0);
+        }
+        assert_unchanged_codex_file_is_skipped(&db, &path)?;
+        // A repeated terminal event for the same turn cannot double count.
+        append_jsonl(&path, rows[2].clone());
+        assert_eq!(sync_test_file(&db, &path, &[&path])?.imported, 0);
+        Ok(())
+    }
 
     #[test]
     fn cursor_snapshot_keeps_archived_aliases_and_skips_unrelated_state() -> Result<(), AppError> {

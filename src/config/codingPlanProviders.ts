@@ -13,6 +13,7 @@ import { extractCodexBaseUrl } from "@/utils/providerConfigUtils";
 export interface CodingPlanProviderEntry {
   /** 与后端 QuotaTier 的 `codingPlanProvider` 取值对齐 */
   id:
+    | "kimi"
     | "zhipu"
     | "zhipu_team"
     | "minimax"
@@ -26,6 +27,11 @@ export interface CodingPlanProviderEntry {
   pattern: RegExp | null;
 }
 export const CODING_PLAN_PROVIDERS: readonly CodingPlanProviderEntry[] = [
+  {
+    id: "kimi",
+    label: "Kimi For Coding",
+    pattern: /^api\.kimi\.(?:com|ai)\/coding(?:\/|$)/i,
+  },
   {
     id: "zhipu",
     label: "Zhipu GLM (智谱)",

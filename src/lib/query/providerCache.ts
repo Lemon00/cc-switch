@@ -74,6 +74,9 @@ export async function invalidateProviderCaches(
   if (app === "claude" && ["switch", "mode", "update"].includes(change)) {
     keys.push(...claudeLoginQueryKeys);
   }
+  if (app === "agy" && ["switch", "mode", "update", "live"].includes(change)) {
+    keys.push(["managed-auth-status", "agy_oauth"]);
+  }
   const identityKeys = ["switch", "mode", "update", "live"].includes(change)
     ? nativeIdentityQueryKeys(app)
     : [];

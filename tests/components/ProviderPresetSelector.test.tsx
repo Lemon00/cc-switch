@@ -239,11 +239,14 @@ describe("preset families", () => {
     // 别名算整家命中
     expect(hits("tencent")).toEqual([["family:tencent", []]]);
   });
-  it("merges Claude's visible presets into 108 rows", () => {
+  it("merges Claude's visible presets into 109 rows including XingChenAGI", () => {
     const claudeEntries = providerPresets
       .map((item) => ({ id: item.id, preset: item }))
       .filter((entry) => !entry.preset.hidden);
-    expect(groupPresetRows(claudeEntries)).toHaveLength(108);
+    expect(groupPresetRows(claudeEntries)).toHaveLength(109);
+    expect(
+      claudeEntries.some(({ preset }) => preset.name === "XingChenAGI"),
+    ).toBe(true);
   });
   it("orders plans and regions as the design does where a family says so", () => {
     const claudeEntries = providerPresets

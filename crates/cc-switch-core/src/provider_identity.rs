@@ -3,7 +3,7 @@ use crate::provider::Provider;
 use serde_json::Value as JsonValue;
 use toml::Value as TomlValue;
 
-fn has_explicit_codex_third_party_upstream(provider: &Provider) -> bool {
+pub(crate) fn has_explicit_codex_third_party_upstream(provider: &Provider) -> bool {
     let non_empty_setting = |key: &str| {
         provider
             .settings_config

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// 界面「币种」下拉里除美元以外的币种，也是这里要保留的键
-pub const TARGET_CURRENCIES: [&str; 5] = ["CNY", "EUR", "JPY", "TWD", "TRY"];
+pub const TARGET_CURRENCIES: [&str; 6] = ["CNY", "EUR", "JPY", "TWD", "TRY", "THB"];
 
 const OPEN_ER_API_URL: &str = "https://open.er-api.com/v6/latest/USD";
 const FLOATRATES_URL: &str = "https://www.floatrates.com/daily/usd.json";

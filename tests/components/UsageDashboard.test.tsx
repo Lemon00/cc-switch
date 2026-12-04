@@ -560,10 +560,18 @@ describe("UsageDashboard", () => {
         name: "usage.statusCode: usage.statusFilter.all",
       }),
     );
-    await user.click(await screen.findByRole("menuitem", { name: "429" }));
+    const items = await screen.findAllByRole("menuitem");
+    expect(items.map((item) => item.textContent)).toEqual([
+      "usage.statusFilter.all",
+      "200",
+      "400",
+      "500",
+      "usage.statusFilter.noHttpStatus",
+    ]);
+    await user.click(screen.getByRole("menuitem", { name: "400" }));
     await waitFor(() =>
       expect(requestLogTableMock).toHaveBeenLastCalledWith(
-        expect.objectContaining({ statusCode: 429 }),
+        expect.objectContaining({ statusCode: undefined, statusClass: 4 }),
       ),
     );
     // 状态筛选和「显示的列」只在请求日志页签的工具栏里
@@ -581,6 +589,36 @@ describe("UsageDashboard", () => {
       screen.queryByRole("tab", { name: "usage.tabs.settings" }),
     ).not.toBeInTheDocument();
   });
+  it.each([
+    { label: "200", expected: { statusCode: 200, statusClass: undefined } },
+    { label: "400", expected: { statusCode: undefined, statusClass: 4 } },
+    { label: "500", expected: { statusCode: undefined, statusClass: 5 } },
+    {
+      label: "usage.statusFilter.noHttpStatus",
+      expected: { statusCode: 0, statusClass: undefined },
+    },
+    {
+      label: "usage.statusFilter.all",
+      expected: { statusCode: undefined, statusClass: undefined },
+    },
+  ])(
+    "passes status filter $label through to the request query",
+    async ({ label, expected }) => {
+      const user = userEvent.setup();
+      renderDashboard();
+      await user.click(
+        screen.getByRole("button", {
+          name: "usage.statusCode: usage.statusFilter.all",
+        }),
+      );
+      await user.click(await screen.findByRole("menuitem", { name: label }));
+      await waitFor(() =>
+        expect(requestLogTableMock).toHaveBeenLastCalledWith(
+          expect.objectContaining(expected),
+        ),
+      );
+    },
+  );
   it("draws the request log with the columns picked in settings", () => {
     renderDashboard({
       usageDisplay: { currency: "CNY", requestLogColumns: { app: false } },

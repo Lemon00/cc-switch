@@ -24,20 +24,16 @@ fn summary(app: &App) -> String {
 
 pub(super) fn proxy(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let mut lines = Vec::new();
-    if app.app() == cc_switch_core::AppType::Codex {
-        lines.extend(
-            summary(app)
-                .lines()
-                .map(|line| Line::styled(line.to_owned(), Style::default().fg(theme.accent))),
-        );
-        if let Some(stack) = &app.data.stack {
-            lines.push(Line::raw(format!(
-                "聚合成员：{} 家 · g 管理成员与模型",
-                stack.members.len()
-            )));
-        }
-        lines.push(Line::raw("e 监听配置 · p 请求参数 · o 出站代理"));
-        lines.push(Line::raw("a 聚合 · t 路由 · d 直连 · s 启动 · x 停止"));
+    if app.app().supports_local_proxy() {
+        lines.push(Line::styled(
+            "全局共享：监听地址、端口与服务启停",
+            Style::default().fg(theme.accent),
+        ));
+        lines.push(Line::styled(
+            format!("当前应用 {}：请求重试与超时", app.app().as_str()),
+            Style::default().fg(theme.accent),
+        ));
+        lines.push(Line::raw("e 监听配置 · p 请求参数 · s 启动 · x 停止"));
         lines.push(Line::raw(""));
     }
     lines.extend(app.data.proxy.lines().map(|s| Line::raw(clean(s))));
@@ -45,12 +41,12 @@ pub(super) fn proxy(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 }
 
 pub(super) fn aggregation(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
-    if app.app() != cc_switch_core::AppType::Codex {
+    if !app.app().supports_stack() {
         empty(
             frame,
             area,
-            "Antigravity 不使用聚合代理",
-            "[ / ] 切换应用 · Esc 返回代理页",
+            "当前应用不使用聚合模式",
+            "[ / ] 切换应用 · Esc 返回供应商",
             theme,
         );
         return;

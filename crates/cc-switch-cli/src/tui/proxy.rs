@@ -8,7 +8,7 @@ pub(super) fn listener(state: &AppState) -> Result<Form, String> {
     let config =
         cc_switch_core::block_on(state.db.get_global_proxy_config()).map_err(|e| e.to_string())?;
     Ok(Form::new(
-        "本地代理监听（停止代理后保存）",
+        "全局监听地址与端口（停止本地路由后保存）",
         vec![
             Field::text("监听 IP 地址", &config.listen_address),
             Field::text("监听端口（1–65535）", config.listen_port.to_string()),
@@ -21,7 +21,7 @@ pub(super) fn parameters(state: &AppState, app: &AppType) -> Result<Form, String
     let config = cc_switch_core::block_on(state.db.get_proxy_config_for_app(app))
         .map_err(|e| e.to_string())?;
     Ok(Form::new(
-        "Codex 请求参数（重启后台代理后生效）",
+        &format!("{} 请求参数（重启本地路由后生效）", app.as_str()),
         vec![
             Field::text("最大重试次数（0–10）", config.max_retries.to_string()),
             Field::text(
@@ -168,7 +168,7 @@ pub(super) fn save(form: &Form, state: &AppState) -> Result<String, String> {
             }
             // The daemon owns the listener. Never start an in-process TUI server.
             rt.block_on(state.proxy_service.update_global_config(&next))?;
-            Ok("监听配置已保存；返回代理页按 s 启动，或按 a 进入聚合模式".into())
+            Ok("监听配置已保存；返回本地路由页按 s 启动服务".into())
         }
         Kind::ProxyParameters(original) => {
             let app = original
@@ -181,7 +181,7 @@ pub(super) fn save(form: &Form, state: &AppState) -> Result<String, String> {
             cc_switch_core::block_on(cc_switch_core::services::ProxyService::save_app_parameters(
                 state, next,
             ))?;
-            Ok("Codex 请求参数已保存；已运行的后台代理需停止并重新启动".into())
+            Ok("当前应用请求参数已保存；已运行的后台代理需停止并重新启动".into())
         }
         Kind::Outbound(original) => {
             let text = form.fields[0].value.trim();

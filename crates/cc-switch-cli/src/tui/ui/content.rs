@@ -6,7 +6,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         Page::Providers => super::providers::render(frame, area, app, theme),
         Page::Proxy => super::routing::proxy(frame, area, app, theme),
         Page::Aggregation => super::routing::aggregation(frame, area, app, theme),
-        Page::Config => config(frame, area, theme),
+        Page::Config => config(frame, area, app, theme),
         Page::Settings => settings(frame, area, app, theme),
         _ => listing(frame, area, app, theme),
     }
@@ -67,6 +67,13 @@ fn home(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         .find(|p| p.id == app.current)
         .map(|p| p.name.as_str())
         .unwrap_or("未选择");
+    let name = if app.app() == cc_switch_core::AppType::Agy {
+        "独立启动配置"
+    } else if app.app().is_additive_mode() && app.current.is_empty() {
+        "多供应商配置并存"
+    } else {
+        name
+    };
     let prompt = app
         .data
         .prompts
@@ -108,9 +115,18 @@ fn home(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     }
 }
 
-fn config(frame: &mut Frame, area: Rect, theme: &Theme) {
+fn config(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let dir = super::super::super::app_dir();
     let rows = vec![
+        vec![
+            "出站代理".into(),
+            match app.data.outbound_proxy {
+                Some(true) => "已配置（地址隐藏）· o 编辑",
+                Some(false) => "未配置 · o 设置代理地址",
+                None => "状态未加载 · r 刷新 · o 编辑",
+            }
+            .into(),
+        ],
         vec!["配置目录".into(), dir.display().to_string()],
         vec![
             "数据库".into(),
@@ -129,7 +145,7 @@ fn config(frame: &mut Frame, area: Rect, theme: &Theme) {
     table(
         frame,
         area,
-        &["项目", "路径"],
+        &["项目", "配置 / 路径"],
         rows,
         usize::MAX,
         vec![Constraint::Length(12), Constraint::Min(10)],

@@ -65,6 +65,7 @@ export function useManagedAuth(
     queryFn: () => authApi.authGetStatus(authProvider),
     staleTime: 30000,
     refetchInterval: false,
+    ...(authProvider === "agy_oauth" ? { refetchOnWindowFocus: false } : {}),
   });
   const stopPolling = useCallback(() => {
     if (pollingIntervalRef.current) {
@@ -85,7 +86,7 @@ export function useManagedAuth(
           authProvider,
           deviceCode,
         );
-        if (!cancelled) {
+        if (!cancelled || authProvider === "agy_oauth") {
           await refreshManagedAuthCaches(queryClient, authProvider);
         }
         return cancelled;
@@ -129,10 +130,15 @@ export function useManagedAuth(
       setDeviceCode(response);
       setPollingState("polling");
       setError(null);
+      if (authProvider === "agy_oauth") {
+        await refreshManagedAuthCaches(queryClient, authProvider);
+        if (request.generation !== flowGenerationRef.current) return;
+      }
       // 按授权中心的偏好打开浏览器，或只复制登录链接
-      const linkOnly = response.browser_opened
-        ? false
-        : (await deliverLoginLink(response.verification_uri, t)).linkOnly;
+      const linkOnly =
+        response.browser_opened || !response.verification_uri
+          ? false
+          : (await deliverLoginLink(response.verification_uri, t)).linkOnly;
       if (request.generation !== flowGenerationRef.current) return;
       // Browser login has no verification code; leave the clipboard untouched.
       // 只复制了链接时也不复制验证码，免得盖掉剪贴板里的链接（等待块里有复制按钮）

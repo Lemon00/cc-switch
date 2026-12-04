@@ -57,6 +57,8 @@ interface RequestLogTableProps {
   model?: string;
   /** 状态码筛选（页签行右侧的下拉） */
   statusCode?: number;
+  /** 状态码类别筛选（首位数字，例如 4 匹配 400–499） */
+  statusClass?: number;
   refreshIntervalMs: number;
   /** 点一行打开请求详情 */
   onOpenDetail?: (requestId: string) => void;
@@ -141,6 +143,8 @@ function StatusBadge({
   title?: string;
   className?: string;
 }) {
+  const { t } = useTranslation();
+  const label = code === 0 ? t("usage.statusFilter.noHttpStatus") : code;
   return (
     <span
       className={cn(
@@ -149,7 +153,7 @@ function StatusBadge({
       )}
       title={title || undefined}
     >
-      {outcome ? `${code} · ${outcome}` : code}
+      {outcome ? `${label} · ${outcome}` : label}
     </span>
   );
 }
@@ -160,6 +164,7 @@ export function RequestLogTable({
   providerName,
   model,
   statusCode,
+  statusClass,
   refreshIntervalMs,
   onOpenDetail,
   columns = DEFAULT_COLUMNS,
@@ -179,6 +184,7 @@ export function RequestLogTable({
     providerName,
     model,
     statusCode,
+    statusClass,
   };
   const {
     data: result,
@@ -221,6 +227,7 @@ export function RequestLogTable({
     providerName,
     model,
     statusCode,
+    statusClass,
     range.preset,
     range.customStartDate,
     range.customEndDate,
@@ -298,6 +305,7 @@ export function RequestLogTable({
     providerName,
     model,
     statusCode,
+    statusClass,
     range.customEndDate,
     range.customStartDate,
     range.preset,

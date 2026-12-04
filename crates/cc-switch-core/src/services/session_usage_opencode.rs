@@ -16,6 +16,7 @@
 //! 库从识别出混合布局前最后一次成功扫描时开始计数，不回填旧版本漏算的历史；
 //! 从没扫描过的库和单一布局一样，首次扫描导入全部历史。
 
+use super::session_usage_failure::{write_failure, FailureEntry, SessionFailure};
 use crate::database::usage::{find_model_pricing, should_skip_session_insert, DedupKey};
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
@@ -31,6 +32,7 @@ use std::time::SystemTime;
 
 /// 从 opencode message.data JSON 中提取的 token 和费用数据
 struct OpenCodeMessageData {
+    failure: Option<SessionFailure>,
     input_tokens: u32,
     output_tokens: u32,
     reasoning_tokens: u32,
@@ -191,10 +193,7 @@ fn sync_opencode_usage_from_path(
     for (session_id, time_updated) in &sessions {
         // 检查会话是否需要重新同步
         let sync_key = format!("{db_path_str}:{session_id}");
-        let sess_last_modified = cursors
-            .get(&sync_key)
-            .map_or(0, |c| c.last_modified)
-            .max(mixed_cutoff_ms);
+        let sess_last_modified = cursors.get(&sync_key).map_or(0, |c| c.last_modified);
         if *time_updated <= sess_last_modified {
             continue; // 会话未更新（或混合布局下起点之后未更新），跳过
         }
@@ -327,31 +326,27 @@ fn query_assistant_messages(
     // V1 需要按 data.role 过滤。
     let sql = match schema {
         OpenCodeSchema::V1 => {
-            "SELECT id, data, NULL FROM message WHERE session_id = ?1 ORDER BY time_created"
+            "SELECT id, data, NULL, 0 FROM message WHERE session_id = ?1 ORDER BY time_created"
         }
         OpenCodeSchema::V2 => {
-            "SELECT id, data, type FROM session_message \
+            "SELECT id, data, type, 0 FROM session_message \
              WHERE session_id = ?1 AND type IN ('assistant', 'compaction') \
              ORDER BY time_created"
         }
         OpenCodeSchema::Mixed => {
             // 消息 ID 在迁移时保持不变。先读更新时间最新的副本，时间相同
             // 时优先 V2；去重必须在完成状态判断之前，防止导入过期快照。
-            "SELECT id, data, type FROM (
+            "SELECT id, data, type, time_updated FROM (
                  SELECT id, data, type, time_updated, 0 AS layout_priority
                  FROM session_message
                  WHERE session_id = ?1 AND type IN ('assistant', 'compaction')
-                   AND time_updated > ?2
                  UNION ALL
                  SELECT id, data, NULL AS type, time_updated, 1 AS layout_priority
-                 FROM message WHERE session_id = ?1 AND time_updated > ?2
+                 FROM message WHERE session_id = ?1
              ) ORDER BY time_updated DESC, layout_priority, id"
         }
     };
-    let params: &[&dyn rusqlite::ToSql] = match schema {
-        OpenCodeSchema::Mixed => &[&session_id, &mixed_cutoff_ms],
-        OpenCodeSchema::V1 | OpenCodeSchema::V2 => &[&session_id],
-    };
+    let params: &[&dyn rusqlite::ToSql] = &[&session_id];
     let mut stmt = conn
         .prepare(sql)
         .map_err(|e| AppError::Database(format!("准备消息查询失败: {e}")))?;
@@ -362,6 +357,7 @@ fn query_assistant_messages(
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
             ))
         })
         .map_err(|e| AppError::Database(format!("查询消息失败: {e}")))?;
@@ -370,7 +366,7 @@ fn query_assistant_messages(
     let mut has_incomplete_usage = false;
     let mut seen = HashSet::new();
     for row in rows {
-        let (message_id, data_json, message_type) =
+        let (message_id, data_json, message_type, updated) =
             row.map_err(|e| AppError::Database(format!("读取消息行失败: {e}")))?;
         if !seen.insert(message_id.clone()) {
             continue;
@@ -382,6 +378,12 @@ fn query_assistant_messages(
             Ok(v) => v,
             Err(_) => continue,
         };
+        if schema == OpenCodeSchema::Mixed
+            && updated <= mixed_cutoff_ms
+            && opencode_failure(&value).is_none()
+        {
+            continue;
+        }
 
         if message_type.is_none() && value.get("role").and_then(|r| r.as_str()) != Some("assistant")
         {
@@ -389,7 +391,7 @@ fn query_assistant_messages(
         }
 
         // 必须有 tokens 字段
-        if value.get("tokens").is_none() {
+        if value.get("tokens").is_none() && opencode_failure(&value).is_none() {
             continue;
         }
 
@@ -402,7 +404,11 @@ fn query_assistant_messages(
                 Some("completed") | Some("failed")
             )
         } else {
-            value.get("time").and_then(|t| t.get("completed")).is_some()
+            value
+                .get("time")
+                .and_then(|t| t.get("completed"))
+                .is_some_and(|v| !v.is_null())
+                || opencode_failure(&value).is_some()
         };
         if !is_completed {
             has_incomplete_usage = true;
@@ -422,7 +428,8 @@ fn query_assistant_messages(
 
 /// 解析 opencode message.data JSON 为结构化数据
 fn parse_message_data(value: &serde_json::Value) -> Option<OpenCodeMessageData> {
-    let tokens = value.get("tokens")?;
+    let failure = opencode_failure(value);
+    let tokens = value.get("tokens").unwrap_or(&serde_json::Value::Null);
 
     let input_tokens = tokens
         .get("input")
@@ -458,6 +465,7 @@ fn parse_message_data(value: &serde_json::Value) -> Option<OpenCodeMessageData> 
         && reasoning_tokens == 0
         && cache_read_tokens == 0
         && cache_write_tokens == 0
+        && failure.is_none()
     {
         return None;
     }
@@ -504,6 +512,7 @@ fn parse_message_data(value: &serde_json::Value) -> Option<OpenCodeMessageData> 
     };
 
     Some(OpenCodeMessageData {
+        failure,
         input_tokens,
         output_tokens,
         reasoning_tokens,
@@ -514,6 +523,20 @@ fn parse_message_data(value: &serde_json::Value) -> Option<OpenCodeMessageData> 
         timestamp_ms,
         latency_ms,
     })
+}
+
+fn opencode_failure(value: &serde_json::Value) -> Option<SessionFailure> {
+    value
+        .get("error")
+        .and_then(SessionFailure::from_value)
+        .or_else(|| {
+            (value.get("status").and_then(serde_json::Value::as_str) == Some("failed")).then(|| {
+                SessionFailure {
+                    status: 0,
+                    message: "OpenCode compaction failed".into(),
+                }
+            })
+        })
 }
 
 /// 插入单条 OpenCode 消息记录到 proxy_request_logs
@@ -548,7 +571,37 @@ fn insert_opencode_message(
         cache_creation_tokens: msg.cache_write_tokens,
         created_at,
     };
-    if should_skip_session_insert(&conn, request_id, &dedup_key)? {
+    if let Some(failure) = &msg.failure {
+        let entry = FailureEntry {
+            request_id: request_id.into(),
+            model: msg.model_id.clone(),
+            session_id: session_id.into(),
+            created_at,
+            failure: failure.clone(),
+        };
+        // Correct retained rows previously labelled 200, including zero-output failures.
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM proxy_request_logs WHERE request_id=?1)",
+            [request_id],
+            |row| row.get(0),
+        )?;
+        if exists {
+            return write_failure(
+                &conn,
+                "opencode",
+                "opencode_session",
+                "_opencode_session",
+                &entry,
+            );
+        }
+        if crate::database::usage::archived_session_request_exists(
+            &conn,
+            "opencode_session",
+            request_id,
+        )? {
+            return Ok(false);
+        }
+    } else if should_skip_session_insert(&conn, request_id, &dedup_key)? {
         return Ok(false);
     }
 
@@ -610,8 +663,8 @@ fn insert_opencode_message(
             msg.latency_ms,
             // opencode.db 里没有首字时间字段，离线回填无法测量 first_token_ms
             Option::<i64>::None,   // first_token_ms
-            200i64,                // status_code
-            Option::<String>::None,// error_message
+            msg.failure.as_ref().map_or(200, |failure| failure.status),
+            msg.failure.as_ref().map(|failure| failure.message.as_str()),
             Some(session_id.to_string()),
             Some("opencode_session"), // provider_type
             1i64,                  // is_streaming
@@ -628,6 +681,57 @@ fn insert_opencode_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_errors_without_tokens_and_old_failed_compactions_are_imported(
+    ) -> Result<(), AppError> {
+        let source = mixed_database();
+        let db = Database::memory()?;
+        for (index, status) in [401, 403, 429, 500, 503].into_iter().enumerate() {
+            let value = serde_json::json!({"role":"assistant","modelID":"test-model",
+                "time":{"created":1700000000000i64},"error":{"name":"APIError","data":{"statusCode":status,"message":"failed"}}});
+            source.execute(
+                "INSERT INTO message VALUES (?1,'s1',100,100,?2)",
+                rusqlite::params![format!("m{index}"), value.to_string()],
+            )?;
+        }
+        source.execute("INSERT INTO session_message VALUES ('compaction','s1','compaction',100,100,?1)",
+            [serde_json::json!({"status":"failed","error":{"message":"status: 502"},"tokens":{"input":40},"time":{"created":1700000000000i64}}).to_string()])?;
+        // Malformed native JSON remains skippable even when scanning old errors.
+        source.execute(
+            "INSERT INTO message VALUES ('malformed','s1',100,100,'{')",
+            [],
+        )?;
+        source.execute(
+            "INSERT INTO message VALUES ('old-success','s1',100,100,?1)",
+            [usage_message(100, true)],
+        )?;
+        let result = query_assistant_messages(&source, OpenCodeSchema::Mixed, "s1", 200)?;
+        assert_eq!(result.messages.len(), 6);
+        assert!(!result.has_incomplete_usage);
+        for (id, msg) in &result.messages {
+            assert!(insert_opencode_message(&db, id, msg, "s1")?);
+        }
+        let detail = db.get_request_detail("compaction")?.unwrap();
+        assert_eq!(detail.status_code, 502);
+        assert_eq!(detail.input_tokens, 40);
+        for (id, msg) in &result.messages {
+            assert!(!insert_opencode_message(&db, id, msg, "s1")?);
+        }
+        // Rows previously imported as 200 are corrected without losing counters.
+        lock_conn!(db.conn).execute("UPDATE proxy_request_logs SET status_code=200,error_message=NULL WHERE request_id='compaction'",[])?;
+        let (_, msg) = result
+            .messages
+            .iter()
+            .find(|(id, _)| id == "compaction")
+            .unwrap();
+        assert!(insert_opencode_message(&db, "compaction", msg, "s1")?);
+        assert_eq!(
+            db.get_request_detail("compaction")?.unwrap().status_code,
+            502
+        );
+        Ok(())
+    }
 
     fn mixed_database() -> rusqlite::Connection {
         let conn = rusqlite::Connection::open_in_memory().unwrap();

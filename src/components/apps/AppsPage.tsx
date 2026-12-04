@@ -30,6 +30,8 @@ import { Switch } from "@/components/ui/switch";
 import { DEFAULT_VISIBLE_APPS, orderAppIds } from "@/config/appConfig";
 import { useSettings } from "@/hooks/useSettings";
 import type { AppId } from "@/lib/api";
+import { settingsApi } from "@/lib/api";
+import { useQuery } from "@tanstack/react-query";
 import type { ToolInstallationReport } from "@/lib/api/settings";
 import { cn } from "@/lib/utils";
 import { isUpdateAvailable } from "@/lib/version";
@@ -170,6 +172,12 @@ function formatCheckedAt(timestamp: number, locale: string): string {
 export function AppsPage() {
   const { t, i18n } = useTranslation();
   const tools = useToolManagement();
+  const desktop = useQuery({
+    queryKey: ["agy-desktop-status", tools.lastCheckedAt],
+    queryFn: () => settingsApi.getAgyDesktopStatus(),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
   const { settings, updateSettings, autoSaveSettings } = useSettings();
   const tableRef = useRef<HTMLDivElement>(null);
   // 按安装探测结果分成「已安装 / 未安装」两组。
@@ -177,7 +185,10 @@ export function AppsPage() {
   const rowInstalled = (row: Row): boolean | null => {
     const info = tools.toolVersionByName.get(row.tool);
     if (!info && tools.isLoadingTools) return null;
-    return isToolPresent(info, tools.installReports?.[row.tool]);
+    return (
+      isToolPresent(info, tools.installReports?.[row.tool]) ||
+      (row.tool === "agy" && desktop.data?.installed === true)
+    );
   };
   // 两组共用一份顺序（拖动后写进设置，侧栏也按它排），每组只是按装没装过滤
   const appOrder = orderAppIds(settings?.appOrder);
@@ -316,6 +327,7 @@ export function AppsPage() {
       key={row.tool}
       tool={row.tool}
       tools={tools}
+      desktop={row.tool === "agy" ? desktop.data : undefined}
       onUninstall={() => setPendingUninstall(row.tool)}
       expanded={expanded[row.tool] ?? false}
       onToggleExpanded={() =>
@@ -650,6 +662,7 @@ function Pill({ children }: { children: React.ReactNode }) {
 function ToolRow({
   tool,
   tools,
+  desktop,
   onUninstall,
   expanded,
   onToggleExpanded,
@@ -657,6 +670,7 @@ function ToolRow({
 }: {
   tool: ToolName;
   tools: ReturnType<typeof useToolManagement>;
+  desktop?: Awaited<ReturnType<typeof settingsApi.getAgyDesktopStatus>>;
   onUninstall: () => void;
   expanded: boolean;
   onToggleExpanded: () => void;
@@ -722,7 +736,11 @@ function ToolRow({
       {t("appsPage.notRunnable")}
     </span>
   ) : (
-    <span className="text-caption text-fg-2">{t("common.notInstalled")}</span>
+    <span className="text-caption text-fg-2">
+      {t(
+        desktop?.installed ? "appsPage.cliNotInstalled" : "common.notInstalled",
+      )}
+    </span>
   );
   const actionButton = action ? (
     <Button
@@ -864,6 +882,14 @@ function ToolRow({
           <span className="truncate">{toolDisplayName(tool)}</span>
           {sourceLabel && <Pill>{sourceLabel}</Pill>}
           {envBadge && <Pill>{envBadge}</Pill>}
+          {desktop?.installed && (
+            <span title={desktop.installPath ?? undefined}>
+              <Pill>
+                {t("appsPage.desktopInstalled")}
+                {desktop.version ? ` · ${desktop.version}` : ""}
+              </Pill>
+            </span>
+          )}
         </>
       }
       meta={meta}

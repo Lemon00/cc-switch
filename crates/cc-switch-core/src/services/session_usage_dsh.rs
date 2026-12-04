@@ -222,6 +222,7 @@ fn sync_file(
         HashMap::new()
     };
     let pending = collect_requests(&chunk.text, session_id, &mut step_starts);
+    let failures = collect_failures(&chunk.text, session_id);
     let parser_state = serde_json::to_string(&step_starts.into_iter().collect::<Vec<_>>())
         .map_err(|error| AppError::Config(error.to_string()))?;
     // 游标推进到这批增量最后一个完整帧的末尾：下一轮只读新追加的部分。测试与真实日志里
@@ -301,6 +302,19 @@ fn sync_file(
             ],
         )?;
         result.imported += 1;
+    }
+    for entry in &failures {
+        if super::session_usage_failure::write_failure(
+            &tx,
+            DSH_APP_TYPE,
+            DSH_DATA_SOURCE,
+            DSH_PROVIDER_ID,
+            entry,
+        )? {
+            result.imported += 1;
+        } else {
+            result.skipped += 1;
+        }
     }
     update_dsh_sync_state(&tx, key, modified, size, next_offset, &parser_state)?;
     tx.commit()?;
@@ -487,6 +501,59 @@ fn scan_zstd_frames(buffer: &[u8]) -> (Vec<(usize, usize)>, Option<usize>) {
 }
 
 /// 逐行解析会话日志，收集所有带用量的 `assistant/message`。
+fn collect_failures(
+    text: &[u8],
+    session_id: &str,
+) -> Vec<super::session_usage_failure::FailureEntry> {
+    use super::session_usage_failure::{FailureEntry, SessionFailure};
+    text.split(|byte| *byte == b'\n')
+        .filter_map(|line| {
+            let value: Value = serde_json::from_slice(line).ok()?;
+            if !matches!(
+                value["type"].as_str(),
+                Some("assistant/attempt" | "assistant/message")
+            ) {
+                return None;
+            }
+            let data = &value["data"];
+            let failure = data
+                .get("stream")?
+                .as_array()?
+                .iter()
+                .rev()
+                .find_map(|part| {
+                    let chunk = part.get("chunk")?;
+                    if chunk["type"] != "finish" || chunk["reason"]["kind"] != "error" {
+                        return None;
+                    }
+                    SessionFailure::from_value(&chunk["reason"]["failure"])
+                })?;
+            let request_id = data
+                .pointer("/message/id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(|id| format!("dsh:{id}"))
+                .unwrap_or_else(|| {
+                    format!(
+                        "dsh:error:{:x}",
+                        Sha256::digest(value.to_string().as_bytes())
+                    )
+                });
+            Some(FailureEntry {
+                request_id,
+                model: data
+                    .pointer("/message/source/model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .into(),
+                session_id: session_id.into(),
+                created_at: value.get("time")?.as_i64()? / 1000,
+                failure,
+            })
+        })
+        .collect()
+}
+
 fn collect_requests(
     text: &[u8],
     session_id: &str,
@@ -708,6 +775,54 @@ mod tests {
                 row.get(0)
             })
             .unwrap()
+    }
+
+    #[test]
+    fn dsh_failed_attempts_are_counted_once_across_retry_notifications_and_forks() {
+        let db = Database::memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("project/session-one/session.v4.jsonl.zstd");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let failed = json!({"type":"assistant/attempt","seq":10,"time":1700000001000i64,
+            "data":{"turn":1,"step":1,"stream":[{"type":"chunk","chunk":{"type":"finish","reason":{
+                "kind":"error","failure":{"message":"server_error: amd4: 429 Too Many Requests","code":"RATE_LIMIT"}}}}]}});
+        let retry = json!({"type":"llm/retry","seq":11,"time":1700000001001i64,"data":{"failure":{"message":"status: 429"}}});
+        fs::write(&path, frame(&[header(), failed.clone(), retry])).unwrap();
+        assert_eq!(sync_dsh_usage_from(&db, dir.path()).unwrap().imported, 1);
+        let logs = db.get_request_logs(&Default::default(), 0, 100).unwrap();
+        assert_eq!(logs.data[0].status_code, 429);
+        assert_eq!(logs.data[0].input_tokens, 0);
+        assert_eq!(sync_dsh_usage_from(&db, dir.path()).unwrap().imported, 0);
+        let fork = dir.path().join("project/session-two/session.v4.jsonl");
+        write_lines(&fork, &[header(), failed]);
+        assert_eq!(sync_dsh_usage_from(&db, dir.path()).unwrap().imported, 0);
+        // A later successful request is still imported with its real usage.
+        use std::io::Write;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&frame(&[assistant_message(
+                1,
+                2,
+                "recovered",
+                1700000002000,
+                "deepseek-test",
+                100,
+                20,
+                0,
+                1700000001500,
+            )]))
+            .unwrap();
+        assert_eq!(sync_dsh_usage_from(&db, dir.path()).unwrap().imported, 1);
+        assert_eq!(row_count(&db), 2);
+        assert_eq!(
+            db.get_request_detail("dsh:recovered")
+                .unwrap()
+                .unwrap()
+                .status_code,
+            200
+        );
     }
 
     #[test]

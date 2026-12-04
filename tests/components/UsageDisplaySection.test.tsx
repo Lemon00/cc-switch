@@ -45,6 +45,7 @@ describe("UsageDisplaySection", () => {
       "JPY",
       "TWD",
       "TRY",
+      "THB",
     ]);
     await user.keyboard("{Escape}");
     await pickCurrency(user, "JPY");

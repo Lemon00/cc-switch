@@ -340,6 +340,8 @@ pub struct LogFilters {
     pub provider_name: Option<String>,
     pub model: Option<String>,
     pub status_code: Option<u16>,
+    /// 状态码类别（首位数字）：`Some(4)` 匹配 400–499；和 `status_code` 同时给时两个条件都要满足
+    pub status_class: Option<u8>,
     pub start_date: Option<i64>,
     pub end_date: Option<i64>,
 }
@@ -775,6 +777,7 @@ pub fn effective_usage_log_filter(log_alias: &str) -> String {
     format!(
         "NOT (
             {data_source} IN ('session_log', 'codex_session', 'opencode_session')
+            AND {log_alias}.status_code >= 200 AND {log_alias}.status_code < 300
             AND EXISTS (
                 SELECT 1
                 FROM proxy_request_logs proxy_dedup
@@ -870,6 +873,7 @@ pub fn effective_usage_log_filter_for_range(
             JOIN proxy_request_logs dedup_s
               ON dedup_s.app_type = dedup_p.app_type
              AND {ds_source} IN ({DEDUP_SESSION_SOURCES_SQL})
+             AND dedup_s.status_code >= 200 AND dedup_s.status_code < 300
              AND dedup_s.input_tokens = dedup_p.input_tokens
              AND dedup_s.output_tokens = dedup_p.output_tokens
              AND dedup_s.cache_read_tokens = dedup_p.cache_read_tokens
@@ -919,11 +923,12 @@ fn connection_total_changes(conn: &Connection) -> Result<u64, AppError> {
 
 fn log_count_cache_key(filters: &LogFilters) -> String {
     format!(
-        "{:?}|{:?}|{:?}|{:?}|{:?}|{}",
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}",
         filters.app_type,
         filters.provider_name,
         filters.model,
         filters.status_code,
+        filters.status_class,
         filters.start_date,
         filters.attempts
     )
@@ -2204,6 +2209,15 @@ impl Database {
         if let Some(status) = filters.status_code {
             conditions.push("l.status_code = ?", status as i64);
         }
+        if let Some(class) = filters.status_class {
+            if !(1..=5).contains(&class) {
+                return Err(AppError::InvalidInput(
+                    "Status class must be between 1 and 5".into(),
+                ));
+            }
+            conditions.push("l.status_code >= ?", i64::from(class) * 100);
+            conditions.push("l.status_code <= ?", i64::from(class) * 100 + 99);
+        }
         if let Some(start) = filters.start_date {
             conditions.push("l.created_at >= ?", start);
         }
@@ -3199,6 +3213,111 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn successful_zero_token_proxy_rows_never_hide_session_failures() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            for (id, source, status) in [
+                ("proxy", "proxy", 200),
+                ("failure1", "codex_session", 429),
+                ("failure2", "codex_session", 0),
+                ("success", "codex_session", 200),
+            ] {
+                insert_usage_log(
+                    &conn, id, "codex", "provider", "test", source, 1000, 0, 0, 0, 0, status, "0",
+                )?;
+            }
+            for filter in [
+                effective_usage_log_filter("l"),
+                effective_usage_log_filter_for_range(&conn, "l", None, None)?,
+            ] {
+                assert_eq!(
+                    conn.query_row(
+                        &format!("SELECT COUNT(*) FROM proxy_request_logs l WHERE {filter}"),
+                        [],
+                        |r| r.get::<_, i64>(0)
+                    )?,
+                    3
+                );
+            }
+        }
+        let logs = db.get_request_logs(
+            &LogFilters {
+                status_code: Some(429),
+                ..Default::default()
+            },
+            0,
+            100,
+        )?;
+        assert_eq!(logs.total, 1);
+        assert_eq!(logs.data[0].request_id, "failure1");
+        Ok(())
+    }
+
+    #[test]
+    fn status_class_filter_matches_the_whole_class_and_keeps_its_own_count_cache_key(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let statuses = [
+            ("none", 0),
+            ("ok", 200),
+            ("created", 201),
+            ("bad-request", 400),
+            ("not-found", 404),
+            ("limited", 429),
+            ("server", 500),
+            ("unavailable", 503),
+        ];
+        {
+            let conn = lock_conn!(db.conn);
+            for (id, status) in statuses {
+                insert_usage_log(
+                    &conn, id, "claude", "provider", "test", "proxy", 1000, 10, 2, 0, 0, status,
+                    "0",
+                )?;
+            }
+        }
+        let query = |filters: &LogFilters| -> Result<(u32, Vec<String>), AppError> {
+            let page = db.get_request_logs(filters, 0, 100)?;
+            let mut ids: Vec<String> = page.data.into_iter().map(|log| log.request_id).collect();
+            ids.sort();
+            Ok((page.total, ids))
+        };
+        let class = |class: u8| LogFilters {
+            status_class: Some(class),
+            ..Default::default()
+        };
+        let exact = |status: u16| LogFilters {
+            status_code: Some(status),
+            ..Default::default()
+        };
+
+        assert_eq!(query(&class(4))?.1, ["bad-request", "limited", "not-found"]);
+        assert_eq!(query(&class(5))?.1, ["server", "unavailable"]);
+        // 精确匹配仍然只认这一个状态码，200 不带上 201
+        assert_eq!(query(&exact(200))?.1, ["ok"]);
+        assert_eq!(query(&exact(0))?.1, ["none"]);
+        // 不同条件交替查询：总数缓存不能把别的条件数出来的总数还回来
+        assert_eq!(query(&LogFilters::default())?.0, 8);
+        assert_eq!(query(&class(4))?.0, 3);
+        assert_eq!(query(&class(5))?.0, 2);
+        assert_eq!(query(&exact(429))?.0, 1);
+        assert_eq!(query(&class(4))?.0, 3);
+        for invalid in [0, 6, 255] {
+            assert!(matches!(
+                db.get_request_logs(&class(invalid), 0, 10),
+                Err(AppError::InvalidInput(_))
+            ));
+        }
+        let parsed: LogFilters = serde_json::from_str(r#"{"statusClass":4}"#)
+            .map_err(|e| AppError::InvalidInput(e.to_string()))?;
+        assert_eq!(parsed.status_class, Some(4));
+        assert_eq!(parsed.status_code, None);
+        assert_eq!(query(&parsed)?.1, ["bad-request", "limited", "not-found"]);
+        Ok(())
+    }
 
     #[test]
     fn usage_presence_matches_unfiltered_summary_for_detail_and_rollup() -> Result<(), AppError> {

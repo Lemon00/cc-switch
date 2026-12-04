@@ -59,6 +59,9 @@ export interface GroupLoginFlow {
   onRetry: () => void;
   /** 等待块里浏览器说明下面的附加内容（Claude 官方账号：浏览器回不到本机时粘贴代码） */
   extra?: React.ReactNode;
+  pendingNote?: string;
+  reopenLabel?: string;
+  onReopen?: () => void;
 }
 interface ManagedAccountsGroupProps {
   /** DOM id 前缀 */
@@ -356,47 +359,62 @@ export function ManagedAccountsGroup({
                 {t("common.cancel", { defaultValue: "取消" })}
               </Button>
             </div>
-            {login.deviceCode && !login.deviceCode.user_code && (
-              <div className="flex flex-wrap items-center gap-2 text-caption text-fg-2">
-                <span className="min-w-0 flex-1">
-                  {linkOnly
-                    ? t("authCenter.pending.linkNote", {
-                        defaultValue:
-                          "登录链接已复制。在你要用的浏览器里打开，登录并同意授权后这里会自动更新。",
-                      })
-                    : t("authCenter.pending.browserNote", {
-                        defaultValue:
-                          "已在浏览器打开 {{service}} 的登录页，登录并同意授权后这里会自动更新。",
-                        service: name,
-                      })}
-                </span>
-                <Button
-                  type="button"
-                  variant="quiet"
-                  size="compact"
-                  className="gap-1"
-                  onClick={() => void copyLink()}
-                >
-                  <Copy className="h-3.5 w-3.5" strokeWidth={1.5} />
-                  {t("authCenter.pending.copyLink", {
-                    defaultValue: "复制登录链接",
-                  })}
-                </Button>
-                {!linkOnly && (
+            {login.deviceCode?.verification_uri &&
+              !login.deviceCode.user_code && (
+                <div className="flex flex-wrap items-center gap-2 text-caption text-fg-2">
+                  <span className="min-w-0 flex-1">
+                    {login.pendingNote ??
+                      (linkOnly
+                        ? t("authCenter.pending.linkNote", {
+                            defaultValue:
+                              "登录链接已复制。在你要用的浏览器里打开，登录并同意授权后这里会自动更新。",
+                          })
+                        : t("authCenter.pending.browserNote", {
+                            defaultValue:
+                              "已在浏览器打开 {{service}} 的登录页，登录并同意授权后这里会自动更新。",
+                            service: name,
+                          }))}
+                  </span>
                   <Button
                     type="button"
                     variant="quiet"
                     size="compact"
                     className="gap-1"
-                    onClick={openPage}
+                    onClick={() => void copyLink()}
                   >
-                    <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.5} />
-                    {t("authCenter.pending.reopen", {
-                      defaultValue: "重新打开登录页",
+                    <Copy className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    {t("authCenter.pending.copyLink", {
+                      defaultValue: "复制登录链接",
                     })}
                   </Button>
-                )}
-              </div>
+                  {!linkOnly && (
+                    <Button
+                      type="button"
+                      variant="quiet"
+                      size="compact"
+                      className="gap-1"
+                      onClick={openPage}
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.5} />
+                      {t("authCenter.pending.reopen", {
+                        defaultValue: "重新打开登录页",
+                      })}
+                    </Button>
+                  )}
+                </div>
+              )}
+            {!login.deviceCode?.verification_uri && login.pendingNote && (
+              <p className="text-caption text-fg-2">{login.pendingNote}</p>
+            )}
+            {login.onReopen && (
+              <Button
+                type="button"
+                variant="neutral"
+                size="compact"
+                onClick={login.onReopen}
+              >
+                {login.reopenLabel}
+              </Button>
             )}
             {login.deviceCode && !login.deviceCode.user_code && login.extra}
             {login.deviceCode?.user_code && (

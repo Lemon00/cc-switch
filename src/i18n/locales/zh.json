@@ -72,8 +72,8 @@
     "fullSettingsHint": "完整的 Claude Code settings.json 配置内容",
     "hideAttribution": "隐藏 AI 署名",
     "hideAttributionHelp": "Claude Code 生成的提交和 PR 不再带 Co-Authored-By 署名和会话链接。全局设置，对所有供应商生效。",
-    "enableToolSearch": "启用 Tool Search",
-    "enableToolSearchHelp": "MCP 工具多时按需加载工具定义，节省上下文。第三方地址默认关闭，上游支持 tool_reference 才能开。随供应商切换。",
+    "enableToolSearch": "显式启用 Tool Search",
+    "enableToolSearchHelp": "勾选会为这张卡写入 ENABLE_TOOL_SEARCH=\"true\"，让 Claude Code 按需加载 MCP 工具。取消勾选会移除该项，恢复 Claude Code 的默认行为。要明确关闭，请在下方 JSON 的 env 中将 ENABLE_TOOL_SEARCH 设为 \"false\"。",
     "disableAutoUpgrade": "禁用自动升级",
     "disableAutoUpgradeHelp": "Claude Code 保持当前版本，不再自动更新，需要时手动运行 claude update。全局设置。",
     "disableArtifact": "禁用 Artifact 工具",
@@ -1131,6 +1131,10 @@
     "bucketEarlier": "更早",
     "lastPrefix": "最后：{{text}}",
     "archived": "已归档",
+    "archiveStatus": "归档状态",
+    "allArchiveStates": "全部状态",
+    "unarchived": "未归档",
+    "noArchiveMatches": "没有符合此归档状态的会话",
     "rowTimes": "最近活跃 {{last}} · 创建 {{created}}",
     "resumeIn": "在 {{terminal}} 中恢复",
     "resumeInFor": "在 {{terminal}} 中恢复 {{title}}",
@@ -2219,7 +2223,14 @@
       "showMore": "显示更多",
       "showLess": "收起",
       "less": "少",
-      "more": "多"
+      "more": "多",
+      "rangeHint": "按住 Shift 点击可选择连续日期",
+      "dayCount": "{{count}} 天",
+      "applyRange": "应用到主筛选",
+      "closeDetail": "收起详情",
+      "archivedTitle": "仅保留每日汇总",
+      "archivedBody": "超过 {{days}} 天的原始请求已归档为按天汇总，暂不支持按小时曲线；按住 Shift 点击另一天可查看多日趋势。",
+      "cellAriaSingle": "{{date}}：{{tokens}} Token，{{requests}} 次请求，{{cost}}"
     },
     "trend": {
       "title": "使用趋势 · {{range}}",
@@ -2266,7 +2277,8 @@
     "prevPage": "上一页",
     "nextPage": "下一页",
     "statusFilter": {
-      "all": "全部状态码"
+      "all": "全部状态码",
+      "noHttpStatus": "错误（无 HTTP 状态码）"
     },
     "detail": {
       "tokensTitle": "Tokens 用量",
@@ -3681,6 +3693,8 @@
       "agyThirdPartyFiveHour": "Claude 5 小时",
       "agyThirdPartyWeekly": "Claude 每周",
       "monthly": "每月",
+      "kimiMonthlyTotal": "月总",
+      "kimiMonthlyCode": "月编程",
       "credits": "额度"
     },
     "fiveHour": "5 小时",
@@ -3701,6 +3715,8 @@
     "agyThirdPartyWeekly": "Claude/GPT 每周",
     "weeklyLimit": "每周",
     "monthly": "每月",
+    "kimiMonthlyTotal": "月总额度",
+    "kimiMonthlyCode": "月编程额度",
     "credits": "额度",
     "utilization": "{{value}}%",
     "resetsIn": "{{time}}后重置",
@@ -3768,7 +3784,9 @@
       "codex": "通过 npm 安装",
       "opencode": "安装时运行官方安装脚本，失败时改用 npm",
       "agy": "安装时运行官方安装脚本"
-    }
+    },
+    "desktopInstalled": "桌面端已安装",
+    "cliNotInstalled": "CLI 未安装"
   },
   "appPage": {
     "moreActions": "{{name}} 的更多操作",
@@ -4441,7 +4459,7 @@
     "group": {
       "helpTitle": "{{service}} 账号怎么用",
       "chatgptHelp": "用于 Claude Code 的 ChatGPT 预设，以及 Codex 官方登录绑定。没指定账号的供应商用「默认」账号。",
-      "agyHelp": "Antigravity CLI（agy）的官方登录。agy 同时只能登录一个号，「切换」会把 agy 的登录换成选中的账号，之后新开的 agy 都用它。agy 里原来登着的号会自动收进这里，切走也不会丢。",
+      "agyHelp": "Antigravity 桌面端与 CLI（agy）共用的官方登录。同时只能登录一个号，「切换」会把选中的账号写进去并清理桌面端状态，重新打开后即生效。「添加账号」会通过 agy 在应用内获取登录链接并由你在浏览器完成授权（旧版 agy 会打开终端；没装 agy 但装了桌面端时，会打开桌面端让你在里面登录）。额度仅在手动刷新时用 agy 自己的 /usage 查，只查得到当前登着的号，其他号显示切走前最后一次查到的。",
       "claudeHelpTerminal": "Claude Code 的官方订阅账号（Pro / Max / Team）。设置里覆盖了 Claude 配置目录，切卡不会切换 Claude Code 的登录；在官方卡上选一个账号，再从卡片「打开终端」使用。",
       "claudeHelpWsl": "Claude Code 的官方订阅账号（Pro / Max / Team）。Claude 配置目录在 WSL 里时暂不支持，后续会跟进。",
       "claudeHelp": "Claude Code 的官方订阅账号（Pro / Max / Team）。在 Claude 官方卡上选一个账号，切到这张卡后，Claude Code 的登录会实时换成这个号；想同时用几个号，从卡片「打开终端」。登录令牌只留在本机，不上传、不刷新、不登出。第一次切换会自动收进 Claude Code 现在登录的号；切号后 Remote Control 会断开，提示缓存要重建。"
@@ -4493,12 +4511,30 @@
       "reauthNote": "登录凭据已失效，切不过去",
       "addedOn": "{{date}}添加",
       "statusLoadFailed": "无法读取 Antigravity 账号，请重试。",
-      "empty": "还没有 Antigravity 账号。agy 里已登录的号会自动出现在这里。",
+      "empty": "还没有 Antigravity 账号。「添加账号」在终端的 agy 里登录，或收录 Antigravity 当前登录的号。",
       "current": "agy 在用",
       "switchTo": "切换 agy 到这个账号",
-      "removeNote": "不会吊销云端会话，也不会让 agy 退出登录：agy 现在登着的号删掉后仍然可用。",
-      "switched": "已切换，新开的 agy 会使用这个账号。",
-      "switchedWhileRunning": "已切换。检测到 agy 正在运行：已打开的 agy 仍用原账号，还可能把原账号写回去，请退出后重新打开。"
+      "removeNote": "不会让 agy 退出登录：agy 现在登着的号删掉后仍然可用。",
+      "switched": "已切换，若 Antigravity 正在运行，重启后生效。",
+      "switchedWhileRunning": "已切换。检测到 agy 正在运行：已打开的 agy 仍用原账号，还可能把原账号写回去，请退出后重新打开。",
+      "uncollected": "Antigravity 现在登着 {{login}}，还没收录到这里。",
+      "importCurrent": "收录当前账号",
+      "imported": "已收录 {{login}}。",
+      "pendingNote": "已在终端打开 agy（当前登录已暂存），请按提示登录要添加的账号，完成后这里会自动收录。取消将恢复原来的登录。",
+      "acpBrowserNote": "已在浏览器打开 Google 登录页，完成授权后把页面上的代码或回调地址粘贴到下方。",
+      "acpLinkNote": "登录链接已复制。在你要用的浏览器里打开，完成 Google 授权后把页面上的代码或回调地址粘贴到下方。",
+      "pasteHint": "把 Google 授权后页面上显示的代码，或浏览器地址栏里的完整回调地址粘贴到这里。",
+      "pasteLabel": "授权代码或回调地址",
+      "pasteSubmit": "提交",
+      "pasteSubmitted": "已提交，正在完成登录…",
+      "pendingNoteDesktop": "未检测到 agy CLI，已改用桌面端登录：请在 Antigravity 桌面端登录要添加的账号（当前登录不受影响），完成后这里会自动收录。同一个号重登不算新号，先在桌面端退出再登录。",
+      "reopenTerminal": "重新打开终端",
+      "openDesktop": "打开 Antigravity",
+      "quotaNotCurrent": "切到这个号后才能查额度",
+      "quotaRefreshNotCurrent": "agy 只能查当前登着的号的额度，这里显示的是切走前最后一次查到的。切到这个号后再刷新。",
+      "quotaRefreshDisabledHint": "切到这个号后才能查最新额度",
+      "quotaNotFound": "未检测到 agy 或登录状态已变化，请重试。",
+      "noQuotaSnapshot": "暂无额度快照，点击刷新查询当前账号。"
     },
     "claude": {
       "pasteSubmitted": "已提交，正在完成登录…",
@@ -4518,7 +4554,9 @@
     "openBrowser": {
       "title": "登录时自动打开浏览器",
       "description": "关掉后只复制登录链接，由你自己选浏览器打开，适合用独立的浏览器环境管理多个账号。"
-    }
+    },
+    "inUseBy": "{{app}} 在用",
+    "switchAppTo": "切换 {{app}} 到这个账号"
   },
   "dsh": {
     "empty": {

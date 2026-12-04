@@ -230,6 +230,7 @@ export function useRequestLogs({
     providerName: filters.providerName,
     model: filters.model,
     statusCode: filters.statusCode,
+    statusClass: filters.statusClass,
   };
   return useQuery({
     queryKey: usageKeys.logs(key, page, pageSize),

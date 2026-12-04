@@ -144,7 +144,11 @@ describe("Codex Chat provider presets", () => {
     },
   );
   it("does not offer retired Kimi or Moonshot presets", () => {
-    expect(codexProviderPresets.filter((preset) => /kimi|moonshot/i.test(preset.name))).toEqual([]);
+    expect(
+      codexProviderPresets.filter((preset) =>
+        /kimi|moonshot/i.test(preset.name),
+      ),
+    ).toEqual([]);
   });
   it("keeps open-weight Qwen models scoped to pay-as-you-go catalogs", () => {
     for (const name of ["千问AI平台", "QwenCloud"]) {
@@ -248,8 +252,8 @@ describe("Codex Chat provider presets", () => {
         {
           baseUrl: "https://api.minimax.cn/v1",
           contextWindows: {
-            "MiniMax-M3": 1000000,
             "MiniMax-M3.1-Flash": 1000000,
+            "MiniMax-M4": 1000000,
           },
         },
       ],
@@ -257,8 +261,8 @@ describe("Codex Chat provider presets", () => {
         "MiniMax en",
         {
           contextWindows: {
-            "MiniMax-M3": 1000000,
             "MiniMax-M3.1-Flash": 1000000,
+            "MiniMax-M4": 1000000,
           },
         },
       ],

@@ -178,6 +178,15 @@ mod tests {
         let second = db.get_request_logs(&filters, 1, 1).unwrap();
         assert_eq!(second.total, 2);
         assert_eq!(second.data[0].attempt_number, Some(1));
+        // 类别筛选对尝试明细同样生效
+        for (status_class, total) in [(4, 2), (2, 1), (5, 0)] {
+            let class = LogFilters {
+                attempts: true,
+                status_class: Some(status_class),
+                ..Default::default()
+            };
+            assert_eq!(db.get_request_logs(&class, 0, 10).unwrap().total, total);
+        }
         let detail = db
             .get_request_detail(&second.data[0].request_id)
             .unwrap()

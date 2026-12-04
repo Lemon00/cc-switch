@@ -256,8 +256,8 @@ const joinTexts = (blocks: SessionBlock[]) =>
     )
     .join("\n\n");
 /**
- * 最终回复：turn 内最后一条含非空 Text 的 assistant 消息里、位于本轮最后一个 tool_call
- * 之后的 Text 块。最后一个 tool_call 在这些 Text 之后 → 本轮没有最终回复。
+ * 最终回复：turn 内最后一条含非空 Text 或图片的 assistant 消息里、位于本轮最后一个 tool_call
+ * 之后的回复块。最后一个 tool_call 在这些回复之后 → 本轮没有最终回复。
  * 返回 [消息下标, 起始块下标]。
  */
 const locateFinal = (
@@ -278,7 +278,12 @@ const locateFinal = (
     if (message.role !== "assistant" || message.injected) continue;
     if (i < lastCall[0]) return undefined;
     const from = i === lastCall[0] ? lastCall[1] + 1 : 0;
-    if (blocksOf(i).slice(from).some(hasText)) return [i, from];
+    if (
+      blocksOf(i)
+        .slice(from)
+        .some((block) => hasText(block) || block.type === "image")
+    )
+      return [i, from];
   }
   return undefined;
 };

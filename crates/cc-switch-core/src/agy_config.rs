@@ -332,14 +332,59 @@ fn shell_word(value: &str) -> String {
 /// 在后台跑 agy（查额度、列模型）。Windows 正式版是 GUI 子系统，控制台程序作子进程时
 /// 不带 `CREATE_NO_WINDOW` 会另弹一个黑色控制台窗口。
 pub fn background_command(bin: &Path) -> tokio::process::Command {
-    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut command = tokio::process::Command::new(bin);
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
+    if let Some(url) = crate::proxy::http_client::get_current_proxy_url() {
+        command.envs(crate::services::claude_account::login::global_proxy_env(
+            &url,
+            true,
+            |key| std::env::var_os(key).is_some(),
+        ));
+    }
+    // Only background probes disable self-updates; interactive terminals remain untouched.
+    command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
     command
+}
+
+/// Windows 上判断目标是否为原生 `.exe`（而不是 `.cmd` / `.bat` 包装脚本）。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_windows_native_exe(bin: &Path) -> bool {
+    bin.extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+}
+
+/// 隔离 Windows 后台 `.exe` 子进程的环境，防止 `agy` 经 `PATH` 或当前目录解析并拉起外部控制台程序。
+/// `.cmd` / `.bat` 包装脚本可能依赖 `PATH` 查找底层二进制，仅禁止当前目录回退并保留原 `PATH`。
+pub fn isolate_windows_background_exe(command: &mut tokio::process::Command, bin: &Path) {
+    #[cfg(windows)]
+    {
+        command.env("NoDefaultCurrentDirectoryInExePath", "1");
+        if is_windows_native_exe(bin) {
+            command.env("PATH", "");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (command, bin);
+    }
+}
+
+/// 将后台命令的工作目录固定到中性目录，避免继承主进程工作目录时触发额外的仓库探测子进程。
+pub fn apply_neutral_current_dir(command: &mut tokio::process::Command) {
+    let temp_dir = std::env::temp_dir();
+    if temp_dir.is_dir() {
+        command.current_dir(temp_dir);
+        return;
+    }
+    let home_dir = get_home_dir();
+    if home_dir.is_dir() {
+        command.current_dir(home_dir);
+    }
 }
 
 /// 定位真实的 `agy`：先 PATH，再常见安装目录，最后问一次登录 shell。
@@ -347,17 +392,10 @@ pub fn background_command(bin: &Path) -> tokio::process::Command {
 /// 旧版测试装的包装脚本永远不会被返回。
 pub fn real_agy_bin() -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH").unwrap_or_default();
-    // install.ps1 installs to %LOCALAPPDATA%\agy\bin, which a GUI process's PATH may lack.
-    let system_dirs: Vec<PathBuf> = if cfg!(windows) {
-        dirs::data_local_dir()
-            .map(|dir| dir.join("agy").join("bin"))
-            .into_iter()
-            .collect()
+    let system_dirs = if cfg!(windows) {
+        windows_agy_dirs(dirs::data_local_dir(), &get_home_dir())
     } else {
-        vec![
-            PathBuf::from("/opt/homebrew/bin"),
-            PathBuf::from("/usr/local/bin"),
-        ]
+        unix_agy_dirs(&get_home_dir())
     };
     resolve_real_agy(
         &path_var,
@@ -365,6 +403,28 @@ pub fn real_agy_bin() -> Option<PathBuf> {
         &system_dirs,
         !cfg!(test) && cfg!(unix),
     )
+}
+
+/// Windows 上不在 PATH 里的安装位置（GUI 进程的 PATH 常缺用户级条目）：
+/// install.ps1 装到 `%LOCALAPPDATA%\agy\bin`；只装了桌面版时 `agy.exe` 在
+/// `%USERPROFILE%\.gemini\bin`，安装器不把它加进 PATH（#10105）。
+fn windows_agy_dirs(local_data: Option<PathBuf>, home: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = local_data
+        .map(|dir| dir.join("agy").join("bin"))
+        .into_iter()
+        .collect();
+    dirs.push(home.join(".gemini").join("bin"));
+    dirs
+}
+
+/// macOS / Linux 上不在 PATH 里的安装位置：Homebrew 的 bin；只装了桌面版时 `agy`
+/// 在 `~/.gemini/bin`，桌面版不把它加进 PATH（#10162，与 Windows 的 #10105 同源）。
+fn unix_agy_dirs(home: &Path) -> Vec<PathBuf> {
+    vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        home.join(".gemini").join("bin"),
+    ]
 }
 
 fn resolve_real_agy(
@@ -379,7 +439,7 @@ fn resolve_real_agy(
     dirs.push(home.join(".local").join("bin"));
     dirs.extend(system_dirs.iter().cloned());
     let names: &[&str] = if cfg!(windows) {
-        &["agy.exe", "agy.cmd", "agy"]
+        &["agy.exe"]
     } else {
         &["agy"]
     };
@@ -1030,6 +1090,26 @@ mod integration_tests {
     }
 
     #[test]
+    fn resolver_finds_desktop_only_agy_in_gemini_bin() {
+        // 只装了桌面版：agy 在 ~/.gemini/bin，GUI 的 PATH 里没有（#10162）。
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let gui_path = std::ffi::OsString::from("/usr/bin:/bin:/usr/sbin:/sbin");
+        let dirs = vec![home.join(".gemini").join("bin")];
+        let desktop = fake_agy(&dirs[0]);
+        assert_eq!(
+            resolve_real_agy(&gui_path, &home, &dirs, false),
+            Some(desktop)
+        );
+        // 另装了 CLI 时官方位置 ~/.local/bin 优先。
+        let local = fake_agy(&home.join(".local/bin"));
+        assert_eq!(
+            resolve_real_agy(&gui_path, &home, &dirs, false),
+            Some(local)
+        );
+    }
+
+    #[test]
     fn resolver_skips_legacy_wrappers_and_non_executables() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
@@ -1077,3 +1157,6 @@ pub fn validate_settings(settings: &Value) -> Result<(), AppError> {
 
     Ok(())
 }
+
+mod desktop;
+pub use desktop::{desktop_launch_target, desktop_status, AgyDesktopStatus};

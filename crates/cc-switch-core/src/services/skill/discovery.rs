@@ -344,9 +344,43 @@ impl SkillService {
         repo: &SkillRepo,
         skills: &mut Vec<DiscoverableSkill>,
     ) -> Result<()> {
+        let mut budget = ScanBudget::default();
+        let base_dir = base_dir.canonicalize()?;
+        Self::scan_dir_bounded(current_dir, &base_dir, repo, skills, &mut budget, 0)
+    }
+
+    fn scan_dir_bounded(
+        current_dir: &Path,
+        base_dir: &Path,
+        repo: &SkillRepo,
+        skills: &mut Vec<DiscoverableSkill>,
+        budget: &mut ScanBudget,
+        depth: usize,
+    ) -> Result<()> {
+        budget.entries += 1;
+        if depth > 64
+            || budget.entries > MAX_ARCHIVE_ENTRIES
+            || budget.started.elapsed() > Duration::from_secs(15)
+        {
+            return Err(anyhow!("Skill repository scan exceeds limit"));
+        }
+        let canonical = current_dir.canonicalize()?;
+        if !canonical.starts_with(base_dir) || !budget.visited.insert(canonical.clone()) {
+            return Ok(());
+        }
+        // Canonicalize both sides before stripping the repository root. Windows
+        // adds a verbatim path prefix; mixing that with the original path would
+        // leak absolute temporary paths into persisted Skill source locations.
+        let current_dir = canonical.as_path();
         let skill_md = current_dir.join("SKILL.md");
 
         if skill_md.exists() {
+            budget.metadata_bytes = budget
+                .metadata_bytes
+                .saturating_add(fs::metadata(&skill_md)?.len());
+            if budget.metadata_bytes > DISCOVERY_CACHE_MAX_BYTES as u64 {
+                return Err(anyhow!("Skill metadata exceeds scan limit"));
+            }
             let directory = if current_dir == base_dir {
                 repo.name.clone()
             } else {
@@ -377,7 +411,7 @@ impl SkillService {
             let path = entry.path();
 
             if path.is_dir() {
-                Self::scan_dir_recursive(&path, base_dir, repo, skills)?;
+                Self::scan_dir_bounded(&path, base_dir, repo, skills, budget, depth + 1)?;
             }
         }
 
@@ -403,6 +437,24 @@ impl SkillService {
             repo_name: repo.name.clone(),
             repo_branch: repo.branch.clone(),
         })
+    }
+}
+
+struct ScanBudget {
+    entries: usize,
+    metadata_bytes: u64,
+    started: Instant,
+    visited: std::collections::HashSet<PathBuf>,
+}
+
+impl Default for ScanBudget {
+    fn default() -> Self {
+        Self {
+            entries: 0,
+            metadata_bytes: 0,
+            started: Instant::now(),
+            visited: Default::default(),
+        }
     }
 }
 

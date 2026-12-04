@@ -10,7 +10,7 @@ use std::{
 };
 
 use futures::{future::AbortHandle, future::Abortable, stream, StreamExt};
-use process_wrap::tokio::{KillOnDrop, TokioChildWrapper, TokioCommandWrap};
+use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use rmcp::{
     model::{ClientInfo, Implementation},
     transport::{
@@ -197,7 +197,7 @@ async fn connect(
             if let Some(cwd) = spec.cwd.as_deref().filter(|s| !s.is_empty()) {
                 command.current_dir(cwd);
             }
-            let mut command = TokioCommandWrap::from(command);
+            let mut command = CommandWrap::from(command);
             command.wrap(KillOnDrop);
             // Kill the entire process tree, including children of npx/uvx.
             #[cfg(unix)]
@@ -279,14 +279,14 @@ fn apply_login_shell_path(command: &mut Command, login_path: Option<&str>, inher
 
 /// Always terminate the process group/job, even after a successful handshake.
 /// A launcher can exit cleanly while its server child is still running.
-struct ProbeProcess(Option<Box<dyn TokioChildWrapper>>);
+struct ProbeProcess(Option<Box<dyn ChildWrapper>>);
 
 impl Drop for ProbeProcess {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
             let _ = child.start_kill();
             tokio::spawn(async move {
-                let _ = Box::into_pin(child.wait()).await;
+                let _ = child.wait().await;
             });
         }
     }

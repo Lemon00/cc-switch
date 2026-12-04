@@ -252,4 +252,15 @@ describe("desktop IPC query isolation", () => {
     }
     expect(isRemoteScriptUsageQueryKey(usageKeys.detail("claude"))).toBe(false);
   });
+  it("separates log query keys by statusCode and statusClass", () => {
+    const base = { preset: "today" as const };
+    const keys = [
+      usageKeys.logs(base, 0, 20),
+      usageKeys.logs({ ...base, statusCode: 200 }, 0, 20),
+      usageKeys.logs({ ...base, statusClass: 4 }, 0, 20),
+      usageKeys.logs({ ...base, statusClass: 5 }, 0, 20),
+      usageKeys.logs({ ...base, statusCode: 0 }, 0, 20),
+    ].map((key) => JSON.stringify(key));
+    expect(new Set(keys).size).toBe(5);
+  });
 });

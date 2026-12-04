@@ -431,6 +431,10 @@ describe("display currency", () => {
     expect(formatMoneyTick(50, cny)).toBe("¥50");
   });
   it("writes each currency with its own symbol and groups thousands", () => {
+    expect(formatMoney(2, 2, { currency: "THB", rate: 35 })).toBe("฿70.00");
+    expect(formatMoneyTick(20000, { currency: "THB", rate: 35 })).toBe(
+      "฿20,000",
+    );
     expect(formatMoney(30470.55, 2, USD_DISPLAY)).toBe("$30,470.55");
     expect(formatMoney(-1234, 0, USD_DISPLAY)).toBe("$-1,234");
     expect(formatMoney(2, 2, { currency: "EUR", rate: 0.87 })).toBe("€1.74");

@@ -1,4 +1,14 @@
-# 发布清单脚本
+# 构建与发布脚本
+
+## Windows CLI/TUI 本地编译
+
+```powershell
+.\scripts\build-tui-windows.ps1
+```
+
+只构建 `cc-switch-cli.exe`（含 `tui`），不构建桌面端或生成安装包。默认 Debug；可选 `-Release`、`-Offline`、`-GnuBin`、`-Toolchain`、`-Jobs`。脚本不安装工具、不自动启动程序。环境要求、产物路径与启动示例见[CLI/TUI 文档](../docs/cli-tui.md#windows-本地编译不打包)。
+
+## 发布清单脚本
 
 这些脚本供本仓库的发布流程和可选下载镜像使用，不依赖上游官网。使用仓库 `.node-version` 指定的 Node.js；脚本仅用 Node 内置模块。
 
@@ -47,3 +57,5 @@ pnpm test:scripts
 ```
 
 测试通过真实子进程在临时目录生成清单，覆盖当前产物、CLI 单文件发布、SHA-256、URL 编码、更新器清单生成与镜像重写往返、签名保留以及无效输入时保留原输出。
+
+Windows 下还会验证 TUI 编译脚本的参数、失败处理和环境恢复；使用模拟 Cargo，不实际编译或打包，其他平台跳过这些 Windows 专项测试。

@@ -72,16 +72,25 @@ pub(super) async fn get_single_tool_version_impl(
     let probe_distro = wsl_distro.clone();
     let probe_shell = wsl_shell.map(str::to_string);
     let probe_flag = wsl_shell_flag.map(str::to_string);
-    let probe = tokio::task::spawn_blocking(move || {
-        probe_local_version(
+    let (probe, update_channel) = tokio::task::spawn_blocking(move || {
+        let probe = probe_local_version(
             &probe_tool,
             probe_distro.as_deref(),
             probe_shell.as_deref(),
             probe_flag.as_deref(),
-        )
+        );
+        let channel = (probe_tool == "claude")
+            .then(|| claude_effective_update_channel(probe_distro.is_some()))
+            .flatten();
+        (probe, channel)
     })
     .await
-    .unwrap_or_else(|error| ShellProbe::FoundButFailed(format!("Version probe failed: {error}")));
+    .unwrap_or_else(|error| {
+        (
+            ShellProbe::FoundButFailed(format!("Version probe failed: {error}")),
+            None,
+        )
+    });
     let (local_version, local_error, installed_but_broken) = match probe {
         ShellProbe::Found(v) => (Some(v), None, false),
         ShellProbe::FoundButFailed(e) => (None, Some(e), true),
@@ -95,9 +104,9 @@ pub(super) async fn get_single_tool_version_impl(
     //    fetch_npm_latest_for_tool / npm_prerelease_tags）
     let local = local_version.as_deref();
     let latest_version = match tool {
-        "claude" => {
-            fetch_npm_latest_for_tool(&client, "@anthropic-ai/claude-code", tool, local).await
-        }
+        "claude" => fetch_npm_dist_tags(&client, "@anthropic-ai/claude-code")
+            .await
+            .and_then(|tags| pick_claude_latest_version(&tags, update_channel.as_deref(), local)),
         "codex" => fetch_npm_latest_for_tool(&client, "@openai/codex", tool, local).await,
 
         "opencode" => {
@@ -657,4 +666,57 @@ fn try_get_version_wsl(
     _force_shell_flag: Option<&str>,
 ) -> ShellProbe {
     ShellProbe::NotFound("WSL check not supported on this platform".to_string())
+}
+
+/// Claude Code 在 `settings.json` 里选的自动更新通道（`autoUpdatesChannel`）。
+fn claude_update_channel() -> Option<String> {
+    let text = std::fs::read_to_string(crate::config::get_claude_settings_path()).ok()?;
+    let settings: serde_json::Value = serde_json::from_str(&text).ok()?;
+    settings
+        .get("autoUpdatesChannel")?
+        .as_str()
+        .map(|channel| channel.trim().to_ascii_lowercase())
+}
+
+/// 升级时真正起作用的 Claude 更新通道。Homebrew 装的升级走 `brew upgrade`，不看通道，
+/// 返回 `None` 让它仍按 latest 比。WSL 里的那处不归本机 Homebrew 管，不查。
+fn claude_effective_update_channel(in_wsl: bool) -> Option<String> {
+    let channel = claude_update_channel()?;
+    if channel == "stable" && !in_wsl && claude_is_brew_managed() {
+        return None;
+    }
+    Some(channel)
+}
+
+/// 命令行里默认那个 `claude` 是不是 Homebrew 装的。Windows 没有 Homebrew。
+#[cfg(target_os = "windows")]
+fn claude_is_brew_managed() -> bool {
+    false
+}
+
+/// 命令行里默认那个 `claude` 是不是 Homebrew 装的。
+#[cfg(not(target_os = "windows"))]
+fn claude_is_brew_managed() -> bool {
+    locate_default_tool(
+        "claude",
+        CommandDeadline::from_timeout(Some(INSTALL_PROBE_TIMEOUT)),
+    )
+    .ok()
+    .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
+    .is_some_and(|real| is_brew_managed_path(&real.to_string_lossy()))
+}
+
+/// Claude Code 要展示的最新版。用户选了 stable 通道时，`claude update` 只装 `stable`
+/// 那个 tag；拿 `latest` 比会一直提示「可更新」，点了却不变（#7102）。
+fn pick_claude_latest_version(
+    dist_tags: &serde_json::Map<String, serde_json::Value>,
+    channel: Option<&str>,
+    local_version: Option<&str>,
+) -> Option<String> {
+    if channel == Some("stable") {
+        if let Some(stable) = dist_tags.get("stable").and_then(|v| v.as_str()) {
+            return Some(stable.to_string());
+        }
+    }
+    pick_latest_version(dist_tags, npm_prerelease_tags("claude"), local_version)
 }

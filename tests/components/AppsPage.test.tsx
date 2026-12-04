@@ -27,6 +27,7 @@ import type { DndContextProps, DragEndEvent } from "@dnd-kit/core";
 import { APP_IDS } from "@/config/appConfig";
 type ToolVersions = Awaited<ReturnType<typeof settingsApi.getToolVersions>>;
 const mocks = vi.hoisted(() => ({
+  getAgyDesktopStatus: vi.fn(),
   getToolVersions: vi.fn(),
   probeToolInstallations: vi.fn(),
   listToolInstallations: vi.fn(),
@@ -211,6 +212,11 @@ describe("AppsPage concurrent CLI upgrades", { timeout: 10000 }, () => {
     outdated.clear();
     missing.clear();
     mocks.settings = {};
+    mocks.getAgyDesktopStatus.mockReset().mockResolvedValue({
+      installed: false,
+      version: null,
+      installPath: null,
+    });
     mocks.dragEndHandlers = [];
     mocks.updateSettings.mockReset();
     mocks.autoSaveSettings.mockReset().mockResolvedValue(null);
@@ -257,6 +263,42 @@ describe("AppsPage concurrent CLI upgrades", { timeout: 10000 }, () => {
     // 首次转换整个页面可能慢于交互断言的超时，放在 setup 阶段完成。
     await import("@/components/apps/AppsPage");
   }, 60000);
+  it.each([true, false])(
+    "groups Antigravity by actual desktop installation (%s) when CLI is absent",
+    async (installed) => {
+      missing.add("agy");
+      mocks.getAgyDesktopStatus.mockResolvedValue({
+        installed,
+        version: installed ? "1.9.0" : null,
+        installPath: installed ? "C:/Antigravity/Antigravity.exe" : null,
+      });
+      await renderApps();
+      await waitFor(() => expect(mocks.getAgyDesktopStatus).toHaveBeenCalled());
+      await waitFor(() =>
+        expect(
+          rowApps(
+            installed
+              ? "appsPage.sectionInstalled"
+              : "appsPage.sectionNotInstalled",
+          ),
+        ).toContain("agy"),
+      );
+      expect(
+        card("Antigravity CLI").queryByText(/appsPage.desktopInstalled/) !==
+          null,
+      ).toBe(installed);
+      expect(
+        card("Antigravity CLI").getByRole("button", {
+          name: "settings.toolInstall",
+        }),
+      ).toBeEnabled();
+      expect(
+        card("Antigravity CLI").queryByRole("button", {
+          name: "appPage.moreActions",
+        }),
+      ).toBeNull();
+    },
+  );
   it("waits for Codex loading even while the check-updates label is hidden in the DOM", async () => {
     const getVersions = mocks.getToolVersions.getMockImplementation()!;
     const codexReady = deferred<void>();

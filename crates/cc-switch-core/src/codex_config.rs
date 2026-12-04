@@ -131,6 +131,20 @@ pub(crate) fn codex_top_level_model(config_text: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// Whether the selected provider's Codex configuration sets
+/// top-level `web_search` to `"disabled"`.
+pub(crate) fn codex_provider_config_disables_web_search(provider_config_text: &str) -> bool {
+    provider_config_text
+        .parse::<toml::Value>()
+        .ok()
+        .is_some_and(|config| {
+            config
+                .get(CODEX_WEB_SEARCH_FIELD)
+                .and_then(toml::Value::as_str)
+                == Some(CODEX_WEB_SEARCH_DISABLED)
+        })
+}
+
 /// Whether a native `/responses` provider's gateway is known to reject the Codex
 /// `web_search` hosted tool — by `base_url` host OR by the active model's brand
 /// (so an aggregator fronting a reject vendor's model is caught too). Driven by
@@ -288,7 +302,7 @@ pub fn codex_managed_oauth_live_auth_marker_exists() -> bool {
 ///
 /// 仅接受 ChatGPT 登录形状（`auth_mode == "chatgpt"`、`OPENAI_API_KEY` 可清空）。
 /// 托管账号写入的完整 bundle 会额外带 `tokens.refresh_token` 与顶层 `last_refresh`，
-/// 这里一并容忍。Codex CLI 自刷新会轮换 access_token，因此短期 token 指纹不能
+/// 这里一并容忍；`tokens` 下其余由 Codex CLI 写入的键也不影响判定。Codex CLI 自刷新会轮换 access_token，因此短期 token 指纹不能
 /// 作为稳定的所有权谓词；cc-switch 的本地账号 ID 单独记录在 marker 中。
 fn extract_codex_managed_oauth_account_id(auth: &Value) -> Option<String> {
     let auth_obj = auth.as_object()?;
@@ -313,16 +327,10 @@ fn extract_codex_managed_oauth_account_id(auth: &Value) -> Option<String> {
         return None;
     }
 
+    // `tokens` 里多出的键不作数：Codex CLI 0.172 自刷新时会写入 `login_owner_id`、
+    // `oauth_provenance` 这类簿记字段。所有权由 marker 里的 workspace ID + id_token
+    // 用户身份判定，不靠这里的键集合。
     let tokens = auth.get("tokens").and_then(|value| value.as_object())?;
-
-    if tokens.keys().any(|key| {
-        !matches!(
-            key.as_str(),
-            "access_token" | "account_id" | "id_token" | "refresh_token"
-        )
-    }) {
-        return None;
-    }
 
     let account_id = tokens
         .get("account_id")
@@ -1332,6 +1340,33 @@ fn apply_codex_reasoning_level_override(
     true
 }
 
+/// Explicit, non-empty user instructions override the template / official entry
+/// identity. Codex reads `model_messages.instructions_template` first when
+/// present, so keep both instruction fields in sync.
+fn apply_catalog_base_instructions_override(
+    entry: &mut serde_json::Map<String, Value>,
+    spec: &CodexCatalogModelSpec,
+) {
+    let Some(base_instructions) = spec
+        .base_instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    entry.insert("base_instructions".to_string(), json!(base_instructions));
+    if let Some(messages) = entry
+        .get_mut("model_messages")
+        .and_then(Value::as_object_mut)
+    {
+        messages.insert(
+            "instructions_template".to_string(),
+            json!(base_instructions),
+        );
+    }
+}
+
 fn codex_catalog_model_entry(
     template: &Value,
     spec: &CodexCatalogModelSpec,
@@ -1371,6 +1406,8 @@ fn codex_catalog_model_entry(
         )),
     );
 
+    apply_catalog_base_instructions_override(entry_obj, spec);
+
     if !matches!(profile, CodexCatalogToolProfile::ProxyChat) {
         // Native `/responses` and Anthropic gateways reject / drop Codex's freeform
         // `apply_patch` (type=="custom") tool. Strip any key that would make Codex
@@ -1380,8 +1417,9 @@ fn codex_catalog_model_entry(
         //
         // NOTE: `base_instructions` is NOT stripped — Codex's catalog parser
         // treats it as a REQUIRED field and refuses to load the file without
-        // it ("missing field `base_instructions`"). The template carries a
-        // neutral identity default; per-vendor official text overrides below.
+        // it ("missing field `base_instructions`"). Explicit per-row overrides
+        // were applied above; the template keeps its neutral identity default
+        // otherwise.
         for key in [
             "apply_patch_tool_type",
             "web_search_tool_type",
@@ -1391,15 +1429,6 @@ fn codex_catalog_model_entry(
             entry_obj.remove(key);
         }
         entry_obj.insert("shell_type".to_string(), json!("shell_command"));
-
-        if let Some(base_instructions) = spec
-            .base_instructions
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            entry_obj.insert("base_instructions".to_string(), json!(base_instructions));
-        }
         if let Some(parallel) = spec.supports_parallel_tool_calls {
             entry_obj.insert("supports_parallel_tool_calls".to_string(), json!(parallel));
         }
@@ -1584,7 +1613,9 @@ const CODEX_DESKTOP_CLI_PACKAGE_IN_BUNDLE: &str = "Contents/Resources/codex-cli/
 /// 桌面版自带的 Codex CLI 的版本，读文件、不跑子进程：
 ///
 /// - macOS：ChatGPT.app / Codex.app 里 `codex-cli/codex-package.json` 的 `version`；
-/// - Windows：`%LOCALAPPDATA%\OpenAI\Codex\bin` 下装着 `codex.exe` 的版本目录名。
+/// - Windows：`%LOCALAPPDATA%\OpenAI\Codex\bin` 下装着 `codex.exe` 的版本目录名（微软商店
+///   MSIX 包的 `app\resources` 里没有类似 `codex-package.json` 的 CLI 版本文件，这里保持
+///   不拉起子进程）。
 ///
 /// 桌面版自动更新后、用它建新对话之前，Codex 线程里记的还都是旧版本，而只装桌面版的人 PATH
 /// 上又没有 `codex`：不看这里就一直按旧版本拉官方模型列表。版本号认不认得由调用方判断。
@@ -1641,6 +1672,9 @@ fn push_codex_cli_candidate(
     seen: &mut HashSet<String>,
     candidate: PathBuf,
 ) {
+    #[cfg(windows)]
+    let key = candidate.to_string_lossy().to_ascii_lowercase();
+    #[cfg(not(windows))]
     let key = candidate.to_string_lossy().into_owned();
     if seen.insert(key) {
         candidates.push(candidate);
@@ -1773,9 +1807,170 @@ fn push_env_codex_cli_candidates(candidates: &mut Vec<PathBuf>, seen: &mut HashS
     }
 }
 
+#[cfg(any(windows, test))]
+const WINDOWS_MSIX_CODEX_PACKAGE_PREFIX: &str = "OpenAI.Codex_";
+
+#[cfg(any(windows, test))]
+const WINDOWS_MSIX_CODEX_CLI_IN_PACKAGE: &[&str] = &[
+    "app/resources/codex-cli/bin/codex.exe",
+    "app/resources/codex.exe",
+];
+
+#[cfg(any(windows, test))]
+fn is_windows_msix_codex_package_name(name: &str) -> bool {
+    name.len() > WINDOWS_MSIX_CODEX_PACKAGE_PREFIX.len()
+        && name
+            .get(..WINDOWS_MSIX_CODEX_PACKAGE_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(WINDOWS_MSIX_CODEX_PACKAGE_PREFIX))
+}
+
+#[cfg(any(windows, test))]
+fn parse_windows_msix_codex_package_version(name: &str) -> Option<&str> {
+    if !is_windows_msix_codex_package_name(name) {
+        return None;
+    }
+    let rest = &name[WINDOWS_MSIX_CODEX_PACKAGE_PREFIX.len()..];
+    let version = rest.split('_').next()?;
+    (version.contains('.')
+        && crate::services::provider::codex_official_models::usable_version(version))
+    .then_some(version)
+}
+
+#[cfg(any(windows, test))]
+fn collect_windows_msix_codex_cli_candidates_from_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut ranked = Vec::new();
+    for root in roots {
+        let pkg_version = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(parse_windows_msix_codex_package_version)
+            .map(str::to_string);
+        for (layout_idx, relative) in WINDOWS_MSIX_CODEX_CLI_IN_PACKAGE.iter().enumerate() {
+            let candidate = root.join(relative);
+            if candidate.is_file() {
+                let modified = fs::metadata(&candidate)
+                    .ok()
+                    .and_then(|m| m.modified().ok());
+                ranked.push((pkg_version.clone(), modified, layout_idx, candidate));
+            }
+        }
+    }
+    ranked.sort_by(
+        |(a_ver, a_time, a_layout, a_path), (b_ver, b_time, b_layout, b_path)| {
+            let ver_ord = match (a_ver.as_deref(), b_ver.as_deref()) {
+                (Some(a), Some(b)) => {
+                    crate::services::provider::codex_official_models::compare_versions(b, a)
+                }
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            };
+            ver_ord
+                .then_with(|| b_time.cmp(a_time))
+                .then_with(|| a_layout.cmp(b_layout))
+                .then_with(|| a_path.cmp(b_path))
+        },
+    );
+    ranked.into_iter().map(|(_, _, _, path)| path).collect()
+}
+
+#[cfg(windows)]
+fn windows_msix_codex_package_roots() -> Vec<PathBuf> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    const PACKAGES_SUBKEY: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+    let Ok(packages) = RegKey::predef(HKEY_CURRENT_USER).open_subkey(PACKAGES_SUBKEY) else {
+        return Vec::new();
+    };
+
+    let mut roots = Vec::new();
+    for subkey_name in packages.enum_keys().filter_map(Result::ok) {
+        if !is_windows_msix_codex_package_name(&subkey_name) {
+            continue;
+        }
+        let Ok(pkg_key) = packages.open_subkey(&subkey_name) else {
+            continue;
+        };
+        let Ok(root) = pkg_key.get_value::<String, _>("PackageRootFolder") else {
+            continue;
+        };
+        let trimmed = root.trim();
+        if !trimmed.is_empty() {
+            roots.push(PathBuf::from(trimmed));
+        }
+    }
+    roots
+}
+
+#[cfg(any(windows, test))]
+fn windows_codex_pathext_extensions(pathext: Option<&str>) -> Vec<&'static str> {
+    const SUPPORTED: &[&str] = &[".exe", ".cmd", ".bat"];
+    let mut ordered = Vec::new();
+    if let Some(raw) = pathext {
+        for entry in raw.split(';').map(str::trim) {
+            if let Some(&ext) = SUPPORTED.iter().find(|ext| entry.eq_ignore_ascii_case(ext)) {
+                if !ordered.contains(&ext) {
+                    ordered.push(ext);
+                }
+            }
+        }
+    }
+    if ordered.is_empty() {
+        SUPPORTED.to_vec()
+    } else {
+        ordered
+    }
+}
+
+#[cfg(any(windows, test))]
+fn is_windows_app_execution_alias_dir(path: &Path) -> bool {
+    let normalized = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    normalized
+        .trim_end_matches('\\')
+        .ends_with("\\microsoft\\windowsapps")
+}
+
+/// 在 Windows 上解析 `PATH` 里的 `codex.exe` / `codex.cmd` / `codex.bat`：
+/// `Command::new("codex")` 走 `CreateProcessW`，不会命中 `PATH` 上自定义的 `.cmd` 垫片（#9890）。
+#[cfg(any(windows, test))]
+fn push_windows_path_codex_cli_candidates(
+    candidates: &mut Vec<PathBuf>,
+    seen: &mut HashSet<String>,
+    path_env: &std::ffi::OsStr,
+    pathext: Option<&str>,
+) {
+    let extensions = windows_codex_pathext_extensions(pathext);
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() || is_windows_app_execution_alias_dir(&dir) {
+            continue;
+        }
+        for ext in &extensions {
+            let candidate = dir.join(format!("codex{ext}"));
+            if candidate.is_file() {
+                push_codex_cli_candidate(candidates, seen, candidate);
+            }
+        }
+    }
+}
+
 fn codex_cli_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
+
+    #[cfg(windows)]
+    if let Some(path_env) = std::env::var_os("PATH") {
+        let pathext = std::env::var("PATHEXT").ok();
+        push_windows_path_codex_cli_candidates(
+            &mut candidates,
+            &mut seen,
+            &path_env,
+            pathext.as_deref(),
+        );
+    }
 
     for candidate in CODEX_CLI_FIXED_CANDIDATES {
         push_codex_cli_candidate(&mut candidates, &mut seen, PathBuf::from(candidate));
@@ -1793,7 +1988,9 @@ fn codex_cli_candidates() -> Vec<PathBuf> {
 ///
 /// - macOS：`/Applications` 和 `~/Applications` 下的 ChatGPT.app、Codex.app，新 bundle
 ///   排在前面，不管装在哪个目录（别的系统上不存在，自然跳过）；
-/// - Windows：`%LOCALAPPDATA%\OpenAI\Codex\bin\<版本>\codex.exe`，版本目录随桌面版更新而变。
+/// - Windows：先取微软商店 MSIX 安装包（`OpenAI.Codex_*`，按包版本号从高到低）里的
+///   `app\resources\codex.exe`，再兜底 `%LOCALAPPDATA%\OpenAI\Codex\bin\<版本>\codex.exe`
+///   （按修改时间从新到旧）。
 fn push_desktop_codex_cli_candidates(
     candidates: &mut Vec<PathBuf>,
     seen: &mut HashSet<String>,
@@ -1813,6 +2010,11 @@ fn push_desktop_codex_cli_candidates(
 
     #[cfg(windows)]
     {
+        for candidate in collect_windows_msix_codex_cli_candidates_from_roots(
+            &windows_msix_codex_package_roots(),
+        ) {
+            push_codex_cli_candidate(candidates, seen, candidate);
+        }
         if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
             push_codex_cli_candidates_newest_first(
                 candidates,
@@ -1855,11 +2057,9 @@ fn push_codex_cli_candidates_newest_first(
     }
 }
 
-fn codex_bundled_models_command(candidate: &Path) -> Command {
+fn codex_cli_command(candidate: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(candidate);
-    command
-        .args(["debug", "models", "--bundled"])
-        .stdin(Stdio::null());
+    command.args(args).stdin(Stdio::null());
 
     // A release build uses the Windows GUI subsystem, so a console child that
     // is created without this flag gets its own transient console window. npm
@@ -1871,6 +2071,129 @@ fn codex_bundled_models_command(candidate: &Path) -> Command {
     }
 
     command
+}
+
+fn parse_codex_cli_version(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(5)
+        .filter(|line| !line.starts_with('{') && !line.starts_with('['))
+        .find_map(|line| {
+            line.split_whitespace().find_map(|token| {
+                let cleaned = token
+                    .trim_matches(|c: char| {
+                        !c.is_ascii_alphanumeric() && c != '.' && c != '-' && c != '+'
+                    })
+                    .trim_start_matches(['v', 'V']);
+                (cleaned.contains('.')
+                    && crate::services::provider::codex_official_models::usable_version(cleaned))
+                .then(|| cleaned.to_string())
+            })
+        })
+}
+
+fn candidate_may_exist(candidate: &Path) -> bool {
+    candidate.components().count() <= 1 || candidate.exists()
+}
+
+#[cfg(windows)]
+fn resolve_bare_windows_codex_exe(candidate: &Path) -> Option<PathBuf> {
+    if candidate != Path::new("codex") {
+        return None;
+    }
+    let path_env = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_env)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join("codex.exe"))
+        .find(|exe| exe.is_file())
+}
+
+/// 多份 Codex 并存时，先探各自 `--version` 按版本号从高到低排序（版本相同或解析不到版本时
+/// 保持原候选顺序），避免 PATH 上遗留的旧版 CLI 抢在更新的独立版或桌面版前面（#9890）。
+fn order_codex_cli_candidates_by_version(
+    candidates: Vec<PathBuf>,
+) -> Vec<(PathBuf, Option<String>)> {
+    let mut unique = Vec::new();
+    let mut seen_real = HashSet::new();
+    for candidate in candidates {
+        #[cfg(windows)]
+        let resolved_for_dedup = resolve_bare_windows_codex_exe(&candidate);
+        #[cfg(not(windows))]
+        let resolved_for_dedup: Option<PathBuf> = None;
+
+        let target = resolved_for_dedup.as_deref().unwrap_or(candidate.as_path());
+        if let Ok(real) = fs::canonicalize(target) {
+            #[cfg(windows)]
+            let real_key = real.to_string_lossy().to_ascii_lowercase();
+            #[cfg(not(windows))]
+            let real_key = real.to_string_lossy().into_owned();
+            if !seen_real.insert(real_key) {
+                continue;
+            }
+        }
+        unique.push(candidate);
+    }
+
+    let runnable_count = unique.iter().filter(|c| candidate_may_exist(c)).count();
+    if runnable_count <= 1 {
+        return unique.into_iter().map(|c| (c, None)).collect();
+    }
+
+    let mut probed = Vec::new();
+    for (index, candidate) in unique.into_iter().enumerate() {
+        if !candidate_may_exist(&candidate) {
+            continue;
+        }
+        let version = match bounded_codex_cli_output(
+            &candidate,
+            &["--version"],
+            std::time::Duration::from_secs(2),
+        ) {
+            Ok(output) if output.status.success() => {
+                parse_codex_cli_version(&String::from_utf8_lossy(&output.stdout))
+            }
+            Ok(_) => None,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => None,
+        };
+        probed.push((index, version, candidate));
+    }
+
+    probed.sort_by(|(a_idx, a_ver, _), (b_idx, b_ver, _)| {
+        match (a_ver.as_deref(), b_ver.as_deref()) {
+            (Some(a), Some(b)) => {
+                crate::services::provider::codex_official_models::compare_versions(b, a)
+                    .then_with(|| a_idx.cmp(b_idx))
+            }
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a_idx.cmp(b_idx),
+        }
+    });
+
+    probed
+        .into_iter()
+        .map(|(_, version, candidate)| (candidate, version))
+        .collect()
+}
+
+fn bounded_codex_cli_output(
+    candidate: &Path,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    let mut command = codex_cli_command(candidate, args);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    crate::process_output::isolate_child_process_group(&mut command);
+    let child = command.spawn()?;
+    crate::process_output::wait_child_output(
+        child,
+        crate::process_output::CommandDeadline::from_timeout(Some(timeout)),
+    )
+    .map_err(std::io::Error::other)
 }
 
 /// 没跑出 Codex 自带的模型列表。
@@ -1912,9 +2235,13 @@ fn first_bundled_catalog<T>(
     pick: impl Fn(&Value) -> Option<T>,
 ) -> Result<T, CodexBundledModelsError> {
     let mut failure = None;
-    for candidate in candidates {
+    for (candidate, version) in order_codex_cli_candidates_by_version(candidates) {
         let candidate_label = candidate.to_string_lossy();
-        let output = match codex_bundled_models_command(&candidate).output() {
+        let output = match bounded_codex_cli_output(
+            &candidate,
+            &["debug", "models", "--bundled"],
+            std::time::Duration::from_secs(5),
+        ) {
             Ok(output) => output,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => {
@@ -1948,6 +2275,10 @@ fn first_bundled_catalog<T>(
             }
         };
         if let Some(found) = pick(&catalog) {
+            log::debug!(
+                "Loaded Codex bundled catalog from `{candidate_label}` (version={})",
+                version.as_deref().unwrap_or("unknown")
+            );
             return Ok(found);
         }
         failure = Some(format!(
@@ -2517,6 +2848,11 @@ fn codex_catalog_from_specs_for_row(
                     default_context_window,
                 ),
             };
+            if profile == CodexCatalogToolProfile::ProxyChat {
+                if let Some(obj) = entry.as_object_mut() {
+                    apply_catalog_base_instructions_override(obj, spec);
+                }
+            }
             // A changed window needs a matching compaction threshold in single-provider
             // catalogs too. Otherwise an official/template threshold can stay at 244800
             // even after the user requests 1M. Keep untouched official defaults intact.
@@ -3688,6 +4024,18 @@ base_url = "https://single.example.com/v1"
             !codex_live_auth_matches_managed_request("local-account-a", "other-access").unwrap(),
             "another user's bearer in the same workspace must not match"
         );
+        // Codex CLI 0.172 自刷新会往 tokens 里加簿记字段，同一个账号仍须认出来 (#10157)。
+        let mut cli_refreshed = full_bundle.clone();
+        cli_refreshed["tokens"]["login_owner_id"] = json!("owner");
+        cli_refreshed["tokens"]["oauth_provenance"] = json!("codex-cli");
+        crate::config::write_json_file(&get_codex_auth_path(), &cli_refreshed)
+            .expect("write CLI-refreshed live auth");
+        assert!(
+            codex_live_auth_matches_managed_request("local-account-a", "access").unwrap(),
+            "extra Codex CLI bookkeeping keys in tokens must not break ownership"
+        );
+        crate::config::write_json_file(&get_codex_auth_path(), &full_bundle)
+            .expect("restore managed live auth");
         let managed_id_token = full_bundle
             .pointer("/tokens/id_token")
             .and_then(Value::as_str)
@@ -4222,6 +4570,99 @@ experimental_bearer_token = "stale-table-key"
                 .get("availability_nux")
                 .is_some_and(|value| value.is_null()),
             "generated third-party entries should not inherit GPT-5.5 launch messaging"
+        );
+    }
+
+    #[test]
+    fn proxy_chat_profile_applies_explicit_base_instructions_override() {
+        let template = json!({
+            "slug": "gpt-5.5",
+            "base_instructions": "You are Codex, a coding agent based on GPT-5.",
+            "model_messages": {
+                "instructions_template": "You are Codex, a coding agent based on GPT-5."
+            }
+        });
+        let settings = json!({
+            "modelCatalog": {
+                "models": [
+                    {
+                        "model": "deepseek-v4-flash",
+                        "baseInstructions": "You are Codex, a coding agent based on DeepSeek V4 Flash."
+                    },
+                    { "model": "kimi-k2" }
+                ]
+            }
+        });
+
+        let specs = codex_catalog_model_specs(&settings);
+        let catalog = codex_model_catalog_from_specs(
+            &specs,
+            &template,
+            CodexCatalogToolProfile::ProxyChat,
+            128_000,
+        );
+        let models = catalog["models"].as_array().expect("models array");
+
+        assert_eq!(
+            models[0].get("base_instructions").and_then(Value::as_str),
+            Some("You are Codex, a coding agent based on DeepSeek V4 Flash."),
+            "ProxyChat must apply an explicit, non-empty baseInstructions override"
+        );
+        assert_eq!(
+            models[0]
+                .get("model_messages")
+                .and_then(|messages| messages.get("instructions_template"))
+                .and_then(Value::as_str),
+            Some("You are Codex, a coding agent based on DeepSeek V4 Flash."),
+            "Codex reads instructions_template first, so it must be updated together"
+        );
+        assert_eq!(
+            models[1].get("base_instructions").and_then(Value::as_str),
+            Some("You are Codex, a coding agent based on GPT-5."),
+            "ProxyChat must keep the template default when baseInstructions is absent"
+        );
+        assert_eq!(
+            models[1]
+                .get("model_messages")
+                .and_then(|messages| messages.get("instructions_template"))
+                .and_then(Value::as_str),
+            Some("You are Codex, a coding agent based on GPT-5."),
+            "absent override must keep the template instructions_template"
+        );
+    }
+
+    #[test]
+    fn proxy_chat_official_prefix_alias_applies_explicit_base_instructions_override() {
+        // #5969 follow-up: third-party relay aliases such as `gpt-5.5-relay` match the
+        // official gpt-5.5 entry by prefix, so the template branch alone is not enough.
+        let settings = json!({
+            "modelCatalog": {
+                "models": [
+                    {
+                        "model": "gpt-5.5-relay",
+                        "baseInstructions": "You are Codex, a coding agent based on a third-party model."
+                    }
+                ]
+            }
+        });
+
+        let catalog =
+            codex_model_catalog_from_settings(&settings, "", CodexCatalogToolProfile::ProxyChat)
+                .expect("catalog generation should not error")
+                .expect("non-empty modelCatalog must yield a catalog");
+
+        let entry = &catalog["models"][0];
+        assert_eq!(
+            entry.get("base_instructions").and_then(Value::as_str),
+            Some("You are Codex, a coding agent based on a third-party model.")
+        );
+        assert_eq!(
+            entry
+                .get("model_messages")
+                .and_then(|messages| messages.get("instructions_template"))
+                .and_then(Value::as_str),
+            Some("You are Codex, a coding agent based on a third-party model."),
+            "official prefix aliases must also honor the explicit instructions override"
         );
     }
 
@@ -4974,6 +5415,31 @@ wire_api = "responses"
             assert_eq!(
                 catalog["models"][0]["supports_image_detail_original"],
                 json!(false)
+            );
+        }
+    }
+
+    #[test]
+    fn provider_config_disables_web_search_only_for_top_level_disabled() {
+        for (config, expected) in [
+            ("web_search = \"disabled\"\n", true),
+            ("web_search = 'disabled' # provider preference\n", true),
+            ("", false),
+            ("web_search = \"live\"\n", false),
+            ("web_search = \"cached\"\n", false),
+            ("web_search = \"DISABLED\"\n", false),
+            ("web_search = false\n", false),
+            (
+                "[model_providers.custom]\nweb_search = \"disabled\"\n",
+                false,
+            ),
+            ("web_search = \"disabled\"\nbroken = [", false),
+            ("model = \"glm-5.2\"\n", false),
+        ] {
+            assert_eq!(
+                codex_provider_config_disables_web_search(config),
+                expected,
+                "{config:?}"
             );
         }
     }
@@ -6314,7 +6780,7 @@ wire_api = "responses"
 
     #[test]
     fn codex_bundled_models_command_uses_expected_program_and_args() {
-        let command = codex_bundled_models_command(Path::new("codex"));
+        let command = codex_cli_command(Path::new("codex"), &["debug", "models", "--bundled"]);
         assert_eq!(command.get_program(), "codex");
         assert_eq!(
             command
@@ -6466,6 +6932,182 @@ wire_api = "responses"
 
         // 装了独立 CLI 的人照旧先用它，桌面版的只做兜底。
         assert!(position(&standalone) < position(&desktop));
+    }
+
+    #[test]
+    fn windows_msix_codex_package_detection_matches_codex_and_orders_newest_version_first() {
+        assert!(is_windows_msix_codex_package_name(
+            "OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0"
+        ));
+        assert!(is_windows_msix_codex_package_name(
+            "openai.codex_26.1117.4957.0_arm64__2p2nqsd0c76g0"
+        ));
+        assert!(!is_windows_msix_codex_package_name(
+            "OpenAI.CodexPrimaryRuntime.v26-1123-915-0_26.1123.915.0_x64__3k8sg7r9htsxt"
+        ));
+        assert!(!is_windows_msix_codex_package_name("OpenAI.Codex_"));
+        assert!(!is_windows_msix_codex_package_name("中文包名"));
+
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let now = std::time::SystemTime::now();
+
+        let older_msix_root = temp.path().join("OpenAI.Codex_26.1117.4957.0_x64__pub");
+        let older_msix_cli = older_msix_root.join("app/resources/codex.exe");
+        create_cli_candidate(&older_msix_cli);
+        // 故意把旧包的 mtime 设得更新，验证优先按包版本号排序而非只看 mtime。
+        set_mtime(&older_msix_cli, now);
+
+        let newer_msix_root = temp.path().join("OpenAI.Codex_26.1120.6357.0_x64__pub");
+        let newer_msix_cli = newer_msix_root.join("app/resources/codex.exe");
+        create_cli_candidate(&newer_msix_cli);
+        set_mtime(&newer_msix_cli, now - std::time::Duration::from_secs(3600));
+
+        let discovered = collect_windows_msix_codex_cli_candidates_from_roots(&[
+            older_msix_root,
+            newer_msix_root,
+        ]);
+        assert_eq!(discovered, vec![newer_msix_cli, older_msix_cli]);
+    }
+
+    #[test]
+    fn windows_path_codex_candidates_resolve_cmd_respect_pathext_and_skip_store_alias_dir() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let custom_dir = temp.path().join("CodexCLI");
+        let mixed_dir = temp.path().join("MixedBin");
+        let alias_dir = temp.path().join("Microsoft").join("WindowsApps");
+
+        let custom_cmd = custom_dir.join("codex.cmd");
+        let mixed_exe = mixed_dir.join("codex.exe");
+        let mixed_cmd = mixed_dir.join("codex.cmd");
+        let alias_exe = alias_dir.join("codex.exe");
+
+        for path in [&custom_cmd, &mixed_exe, &mixed_cmd, &alias_exe] {
+            create_cli_candidate(path);
+        }
+
+        let path_env =
+            std::env::join_paths([&alias_dir, &custom_dir, &mixed_dir]).expect("join PATH entries");
+
+        let mut default_candidates = Vec::new();
+        let mut seen = HashSet::new();
+        push_windows_path_codex_cli_candidates(
+            &mut default_candidates,
+            &mut seen,
+            &path_env,
+            Some(".COM;.EXE;.BAT;.CMD"),
+        );
+        assert_eq!(
+            default_candidates,
+            vec![custom_cmd.clone(), mixed_exe.clone(), mixed_cmd.clone()]
+        );
+
+        let mut cmd_first_candidates = Vec::new();
+        let mut cmd_seen = HashSet::new();
+        push_windows_path_codex_cli_candidates(
+            &mut cmd_first_candidates,
+            &mut cmd_seen,
+            &path_env,
+            Some(".CMD;.EXE"),
+        );
+        assert_eq!(cmd_first_candidates, vec![custom_cmd, mixed_cmd, mixed_exe]);
+    }
+
+    #[test]
+    fn parse_codex_cli_version_extracts_semver_and_ignores_non_versions() {
+        assert_eq!(
+            parse_codex_cli_version("codex-cli 0.171.0-alpha.13.2\n").as_deref(),
+            Some("0.171.0-alpha.13.2")
+        );
+        assert_eq!(
+            parse_codex_cli_version("Active code page: 65001\r\ncodex-cli 0.171.0-alpha.13.2\r\n")
+                .as_deref(),
+            Some("0.171.0-alpha.13.2")
+        );
+        assert_eq!(
+            parse_codex_cli_version("codex v0.167.2\r\n").as_deref(),
+            Some("0.167.2")
+        );
+        assert_eq!(
+            parse_codex_cli_version(r#"{"models":[{"slug":"x"}]}"#),
+            None
+        );
+        assert_eq!(parse_codex_cli_version("codex-cli 2026"), None);
+    }
+
+    #[test]
+    fn bundled_models_prefer_highest_cli_version_and_fall_back_if_newest_fails() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let pick = |catalog: &Value| catalog.get("models").cloned();
+
+        #[cfg(windows)]
+        let write_fake_cli = |name: &str, version: &str, bundled_json: Option<&str>| -> PathBuf {
+            let path = dir.path().join(format!("{name}.cmd"));
+            let bundled_branch = match bundled_json {
+                Some(json) => format!("echo {json}\r\nexit /b 0"),
+                None => "echo bundled failed 1>&2\r\nexit /b 1".to_string(),
+            };
+            let script = format!(
+                "@echo off\r\nif \"%~1\"==\"--version\" (\r\n  echo codex-cli {version}\r\n  exit /b 0\r\n)\r\n{bundled_branch}\r\n"
+            );
+            fs::write(&path, script).expect("write fake cmd");
+            path
+        };
+
+        #[cfg(unix)]
+        let write_fake_cli = |name: &str, version: &str, bundled_json: Option<&str>| -> PathBuf {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.path().join(name);
+            let bundled_branch = match bundled_json {
+                Some(json) => format!("printf '%s\\n' '{json}'\nexit 0"),
+                None => "echo 'bundled failed' >&2\nexit 1".to_string(),
+            };
+            let script = format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'codex-cli {version}'\n  exit 0\nfi\n{bundled_branch}\n"
+            );
+            fs::write(&path, script).expect("write fake sh");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake sh");
+            path
+        };
+
+        let older_cli = write_fake_cli(
+            "older",
+            "0.167.2",
+            Some(r#"{"models":[{"slug":"gpt-6.1"}]}"#),
+        );
+        let newer_cli = write_fake_cli(
+            "newer",
+            "0.171.0-alpha.13.2",
+            Some(r#"{"models":[{"slug":"gpt-6.2-sol"}]}"#),
+        );
+        let broken_newest = write_fake_cli("broken", "0.172.0", None);
+        let same_ver_first = write_fake_cli(
+            "same-a",
+            "0.171.0",
+            Some(r#"{"models":[{"slug":"from-standalone"}]}"#),
+        );
+        let same_ver_second = write_fake_cli(
+            "same-b",
+            "0.171.0",
+            Some(r#"{"models":[{"slug":"from-desktop"}]}"#),
+        );
+
+        // 即使旧版 CLI 排在前面，也要优先采用版本更新的候选。
+        assert_eq!(
+            first_bundled_catalog(vec![older_cli.clone(), newer_cli.clone()], pick).ok(),
+            Some(json!([{ "slug": "gpt-6.2-sol" }]))
+        );
+
+        // 版本最高的候选在 --bundled 阶段失败时，退回次新且可用的候选。
+        assert_eq!(
+            first_bundled_catalog(vec![older_cli, broken_newest, newer_cli], pick).ok(),
+            Some(json!([{ "slug": "gpt-6.2-sol" }]))
+        );
+
+        // 版本号一致时维持原有候选顺序（独立 CLI 优先于桌面版兜底）。
+        assert_eq!(
+            first_bundled_catalog(vec![same_ver_first, same_ver_second], pick).ok(),
+            Some(json!([{ "slug": "from-standalone" }]))
+        );
     }
 
     #[test]

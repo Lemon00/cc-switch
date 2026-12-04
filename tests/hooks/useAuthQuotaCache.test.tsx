@@ -10,15 +10,17 @@ import {
   useClaudeAccountQuota,
   useCodexOauthQuotaByAccountId,
   useSubscriptionQuota,
+  requestAgyQuotaRefresh,
 } from "@/lib/query/subscription";
 import type { SubscriptionQuota } from "@/types/subscription";
 
-const mocks = vi.hoisted(() => ({ quota: vi.fn() }));
+const mocks = vi.hoisted(() => ({ quota: vi.fn(), snapshot: vi.fn() }));
 vi.mock("@/lib/api/subscription", () => ({
   subscriptionApi: {
     getQuota: mocks.quota,
     getCodexOauthQuota: mocks.quota,
     getAgyAccountQuota: mocks.quota,
+    getAgyLastQuota: mocks.snapshot,
     getClaudeAccountQuota: mocks.quota,
   },
 }));
@@ -51,12 +53,19 @@ function setup() {
 }
 
 describe("authentication changes and quota caches", () => {
-  beforeEach(() => mocks.quota.mockReset().mockResolvedValue(success));
+  beforeEach(() => {
+    mocks.quota.mockReset().mockResolvedValue(success);
+    mocks.snapshot.mockReset().mockResolvedValue(success);
+  });
 
   it.each([
-    ["agy_oauth", undefined, () => useSubscriptionQuota("agy", true)],
+    ["agy_oauth", undefined, () => useSubscriptionQuota("agy", true, true)],
     ["codex_oauth", "default", () => useCodexOauthQuotaByAccountId(null)],
-    ["agy_oauth", "account", () => useAgyAccountQuota("account")],
+    [
+      "agy_oauth",
+      "account",
+      () => useAgyAccountQuota("account", { autoQuery: true }),
+    ],
     ["claude_official", "account", () => useClaudeAccountQuota("account")],
   ] as const)(
     "does not reuse the previous identity after a fast failed refetch (%s, %s)",
@@ -73,6 +82,65 @@ describe("authentication changes and quota caches", () => {
       expect(mocks.quota).toHaveBeenCalledTimes(2);
     },
   );
+
+  it("reads Antigravity snapshots on mount and forces native queries only for manual refresh", async () => {
+    const { client, wrapper } = setup();
+    const { result } = renderHook(
+      () => ({
+        account: useAgyAccountQuota("account"),
+        native: useSubscriptionQuota("agy", true),
+      }),
+      { wrapper },
+    );
+    await waitFor(() =>
+      expect(
+        result.current.account.data?.success &&
+          result.current.native.data?.success,
+      ).toBe(true),
+    );
+    expect(mocks.quota).not.toHaveBeenCalled();
+    expect(mocks.snapshot).toHaveBeenCalledWith("account");
+    expect(mocks.snapshot).toHaveBeenCalledWith();
+    await act(async () => {
+      await result.current.account.refetch();
+    });
+    expect(mocks.quota).toHaveBeenLastCalledWith("account", true);
+    await act(async () => {
+      await result.current.native.refetch();
+    });
+    expect(mocks.quota).toHaveBeenLastCalledWith("agy", true);
+    await act(async () => {
+      requestAgyQuotaRefresh(client, "account");
+      await client.refetchQueries({
+        queryKey: ["agy_oauth", "quota", "account"],
+      });
+    });
+    expect(mocks.quota).toHaveBeenLastCalledWith("account", true);
+    expect(mocks.quota).toHaveBeenCalledTimes(3);
+    await act(async () => {
+      await client.refetchQueries({
+        queryKey: ["agy_oauth", "quota", "account"],
+      });
+    });
+    expect(mocks.quota).toHaveBeenCalledTimes(3);
+    expect(mocks.snapshot).toHaveBeenCalledTimes(3);
+  });
+
+  it("leaves a missing Antigravity snapshot manually refreshable", async () => {
+    mocks.snapshot.mockResolvedValue(null);
+    const { wrapper } = setup();
+    const { result } = renderHook(() => useAgyAccountQuota("account"), {
+      wrapper,
+    });
+    await waitFor(() =>
+      expect(result.current.data?.credentialStatus).toBe("not_found"),
+    );
+    expect(mocks.quota).not.toHaveBeenCalled();
+    await act(async () => {
+      await result.current.refetch();
+    });
+    await waitFor(() => expect(result.current.data?.success).toBe(true));
+  });
 
   it("retains last-good data on an ordinary same-account transient failure", async () => {
     const { wrapper } = setup();

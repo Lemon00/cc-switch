@@ -2,7 +2,7 @@
 name = "cc-switch-core"
 version = "1.0.3"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.87"
 description = "cc-switch backend core: database, providers, proxy, live writers. No Tauri, no WebKit."
 
 [lib]
@@ -50,7 +50,7 @@ futures = "0.3"
 # GUI 自己在 src-tauri/Cargo.toml 里声明了 rmcp，删掉这里不影响 GUI，
 # 只让 CLI 构建不再链接整套 MCP 客户端。
 
-process-wrap = { version = "8.2", features = ["tokio1"] }
+process-wrap = { version = "10.0.2", features = ["tokio1"] }
 async-stream = "0.3"
 bytes = "1.5"
 prost = "0.14"
@@ -99,6 +99,7 @@ libc = "0.2"
 rquickjs = { version = "0.8", features = ["bindgen"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+winreg = "0.52"
 # 必须覆盖 core 源码实际用到的子集：GUI 之前靠 tauri 依赖的 feature unification
 # 掩盖了缺失项，core 单独 check 或 CLI（不依赖 tauri）在 Windows 上会编译失败。
 #   Foundation      -> GetHandleInformation / CloseHandle / FILETIME / STILL_ACTIVE

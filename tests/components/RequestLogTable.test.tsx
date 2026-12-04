@@ -42,6 +42,18 @@ describe("RequestLogTable", () => {
       }),
     );
   });
+  it("labels session failures without an HTTP status and retains their diagnostic", () => {
+    useRequestLogsMock.mockReturnValue({data: {data: [{
+      requestId: "native-error", appType: "codex", providerId: "_codex_session",
+      model: "unknown", dataSource: "codex_session", createdAt: 1700000000,
+      statusCode: 0, errorMessage: "connection closed before response",
+      inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0,
+      totalCostUsd: "0", costMultiplier: "1", latencyMs: 0,
+    }],total: 1,page: 0,pageSize: 20},isLoading: false});
+    render(<RequestLogTable range={{preset: "all"}} appType="all" refreshIntervalMs={0} />);
+    expect(screen.getByTitle("connection closed before response"))
+      .toHaveTextContent("usage.statusFilter.noHttpStatus");
+  });
   it("resets pagination when the dashboard range changes", async () => {
     const initialRange: UsageRangeSelection = { preset: "today" };
     const nextRange: UsageRangeSelection = {
@@ -346,6 +358,50 @@ describe("RequestLogTable", () => {
     expect(appShortName("dsh")).toBe("DSH");
     expect(appShortName("claude-desktop")).toBe("claude-desktop");
     expect(appShortName("unknown-app")).toBe("unknown-app");
+  });
+  it("forwards statusClass and resets pagination when it changes", async () => {
+    const range: UsageRangeSelection = { preset: "today" };
+    const { rerender } = render(
+      <RequestLogTable
+        range={range}
+        appType="all"
+        statusCode={200}
+        refreshIntervalMs={0}
+      />,
+    );
+    expect(useRequestLogsMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        filters: expect.objectContaining({
+          statusCode: 200,
+          statusClass: undefined,
+        }),
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "usage.nextPage" }));
+    await waitFor(() => {
+      expect(useRequestLogsMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({ page: 1 }),
+      );
+    });
+    rerender(
+      <RequestLogTable
+        range={range}
+        appType="all"
+        statusClass={4}
+        refreshIntervalMs={0}
+      />,
+    );
+    await waitFor(() => {
+      expect(useRequestLogsMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          page: 0,
+          filters: expect.objectContaining({
+            statusCode: undefined,
+            statusClass: 4,
+          }),
+        }),
+      );
+    });
   });
 });
 describe("RequestLogTable optional columns", () => {

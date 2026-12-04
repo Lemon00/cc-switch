@@ -476,6 +476,7 @@ pub(super) fn execute(action: Action, state: &AppState, app: &AppType) -> Result
 pub(super) fn cli_command(app: &AppType, args: &[String]) -> Result<Command, String> {
     let mut command = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
     command
+        .arg("__tui-action")
         .arg("--app")
         .arg(app.as_str())
         .args(args)

@@ -93,7 +93,17 @@ const isRefreshIntervalOption = (
   REFRESH_INTERVAL_OPTIONS_MS.includes(value as RefreshIntervalOption);
 const normalizeRefreshInterval = (value: number | undefined) =>
   isRefreshIntervalOption(value) ? value : DEFAULT_REFRESH_INTERVAL_MS;
-const STATUS_CODE_OPTIONS = [200, 400, 401, 429, 500] as const;
+type StatusFilterOption = {
+  value: "200" | "400" | "500" | "0";
+  statusCode?: number;
+  statusClass?: number;
+};
+const STATUS_FILTER_OPTIONS: readonly StatusFilterOption[] = [
+  { value: "200", statusCode: 200 },
+  { value: "400", statusClass: 4 },
+  { value: "500", statusClass: 5 },
+  { value: "0", statusCode: 0 },
+];
 // 页签只放数据视图；显示和定价设置在「用量设置」抽屉里
 type UsageTab = "logs" | "attempts" | "providers" | "models";
 const TABS: UsageTab[] = ["logs", "attempts", "providers", "models"];
@@ -260,7 +270,11 @@ export function UsageDashboard({
     undefined,
   );
   const [model, setModel] = useState<string | undefined>(undefined);
-  const [statusCode, setStatusCode] = useState<number | undefined>(undefined);
+  const [statusFilter, setStatusFilter] = useState<
+    StatusFilterOption | undefined
+  >(undefined);
+  const statusCode = statusFilter?.statusCode;
+  const statusClass = statusFilter?.statusClass;
   // 请求日志显示哪些列在「设置」页签里改，这里只按设置画
   const logColumns = resolveRequestLogColumns(usageDisplay?.requestLogColumns);
   const [tab, setTab] = useRememberedChoice<UsageTab>(
@@ -655,7 +669,13 @@ export function UsageDashboard({
   // 三个页签都查（只查当前页签时，没点过的页签一直没有数字）；换筛选时沿用上一份
   // 数据直到新数到达，三个数字原地更新，不会先整体消失再冒出来把页签栏挤得抖一下
   const logCount = useRequestLogs({
-    filters: { appType: scopedAppType, providerName, model, statusCode },
+    filters: {
+      appType: scopedAppType,
+      providerName,
+      model,
+      statusCode,
+      statusClass,
+    },
     range,
     page: 0,
     pageSize: logPageSize,
@@ -684,9 +704,11 @@ export function UsageDashboard({
     models: t("usage.tabs.models"),
   };
   const statusLabel =
-    statusCode == null
+    statusFilter == null
       ? t("usage.statusFilter.all")
-      : `${t("usage.statusCode")} ${statusCode}`;
+      : statusFilter.value === "0"
+        ? t("usage.statusFilter.noHttpStatus")
+        : `${t("usage.statusCode")} ${statusFilter.value}`;
   // 工具栏两类入口：左边「筛选」（漏斗图标 + 当前条件，生效时实心底）改的是看哪些行；
   // 竖线右边「显示的列」（纯图标）改的是表怎么显示，是存下来的偏好
   const tabTrailing =
@@ -700,16 +722,14 @@ export function UsageDashboard({
               size="compact"
               className={cn(
                 "gap-1.5 pe-1.5 ps-2 text-caption",
-                statusCode == null
+                statusFilter == null
                   ? "text-fg-2"
                   : "bg-subtle font-medium text-fg-1",
               )}
               aria-label={`${t("usage.statusCode")}: ${statusLabel}`}
             >
               <ListFilter aria-hidden="true" className="h-3.5 w-3.5" />
-              {statusCode == null
-                ? t("usage.statusCode")
-                : `${t("usage.statusCode")} · ${statusCode}`}
+              {statusFilter == null ? t("usage.statusCode") : statusLabel}
               <ChevronDown aria-hidden="true" className="h-3.5 w-3.5" />
             </Button>
           </DropdownMenuTrigger>
@@ -719,19 +739,23 @@ export function UsageDashboard({
           >
             <DropdownMenuItem
               className={menuItemClass}
-              onSelect={() => setStatusCode(undefined)}
+              onSelect={() => setStatusFilter(undefined)}
             >
-              <MenuCheck checked={statusCode == null} />
+              <MenuCheck checked={statusFilter == null} />
               {t("usage.statusFilter.all")}
             </DropdownMenuItem>
-            {STATUS_CODE_OPTIONS.map((code) => (
+            {STATUS_FILTER_OPTIONS.map((option) => (
               <DropdownMenuItem
-                key={code}
+                key={option.value}
                 className={menuItemClass}
-                onSelect={() => setStatusCode(code)}
+                onSelect={() => setStatusFilter(option)}
               >
-                <MenuCheck checked={statusCode === code} />
-                <span className="tabular-nums">{code}</span>
+                <MenuCheck checked={statusFilter?.value === option.value} />
+                <span className="tabular-nums">
+                  {option.value === "0"
+                    ? t("usage.statusFilter.noHttpStatus")
+                    : option.value}
+                </span>
               </DropdownMenuItem>
             ))}
           </DropdownMenuContent>
@@ -796,6 +820,7 @@ export function UsageDashboard({
               providerName={providerName}
               model={model}
               statusCode={statusCode}
+              statusClass={statusClass}
               refreshIntervalMs={0}
               onOpenDetail={setDetailRequestId}
               columns={logColumns}
@@ -849,6 +874,7 @@ export function UsageDashboard({
           providerName={providerName}
           model={model}
           refreshIntervalMs={0}
+          onApplyRange={applyRange}
         />
       ) : (
         <UsageTrendChart

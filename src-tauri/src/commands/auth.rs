@@ -1,3 +1,5 @@
+use crate::commands::agy_account::LoginSurface;
+use crate::error::AppError;
 use tauri::State;
 
 use crate::account_state::AgyAccountState;
@@ -47,6 +49,7 @@ pub struct ManagedAuthStatus {
     pub default_account_id: Option<String>,
     pub migration_error: Option<String>,
     pub accounts: Vec<ManagedAuthAccount>,
+    pub uncollected_login: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -60,6 +63,7 @@ pub struct ManagedAuthDeviceCodeResponse {
     /// 登录页已经由 CLI 自己在浏览器里打开了（Claude 官方账号在 Windows 上），窗口不要再开
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub browser_opened: bool,
+    pub login_surface: Option<String>,
 }
 
 fn quota_app(provider: &str) -> AppType {
@@ -101,7 +105,10 @@ fn map_account(
     }
 }
 
-fn map_agy_account(account: AgyAccount, current_account_id: Option<&str>) -> ManagedAuthAccount {
+pub(crate) fn map_agy_account(
+    account: AgyAccount,
+    current_account_id: Option<&str>,
+) -> ManagedAuthAccount {
     ManagedAuthAccount {
         is_default: current_account_id == Some(account.id.as_str()),
         login: account.label(),
@@ -146,12 +153,14 @@ fn map_device_code_response(
         expires_in: response.expires_in,
         interval: response.interval,
         browser_opened: false,
+        login_surface: None,
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "camelCase")]
 pub async fn auth_start_login(
+    app_state: State<'_, AppState>,
     auth_provider: String,
     target_account_id: Option<String>,
     login_method: Option<String>,
@@ -188,19 +197,83 @@ pub async fn auth_start_login(
 
         // 浏览器登录没有用户码：device_code 放这次登录的 id，verification_uri 放授权页地址
         AUTH_PROVIDER_AGY_OAUTH => {
+            let _identity = app_state
+                .usage_cache
+                .subscription_identity_change(&AppType::Agy);
             if target_account_id.is_some() {
                 return Err("Targeted re-authentication is only supported for Codex OAuth".into());
             }
-            let start = agy_state.0.start_login().await.map_err(|e| e.to_string())?;
-            Ok(ManagedAuthDeviceCodeResponse {
-                provider: auth_provider.to_string(),
-                device_code: start.flow_id,
-                user_code: String::new(),
-                verification_uri: start.auth_url,
-                expires_in: start.expires_in,
-                interval: 1,
-                browser_opened: false,
-            })
+            match crate::commands::agy_account::resolve_login_surface().await {
+                LoginSurface::Terminal(bin) => {
+                    if crate::services::agy_account::acp_login::supports_acp_login(&bin).await {
+                        let start = agy_state.0.start_login_acp(&bin).await.map_err(|e| e.to_string())?;
+                        Ok(ManagedAuthDeviceCodeResponse {
+                            provider: auth_provider.to_string(),
+                            device_code: start.flow_id,
+                            user_code: String::new(),
+                            verification_uri: start.auth_url.unwrap_or_default(),
+                            expires_in: start.expires_in,
+                            interval: 1,
+                            browser_opened: false,
+                            login_surface: Some(
+                                crate::commands::agy_account::LOGIN_SURFACE_ACP.into(),
+                            ),
+                        })
+                    } else {
+                        let start = agy_state.0.start_login().await.map_err(|e| e.to_string())?;
+                        if let Err(error) = crate::commands::agy_account::open_terminal_with_bin(
+                            Some(bin),
+                            start.exit_status_file.clone(),
+                        )
+                        .await
+                        {
+                            agy_state.0.cancel_login(&start.flow_id).await;
+                            return Err(error);
+                        }
+                        Ok(ManagedAuthDeviceCodeResponse {
+                            provider: auth_provider.to_string(),
+                            device_code: start.flow_id,
+                            user_code: String::new(),
+                            verification_uri: String::new(),
+                            expires_in: start.expires_in,
+                            interval: 2,
+                            browser_opened: false,
+                            login_surface: Some(
+                                crate::commands::agy_account::LOGIN_SURFACE_TERMINAL.into(),
+                            ),
+                        })
+                    }
+                }
+                LoginSurface::Desktop(launchable) => {
+                    let start = agy_state.0.start_login_desktop().await.map_err(|e| e.to_string())?;
+                    // 钥匙串里已经是没收录过的登录：第一次轮询就直接收录，不用打开桌面端
+                    if !start.already_signed_in {
+                        // 打开失败不取消：用户手动打开桌面端也能完成这次登录
+                        if let Err(error) =
+                            crate::commands::agy_account::open_desktop_with_target(launchable)
+                                .await
+                        {
+                            log::warn!("[AgyAccount] 自动打开 Antigravity 桌面端失败: {error}");
+                        }
+                    }
+                    Ok(ManagedAuthDeviceCodeResponse {
+                        provider: auth_provider.to_string(),
+                        device_code: start.flow_id,
+                        user_code: String::new(),
+                        verification_uri: String::new(),
+                        expires_in: start.expires_in,
+                        interval: 2,
+                        browser_opened: false,
+                        login_surface: Some(crate::commands::agy_account::LOGIN_SURFACE_DESKTOP.into()),
+                    })
+                }
+                LoginSurface::Missing => Err(AppError::localized(
+                    "agy.account.login_surface_missing",
+                    "未找到 Antigravity CLI（agy），也没有检测到 Antigravity 桌面端。请先安装其中一个，再点「添加账号」。",
+                    "No Antigravity CLI (agy) was found and no Antigravity desktop install was detected. Install either one and try again.",
+                )
+                .to_string()),
+            }
         }
         // 同上：在新账号目录里跑 `claude auth login`，授权页地址是它要打开的那个
         AUTH_PROVIDER_CLAUDE_OFFICIAL => {
@@ -220,6 +293,7 @@ pub async fn auth_start_login(
                 expires_in: start.expires_in,
                 interval: 1,
                 browser_opened: start.browser_opened,
+                login_surface: None,
             })
         }
         _ => unreachable!(),
@@ -268,6 +342,11 @@ pub async fn auth_poll_for_account(
         }
 
         AUTH_PROVIDER_AGY_OAUTH => {
+            // Polling can also restore the previous login on timeout or terminal
+            // exit, so invalidate before it can change native credentials.
+            let _identity = app_state
+                .usage_cache
+                .subscription_identity_change(&AppType::Agy);
             let Some(account) = agy_state
                 .0
                 .poll_login(&device_code)
@@ -276,9 +355,6 @@ pub async fn auth_poll_for_account(
             else {
                 return Ok(None);
             };
-            let _identity = app_state
-                .usage_cache
-                .subscription_identity_change(&AppType::Agy);
             let current = agy_state
                 .0
                 .status()
@@ -312,6 +388,7 @@ pub async fn auth_poll_for_account(
 
 #[tauri::command(rename_all = "camelCase")]
 pub async fn auth_cancel_login(
+    app_state: State<'_, AppState>,
     auth_provider: String,
     device_code: String,
 
@@ -322,7 +399,12 @@ pub async fn auth_cancel_login(
     let auth_provider = ensure_auth_provider(&auth_provider)?;
     match auth_provider {
         AUTH_PROVIDER_CODEX_OAUTH => Ok(codex_state.0.cancel_device_flow(&device_code).await),
-        AUTH_PROVIDER_AGY_OAUTH => Ok(agy_state.0.cancel_login(&device_code).await),
+        AUTH_PROVIDER_AGY_OAUTH => {
+            let _identity = app_state
+                .usage_cache
+                .subscription_identity_change(&AppType::Agy);
+            Ok(agy_state.0.cancel_login(&device_code).await)
+        }
         AUTH_PROVIDER_CLAUDE_OFFICIAL => Ok(claude_state.0.cancel_login(&device_code).await),
         _ => unreachable!(),
     }
@@ -390,6 +472,7 @@ pub async fn auth_get_status(
                 provider: auth_provider.to_string(),
                 authenticated: status.authenticated,
                 default_account_id: default_account_id.clone(),
+                uncollected_login: None,
                 migration_error: None,
                 accounts: status
                     .accounts
@@ -409,6 +492,7 @@ pub async fn auth_get_status(
                 provider: auth_provider.to_string(),
                 authenticated: !status.accounts.is_empty(),
                 default_account_id: current.clone(),
+                uncollected_login: status.uncollected_login,
                 migration_error: None,
                 accounts: status
                     .accounts
@@ -423,6 +507,7 @@ pub async fn auth_get_status(
                 provider: auth_provider.to_string(),
                 authenticated: !accounts.is_empty(),
                 default_account_id: None,
+                uncollected_login: None,
                 migration_error: None,
                 accounts: accounts.into_iter().map(map_claude_account).collect(),
             })

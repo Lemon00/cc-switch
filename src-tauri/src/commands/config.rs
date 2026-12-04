@@ -18,6 +18,13 @@ use std::str::FromStr;
 use cc_switch_core::services::provider::snippet::{self, invalid_json_format_error};
 
 #[tauri::command]
+pub async fn get_agy_desktop_status() -> Result<crate::agy_config::AgyDesktopStatus, String> {
+    tokio::task::spawn_blocking(crate::agy_config::desktop_status)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn get_config_status(app: String) -> Result<ConfigStatus, String> {
     match AppType::from_str(&app).map_err(|e| e.to_string())? {
         AppType::Claude => Ok(config::get_claude_config_status()),

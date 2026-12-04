@@ -2,24 +2,24 @@
   "version": "1.0.3",
   "items": [
     {
+      "type": "fix",
+      "zh": "修复无用量失败请求漏记，补扫历史错误并完善状态筛选",
+      "en": "Record failed requests without token usage, backfill saved errors and expand status filters"
+    },
+    {
       "type": "new",
-      "zh": "TUI 新增聚合成员管理、代理配置、连通性检测与模型列表",
-      "en": "TUI adds aggregation, proxy settings, connectivity checks and model discovery"
+      "zh": "Antigravity 接入原生登录、账号导入与额度快照",
+      "en": "Antigravity adds native sign-in, account import and quota snapshots"
     },
     {
-      "type": "fix",
-      "zh": "代理模式切换校验真实服务，历史路由失效时回退到直连供应商",
-      "en": "Proxy mode changes verify the service and fall back when a saved route is missing"
-    },
-    {
-      "type": "fix",
-      "zh": "DeepSeek Harness 退出聚合时恢复最新配置并保留凭据轮换",
-      "en": "DeepSeek Harness restores updated providers and preserves rotated credentials after aggregation"
+      "type": "new",
+      "zh": "TUI 开放五客户端，完善供应商聚合、本地路由与出站代理管理",
+      "en": "TUI supports five clients with provider aggregation, local routing and outbound proxy settings"
     },
     {
       "type": "improve",
-      "zh": "新增上游重试追踪，修正流式用量记录并减少用量界面刷新",
-      "en": "Added upstream attempt traces, corrected streaming usage and reduced dashboard refreshes"
+      "zh": "增强代理协议兼容，新增热力图范围选择与 Codex 归档筛选",
+      "en": "Improve proxy compatibility, select heatmap date ranges and filter archived Codex sessions"
     }
   ]
 }

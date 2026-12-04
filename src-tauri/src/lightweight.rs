@@ -93,6 +93,7 @@ pub(crate) fn exit_lightweight_mode_unlocked(app: &tauri::AppHandle) -> Result<(
         }
         #[cfg(target_os = "linux")]
         let _ = window.set_decorations(!crate::settings::get_settings().use_app_window_controls);
+        #[cfg(not(target_os = "linux"))]
         crate::window_fit::fit_to_work_area(&window);
     }
     let _ = window.unminimize();

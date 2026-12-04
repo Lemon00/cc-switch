@@ -16,7 +16,8 @@ import {
   type QueryKey,
   type UseQueryResult,
 } from "@tanstack/react-query";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
+import { refreshManagedAuthCaches } from "./authCache";
 import { useLastGoodRef } from "./lastGoodReset";
 import { resolveDisplayUsage, type LastGoodSnapshot } from "./queries";
 import { subscriptionKeys } from "./subscriptionKeys";
@@ -102,16 +103,32 @@ export function useSubscriptionQuota(
   autoQuery = false,
   autoQueryIntervalMinutes = 5,
 ) {
+  const manual = useRef(false);
   const query = useQuery({
     queryKey: subscriptionKeys.quota(appId),
-    queryFn: () => subscriptionApi.getQuota(appId),
+    queryFn: () => {
+      const force = manual.current;
+      manual.current = false;
+      return appId === "agy" && !force && !autoQuery
+        ? subscriptionApi
+            .getAgyLastQuota()
+            .then((value) => value ?? noAgySnapshot)
+        : subscriptionApi.getQuota(appId, force);
+    },
     enabled: enabled && ["claude", "codex", "agy"].includes(appId),
     ...autoRefetch(autoQuery, autoQueryIntervalMinutes),
     staleTime:
       usagePollingInterval(autoQueryIntervalMinutes) || REFETCH_INTERVAL,
-    retry: 1,
+    retry: appId === "agy" ? false : 1,
   });
-  return useQuotaKeepLastGood(query, subscriptionKeys.quota(appId));
+  const displayed = useQuotaKeepLastGood(query, subscriptionKeys.quota(appId));
+  return {
+    ...displayed,
+    refetch: (...args: Parameters<typeof query.refetch>) => {
+      manual.current = true;
+      return query.refetch(...args);
+    },
+  };
 }
 export interface UseCodexOauthQuotaOptions {
   enabled?: boolean;
@@ -167,7 +184,7 @@ export function useCodexOauthQuota(
 }
 
 /**
- * Antigravity 账号的剩余额度（按账号 ID，用该账号自己的令牌直接查，不用先切号）。
+ * Antigravity 账号的额度快照。手动刷新当前登录的号，其他账号只读历史快照。
  * 授权中心逐个账号、以及绑了这个账号的官方卡共用同一份缓存。
  */
 export function useAgyAccountQuota(
@@ -179,15 +196,36 @@ export function useAgyAccountQuota(
     autoQuery = false,
     autoQueryIntervalMinutes = 5,
   } = options;
+  const manual = useRef(false);
+  const client = useQueryClient();
   const query = useQuery({
     queryKey: ["agy_oauth", "quota", accountId],
-    queryFn: () => subscriptionApi.getAgyAccountQuota(accountId),
+    queryFn: () => {
+      const force = manual.current || consumeAgyQuotaRefresh(client, accountId);
+      manual.current = false;
+      return force || autoQuery
+        ? subscriptionApi.getAgyAccountQuota(accountId, force)
+        : subscriptionApi
+            .getAgyLastQuota(accountId)
+            .then((value) => value ?? noAgySnapshot);
+    },
     enabled,
     ...autoRefetch(autoQuery, autoQueryIntervalMinutes),
     staleTime: REFETCH_INTERVAL,
-    retry: 1,
+    retry: false,
   });
-  return useQuotaKeepLastGood(query, ["agy_oauth", "quota", accountId]);
+  const displayed = useQuotaKeepLastGood(query, [
+    "agy_oauth",
+    "quota",
+    accountId,
+  ]);
+  return {
+    ...displayed,
+    refetch: (...args: Parameters<typeof query.refetch>) => {
+      manual.current = true;
+      return query.refetch(...args);
+    },
+  };
 }
 /**
  * 绑了账号的 Claude 官方卡额度（按账号查）：在用的号读默认登录，没在用的读它自己的账号目录。
@@ -259,4 +297,34 @@ export function useClaudeDefaultPlan(enabled: boolean) {
     refetchOnWindowFocus: true,
     retry: false,
   });
+}
+
+export const agyAuthStatusQuery = {
+  staleTime: 30_000,
+  refetchOnWindowFocus: false,
+} as const;
+export const invalidateAgyLoginCaches = (client: QueryClient) =>
+  refreshManagedAuthCaches(client, "agy_oauth");
+const noAgySnapshot: SubscriptionQuota = {
+  tool: "agy",
+  credentialStatus: "not_found",
+  credentialMessage: null,
+  success: false,
+  tiers: [],
+  extraUsage: null,
+  error: null,
+  queriedAt: null,
+};
+
+const manualAgyRefreshes = new WeakMap<QueryClient, Set<string>>();
+export function requestAgyQuotaRefresh(client: QueryClient, accountId: string) {
+  let ids = manualAgyRefreshes.get(client);
+  if (!ids) {
+    ids = new Set();
+    manualAgyRefreshes.set(client, ids);
+  }
+  ids.add(accountId);
+}
+function consumeAgyQuotaRefresh(client: QueryClient, accountId: string) {
+  return manualAgyRefreshes.get(client)?.delete(accountId) ?? false;
 }

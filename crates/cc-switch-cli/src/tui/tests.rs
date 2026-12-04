@@ -369,7 +369,238 @@ fn provider_save_roundtrip_uses_core_editor_and_preserves_live_changes() {
     assert!(!cc_switch_core::agy_config::settings_path().exists());
 
     exercise_management_forms(&state);
+    exercise_all_app_provider_editors(&state);
     exercise_proxy_configuration_and_members();
+}
+
+fn exercise_all_app_provider_editors(state: &AppState) {
+    assert_eq!(frontend_apps::load_whitelist("tui"), AppType::SUPPORTED);
+    assert_eq!(
+        frontend_apps::load_whitelist("cli"),
+        vec![AppType::Codex, AppType::Agy]
+    );
+    for app in AppType::all() {
+        let mut draft = ProviderDraft::create(state, app.clone(), None).unwrap();
+        draft
+            .apply_field(0, &format!("{} fixture", app.as_str()))
+            .unwrap();
+        draft.apply_field(1, "https://fixture.invalid/v1").unwrap();
+        draft.apply_field(2, "five-app-secret").unwrap();
+        draft
+            .apply_field(
+                3,
+                if app.is_additive_mode() {
+                    r#"{"model-one":{},"model-two":{}}"#
+                } else {
+                    "model-one"
+                },
+            )
+            .unwrap();
+        assert_eq!(draft.field_multiline(3), app.is_additive_mode());
+        draft.save(state).unwrap();
+        let id = draft.provider.id.clone();
+        let mut reopened = ProviderDraft::open(state, app.clone(), &id).unwrap();
+        assert_eq!(reopened.field_text(1), "https://fixture.invalid/v1");
+        assert_eq!(reopened.field_text(2), "five-app-secret");
+        assert!(reopened.field_text(3).contains("model-one"));
+        reopened
+            .apply_field(1, "https://updated.invalid/v1")
+            .unwrap();
+        reopened.save(state).unwrap();
+        let saved = state.db.get_provider_by_id(&id, &app).unwrap().unwrap();
+        let summary = crate::provider_display::Summary::new(&saved, &app);
+        assert!(summary.endpoint.contains("updated.invalid"));
+        assert!(summary.model.contains("model-one"));
+        assert!(!summary.endpoint.contains("five-app-secret"));
+        if app.is_additive_mode() {
+            assert!(saved.settings_config["models"].get("model-two").is_some());
+        }
+        if app != AppType::Agy {
+            ProviderService::switch(state, app.clone(), &id).unwrap();
+        }
+    }
+    let mut legacy = Provider::with_id(
+        "legacy-opencode".into(),
+        "Legacy".into(),
+        json!({"npm":"@ai-sdk/openai-compatible","options":{"baseURL":"https://legacy.invalid","apiKey":"old"},"models":{"keep":{}}}),
+        None,
+    );
+    legacy.meta = Some(serde_json::from_value(json!({"opencodeConfigFormat":"v1"})).unwrap());
+    state.db.save_provider(&AppType::OpenCode, &legacy).unwrap();
+    let mut draft = ProviderDraft::open(state, AppType::OpenCode, &legacy.id).unwrap();
+    draft.apply_field(2, "updated").unwrap();
+    assert_eq!(
+        draft.provider.settings_config["options"]["apiKey"],
+        "updated"
+    );
+    assert!(draft.provider.settings_config.get("settings").is_none());
+    draft.save(state).unwrap();
+}
+
+#[test]
+fn dsh_initial_mode_uses_selected_provider_without_a_direct_pointer() {
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    for (shortcut, expected) in [('A', "aggregation"), ('T', "route")] {
+        let mut app = App::with_apps(AppType::all().collect(), 3);
+        app.page = Page::Providers;
+        app.nav_focus = false;
+        app.providers = vec![row()];
+        app.key(key(KeyCode::Char(shortcut)), &state).unwrap();
+        app.key(key(KeyCode::Char('y')), &state).unwrap();
+        assert!(
+            matches!(&app.pending, Some(Action::Cli(args)) if args == &["proxy", "mode", expected, "test"])
+        );
+    }
+}
+
+#[test]
+fn dsh_mode_falls_back_only_when_remembered_providers_are_missing() {
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    for (route, direct, fallback) in [
+        (Some("deleted"), None, true),
+        (None, Some("deleted"), true),
+        (Some("kept"), None, false),
+        (Some("deleted"), Some("kept"), false),
+    ] {
+        for (shortcut, mode) in [('A', "aggregation"), ('T', "route")] {
+            let mut app = App::with_apps(vec![AppType::Dsh], 0);
+            app.page = Page::Providers;
+            app.nav_focus = false;
+            let mut kept = row();
+            kept.id = "kept".into();
+            app.providers = vec![kept, row()];
+            // The selected provider is filtered; a valid remembered route need
+            // not be visible to remain the default.
+            app.filter = "test".into();
+            app.data.mode = Some(cc_switch_core::mode::controller::AppModeView {
+                mode: "direct",
+                attached: false,
+                route_provider_id: route.map(str::to_owned),
+                direct_provider_id: direct.map(str::to_owned),
+            });
+            app.key(key(KeyCode::Char(shortcut)), &state).unwrap();
+            app.key(key(KeyCode::Char('y')), &state).unwrap();
+            let Some(Action::Cli(args)) = app.pending else {
+                panic!("missing mode command");
+            };
+            let mut expected = vec!["proxy", "mode", mode];
+            if fallback {
+                expected.push("test");
+            }
+            assert_eq!(args, expected, "route={route:?}, direct={direct:?}");
+        }
+    }
+}
+
+#[test]
+fn dsh_provider_badges_follow_route_changes_and_direct_sync_state() {
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let mut app = App::with_apps(vec![AppType::Dsh], 0);
+    app.page = Page::Providers;
+    app.nav_focus = false;
+    app.current = ProviderService::current(&state, AppType::Dsh).unwrap();
+    assert!(app.current.is_empty());
+    for id in ["alpha", "beta"] {
+        let mut provider = Provider::with_id(
+            id.into(),
+            id.into(),
+            json!({"api":"openai-responses","options":{},"models":{}}),
+            None,
+        );
+        provider.meta = Some(serde_json::from_value(json!({"liveConfigManaged":true})).unwrap());
+        app.providers.push(provider);
+    }
+    for (mode, selected) in [("route", 0), ("route", 1), ("direct", 1)] {
+        app.selected = selected;
+        app.data.mode = Some(cc_switch_core::mode::controller::AppModeView {
+            mode,
+            attached: mode == "route",
+            route_provider_id: Some(app.providers[selected].id.clone()),
+            direct_provider_id: None,
+        });
+        let mut terminal = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        terminal.draw(|frame| ui::draw(frame, &app)).unwrap();
+        let output: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        let output = output.replace(' ', "");
+        // The active route appears once in the list and once in its detail.
+        assert_eq!(
+            output.matches("●当前").count(),
+            if mode == "route" { 2 } else { 0 }
+        );
+        assert!(!output.contains("待同步"), "{mode}: {output}");
+        if mode == "direct" {
+            assert!(output.contains("●已同步"));
+        }
+    }
+}
+
+#[test]
+fn five_app_navigation_keeps_selected_tab_visible_and_gates_native_features() {
+    use keymap::Intent;
+    let labels = [
+        "Claude",
+        "Codex",
+        "OpenCode",
+        "DeepSeek Harness",
+        "Antigravity",
+    ];
+    for (index, app_type) in AppType::all().enumerate() {
+        let mut app = App::with_apps(AppType::all().collect(), index);
+        app.page = Page::Providers;
+        app.nav_focus = false;
+        for width in [48, 80, 100, 120, 160] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal.draw(|frame| ui::draw(frame, &app)).unwrap();
+            let output: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(
+                output.contains(labels[index]),
+                "{width} {app_type}: {output}"
+            );
+            if width >= 100 {
+                for label in labels {
+                    assert!(output.contains(label), "{width}: {output}");
+                }
+            }
+        }
+        let providers = keymap::bindings(Page::Providers, &app_type);
+        assert_eq!(
+            providers
+                .iter()
+                .any(|binding| binding.intent == Intent::AggregateMode),
+            app_type.supports_stack()
+        );
+        assert_eq!(
+            keymap::bindings(Page::Proxy, &app_type)
+                .iter()
+                .any(|binding| binding.intent == Intent::StartProxy),
+            app_type.supports_local_proxy()
+        );
+        assert_eq!(
+            keymap::bindings(Page::Aggregation, &app_type)
+                .iter()
+                .any(|binding| binding.intent == Intent::AdoptCatalog),
+            app_type == AppType::Codex
+        );
+        for page in [Page::Providers, Page::Mcp, Page::Prompts, Page::Skills] {
+            assert!(keymap::bindings(page, &app_type)
+                .iter()
+                .any(|binding| binding.intent == Intent::New || binding.intent == Intent::Zip));
+        }
+        let command = actions::cli_command(&app_type, &["proxy".into(), "show".into()]).unwrap();
+        assert_eq!(command.get_args().next().unwrap(), "__tui-action");
+    }
 }
 
 fn exercise_proxy_configuration_and_members() {
@@ -482,6 +713,16 @@ fn exercise_proxy_configuration_and_members() {
     ))
     .unwrap();
     assert!(!cc_switch_core::block_on(state.proxy_service.is_running()));
+    let providers = Data::load(&state, &AppType::Codex, Page::Providers, 0);
+    assert!(providers.warnings.is_empty(), "{:?}", providers.warnings);
+    assert_eq!(providers.mode.as_ref().unwrap().mode, "stack");
+    let stack = providers.stack.as_ref().unwrap();
+    assert!(stack.active);
+    assert_eq!(stack.members.len(), 2);
+    assert!(stack
+        .members
+        .iter()
+        .any(|member| member.provider_id == "alpha" && member.route));
     let alpha = state
         .db
         .get_provider_by_id("alpha", &AppType::Codex)
@@ -770,6 +1011,30 @@ fn navigation_filter_and_confirmation_target_visible_item() {
 fn all_pages_render_at_terminal_sizes_without_exposing_credentials() {
     let mut app = app();
     app.draft = None;
+    for id in ["member", "outside"] {
+        let mut provider = row();
+        provider.id = id.into();
+        app.providers.push(provider);
+    }
+    app.data.mode = Some(cc_switch_core::mode::controller::AppModeView {
+        mode: "stack",
+        attached: true,
+        route_provider_id: Some("test".into()),
+        direct_provider_id: Some("test".into()),
+    });
+    app.data.stack = Some(cc_switch_core::mode::stack::StackView {
+        active: true,
+        members: ["test", "member"]
+            .iter()
+            .map(|id| cc_switch_core::mode::stack::StackMemberView {
+                provider_id: (*id).into(),
+                model_ids: vec!["group/model".into()],
+                route: *id == "test",
+                member_models: 1,
+            })
+            .collect(),
+        ..Default::default()
+    });
     for page in Page::NAV
         .into_iter()
         .chain([Page::Discover, Page::Repos, Page::Aggregation])
@@ -790,6 +1055,24 @@ fn all_pages_render_at_terminal_sizes_without_exposing_credentials() {
                 assert!(!output.contains("secret"));
                 if width >= 48 {
                     assert!(output.contains("CC-SWITCH"));
+                }
+                if width == 120 && height == 36 {
+                    let text = output.replace(' ', "");
+                    assert!(text.contains("本地路由"));
+                    assert!(!text.contains("代理与聚合"));
+                    if page == Page::Providers {
+                        for label in ["使用模式：聚合", "聚合默认", "已加入聚合", "未加入聚合"]
+                        {
+                            assert!(text.contains(label), "missing {label}: {text}");
+                        }
+                    } else if page == Page::Aggregation {
+                        assert!(text.contains("供应商›聚合成员"));
+                    } else if page == Page::Proxy {
+                        assert!(text.contains("全局共享"));
+                        assert!(!text.contains("聚合成员") && !text.contains("出站代理"));
+                    } else if page == Page::Config {
+                        assert!(text.contains("出站代理"));
+                    }
                 }
             }
         }
@@ -865,8 +1148,11 @@ fn proxy_forms_validate_ranges_merge_external_changes_and_mask_credentials() {
         .unwrap();
     let mut app = app();
     app.draft = None;
-    app.page = Page::Proxy;
-    app.form = Some(proxy::outbound(&state).unwrap());
+    app.page = Page::Config;
+    app.data = Data::load(&state, &AppType::Codex, Page::Config, 0);
+    assert_eq!(app.data.outbound_proxy, Some(true));
+    app.key(key(KeyCode::Char('o')), &state).unwrap();
+    assert_eq!(app.form.as_ref().unwrap().fields.len(), 1);
     for open_editor in [false, true] {
         if open_editor {
             app.key(key(KeyCode::Enter), &state).unwrap();
@@ -895,7 +1181,7 @@ fn aggregation_navigation_filters_members_and_confirms_mode_changes() {
     app.draft = None;
     app.key(key(KeyCode::Char('g')), &state).unwrap();
     assert_eq!(app.page, Page::Aggregation);
-    assert_eq!(app.nav_index, Page::Proxy.nav_index());
+    assert_eq!(app.nav_index, Page::Providers.nav_index());
     app.pending = None;
     let mut other = row();
     other.id = "other".into();
@@ -934,8 +1220,8 @@ fn aggregation_navigation_filters_members_and_confirms_mode_changes() {
     app.pending = None;
     app.key(key(KeyCode::Esc), &state).unwrap();
     app.key(key(KeyCode::Esc), &state).unwrap();
-    assert_eq!(app.page, Page::Proxy);
-    for page in [Page::Proxy, Page::Aggregation] {
+    assert_eq!(app.page, Page::Providers);
+    for page in [Page::Providers, Page::Proxy, Page::Aggregation] {
         assert!(!keymap::bindings(page, &AppType::Agy)
             .iter()
             .any(|b| matches!(
@@ -953,6 +1239,62 @@ fn aggregation_navigation_filters_members_and_confirms_mode_changes() {
     app.pending = None;
     app.key(key(KeyCode::Char('m')), &state).unwrap();
     assert!(matches!(&app.pending, Some(Action::FetchModels(provider)) if provider.id == "other"));
+}
+
+#[test]
+fn provider_mode_keys_and_local_routing_controls_are_separate() {
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let mut app = app();
+    app.draft = None;
+    for (code, mode) in [('A', "aggregation"), ('T', "route"), ('D', "direct")] {
+        app.key(
+            KeyEvent::new(KeyCode::Char(code), KeyModifiers::SHIFT),
+            &state,
+        )
+        .unwrap();
+        assert!(app.confirm.is_some());
+        app.key(key(KeyCode::Char('y')), &state).unwrap();
+        assert!(
+            matches!(&app.pending, Some(Action::Cli(args)) if args == &["proxy", "mode", mode])
+        );
+        app.pending = None;
+    }
+    app.key(key(KeyCode::Char('d')), &state).unwrap();
+    assert!(matches!(
+        &app.confirm,
+        Some(Confirm::Action(_, Action::DeleteProvider(_)))
+    ));
+    app.key(key(KeyCode::Char('n')), &state).unwrap();
+    app.key(key(KeyCode::Char('6')), &state).unwrap();
+    app.pending = None;
+    for code in ['a', 't', 'd', 'g', 'A', 'T', 'D', 'o'] {
+        app.key(key(KeyCode::Char(code)), &state).unwrap();
+        assert_eq!(app.page, Page::Proxy);
+        assert!(app.confirm.is_none() && app.pending.is_none() && app.form.is_none());
+    }
+    for (code, command) in [('s', "enable"), ('x', "disable")] {
+        app.key(key(KeyCode::Char(code)), &state).unwrap();
+        assert!(
+            matches!(&app.confirm, Some(Confirm::Action(_, Action::Cli(args))) if args == &["proxy", command])
+        );
+        app.key(key(KeyCode::Char('n')), &state).unwrap();
+    }
+    for code in ['e', 'p'] {
+        app.key(key(KeyCode::Char(code)), &state).unwrap();
+        assert!(app.form.is_some());
+        app.key(key(KeyCode::Esc), &state).unwrap();
+    }
+    app.key(key(KeyCode::Char('8')), &state).unwrap();
+    app.pending = None;
+    app.key(key(KeyCode::Char(']')), &state).unwrap();
+    app.pending = None;
+    assert_eq!(app.app(), AppType::Agy);
+    app.key(key(KeyCode::Char('o')), &state).unwrap();
+    assert!(matches!(
+        &app.form.as_ref().unwrap().kind,
+        form::Kind::Outbound(_)
+    ));
+    assert_eq!(app.form.as_ref().unwrap().fields.len(), 1);
 }
 
 #[test]
@@ -975,7 +1317,8 @@ fn export_tui_preview_when_requested() {
         p.name = name.into();
         app.providers.push(p);
     }
-    app.data.proxy = "监听地址       127.0.0.1:15721\n后台状态       未运行\n用量记录       关闭\n代理日志       关闭".into();
+    app.data.proxy = "监听地址       127.0.0.1:15721\n后台状态       运行中\n用量记录       关闭\n代理日志       关闭".into();
+    app.data.outbound_proxy = Some(false);
     app.data.mode = Some(cc_switch_core::mode::controller::AppModeView {
         mode: "stack",
         attached: true,
@@ -995,11 +1338,14 @@ fn export_tui_preview_when_requested() {
             .collect(),
         ..Default::default()
     });
+    app.apps = AppType::all().collect();
+    app.app_index = 1;
     for (name, page) in [
         ("home", Page::Home),
         ("providers", Page::Providers),
         ("proxy", Page::Proxy),
         ("aggregation", Page::Aggregation),
+        ("config", Page::Config),
         ("mcp", Page::Mcp),
     ] {
         app.page = page;

@@ -5,7 +5,6 @@ use crate::{
     provider::Provider,
     proxy::providers::codex_oauth_auth::{CodexOAuthError, CodexOAuthManager},
     services::{
-        agy_account::{AccountQuotaError, AgyAccountManager},
         subscription::{query_codex_quota, CredentialStatus, SubscriptionQuota},
         ProviderService,
     },
@@ -55,7 +54,7 @@ pub(crate) async fn provider_usage(
     } else {
         None
     };
-    let snapshot = query_provider_usage_inner(&app_type, &provider).await?;
+    let snapshot = query_provider_usage_inner(app_handle, state, &app_type, &provider).await?;
     use crate::services::usage_cache::ScriptPublication;
     match state.usage_cache.finish_script_for_identity(
         &app_type,
@@ -126,6 +125,8 @@ fn resolve_coding_plan_credentials(
 }
 
 async fn query_provider_usage_inner(
+    app_handle: &tauri::AppHandle,
+    state: &AppState,
     app_type: &AppType,
     stored_provider: &Provider,
 ) -> Result<crate::provider::UsageResult, String> {
@@ -265,7 +266,14 @@ async fn query_provider_usage_inner(
 
         // CLI 凭据（对 codex/claude 而言 CLI 凭据是 ChatGPT/Claude 订阅，跨了
         // 订阅体系，查出来的数字张冠李戴）。
-        let quota = {
+        let quota = if *app_type == AppType::Agy {
+            let manager = app_handle.state::<AgyAccountState>();
+            let account = stored_provider
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.managed_account_id_for("agy_oauth"));
+            super::agy_quota::query(state, &manager.0, account.as_deref(), false).await?
+        } else {
             crate::services::subscription::get_subscription_quota(app_type.as_str())
                 .await
                 .map_err(|e| format!("Failed to query subscription quota: {e}"))?
@@ -403,6 +411,7 @@ pub(crate) async fn subscription_quota(
     app: &tauri::AppHandle,
     state: &AppState,
     tool: String,
+    force: bool,
     on_cached: fn(&tauri::AppHandle),
 ) -> Result<SubscriptionQuota, String> {
     let app_type = AppType::from_str(&tool).map_err(|e| e.to_string())?;
@@ -411,7 +420,9 @@ pub(crate) async fn subscription_quota(
         .begin_subscription(&app_type)
         .ok_or_else(|| "Subscription identity is changing; retry the query".to_string())?;
     let snapshot = match app.try_state::<AgyAccountState>() {
-        Some(agy) if tool == "agy" => agy_quota(&agy.0, None).await,
+        Some(agy) if tool == "agy" => {
+            crate::services::agy_quota::query(state, &agy.0, None, force).await
+        }
         _ => crate::services::subscription::get_subscription_quota(&tool).await,
     }?;
     use crate::services::usage_cache::SubscriptionPublication;
@@ -432,48 +443,6 @@ pub(crate) async fn subscription_quota(
     }
     on_cached(app);
     Ok(snapshot)
-}
-
-/// Antigravity 官方登录的额度。指定账号就查它；不指定就查 agy 现在登着的号。都用 CC Switch
-/// 存的令牌直接问 Google（约 1 秒），认不出 agy 的登录、或这个平台不能切号时，改问 agy 的
-/// `/usage`（要先启动 agy，七八秒）。不能切号的平台忽略绑定，和打开终端一致。
-pub(crate) async fn agy_quota(
-    manager: &AgyAccountManager,
-    account_id: Option<&str>,
-) -> Result<SubscriptionQuota, String> {
-    if !crate::services::agy_account::keychain::supported() {
-        return crate::services::subscription_agy::get_agy_subscription_quota().await;
-    }
-    let result = match account_id {
-        Some(account_id) => manager.quota(account_id).await,
-        None => match manager.live_quota().await {
-            Some(result) => result,
-            None => return crate::services::subscription_agy::get_agy_subscription_quota().await,
-        },
-    };
-    Ok(match result {
-        Ok(tiers) => SubscriptionQuota {
-            tool: "agy".to_string(),
-            credential_status: CredentialStatus::Valid,
-            credential_message: None,
-            success: true,
-            tiers,
-            extra_usage: None,
-            reset_credits: None,
-            credits_balance: None,
-            error: None,
-            queried_at: Some(chrono::Utc::now().timestamp_millis()),
-        },
-        Err(AccountQuotaError::NotFound) => SubscriptionQuota::not_found("agy"),
-        Err(AccountQuotaError::NeedsReauth) => SubscriptionQuota::error(
-            "agy",
-            CredentialStatus::Expired,
-            "Antigravity sign-in expired".to_string(),
-        ),
-        Err(AccountQuotaError::Failed(message)) => {
-            SubscriptionQuota::error("agy", CredentialStatus::Valid, message)
-        }
-    })
 }
 
 #[cfg(test)]

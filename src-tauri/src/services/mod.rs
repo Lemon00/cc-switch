@@ -3,6 +3,7 @@
 
 // GUI 自有服务（未进核心）
 pub mod agy_account;
+pub(crate) mod agy_quota;
 pub mod backup_storage;
 pub mod balance;
 pub mod codex_session_compression;

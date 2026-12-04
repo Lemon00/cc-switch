@@ -72,8 +72,8 @@
     "fullSettingsHint": "Full Claude Code settings.json content",
     "hideAttribution": "Hide AI Attribution",
     "hideAttributionHelp": "Commits and PRs created by Claude Code no longer carry the Co-Authored-By trailer or the session link. Global: applies to every provider.",
-    "enableToolSearch": "Enable Tool Search",
-    "enableToolSearchHelp": "Loads MCP tool definitions on demand to save context. Off by default on third-party endpoints; enable it only if the upstream supports tool_reference. Switches with the provider.",
+    "enableToolSearch": "Explicitly enable Tool Search",
+    "enableToolSearchHelp": "Checking this sets ENABLE_TOOL_SEARCH=\"true\" for this provider so Claude Code can load MCP tools on demand. Unchecking removes the setting and restores the Claude Code default. To turn tool search off, set ENABLE_TOOL_SEARCH to \"false\" in the JSON editor’s env object.",
     "disableAutoUpgrade": "Disable Auto-Upgrade",
     "disableAutoUpgradeHelp": "Keeps Claude Code on its current version instead of updating automatically; run claude update yourself when needed. Global.",
     "disableArtifact": "Disable Artifact Tool",
@@ -1131,6 +1131,10 @@
     "bucketEarlier": "Earlier",
     "lastPrefix": "Last: {{text}}",
     "archived": "Archived",
+    "archiveStatus": "Archive status",
+    "allArchiveStates": "All statuses",
+    "unarchived": "Unarchived",
+    "noArchiveMatches": "No sessions match this archive status.",
     "rowTimes": "Last active {{last}} · Created {{created}}",
     "resumeIn": "Resume in {{terminal}}",
     "resumeInFor": "Resume {{title}} in {{terminal}}",
@@ -2219,7 +2223,14 @@
       "showMore": "Show more",
       "showLess": "Show less",
       "less": "Less",
-      "more": "More"
+      "more": "More",
+      "rangeHint": "Shift+click to select a range",
+      "dayCount": "{{count}} days",
+      "applyRange": "Apply to filter",
+      "closeDetail": "Close details",
+      "archivedTitle": "Daily rollup only",
+      "archivedBody": "Raw requests older than {{days}} days are rolled up into daily totals, so hourly trends are unavailable. Shift+click another day to inspect multi-day trends.",
+      "cellAriaSingle": "{{date}}: {{tokens}} tokens, {{requests}} requests, {{cost}}"
     },
     "trend": {
       "title": "Usage trend · {{range}}",
@@ -2266,7 +2277,8 @@
     "prevPage": "Previous page",
     "nextPage": "Next page",
     "statusFilter": {
-      "all": "All status codes"
+      "all": "All status codes",
+      "noHttpStatus": "Error (no HTTP status)"
     },
     "detail": {
       "tokensTitle": "Token usage",
@@ -3681,6 +3693,8 @@
       "agyThirdPartyFiveHour": "Claude 5h",
       "agyThirdPartyWeekly": "Claude Wk",
       "monthly": "Mo",
+      "kimiMonthlyTotal": "Mo total",
+      "kimiMonthlyCode": "Mo code",
       "credits": "Credits"
     },
     "fiveHour": "5-hour",
@@ -3701,6 +3715,8 @@
     "agyThirdPartyWeekly": "Claude/GPT weekly",
     "weeklyLimit": "Weekly",
     "monthly": "Monthly",
+    "kimiMonthlyTotal": "Monthly total",
+    "kimiMonthlyCode": "Monthly coding",
     "credits": "Credits",
     "utilization": "{{value}}%",
     "resetsIn": "Resets in {{time}}",
@@ -3768,7 +3784,9 @@
       "codex": "Installs with npm",
       "opencode": "Installs with the official script, falls back to npm",
       "agy": "Installs with the official script"
-    }
+    },
+    "desktopInstalled": "Desktop installed",
+    "cliNotInstalled": "CLI not installed"
   },
   "appPage": {
     "moreActions": "More actions for {{name}}",
@@ -4441,7 +4459,7 @@
     "group": {
       "helpTitle": "How {{service}} accounts are used",
       "chatgptHelp": "Used by ChatGPT presets in Claude Code, and by Codex's official-login binding. Providers without a chosen account use the Default one.",
-      "agyHelp": "The official sign-in for Antigravity CLI (agy). agy can only be signed in to one account at a time; Switch replaces agy's sign-in with the selected account, and agy sessions started afterwards use it. The account agy was already signed in with is added here automatically, so switching away never loses it.",
+      "agyHelp": "The shared official sign-in for Antigravity Desktop and CLI (agy). Only one account can be signed in at a time. Switch writes the selected account and clears stale desktop scope state so reopening Antigravity uses it. Add account fetches a sign-in link via agy for you to authorize in your browser (older agy versions fall back to a terminal; if agy isn't installed but the Desktop app is, it opens the Desktop for you to sign in there). Quota is queried via agy's own /usage only when manually refreshed, so only the currently signed-in account can be checked; other accounts show the last cached quota.",
       "claudeHelpTerminal": "Official Claude Code subscription accounts (Pro / Max / Team). The Claude config folder is overridden in Settings, so switching cards doesn't change Claude Code's sign-in. Pick an account on an official card and use Open Terminal on the card.",
       "claudeHelpWsl": "Official Claude Code subscription accounts (Pro / Max / Team). Not supported yet while the Claude config folder is in WSL.",
       "claudeHelp": "Official Claude Code subscription accounts (Pro / Max / Team). Pick an account on a Claude official card: after switching to the card, Claude Code's sign-in changes to it right away. To use several accounts at once, use Open Terminal on the card. Sign-in tokens stay on this computer and are never uploaded, refreshed or signed out. The first switch saves the account Claude Code is signed in to now; switching ends Remote Control and rebuilds the prompt cache."
@@ -4493,12 +4511,30 @@
       "reauthNote": "Sign-in expired, can't switch to it",
       "addedOn": "Added {{date}}",
       "statusLoadFailed": "Couldn't read Antigravity accounts. Try again.",
-      "empty": "No Antigravity accounts yet. The account agy is signed in with appears here automatically.",
+      "empty": "No Antigravity accounts yet. Click Add account to sign in within agy, or import the account Antigravity is signed in with.",
       "current": "In use by agy",
       "switchTo": "Switch agy to this account",
-      "removeNote": "Does not revoke the cloud session, and agy stays signed in: if agy is using this account, it keeps working after removal.",
-      "switched": "Switched. New agy sessions will use this account.",
-      "switchedWhileRunning": "Switched. agy is running: open agy sessions keep using the previous account and may write it back. Quit agy and open it again."
+      "removeNote": "agy stays signed in: if agy is using this account, it keeps working after removal.",
+      "switched": "Switched. If Antigravity is running, restart it for the change to take effect.",
+      "switchedWhileRunning": "Switched. agy is running: open agy sessions keep using the previous account and may write it back. Quit agy and open it again.",
+      "uncollected": "Antigravity is signed in with {{login}}, which hasn't been imported here.",
+      "importCurrent": "Import current account",
+      "imported": "Imported {{login}}.",
+      "pendingNote": "agy is open in a terminal (your current sign-in is saved). Follow its prompts to sign in with the account to add; it's added here automatically once done. Cancelling restores your previous sign-in.",
+      "acpBrowserNote": "Google sign-in opened in your browser. Once authorized, paste the code or callback URL below.",
+      "acpLinkNote": "Sign-in link copied. Open it in the browser you want to use, authorize Google, and paste the code or callback URL below.",
+      "pasteHint": "Paste the code shown on the Google sign-in page, or the full callback URL from your browser's address bar.",
+      "pasteLabel": "Authorization code or callback URL",
+      "pasteSubmit": "Submit",
+      "pasteSubmitted": "Submitted, completing sign-in…",
+      "pendingNoteDesktop": "No agy CLI detected — switched to desktop sign-in: sign in with the account to add in the Antigravity desktop app (your current sign-in is unaffected). It will be picked up here automatically. Signing in with the same account does not count as a new one; sign out in the desktop app first.",
+      "reopenTerminal": "Reopen terminal",
+      "openDesktop": "Open Antigravity",
+      "quotaNotCurrent": "Switch to this account to check its quota",
+      "quotaRefreshNotCurrent": "agy can only check the quota of the account it's signed in with. This shows the last quota checked before you switched away. Switch to this account, then refresh.",
+      "quotaRefreshDisabledHint": "Switch to this account to check its latest quota",
+      "quotaNotFound": "agy was not found or the sign-in state changed. Try again.",
+      "noQuotaSnapshot": "No quota snapshot yet. Refresh to query the current account."
     },
     "claude": {
       "pasteSubmitted": "Submitted. Finishing sign-in…",
@@ -4518,7 +4554,9 @@
     "openBrowser": {
       "title": "Open the browser when signing in",
       "description": "Turn this off to only copy the sign-in link and open it in a browser of your choice — handy when you keep accounts in separate browser profiles."
-    }
+    },
+    "inUseBy": "In use by {{app}}",
+    "switchAppTo": "Switch {{app}} to this account"
   },
   "dsh": {
     "empty": {

@@ -142,3 +142,32 @@ describe("provider cache consistency", () => {
     },
   );
 });
+
+it.each(["switch", "mode", "live"] as const)(
+  "invalidates agy account status and late quotas on %s",
+  async (change) => {
+    const cache = client();
+    const key = ["agy_oauth", "quota", "alice"];
+    const status = ["managed-auth-status", "agy_oauth"];
+    cache.setQueryData(status, { default_account_id: "alice" });
+    cache.setQueryData(["codex_oauth", "quota", "bob"], { success: true });
+    let finish!: (value: { success: boolean }) => void;
+    const pending = cache
+      .fetchQuery({
+        queryKey: key,
+        queryFn: () =>
+          new Promise<{ success: boolean }>((resolve) => {
+            finish = resolve;
+          }),
+      })
+      .catch(() => undefined);
+    await invalidateProviderCaches(cache, "agy", change);
+    finish({ success: true });
+    await pending;
+    expect(cache.getQueryData(key)).toBeUndefined();
+    expect(cache.getQueryState(status)?.isInvalidated).toBe(true);
+    expect(cache.getQueryData(["codex_oauth", "quota", "bob"])).toEqual({
+      success: true,
+    });
+  },
+);

@@ -7,7 +7,11 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures::future::try_join3;
+use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use serde::Deserialize;
+use std::process::{Output, Stdio};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use super::subscription::{CredentialStatus, QuotaTier, SubscriptionQuota};
 
@@ -116,6 +120,90 @@ pub fn collect_tiers(
 
 /// 由 `subscription::get_subscription_quota("agy")` 分发。没装 agy 时按「没有凭据」处理（卡片不显示）；
 /// 超时、没登录或输出看不懂都写成查询失败，错误里不带 agy 的原始输出。
+#[derive(Debug)]
+enum CommandExecError {
+    Io(std::io::Error),
+    Timeout,
+}
+
+struct ChildTreeGuard(Option<Box<dyn ChildWrapper>>);
+
+impl Drop for ChildTreeGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            // Unix 上 ProcessGroupChild 不在 Drop 时发 killpg，必须显式调用 start_kill()
+            let _ = child.start_kill();
+        }
+    }
+}
+
+fn wrap_background_command(mut command: tokio::process::Command) -> CommandWrap {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut wrapped = CommandWrap::from(command);
+    wrapped.wrap(KillOnDrop);
+    // 超时或被取消时清理整棵子进程树，避免 Windows/Unix 上残留子进程
+    #[cfg(unix)]
+    wrapped.wrap(process_wrap::tokio::ProcessGroup::leader());
+    #[cfg(windows)]
+    {
+        let mut flags = process_wrap::tokio::CreationFlags(Default::default());
+        flags.0 .0 = 0x0800_0000; // CREATE_NO_WINDOW
+        wrapped.wrap(flags).wrap(process_wrap::tokio::JobObject);
+    }
+    wrapped
+}
+
+async fn run_command_output(
+    command: tokio::process::Command,
+    timeout: Duration,
+) -> Result<Output, CommandExecError> {
+    let mut wrapped = wrap_background_command(command);
+    let mut guard = ChildTreeGuard(Some(wrapped.spawn().map_err(CommandExecError::Io)?));
+    let outcome = tokio::time::timeout(timeout, async {
+        async fn read_to_end<A: AsyncRead + Unpin>(io: &mut Option<A>) -> std::io::Result<Vec<u8>> {
+            let mut vec = Vec::new();
+            if let Some(io) = io.as_mut() {
+                io.take(4 * 1024 * 1024 + 1).read_to_end(&mut vec).await?;
+                if vec.len() > 4 * 1024 * 1024 {
+                    return Err(std::io::Error::other("Antigravity output exceeds limit"));
+                }
+            }
+            Ok(vec)
+        }
+
+        let mut stdout_pipe = guard.0.as_mut().expect("child present").stdout().take();
+        let mut stderr_pipe = guard.0.as_mut().expect("child present").stderr().take();
+
+        let child = guard.0.as_mut().expect("child present");
+        let (status, stdout, stderr) = try_join3(
+            child.wait(),
+            read_to_end(&mut stdout_pipe),
+            read_to_end(&mut stderr_pipe),
+        )
+        .await?;
+
+        drop(stdout_pipe);
+        drop(stderr_pipe);
+        guard.0 = None;
+        Ok::<_, std::io::Error>(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    })
+    .await;
+
+    match outcome {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(error)) => Err(CommandExecError::Io(error)),
+        Err(_) => Err(CommandExecError::Timeout),
+    }
+}
+
 pub async fn get_agy_subscription_quota() -> Result<SubscriptionQuota, String> {
     let Some(bin) = tokio::task::spawn_blocking(crate::agy_config::real_agy_bin)
         .await
@@ -123,18 +211,18 @@ pub async fn get_agy_subscription_quota() -> Result<SubscriptionQuota, String> {
     else {
         return Ok(SubscriptionQuota::not_found(TOOL));
     };
-    let mut command = crate::agy_config::background_command(&bin);
-    command
-        .args(["--print", "/usage", "--output-format", "json"])
-        // 只问官方登录：GUI 进程里残留的 Key 会让 agy 改走 Key 模式。
-        .env_remove("GEMINI_API_KEY")
-        .env_remove("GOOGLE_GEMINI_BASE_URL")
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let output = match tokio::time::timeout(TIMEOUT, command.output()).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(_)) => return Ok(SubscriptionQuota::not_found(TOOL)),
-        Err(_) => return Err("Antigravity quota query timed out".to_string()),
+    let command = build_usage_command(&bin);
+    let output = match run_command_output(command, TIMEOUT).await {
+        Ok(output) => output,
+        Err(CommandExecError::Io(error)) => {
+            log::warn!("[AgyQuota] command failed: {}", error.kind());
+            return Ok(SubscriptionQuota::error(
+                TOOL,
+                CredentialStatus::Valid,
+                "Failed to run agy to query quota. Check your installation and try again.".into(),
+            ));
+        }
+        Err(CommandExecError::Timeout) => return Err("Antigravity quota query timed out".into()),
     };
     let tiers = output
         .status
@@ -222,4 +310,16 @@ mod tests {
         )
         .is_none());
     }
+}
+
+fn build_usage_command(bin: &std::path::Path) -> tokio::process::Command {
+    let mut command = crate::agy_config::background_command(bin);
+    command
+        .args(["--print", "/usage", "--output-format", "json"])
+        // 只问官方登录：GUI 进程里残留的 Key 会让 agy 改走 Key 模式。
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("GOOGLE_GEMINI_BASE_URL");
+    crate::agy_config::apply_neutral_current_dir(&mut command);
+    crate::agy_config::isolate_windows_background_exe(&mut command, bin);
+    command
 }

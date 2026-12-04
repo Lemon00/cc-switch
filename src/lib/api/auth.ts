@@ -36,6 +36,7 @@ export interface ManagedAuthStatus {
   default_account_id: string | null;
   migration_error?: string | null;
   accounts: ManagedAuthAccount[];
+  uncollected_login?: string | null;
 }
 export interface ManagedAuthDeviceCodeResponse {
   provider: ManagedAuthProvider;
@@ -46,6 +47,7 @@ export interface ManagedAuthDeviceCodeResponse {
   interval: number;
   /** 后端已经把登录页交给系统浏览器了（Claude 官方账号在 Windows 上由 Claude Code 自己打开），前端不要再开一次 */
   browser_opened?: boolean;
+  login_surface?: "acp" | "terminal" | "desktop" | null;
 }
 export async function authStartLogin(
   authProvider: ManagedAuthProvider,
@@ -138,7 +140,34 @@ export interface ClaudeLoginSwitchStatus {
 export async function getClaudeLoginSwitch(): Promise<ClaudeLoginSwitchStatus> {
   return invoke<ClaudeLoginSwitchStatus>("get_claude_login_switch");
 }
+/** 「添加账号」等待中再开一个跑 `agy` 的终端（不重置这次登录）。 */
+export async function agyAccountOpenLoginTerminal(): Promise<void> {
+  return invoke("agy_account_open_login_terminal");
+}
+
+/** 「添加账号」桌面端登录等待中打开 Antigravity 桌面端（不重置这次登录）。 */
+export async function agyAccountOpenDesktop(): Promise<void> {
+  return invoke("agy_account_open_desktop");
+}
+
+/** Antigravity ACP 登录：把用户粘贴的授权码或回调地址交给正在等待的 `agy acp --login`。 */
+export async function agyAccountSubmitPaste(
+  flowId: string,
+  value: string,
+): Promise<void> {
+  return invoke("agy_account_submit_paste", { flowId, value });
+}
+
+/** 收录 Antigravity 当前登录的账号（已收录的就更新副本）。 */
+export async function agyAccountImportCurrent(): Promise<ManagedAuthAccount> {
+  return invoke<ManagedAuthAccount>("agy_account_import_current");
+}
+
 export const authApi = {
+  agyAccountOpenLoginTerminal,
+  agyAccountOpenDesktop,
+  agyAccountSubmitPaste,
+  agyAccountImportCurrent,
   authStartLogin,
   authPollForAccount,
   authCancelLogin,

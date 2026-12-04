@@ -1,4 +1,3 @@
-#[cfg(not(test))]
 use std::sync::{Mutex, MutexGuard};
 
 /// Run a test that touches process-wide state in its own process and home.
@@ -30,12 +29,10 @@ pub(crate) fn in_isolated_process(test_name: &str) -> bool {
 
 /// Lock a std `Mutex`, taking the guard even if a panic poisoned it. The poison
 /// flag stays set; call `clear_poison` where the caller resets the value.
-#[cfg(not(test))]
-pub(crate) trait MutexExt<T: ?Sized> {
+pub trait MutexExt<T: ?Sized> {
     fn lock_recover(&self) -> MutexGuard<'_, T>;
 }
 
-#[cfg(not(test))]
 impl<T: ?Sized> MutexExt<T> for Mutex<T> {
     fn lock_recover(&self) -> MutexGuard<'_, T> {
         self.lock()

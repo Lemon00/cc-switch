@@ -1,6 +1,20 @@
 // Icon metadata for search and categorization
 import { IconMetadata } from "@/types/icon";
 export const iconMetadata: Record<string, IconMetadata> = {
+  xingchenagi: {
+    name: "xingchenagi",
+    displayName: "XingChenAGI",
+    category: "ai-provider",
+    keywords: [
+      "xingchenagi",
+      "xingchen",
+      "星辰",
+      "teleai",
+      "天翼",
+      "中国电信",
+      "telechat",
+    ],
+  },
   "88api": {
     name: "88api",
     displayName: "88API",

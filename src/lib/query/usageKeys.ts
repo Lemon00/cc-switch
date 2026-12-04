@@ -9,6 +9,7 @@ export type RequestLogsKey = {
   providerName?: string;
   model?: string;
   statusCode?: number;
+  statusClass?: number;
 };
 // Query keys
 export const usageKeys = {
@@ -122,6 +123,7 @@ export const usageKeys = {
       key.providerName ?? "",
       key.model ?? "",
       key.statusCode ?? -1,
+      key.statusClass ?? -1,
       page,
       pageSize,
     ] as const,

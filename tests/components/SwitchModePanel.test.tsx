@@ -166,8 +166,13 @@ describe("SwitchModePanel — Stack mode", () => {
       route: provider("route"),
       deepseek: provider("deepseek"),
     });
+    // The initial mode query and the view-selection effect complete separately.
     await user.click(
-      await screen.findByRole("button", { name: "mode.stackSettings.title" }),
+      await screen.findByRole(
+        "button",
+        { name: "mode.stackSettings.title" },
+        { timeout: 5000 },
+      ),
     );
     expect(
       await screen.findByRole("combobox", {
@@ -190,7 +195,11 @@ describe("SwitchModePanel — Stack mode", () => {
       );
       renderPanel(app, { route: provider("route") });
       await user.click(
-        await screen.findByRole("button", { name: "mode.stackSettings.title" }),
+        await screen.findByRole(
+          "button",
+          { name: "mode.stackSettings.title" },
+          { timeout: 5000 },
+        ),
       );
       expect(
         await screen.findByRole("combobox", {

@@ -4,6 +4,7 @@ mod headers;
 mod opencode;
 mod request_body;
 mod response_check;
+mod system_proxy;
 
 use super::hyper_client::{ProxyResponse, MAX_RESPONSE_BODY_BYTES};
 use super::{
@@ -1283,17 +1284,71 @@ impl RequestForwarder {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn forward(
         &self,
         attempt: &Attempt<'_>,
         body: &Value,
         codex_upstream_format_out: &mut Option<CodexUpstreamFormat>,
     ) -> Result<(ProxyResponse, Option<String>, Option<String>), ProxyError> {
+        let timeout = if body.get("stream").and_then(Value::as_bool).unwrap_or(false) {
+            self.streaming_first_byte_timeout
+        } else {
+            self.non_streaming_timeout
+        };
+        let deadline = tokio::time::Instant::now()
+            + if timeout.is_zero() {
+                std::time::Duration::from_secs(600)
+            } else {
+                timeout
+            };
+        let result = self
+            .forward_once(attempt, body, codex_upstream_format_out, None)
+            .await;
+        let rejected = match &result {
+            Err(ProxyError::UpstreamError {
+                status,
+                body: error_body,
+            }) if attempt.adapter.name() == "Claude"
+                && super::providers::get_claude_api_format(attempt.provider)
+                    == "openai_responses" =>
+            {
+                rejected_optional_sampling_param(*status, error_body.as_deref())
+            }
+            _ => None,
+        };
+        if let Some(field) = rejected.filter(|field| body.get(*field).is_some()) {
+            // Only strip the explicitly rejected field from the converted payload;
+            // transformations and local overrides must not put it back on retry.
+            log::warn!("[Claude] upstream rejected {field}; retrying once without it");
+            return tokio::time::timeout_at(
+                deadline,
+                self.forward_once(attempt, body, codex_upstream_format_out, Some(field)),
+            )
+            .await
+            .map_err(|_| {
+                ProxyError::Timeout("Optional parameter retry deadline elapsed".into())
+            })?;
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn forward_once(
+        &self,
+        attempt: &Attempt<'_>,
+        body: &Value,
+        codex_upstream_format_out: &mut Option<CodexUpstreamFormat>,
+        omit_optional_param: Option<&str>,
+    ) -> Result<(ProxyResponse, Option<String>, Option<String>), ProxyError> {
         let started = std::time::Instant::now();
         let number = self.trace.as_ref().map(|trace| trace.next_attempt());
         let result = self
-            .forward_attempt(attempt, body, codex_upstream_format_out)
+            .forward_attempt(
+                attempt,
+                body,
+                codex_upstream_format_out,
+                omit_optional_param,
+            )
             .await;
         if let (Some(trace), Some(number)) = (&self.trace, number) {
             let status = match &result {
@@ -1328,6 +1383,7 @@ impl RequestForwarder {
         attempt: &Attempt<'_>,
         body: &Value,
         codex_upstream_format_out: &mut Option<CodexUpstreamFormat>,
+        omit_optional_param: Option<&str>,
     ) -> Result<(ProxyResponse, Option<String>, Option<String>), ProxyError> {
         let Attempt {
             app_type,
@@ -1879,8 +1935,8 @@ impl RequestForwarder {
             );
         }
 
-        // Stack 请求发往拒收托管 `web_search` 的原生 Responses 上游：去掉这个工具，和 Chat、
-        // Anthropic 转换丢掉托管工具是同一件事。只对 Stack 请求、只对名单上的上游生效；
+        // Stack 请求发往禁用或拒收托管 `web_search` 的原生 Responses 上游时，去掉这个工具，
+        // 和 Chat、Anthropic 转换丢掉托管工具是同一件事。仅检查 Stack 成员的配置和兼容性规则；
         // 路由请求和其他 Stack 请求逐字节不变。
         if codex_stack_request && !codex_responses_to_chat && !codex_responses_to_anthropic {
             let request_model = request_body
@@ -2412,6 +2468,11 @@ impl RequestForwarder {
 
         // 序列化请求体。GET/HEAD 是 idempotent/safe 方法，按 HTTP 语义不应携带 body；
         // 强行附带 JSON body 会让某些上游（如 Google Gemini 的 models.list）拒绝请求。
+        if let Some(field) = omit_optional_param {
+            if let Some(object) = filtered_body.as_object_mut() {
+                object.remove(field);
+            }
+        }
         let body_bytes = if matches!(method, &http::Method::GET | &http::Method::HEAD) {
             Vec::new()
         } else {
@@ -2513,33 +2574,29 @@ impl RequestForwarder {
             log::debug!(
                 "[Forwarder] Using pooled reqwest client (preserve_exact_header_case={preserve_exact_header_case}, socks_proxy={is_socks_proxy})"
             );
-            // 上游转发可能带 x-api-key 等自定义头：禁止自动重定向跨源带走凭据/正文。
-            let mut request = client.request(method.clone(), &url);
-            if request_is_streaming {
-                // reqwest 的 timeout 是整请求超时；流式请求交给 response_processor
-                // 的首包/静默期超时控制，避免长流被总时长误杀。
-                request = request.timeout(std::time::Duration::from_secs(24 * 60 * 60));
-            } else if !self.non_streaming_timeout.is_zero() {
-                request = request.timeout(self.non_streaming_timeout);
-            }
-            for (key, value) in &ordered_headers {
-                request = request.header(key, value);
-            }
-            let send = request.body(body_bytes).send();
-            let send_result = if request_is_streaming {
-                tokio::time::timeout(header_timeout, send)
-                    .await
-                    .map_err(|_| {
-                        ProxyError::Timeout(format!(
-                            "流式响应首包超时: {}s（上游未返回响应头）",
-                            header_timeout.as_secs()
-                        ))
-                    })?
-            } else {
-                send.await
-            };
-            let reqwest_resp = send_result.map_err(map_reqwest_send_error)?;
-            ProxyResponse::Reqwest(reqwest_resp)
+            let body = Bytes::from(body_bytes);
+            let deadline = tokio::time::Instant::now() + header_timeout;
+            let response = system_proxy::send_with_proxy_refresh(
+                client,
+                |client| {
+                    let timeout = if request_is_streaming {
+                        std::time::Duration::from_secs(24 * 60 * 60)
+                    } else {
+                        deadline.saturating_duration_since(tokio::time::Instant::now())
+                    };
+                    let mut request = client.request(method.clone(), &url).timeout(timeout);
+                    for (key, value) in &ordered_headers {
+                        request = request.header(key, value);
+                    }
+                    request.body(body.clone())
+                },
+                deadline,
+                upstream_proxy_url.is_none() && !super::http_client::is_loopback_url(&url),
+                super::http_client::system_proxy_candidate,
+                super::http_client::adopt_system_proxy_candidate,
+            )
+            .await?;
+            ProxyResponse::Reqwest(response)
         } else {
             // HTTP 代理或直连：走 hyper raw write（保持 header 大小写）
             // 如果有 HTTP 代理，hyper_client 会用 CONNECT 隧道穿过代理
@@ -5250,6 +5307,51 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn stacked_requests_honor_provider_web_search_disable() {
+            let upstream = upstream().await;
+            let function = json!({ "type": "function", "name": "shell", "parameters": {} });
+            let tool_search = json!({ "type": "tool_search", "execution": "client" });
+            let tools = json!([
+                function.clone(),
+                tool_search.clone(),
+                { "type": "web_search" }
+            ]);
+
+            for (stack, setting, strip) in [
+                (true, Some("disabled"), true),
+                (true, Some("live"), false),
+                (true, Some("cached"), false),
+                (true, None, false),
+                (false, Some("disabled"), false),
+            ] {
+                let mut target = provider(&upstream, "openai_responses");
+                if let Some(setting) = setting {
+                    let config = target.settings_config["config"].as_str().unwrap();
+                    target.settings_config["config"] =
+                        json!(format!("web_search = \"{setting}\"\n{config}"));
+                }
+
+                // This model and the localhost gateway are not on the rejection lists.
+                let mut request = body("gemini-4-hydrogen", tools.clone());
+                request["tool_choice"] = json!({ "type": "web_search" });
+                let seen = send(&forwarder(stack), &upstream, target, "/responses", request).await;
+
+                let case = format!("stack={stack}, setting={setting:?}");
+                if strip {
+                    assert_eq!(
+                        seen.body["tools"],
+                        json!([function.clone(), tool_search.clone()]),
+                        "{case}"
+                    );
+                    assert!(seen.body.get("tool_choice").is_none(), "{case}");
+                } else {
+                    assert_eq!(seen.body["tools"], tools, "{case}");
+                    assert_eq!(seen.body["tool_choice"]["type"], "web_search", "{case}");
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn stacked_requests_drop_hosted_web_search_only_where_it_is_rejected() {
             let upstream = upstream().await;
             let function = json!({ "type": "function", "name": "shell", "parameters": {} });
@@ -6206,6 +6308,201 @@ mod tests {
                     "error": { "type": "invalid_request_error", "message": message }
                 }),
             )
+        }
+
+        fn responses_provider(upstream: &Upstream) -> Provider {
+            let mut provider = provider("p-responses", upstream);
+            provider.meta = Some(crate::provider::ProviderMeta {
+                api_format: Some("openai_responses".to_string()),
+                ..Default::default()
+            });
+            provider
+        }
+
+        #[tokio::test]
+        async fn retries_once_without_a_rejected_optional_sampling_param() {
+            // #6394: gateways that reject temperature/top_p must not break Auto Mode.
+            let upstream = upstream(vec![
+                (
+                    400,
+                    json!({
+                        "error": {
+                            "type": "invalid_request_error",
+                            "param": "temperature",
+                            "message": "Unsupported parameter: temperature"
+                        }
+                    }),
+                ),
+                (
+                    200,
+                    json!({ "id": "resp_1", "object": "response", "output": [] }),
+                ),
+            ])
+            .await;
+            let provider = responses_provider(&upstream);
+            let forwarder = forwarder(1, "p-responses");
+
+            let result = send(
+                &forwarder,
+                vec![provider],
+                json!({
+                    "model": "claude-sonnet-4-5",
+                    "max_tokens": 16,
+                    "temperature": 0.2,
+                    "messages": [{ "role": "user", "content": "hi" }]
+                }),
+            )
+            .await
+            .map_err(|error| error.error.to_string());
+
+            assert!(result.is_ok(), "{:?}", result.err());
+            let requests = upstream.requests.lock().await;
+            assert_eq!(
+                requests.len(),
+                2,
+                "one retry without the rejected parameter"
+            );
+            assert_eq!(
+                requests[0].get("temperature").and_then(Value::as_f64),
+                Some(0.2)
+            );
+            assert!(requests[1].get("temperature").is_none(), "{}", requests[1]);
+        }
+
+        #[test]
+        fn rejected_optional_sampling_param_filters_errors() {
+            for (status, body, expected) in [
+            (
+                400,
+                Some(
+                    json!({"error": {"type": "invalid_request_error", "param": "temperature", "message": "Unsupported parameter: temperature"}})
+                        .to_string(),
+                ),
+                Some("temperature"),
+            ),
+            (
+                422,
+                Some(
+                    json!({"error": {"param": "top_p", "code": "unsupported_parameter"}})
+                        .to_string(),
+                ),
+                Some("top_p"),
+            ),
+            (
+                500,
+                Some(
+                    json!({"error": {"param": "temperature", "message": "Unsupported parameter: temperature"}})
+                        .to_string(),
+                ),
+                None,
+            ),
+            (
+                400,
+                Some(
+                    json!({"error": {"param": "max_tokens", "message": "Unsupported parameter: max_tokens"}})
+                        .to_string(),
+                ),
+                None,
+            ),
+            (
+                400,
+                Some(
+                    json!({"error": {"param": "temperature", "code": "invalid_value", "message": "temperature must be <= 1.0"}})
+                        .to_string(),
+                ),
+                None,
+            ),
+            (
+                400,
+                Some(
+                    json!({"error": {"param": "temperature", "code": "unsupported_value", "message": "'temperature' does not support 0.2 with this model"}})
+                        .to_string(),
+                ),
+                None,
+            ),
+            (
+                400,
+                Some(
+                    json!({"error": {"param": "temperature", "message": "Unsupported parameter value: temperature must be between 0 and 1"}})
+                        .to_string(),
+                ),
+                None,
+            ),
+            (
+                400,
+                Some(
+                    json!({"error": {"param": "temperature", "message": "The temperature parameter is not supported with value 0.2; only 1 is allowed."}})
+                        .to_string(),
+                ),
+                None,
+            ),
+            (
+                400,
+                Some(format!(
+                    r#"{{"error":{{"param":"temperature","message":"Unsupported parameter: temperature"}},"pad":"{}"}}"#,
+                    "x".repeat(65 * 1024)
+                )),
+                None,
+            ),
+            (400, Some("bad gateway".to_string()), None),
+            (400, None, None),
+        ] {
+            assert_eq!(
+                rejected_optional_sampling_param(status, body.as_deref()),
+                expected,
+                "status={status} body={body:?}"
+            );
+        }
+        }
+
+        #[tokio::test]
+        async fn does_not_retry_when_the_optional_param_error_is_a_value_error() {
+            for (temperature, code, message) in [
+                (2.0, Some("invalid_value"), "temperature must be <= 1.0"),
+                (
+                    0.2,
+                    Some("unsupported_value"),
+                    "'temperature' does not support 0.2 with this model",
+                ),
+                (
+                    2.0,
+                    None,
+                    "Unsupported parameter value: temperature must be between 0 and 1",
+                ),
+            ] {
+                let mut error_obj = json!({
+                    "type": "invalid_request_error",
+                    "param": "temperature",
+                    "message": message
+                });
+                if let Some(code) = code {
+                    error_obj["code"] = json!(code);
+                }
+                let upstream = upstream(vec![(400, json!({ "error": error_obj }))]).await;
+                let provider = responses_provider(&upstream);
+                let forwarder = forwarder(1, "p-responses");
+
+                let error = send(
+                    &forwarder,
+                    vec![provider],
+                    json!({
+                        "model": "claude-sonnet-4-5",
+                        "max_tokens": 16,
+                        "temperature": temperature,
+                        "messages": [{ "role": "user", "content": "hi" }]
+                    }),
+                )
+                .await
+                .err()
+                .expect("value errors must be surfaced without retry");
+
+                assert!(
+                    matches!(error.error, ProxyError::UpstreamError { status: 400, .. }),
+                    "{code:?}: {:?}",
+                    error.error
+                );
+                assert_eq!(upstream.requests.lock().await.len(), 1, "{code:?}");
+            }
         }
 
         const SIGNATURE_ERROR: &str =

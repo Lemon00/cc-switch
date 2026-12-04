@@ -103,11 +103,15 @@ pub(crate) async fn refresh_all_usage_in_tray(app: &tauri::AppHandle) {
                         .await
                         .map(|_| ())
                 }
-                TrayUsageSource::Subscription => {
-                    quota::subscription_quota(&app_clone, &state, app_str, schedule_tray_refresh)
-                        .await
-                        .map(|_| ())
-                }
+                TrayUsageSource::Subscription => quota::subscription_quota(
+                    &app_clone,
+                    &state,
+                    app_str,
+                    false,
+                    schedule_tray_refresh,
+                )
+                .await
+                .map(|_| ()),
                 TrayUsageSource::Script => quota::provider_usage(
                     &app_clone,
                     &state,

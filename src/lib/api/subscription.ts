@@ -5,13 +5,15 @@ import type {
 } from "@/types/subscription";
 import { invoke } from "@tauri-apps/api/core";
 export const subscriptionApi = {
+  getAgyLastQuota: (accountId?: string): Promise<SubscriptionQuota | null> =>
+    invoke("agy_account_last_quota", { accountId: accountId ?? null }),
   readSnapshot: (
     tool: string,
     revision: string,
   ): Promise<SubscriptionQuota | null> =>
     invoke("read_subscription_snapshot", { tool, revision }),
-  getQuota: (tool: string): Promise<SubscriptionQuota> =>
-    invoke("get_subscription_quota", { tool }),
+  getQuota: (tool: string, force = false): Promise<SubscriptionQuota> =>
+    invoke("get_subscription_quota", { tool, force }),
   getCodexOauthQuota: (accountId: string | null): Promise<SubscriptionQuota> =>
     invoke("get_codex_oauth_quota", { accountId }),
 
@@ -21,8 +23,11 @@ export const subscriptionApi = {
   /** Claude Code 默认登录的套餐（没绑账号的官方卡显示） */
   getClaudeDefaultPlan: (): Promise<ClaudeAccountPlan | null> =>
     invoke("get_claude_default_plan"),
-  getAgyAccountQuota: (accountId: string): Promise<SubscriptionQuota> =>
-    invoke("agy_account_quota", { accountId }),
+  getAgyAccountQuota: (
+    accountId: string,
+    force = false,
+  ): Promise<SubscriptionQuota> =>
+    invoke("agy_account_quota", { accountId, force }),
   getCodingPlanQuota: (
     baseUrl: string,
     apiKey: string,

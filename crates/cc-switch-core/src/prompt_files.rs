@@ -55,12 +55,18 @@ pub fn checked_child_path(root: &Path, relative: &Path) -> Result<PathBuf, AppEr
         path.push(name);
         match std::fs::symlink_metadata(&path) {
             Ok(metadata) => {
-                let mut linked = metadata.file_type().is_symlink();
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt;
-                    linked |= metadata.file_attributes() & 0x400 != 0;
-                }
+                let linked = {
+                    let symlink = metadata.file_type().is_symlink();
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        symlink || metadata.file_attributes() & 0x400 != 0
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        symlink
+                    }
+                };
                 if linked || (!metadata.is_file() && !metadata.is_dir()) {
                     return Err(AppError::InvalidInput(format!(
                         "Linked or special content paths are not supported: {}",

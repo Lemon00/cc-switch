@@ -2322,10 +2322,8 @@ pub fn chat_completion_to_response_with_context(
     // 🔴 与流式分支一致，只对本应 `completed` 的回合生效：`finish_reason=length`
     // 是截断，工具调用缺 name 是截断的后果而非上游发了畸形数据，报成
     // tool_call_dropped 会给出错误的归因。
-    if response_status_from_finish_reason(finish_reason) == "completed"
-        && tool_calls.dropped > 0
-        && tool_calls.items.is_empty()
-    {
+    let (status, incomplete_reason) = chat_response_status(finish_reason);
+    if incomplete_reason.is_none() && tool_calls.dropped > 0 && tool_calls.items.is_empty() {
         return Err(ProxyError::TransformError(format!(
             "Upstream returned {} tool call(s) without a function name, \
              leaving no usable tool call in this turn",
@@ -2334,18 +2332,24 @@ pub fn chat_completion_to_response_with_context(
     }
     output.extend(tool_calls.items);
 
+    if incomplete_reason.is_none() && !output.iter().any(is_actionable_response_item) {
+        return Err(ProxyError::TransformError(
+            "Upstream returned no assistant message, refusal or usable tool call".to_string(),
+        ));
+    }
+
     let mut response = json!({
         "id": response_id,
         "object": "response",
         "created_at": created_at,
-        "status": response_status_from_finish_reason(finish_reason),
+        "status": status,
         "model": model,
         "output": output,
         "usage": chat_usage_to_responses_usage(body.get("usage"))
     });
 
-    if finish_reason == Some("length") {
-        response["incomplete_details"] = json!({ "reason": "max_output_tokens" });
+    if let Some(reason) = incomplete_reason {
+        response["incomplete_details"] = json!({ "reason": reason });
     }
 
     Ok(response)
@@ -2841,9 +2845,31 @@ pub(crate) fn response_message_item_id_indexed(
 }
 
 pub fn response_status_from_finish_reason(finish_reason: Option<&str>) -> &'static str {
+    chat_response_status(finish_reason).0
+}
+
+pub(crate) fn chat_response_status(
+    finish_reason: Option<&str>,
+) -> (&'static str, Option<&'static str>) {
     match finish_reason {
-        Some("length") => "incomplete",
-        _ => "completed",
+        Some("length") => ("incomplete", Some("max_output_tokens")),
+        Some("content_filter") => ("incomplete", Some("content_filter")),
+        _ => ("completed", None),
+    }
+}
+
+pub(crate) fn is_actionable_response_item(item: &Value) -> bool {
+    match item["type"].as_str() {
+        Some("message") => item["content"].as_array().is_some_and(|parts| {
+            parts.iter().any(|part| {
+                part.get("text")
+                    .or_else(|| part.get("refusal"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| !text.trim().is_empty())
+            })
+        }),
+        Some("function_call" | "custom_tool_call" | "tool_search_call") => true,
+        _ => false,
     }
 }
 
@@ -8297,6 +8323,40 @@ mod tests {
         );
         assert_eq!(tools[1]["function"]["name"], "shell");
         assert_eq!(tools[1]["function"]["description"], "First shell.");
+    }
+    #[test]
+    fn chat_response_reasoning_only_completed_turn_is_an_error() {
+        let chat = json!({
+            "id": "chatcmpl_reason_only",
+            "object": "chat.completion",
+            "created": 123,
+            "model": "gemini-4-argon",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "reasoning_content": "only thinking",
+                    "content": ""
+                },
+                "finish_reason": "stop"
+            }]
+        });
+
+        let err = chat_completion_to_response_with_context(chat, &CodexToolContext::default())
+            .unwrap_err();
+        assert!(matches!(err, ProxyError::TransformError(_)));
+        assert!(err.to_string().contains("no assistant message"));
+    }
+
+    #[test]
+    fn filtered_reasoning_preserves_content_filter_in_json() {
+        let chat = json!({"choices": [{
+            "message": {"role":"assistant", "reasoning_content":"thinking"},
+            "finish_reason":"content_filter"
+        }]});
+        let response =
+            chat_completion_to_response_with_context(chat, &CodexToolContext::default()).unwrap();
+        assert_eq!(response["status"], "incomplete");
+        assert_eq!(response["incomplete_details"]["reason"], "content_filter");
     }
 
     #[test]

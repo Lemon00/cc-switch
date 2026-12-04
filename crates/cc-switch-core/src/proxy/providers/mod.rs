@@ -80,6 +80,7 @@ fn url_host_is_or_under(base_url: &str, suffixes: &[&str]) -> bool {
 }
 
 // 公开导出
+pub(crate) use crate::provider_identity::has_explicit_codex_third_party_upstream;
 pub use adapter::ProviderAdapter;
 pub use auth::{AuthInfo, AuthStrategy};
 pub use claude::{

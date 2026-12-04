@@ -12,9 +12,9 @@
 
 use super::codex_compaction;
 use super::transform_codex_chat::{
-    build_codex_tool_context_from_request, response_message_item_id_indexed,
-    response_tool_call_item_from_chat_name, response_tool_call_item_id_from_chat_name,
-    CodexToolContext,
+    build_codex_tool_context_from_request, is_actionable_response_item,
+    response_message_item_id_indexed, response_tool_call_item_from_chat_name,
+    response_tool_call_item_id_from_chat_name, CodexToolContext,
 };
 use super::transform_responses::{sanitize_anthropic_tool_use_input, TOOL_RESULT_ERROR_MARKER};
 use crate::proxy::error::ProxyError;
@@ -1397,6 +1397,11 @@ pub fn anthropic_response_to_responses_with_context(
 
     let (status, incomplete_reason) =
         map_anthropic_stop_reason_to_status(body.get("stop_reason").and_then(|s| s.as_str()));
+    if status == "completed" && !output.iter().any(is_actionable_response_item) {
+        return Err(ProxyError::TransformError(
+            "Upstream returned no assistant message, refusal or usable tool call".to_string(),
+        ));
+    }
     let usage = build_responses_usage_from_anthropic(body.get("usage"));
 
     let mut result = json!({
@@ -2819,13 +2824,27 @@ mod tests {
         let response = anthropic_response_to_responses_with_context(
             json!({
                 "id": "msg_redacted",
-                "content": [{"type": "redacted_thinking", "data": "opaque"}]
+                "content": [{"type": "redacted_thinking", "data": "opaque"}, {"type": "text", "text": "Answer"}]
             }),
             &CodexToolContext::default(),
         )
         .unwrap();
         assert_eq!(response["output"][0]["summary"], json!([]));
         assert!(response["output"][0]["encrypted_content"].is_string());
+    }
+
+    #[test]
+    fn reasoning_alone_is_not_a_successful_turn() {
+        for content in [
+            json!([{"type":"redacted_thinking","data":"opaque"}]),
+            json!([{"type":"thinking","thinking":"reasoning","signature":"sig"}]),
+        ] {
+            assert!(anthropic_response_to_responses_with_context(
+                json!({"content":content,"stop_reason":"end_turn"}),
+                &CodexToolContext::default()
+            )
+            .is_err());
+        }
     }
 
     #[test]

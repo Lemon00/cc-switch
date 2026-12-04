@@ -55,7 +55,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"
 futures = "0.3"
 # Keep legacy SSE support alongside Streamable HTTP; newer SDKs removed SSE.
 rmcp = { version = "0.8.5", features = ["client", "transport-async-rw", "transport-sse-client-reqwest", "transport-streamable-http-client-reqwest"] }
-process-wrap = { version = "8.2", features = ["tokio1"] }
+process-wrap = { version = "10.0.2", features = ["tokio1"] }
 async-stream = "0.3"
 bytes = "1.5"
 axum = "0.7"
@@ -83,6 +83,7 @@ sys-locale = "0.3"
 tauri-plugin-single-instance = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+secret-service = { version = "~5.1.0", features = ["rt-async-io-crypto-rust"] }
 webkit2gtk = { version = "2.0.1", features = ["v2_16"] }
 gtk = "0.18"
 
@@ -95,6 +96,7 @@ webview2-com = "0.39"
 windows = "0.62"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Security_Credentials",
     "Win32_Globalization",
     "Win32_Storage_FileSystem",
     "Win32_Graphics_Gdi",

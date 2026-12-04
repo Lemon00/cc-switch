@@ -20,6 +20,8 @@ pub mod session_common;
 pub mod session_usage;
 #[cfg(feature = "session-monitor")]
 pub mod session_usage_codex;
+#[cfg(feature = "session-monitor")]
+mod session_usage_failure;
 pub mod skill;
 pub mod stream_check;
 pub mod subscription;

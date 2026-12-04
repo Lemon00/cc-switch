@@ -333,9 +333,14 @@ describe("useManagedAuth", () => {
               provider,
               "browser:flow",
             );
+            const reconciledCalls = apiMocks.authGetStatus.mock.calls.length;
+            if (provider === "agy_oauth" && ending !== "unmount")
+              expect(reconciledCalls).toBeGreaterThan(statusCalls);
             await act(async () => resolvePoll({ id: "stale-account" }));
             await act(() => vi.advanceTimersByTimeAsync(4500));
-            expect(apiMocks.authGetStatus).toHaveBeenCalledTimes(statusCalls);
+            expect(apiMocks.authGetStatus).toHaveBeenCalledTimes(
+              reconciledCalls,
+            );
             expect(apiMocks.authPollForAccount).toHaveBeenCalledTimes(
               ending === "replace" ? 2 : 1,
             );

@@ -31,7 +31,7 @@ impl ProviderDraft {
             .get_provider_by_id(id, &app)
             .map_err(|e| e.to_string())?
             .ok_or("供应商已被删除，请刷新列表")?;
-        let base = if app == AppType::Codex {
+        let base = if matches!(app, AppType::Claude | AppType::Codex) {
             let category =
                 ProviderService::editor_category(state, &app, Some(id), original.category.clone())
                     .map_err(|e| e.to_string())?;
@@ -66,20 +66,39 @@ impl ProviderDraft {
         app: AppType,
         source: Option<&Provider>,
     ) -> Result<Self, String> {
-        let settings = if app == AppType::Codex {
-            json!({"auth": {}, "config": "model_provider = \"custom\"\nmodel = \"\"\n\n[model_providers.custom]\nname = \"custom\"\nbase_url = \"\"\nwire_api = \"responses\"\n"})
-        } else {
-            json!({"env": {}, "config": {}})
+        let settings = match app {
+            AppType::Codex => {
+                json!({"auth": {}, "config": "model_provider = \"custom\"\nmodel = \"\"\n\n[model_providers.custom]\nname = \"custom\"\nbase_url = \"\"\nwire_api = \"responses\"\n"})
+            }
+            AppType::Claude => json!({"env": {}}),
+            AppType::OpenCode => {
+                json!({"package": "@ai-sdk/openai-compatible", "settings": {}, "models": {}})
+            }
+            AppType::Dsh => json!({"api": "openai-responses", "options": {}, "models": {}}),
+            AppType::Agy => json!({"env": {}, "config": {}}),
         };
         let mut original = source
             .cloned()
             .unwrap_or_else(|| Provider::with_id(String::new(), String::new(), settings, None));
+        if app == AppType::OpenCode && source.is_some() {
+            let (settings, format) = cc_switch_core::opencode_config::provider_fragment(
+                &original.id,
+                &original.settings_config,
+                original.opencode_config_format(),
+            )
+            .map_err(|error| error.to_string())?;
+            original.settings_config = settings.clone();
+            original
+                .meta
+                .get_or_insert_with(Default::default)
+                .opencode_config_format = Some(format);
+        }
         original.id = super::data::new_id();
         original.name = source
             .map(|p| format!("{} 副本", p.name))
             .unwrap_or_default();
         original.sort_index = None;
-        let base = if app == AppType::Codex {
+        let base = if matches!(app, AppType::Claude | AppType::Codex) {
             ProviderService::editor_view_with_meta(
                 state,
                 app.clone(),
@@ -111,6 +130,75 @@ impl ProviderDraft {
             FIELDS.len()
         } else {
             5
+        }
+    }
+
+    pub fn field_label(&self, field: usize) -> &str {
+        if field == 3 && self.app.is_additive_mode() {
+            "模型配置 JSON"
+        } else {
+            FIELDS[field]
+        }
+    }
+
+    pub fn field_multiline(&self, field: usize) -> bool {
+        field >= 4 || (field == 3 && self.app.is_additive_mode())
+    }
+
+    fn field_path(&self, field: usize) -> Vec<&str> {
+        let settings = &self.provider.settings_config;
+        match self.app {
+            AppType::Claude => vec![
+                "env",
+                match field {
+                    1 => "ANTHROPIC_BASE_URL",
+                    2 if settings.pointer("/env/ANTHROPIC_AUTH_TOKEN").is_some() => {
+                        "ANTHROPIC_AUTH_TOKEN"
+                    }
+                    2 if settings.pointer("/env/ANTHROPIC_API_KEY").is_some() => {
+                        "ANTHROPIC_API_KEY"
+                    }
+                    2 => "ANTHROPIC_AUTH_TOKEN",
+                    _ => "ANTHROPIC_MODEL",
+                },
+            ],
+            AppType::OpenCode | AppType::Dsh => {
+                let mut path = Vec::new();
+                let native = if self.app == AppType::OpenCode {
+                    let (_, format) = cc_switch_core::opencode_config::provider_fragment(
+                        &self.original.id,
+                        settings,
+                        self.provider.opencode_config_format(),
+                    )
+                    .unwrap_or((settings, cc_switch_core::provider::OpenCodeConfigFormat::V1));
+                    let native = format == cc_switch_core::provider::OpenCodeConfigFormat::V2;
+                    let root = if native { "providers" } else { "provider" };
+                    if settings
+                        .get(root)
+                        .and_then(|value| value.get(&self.original.id))
+                        .is_some()
+                    {
+                        path.extend([root, self.original.id.as_str()]);
+                    }
+                    native
+                } else {
+                    false
+                };
+                if field == 3 {
+                    path.push("models");
+                } else {
+                    path.extend([
+                        if native { "settings" } else { "options" },
+                        if field == 1 { "baseURL" } else { "apiKey" },
+                    ]);
+                }
+                path
+            }
+            _ => match field {
+                1 => vec!["env", "GOOGLE_GEMINI_BASE_URL"],
+                2 => vec!["env", "GEMINI_API_KEY"],
+                _ => vec!["config", "model", "name"],
+            },
         }
     }
 
@@ -152,22 +240,31 @@ impl ProviderDraft {
                         .into()
                 }
             }
-            1 => settings
-                .pointer("/env/GOOGLE_GEMINI_BASE_URL")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .into(),
-            2 => settings
-                .pointer("/env/GEMINI_API_KEY")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .into(),
-            3 => settings
-                .pointer("/config/model/name")
-                .or_else(|| settings.pointer("/env/GEMINI_MODEL"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .into(),
+            1..=3 => {
+                let field_value = self
+                    .field_path(field)
+                    .into_iter()
+                    .try_fold(settings, |node, key| node.get(key));
+                if field == 3 && self.app.is_additive_mode() {
+                    serde_json::to_string_pretty(field_value.unwrap_or(&json!({})))
+                        .unwrap_or_default()
+                } else {
+                    field_value
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .or_else(|| {
+                            (field == 3 && self.app == AppType::Agy)
+                                .then(|| {
+                                    settings
+                                        .pointer("/env/GEMINI_MODEL")
+                                        .and_then(Value::as_str)
+                                })
+                                .flatten()
+                        })
+                        .unwrap_or_default()
+                        .into()
+                }
+            }
             4 => serde_json::to_string_pretty(settings).unwrap_or_default(),
             5 => settings
                 .get("config")
@@ -248,13 +345,29 @@ impl ProviderDraft {
                     next["config"] = json!(doc.to_string());
                 }
             }
-            1 => set_json_text(&mut next, &["env", "GOOGLE_GEMINI_BASE_URL"], text)?,
-            2 => set_json_text(&mut next, &["env", "GEMINI_API_KEY"], text)?,
-            3 => {
-                set_json_text(&mut next, &["config", "model", "name"], text)?;
-                // Clearing a model must also clear the legacy fallback.
-                if let Some(env) = next.get_mut("env").and_then(Value::as_object_mut) {
-                    env.remove("GEMINI_MODEL");
+            1..=3 => {
+                let path = self.field_path(field);
+                if field == 3 && self.app.is_additive_mode() {
+                    let models = super::form::parse_json(text)?;
+                    if !models.is_object() {
+                        return Err("模型配置必须是 JSON 对象".into());
+                    }
+                    let mut node = &mut next;
+                    for key in path {
+                        node = node
+                            .as_object_mut()
+                            .ok_or("模型配置的父节点必须是 JSON 对象")?
+                            .entry(key.to_owned())
+                            .or_insert_with(|| json!({}));
+                    }
+                    *node = models;
+                } else {
+                    set_json_text(&mut next, &path, text)?;
+                }
+                if field == 3 && self.app == AppType::Agy {
+                    if let Some(env) = next.get_mut("env").and_then(Value::as_object_mut) {
+                        env.remove("GEMINI_MODEL");
+                    }
                 }
             }
             _ => return Err("未知字段".into()),
@@ -275,7 +388,7 @@ impl ProviderDraft {
             super::super::lock_proxy_control(&super::super::app_dir().join("cli-control.lock"))?;
         if self.is_new {
             validate_settings(&self.app, &self.provider.settings_config)?;
-            let editor = (self.app == AppType::Codex).then(|| EditorSave {
+            let editor = matches!(self.app, AppType::Claude | AppType::Codex).then(|| EditorSave {
                 base: self.base.clone(),
                 draft: Some(self.original.settings_config.clone()),
                 on_conflict: Default::default(),
@@ -300,7 +413,7 @@ impl ProviderDraft {
             return Err("供应商已被其他窗口修改；请取消草稿并重新打开后编辑".into());
         }
         validate_settings(&self.app, &self.provider.settings_config)?;
-        let editor = (self.app == AppType::Codex).then(|| EditorSave {
+        let editor = matches!(self.app, AppType::Claude | AppType::Codex).then(|| EditorSave {
             base: self.base.clone(),
             draft: None,
             on_conflict: Default::default(),
@@ -341,6 +454,19 @@ fn validate_settings(app: &AppType, settings: &Value) -> Result<(), String> {
             return Err("Codex config 必须是 TOML 字符串".into());
         }
         config_doc(settings)?;
+    } else if app.is_additive_mode() {
+        for key in ["options", "settings", "models"] {
+            if settings.get(key).is_some_and(|value| !value.is_object()) {
+                return Err(format!("{key} 必须是 JSON 对象"));
+            }
+        }
+        if *app == AppType::OpenCode
+            && cc_switch_core::opencode_config::provider_format(settings, None)
+                == cc_switch_core::provider::OpenCodeConfigFormat::V2
+        {
+            cc_switch_core::opencode_config::validate_native_provider("草稿", settings)
+                .map_err(|error| error.to_string())?;
+        }
     } else {
         if settings.get("env").is_some_and(|v| !v.is_object()) {
             return Err("env 必须是 JSON 对象".into());
@@ -354,6 +480,10 @@ fn validate_settings(app: &AppType, settings: &Value) -> Result<(), String> {
             }
         }
         for path in [
+            "/env/ANTHROPIC_BASE_URL",
+            "/env/ANTHROPIC_AUTH_TOKEN",
+            "/env/ANTHROPIC_API_KEY",
+            "/env/ANTHROPIC_MODEL",
             "/env/GEMINI_API_KEY",
             "/env/GOOGLE_GEMINI_BASE_URL",
             "/env/GEMINI_MODEL",

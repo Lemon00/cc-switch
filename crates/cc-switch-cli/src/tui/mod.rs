@@ -84,7 +84,7 @@ struct App {
 
 impl App {
     fn new(app: AppType) -> Self {
-        let apps = frontend_apps::load_whitelist("cli");
+        let apps = frontend_apps::load_whitelist("tui");
         let app_index = apps.iter().position(|a| *a == app).unwrap_or(0);
         Self::with_apps(apps, app_index)
     }
@@ -212,7 +212,7 @@ impl App {
         };
         match self.page {
             Page::Aggregation => {
-                if self.app() != AppType::Codex {
+                if !self.app().supports_stack() {
                     return vec![];
                 }
                 let mut indexes: Vec<_> = self
@@ -388,7 +388,7 @@ impl App {
                 KeyCode::Enter | KeyCode::Char('e') => {
                     self.editor = Some(TextEditor::new(
                         &draft.field_text(draft.field),
-                        draft.field >= 4,
+                        draft.field_multiline(draft.field),
                         draft.field == 2,
                     ));
                     self.status.clear();
@@ -476,7 +476,7 @@ impl App {
             KeyCode::Esc if matches!(self.page, Page::Discover | Page::Repos) => {
                 return self.go(Page::Skills)
             }
-            KeyCode::Esc if self.page == Page::Aggregation => return self.go(Page::Proxy),
+            KeyCode::Esc if self.page == Page::Aggregation => return self.go(Page::Providers),
             KeyCode::Esc => {
                 self.nav_focus = true;
                 return Ok(());
@@ -592,9 +592,29 @@ impl App {
                     RouteMode => ("route", "路由"),
                     _ => ("aggregation", "聚合"),
                 };
+                let mut args = vec!["proxy".into(), "mode".into(), mode.into()];
+                if self.app().is_additive_mode()
+                    && mode != "direct"
+                    && self.data.mode.as_ref().is_none_or(|view| {
+                        // Remembered routes can survive provider deletion. Additive
+                        // apps have no current provider to fall back to in the CLI.
+                        !view
+                            .route_provider_id
+                            .iter()
+                            .chain(&view.direct_provider_id)
+                            .any(|id| self.providers.iter().any(|provider| &provider.id == id))
+                    })
+                {
+                    let index = self
+                        .visible()
+                        .get(self.selected)
+                        .copied()
+                        .ok_or("请先添加并选择一个供应商")?;
+                    args.push(self.providers[index].id.clone());
+                }
                 self.confirm_action(
-                    format!("切换到{label}模式并更新 Codex 配置？路由 / 聚合会确保后台代理运行；切回直连保留聚合名单。"),
-                    Action::Cli(vec!["proxy".into(), "mode".into(), mode.into()]),
+                    format!("切换到{label}模式并更新 {} 配置？路由 / 聚合会确保本地路由服务运行；切回直连保留聚合名单。", self.app().as_str()),
+                    Action::Cli(args),
                 );
                 return Ok(());
             }
@@ -623,9 +643,9 @@ impl App {
             StartProxy | StopProxy => {
                 self.confirm_action(
                     if intent == StartProxy {
-                        "启动 CLI 后台代理，并按当前路由更新客户端配置？"
+                        "启动 CLI 本地路由服务，并按当前路由更新客户端配置？监听端口由接入应用共享。"
                     } else {
-                        "停止 CLI 后台代理，并将客户端配置恢复为直连？"
+                        "停止 CLI 本地路由服务，并将客户端配置恢复为直连？接入该服务的应用都会受影响。"
                     },
                     Action::Cli(vec![
                         "proxy".into(),
@@ -749,7 +769,16 @@ impl App {
                                 self.launch = Some(provider.id)
                             }
                             Activate => self.confirm_action(
-                                format!("切换到「{}」并更新 Codex 配置？", provider.name),
+                                format!(
+                                    "{}「{}」并更新 {} 配置？",
+                                    if self.app().is_additive_mode() {
+                                        "同步供应商"
+                                    } else {
+                                        "切换到"
+                                    },
+                                    provider.name,
+                                    self.app().as_str()
+                                ),
                                 Action::Cli(vec!["provider".into(), "switch".into(), provider.id]),
                             ),
                             _ => {}
@@ -955,7 +984,7 @@ pub(super) fn run(app: AppType) -> Result<(), String> {
         ));
     let mut app = App::new(app);
     if app.apps.is_empty() {
-        return Err("CLI 应用白名单为空".into());
+        return Err("TUI 应用白名单为空".into());
     }
     app.queue(Action::Refresh);
     let _restore = TerminalGuard;
