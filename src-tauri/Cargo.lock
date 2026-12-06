@@ -822,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "cc-switch"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "arboard",
@@ -891,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "cc-switch-core"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "async-stream",

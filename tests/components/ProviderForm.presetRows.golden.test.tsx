@@ -18,9 +18,9 @@
  * - OAuth hooks → 未登录；通用配置 hooks → 未勾选、片段为空，快照与片段无关。
  *
  * 预设取舍：
- * - Claude「需要格式转换的 openai_chat」：选 Nvidia；
+ * - Claude「需要格式转换的 openai_chat」：选 Command Code；
  * - Claude 上下文窗口由 claudeProviderPresets 中的 Codex 预设测试单独覆盖；
- * - Codex「openai_chat + 模型目录」：Nvidia（另带 codexChatReasoning）。
+ * - Codex「openai_chat + 模型目录」：选 OpenCode Go（另带 codexChatReasoning）。
  */
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
@@ -102,19 +102,19 @@ interface GoldenCase {
 }
 const CLAUDE_CASES: GoldenCase[] = [
   { preset: "Claude Official", fillApiKey: false },
-  { preset: "RelaxyCode", fillApiKey: true },
+  { preset: "DeepSeek", fillApiKey: true },
   {
     preset: "AWS Bedrock (API Key)",
     fillApiKey: true,
     templateValues: { AWS_REGION: "us-east-1" },
   },
-  { preset: "Nvidia", fillApiKey: true },
-  { preset: "E-FlowCode", fillApiKey: true },
+  { preset: "Command Code", fillApiKey: true },
+  { preset: "OpenRouter", fillApiKey: true },
 ];
 const CODEX_CASES: GoldenCase[] = [
   { preset: "OpenAI Official", fillApiKey: false },
-  { preset: "Nvidia", fillApiKey: true },
-  { preset: "E-FlowCode", fillApiKey: true },
+  { preset: "OpenCode Go", fillApiKey: true },
+  { preset: "DeepSeek", fillApiKey: true },
 ];
 const API_KEY_INPUT_ID: Record<GoldenAppId, string> = {
   claude: "apiKey",

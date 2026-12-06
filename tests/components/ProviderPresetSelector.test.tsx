@@ -30,7 +30,7 @@ import {
   dshAccountPreset,
   DSH_ACCOUNT_PRESET_ID,
 } from "@/config/dshProviderPresets";
-import { codexProviderPresets } from "@/config/codexProviderPresets";
+import { agyProviderPresets } from "@/config/agyProviderPresets";
 import {
   PRESET_FAMILIES,
   PRESET_PLAN_KEYS,
@@ -98,52 +98,52 @@ const entries: PresetEntry[] = [
   },
 ];
 // 同一家的四个版本：套餐 × 地区成完整网格（文件顺序故意打乱；显示时按 planOrder 排）
-const tencentEntries: PresetEntry[] = [
+const gridFamilyEntries: PresetEntry[] = [
   {
-    id: "tencent-cn",
-    preset: preset("Tencent", "cn_official", "https://platform.tencent.com", {
-      family: "tencent",
-      planKey: "tokenPlan",
+    id: "oc-payg-cn",
+    preset: preset("OpenCode Payg", "cn_official", "https://payg.opencode.cn", {
+      family: "opencode",
+      planKey: "payg",
       regionKey: "cn",
     }),
   },
   {
-    id: "tencent-coding",
+    id: "oc-coding-cn",
     preset: preset(
-      "Tencent Enterprise Lite",
+      "OpenCode Coding",
       "cn_official",
-      "https://www.tencent.com",
+      "https://coding.opencode.cn",
       {
-        family: "tencent",
-        planKey: "enterpriseLite",
+        family: "opencode",
+        planKey: "coding",
         regionKey: "cn",
       },
     ),
   },
   {
-    id: "tencent-intl",
+    id: "oc-payg-intl",
     preset: preset(
-      "Tencent Global",
+      "OpenCode Payg Global",
       "cn_official",
-      "https://platform.tencent.ai",
+      "https://payg.opencode.ai",
       {
-        family: "tencent",
-        planKey: "tokenPlan",
+        family: "opencode",
+        planKey: "payg",
         regionKey: "intl",
       },
     ),
   },
   {
-    id: "tencent-coding-intl",
+    id: "oc-coding-intl",
     preset: preset(
-      "Tencent Enterprise Lite Global",
+      "OpenCode Coding Global",
       "cn_official",
-      "https://www.tencent.com",
-      { family: "tencent", planKey: "enterpriseLite", regionKey: "intl" },
+      "https://coding.opencode.ai",
+      { family: "opencode", planKey: "coding", regionKey: "intl" },
     ),
   },
 ];
-const familyEntries: PresetEntry[] = [...entries, ...tencentEntries];
+const familyEntries: PresetEntry[] = [...entries, ...gridFamilyEntries];
 // 只在一个维度上变化的一家（智谱：国内 / 海外）
 const zhipuFamily: PresetEntry[] = [
   {
@@ -161,19 +161,19 @@ const zhipuFamily: PresetEntry[] = [
     }),
   },
 ];
-// 两维都变但缺格子（腾讯在 Codex 里多一个只有国内的按量付费）
-const tencentPartial: PresetEntry[] = [
-  ["tp-cn", "tokenPlan", "cn"],
-  ["tp-intl", "tokenPlan", "intl"],
-  ["pro-cn", "enterprisePro", "cn"],
-  ["pro-intl", "enterprisePro", "intl"],
-  ["hunyuan", "payg", "cn"],
+// 两维都变但缺格子（不成完整网格，应退回下拉框）
+const partialFamilyEntries: PresetEntry[] = [
+  ["coding-cn", "coding", "cn"],
+  ["coding-intl", "coding", "intl"],
+  ["payg-cn", "payg", "cn"],
+  ["payg-intl", "payg", "intl"],
+  ["token-cn", "tokenPlan", "cn"],
 ].map(([id, planKey, regionKey]) => ({
   id,
-  preset: preset(`Tencent ${id}`, "cn_official", "https://cloud.tencent.com", {
-    family: "tencent",
-    planKey,
-    regionKey,
+  preset: preset(`OpenCode ${id}`, "cn_official", "https://opencode.ai", {
+    family: "opencode",
+    planKey: planKey as PresetEntry["preset"]["planKey"],
+    regionKey: regionKey as PresetEntry["preset"]["regionKey"],
   }),
 }));
 describe("preset helpers", () => {
@@ -217,13 +217,13 @@ describe("preset families", () => {
   it("merges the versions of one vendor into a single row", () => {
     const rows = groupPresetRows(familyEntries);
     expect(rows).toHaveLength(entries.length + 1);
-    const family = rows.find((row) => row.family === "tencent");
-    // 先按套餐（planOrder），同一套餐里先国内后海外
+    const family = rows.find((row) => row.family === "opencode");
+    // 先按套餐（planOrder: coding → payg），同一套餐里先国内后海外
     expect(family?.versions.map((entry) => entry.id)).toEqual([
-      "tencent-cn",
-      "tencent-intl",
-      "tencent-coding",
-      "tencent-coding-intl",
+      "oc-coding-cn",
+      "oc-coding-intl",
+      "oc-payg-cn",
+      "oc-payg-intl",
     ]);
   });
   it("matches the whole vendor by name, or the versions a query names", () => {
@@ -232,20 +232,18 @@ describe("preset families", () => {
         row.key,
         hits,
       ]);
-    expect(hits("tencent")).toEqual([["family:tencent", []]]);
-    expect(hits("enterprise")).toEqual([["family:tencent", [2, 3]]]);
+    expect(hits("opencode")).toEqual([["family:opencode", []]]);
+    expect(hits("payg")).toEqual([["family:opencode", [2, 3]]]);
     // 带点的词可以命中某个版本自己的完整域名
-    expect(hits("tencent.ai")).toEqual([["family:tencent", [1]]]);
-    // 别名算整家命中
-    expect(hits("tencent")).toEqual([["family:tencent", []]]);
+    expect(hits("coding.opencode.ai")).toEqual([["family:opencode", [1]]]);
   });
-  it("merges Claude's visible presets into 109 rows including XingChenAGI", () => {
+  it("merges Claude's visible presets into 24 rows", () => {
     const claudeEntries = providerPresets
       .map((item) => ({ id: item.id, preset: item }))
       .filter((entry) => !entry.preset.hidden);
-    expect(groupPresetRows(claudeEntries)).toHaveLength(109);
+    expect(groupPresetRows(claudeEntries)).toHaveLength(24);
     expect(
-      claudeEntries.some(({ preset }) => preset.name === "XingChenAGI"),
+      claudeEntries.some(({ preset }) => preset.name === "DeepSeek"),
     ).toBe(true);
   });
   it("orders plans and regions as the design does where a family says so", () => {
@@ -260,14 +258,7 @@ describe("preset families", () => {
             .filter(Boolean)
             .join("|"),
         );
-    expect(versionsOf("tencent")).toEqual([
-      "tokenPlan|cn",
-      "tokenPlan|intl",
-      "enterpriseLite|cn",
-      "enterpriseLite|intl",
-      "enterprisePro|cn",
-      "enterprisePro|intl",
-    ]);
+    expect(versionsOf("opencode")).toEqual(["coding", "payg"]);
     // 没写 planOrder 的保持文件顺序
     expect(versionsOf("volcengine")).toEqual([
       "agentPlan",
@@ -286,14 +277,15 @@ describe("preset families", () => {
       return row ? presetVersionLayout(row.versions) : undefined;
     };
     const claude = providerPresets.filter((item) => !item.hidden);
-    expect(layoutOf(claude, "tencent")).toEqual({
+    expect(
+      layoutOf(
+        gridFamilyEntries.map((entry) => entry.preset),
+        "opencode",
+      ),
+    ).toEqual({
       kind: "grid",
-      plans: ["tokenPlan", "enterpriseLite", "enterprisePro"],
+      plans: ["coding", "payg"],
       regions: ["cn", "intl"],
-    });
-    // Codex 的腾讯多一个只有国内的混元：不成网格，用下拉
-    expect(layoutOf(codexProviderPresets, "tencent")).toEqual({
-      kind: "list",
     });
     expect(layoutOf(claude, "volcengine")).toEqual({
       kind: "single",
@@ -304,11 +296,22 @@ describe("preset families", () => {
       dimension: "region",
     });
     // 两维都没写：用域名区分
-    expect(layoutOf(claude, "sudocode")).toEqual({
+    expect(
+      presetVersionLayout([
+        {
+          id: "domain-a",
+          preset: preset("Vendor A", "third_party", "https://a.example.com"),
+        },
+        {
+          id: "domain-b",
+          preset: preset("Vendor B", "third_party", "https://b.example.com"),
+        },
+      ]),
+    ).toEqual({
       kind: "single",
       dimension: null,
     });
-    expect(presetVersionLayout(tencentPartial)).toEqual({ kind: "list" });
+    expect(presetVersionLayout(partialFamilyEntries)).toEqual({ kind: "list" });
   });
   it("splits the all view into category sections, skipping empty ones", () => {
     const sections = (query: string) =>
@@ -317,7 +320,7 @@ describe("preset families", () => {
       );
     expect(sections("")).toEqual([
       ["login", ["alpha", "chatgpt"]],
-      ["vendor", ["huoshan", "family:tencent", "zhipu"]],
+      ["vendor", ["huoshan", "family:opencode", "zhipu"]],
       ["thirdparty", ["gamma"]],
       ["cloud", ["bedrock"]],
       ["local", ["ollama-local"]],
@@ -523,18 +526,12 @@ describe("ProviderPresetSelector", () => {
       />,
     );
     const host = await screen.findByTestId("host");
-    expect(
-      within(host).getAllByText("providerPreset.family.tencent"),
-    ).toHaveLength(1);
+    expect(within(host).getAllByText("OpenCode")).toHaveLength(1);
     expect(
       within(host).getByText("providerPreset.versionCount"),
     ).toBeInTheDocument();
-    await user.click(
-      within(host).getByRole("button", {
-        name: "providerPreset.family.tencent",
-      }),
-    );
-    expect(onPresetChange).toHaveBeenLastCalledWith("tencent-cn");
+    await user.click(within(host).getByRole("button", { name: "OpenCode" }));
+    expect(onPresetChange).toHaveBeenLastCalledWith("oc-coding-cn");
     // 完整网格：套餐一组、地区一组
     const plans = () =>
       within(
@@ -545,8 +542,8 @@ describe("ProviderPresetSelector", () => {
         screen.getByRole("group", { name: "providerPreset.regionLabel" }),
       ).getAllByRole("button");
     expect(plans().map((button) => button.textContent)).toEqual([
-      "providerPreset.plan.tokenPlan",
-      "providerPreset.plan.enterpriseLite",
+      "providerPreset.plan.coding",
+      "providerPreset.plan.payg",
     ]);
     expect(regions().map((button) => button.textContent)).toEqual([
       "providerPreset.region.cn",
@@ -562,13 +559,13 @@ describe("ProviderPresetSelector", () => {
     expect(
       screen.queryByText("providerPreset.switchVersionTitle"),
     ).not.toBeInTheDocument();
-    expect(onPresetChange).toHaveBeenLastCalledWith("tencent-intl");
+    expect(onPresetChange).toHaveBeenLastCalledWith("oc-coding-intl");
     // 换版本留在第 2 步
     expect(screen.queryByTestId("host")).not.toBeInTheDocument();
     expect(regions()[1]).toHaveAttribute("aria-pressed", "true");
     // 切套餐时地区保持海外
     await user.click(plans()[1]);
-    expect(onPresetChange).toHaveBeenLastCalledWith("tencent-coding-intl");
+    expect(onPresetChange).toHaveBeenLastCalledWith("oc-payg-intl");
     expect(plans()[1]).toHaveAttribute("aria-pressed", "true");
     expect(regions()[1]).toHaveAttribute("aria-pressed", "true");
   });
@@ -604,16 +601,12 @@ describe("ProviderPresetSelector", () => {
     render(
       <TwoSteps
         onPresetChange={onPresetChange}
-        presetEntries={[...entries.slice(0, 1), ...tencentPartial]}
+        presetEntries={[...entries.slice(0, 1), ...partialFamilyEntries]}
       />,
     );
     const host = await screen.findByTestId("host");
-    await user.click(
-      within(host).getByRole("button", {
-        name: "providerPreset.family.tencent",
-      }),
-    );
-    expect(onPresetChange).toHaveBeenLastCalledWith("tp-cn");
+    await user.click(within(host).getByRole("button", { name: "OpenCode" }));
+    expect(onPresetChange).toHaveBeenLastCalledWith("coding-cn");
     expect(
       screen.queryByRole("group", { name: "providerPreset.planLabel" }),
     ).not.toBeInTheDocument();
@@ -621,19 +614,19 @@ describe("ProviderPresetSelector", () => {
       name: "providerPreset.versionLabel",
     });
     expect(trigger).toHaveTextContent(
-      "providerPreset.plan.tokenPlan · providerPreset.region.cn",
+      "providerPreset.plan.coding · providerPreset.region.cn",
     );
     await user.click(trigger);
     const options = await screen.findAllByRole("option");
     expect(options.map((option) => option.textContent)).toEqual([
-      "providerPreset.plan.tokenPlan · providerPreset.region.cn",
-      "providerPreset.plan.tokenPlan · providerPreset.region.intl",
-      "providerPreset.plan.enterprisePro · providerPreset.region.cn",
-      "providerPreset.plan.enterprisePro · providerPreset.region.intl",
+      "providerPreset.plan.coding · providerPreset.region.cn",
+      "providerPreset.plan.coding · providerPreset.region.intl",
       "providerPreset.plan.payg · providerPreset.region.cn",
+      "providerPreset.plan.payg · providerPreset.region.intl",
+      "providerPreset.plan.tokenPlan · providerPreset.region.cn",
     ]);
     await user.click(options[4]);
-    expect(onPresetChange).toHaveBeenLastCalledWith("hunyuan");
+    expect(onPresetChange).toHaveBeenLastCalledWith("token-cn");
   });
   it("asks before switching versions once the form was edited", async () => {
     const user = userEvent.setup();
@@ -645,12 +638,8 @@ describe("ProviderPresetSelector", () => {
       />,
     );
     const host = await screen.findByTestId("host");
-    await user.click(
-      within(host).getByRole("button", {
-        name: "providerPreset.family.tencent",
-      }),
-    );
-    expect(onPresetChange).toHaveBeenLastCalledWith("tencent-cn");
+    await user.click(within(host).getByRole("button", { name: "OpenCode" }));
+    expect(onPresetChange).toHaveBeenLastCalledWith("oc-coding-cn");
     onPresetChange.mockClear();
     const plans = () =>
       within(
@@ -683,13 +672,13 @@ describe("ProviderPresetSelector", () => {
         name: "providerPreset.switchVersionConfirm",
       }),
     );
-    expect(onPresetChange).toHaveBeenLastCalledWith("tencent-coding");
+    expect(onPresetChange).toHaveBeenLastCalledWith("oc-payg-cn");
     expect(screen.getByLabelText("api-key")).toHaveValue("");
     await user.click(regions()[1]);
     expect(
       screen.queryByText("providerPreset.switchVersionTitle"),
     ).not.toBeInTheDocument();
-    expect(onPresetChange).toHaveBeenLastCalledWith("tencent-coding-intl");
+    expect(onPresetChange).toHaveBeenLastCalledWith("oc-payg-intl");
   });
   it("selects the version a search matched", async () => {
     const user = userEvent.setup();
@@ -705,18 +694,14 @@ describe("ProviderPresetSelector", () => {
       within(host).getByRole("textbox", {
         name: "providerPreset.searchAriaLabel",
       }),
-      "enterprise",
+      "payg",
     );
-    // 命中两个编程订阅版本，选中第一个
+    // 命中两个按量付费版本，选中第一个
     expect(
       within(host).getByText("providerPreset.matchedVersions"),
     ).toBeInTheDocument();
-    await user.click(
-      within(host).getByRole("button", {
-        name: "providerPreset.family.tencent",
-      }),
-    );
-    expect(onPresetChange).toHaveBeenLastCalledWith("tencent-coding");
+    await user.click(within(host).getByRole("button", { name: "OpenCode" }));
+    expect(onPresetChange).toHaveBeenLastCalledWith("oc-payg-cn");
   });
   it("offers the custom config when nothing matches", async () => {
     const user = userEvent.setup();
@@ -733,5 +718,26 @@ describe("ProviderPresetSelector", () => {
       within(host).getByRole("button", { name: "providerPreset.useCustom" }),
     );
     await waitFor(() => expect(onPresetChange).toHaveBeenCalledWith("custom"));
+  });
+  it("renders agy presets cleanly with only official and custom entries", async () => {
+    const onPresetChange = vi.fn();
+    expect(agyProviderPresets).toHaveLength(1);
+    render(
+      <TwoSteps
+        appId="agy"
+        onPresetChange={onPresetChange}
+        presetEntries={agyProviderPresets.map((item) => ({
+          id: item.id,
+          preset: item,
+        }))}
+      />,
+    );
+    const host = await screen.findByTestId("host");
+    expect(
+      within(host).getByRole("button", { name: /providerPreset\.custom/ }),
+    ).toBeInTheDocument();
+    expect(
+      within(host).getByRole("button", { name: "Google Official" }),
+    ).toBeInTheDocument();
   });
 });

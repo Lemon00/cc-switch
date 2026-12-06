@@ -17,10 +17,10 @@ describe("isDarkInk", () => {
 });
 describe("adaptSvgToTheme", () => {
   it("keeps near-black details on multi-color icons", () => {
-    const hf = getIcon("huggingface");
-    expect(adaptSvgToTheme(hf)).toBe(hf);
-    const lion = getIcon("lioncc");
-    expect(adaptSvgToTheme(lion)).toBe(lion);
+    const opencode = getIcon("opencode");
+    expect(adaptSvgToTheme(opencode)).toBe(opencode);
+    const multiColor = '<svg><path fill="#FFD21E"/><path fill="#111111"/></svg>';
+    expect(adaptSvgToTheme(multiColor)).toBe(multiColor);
   });
   it("recolors single-ink near-black icons", () => {
     const svg = '<svg><path fill="#000000"/><path stroke="#111"/></svg>';
@@ -29,7 +29,8 @@ describe("adaptSvgToTheme", () => {
     );
   });
   it("leaves saturated reds alone", () => {
-    expect(adaptSvgToTheme(getIcon("huawei"))).toContain("#C7000B");
+    const redSvg = '<svg><path fill="#C7000B"/></svg>';
+    expect(adaptSvgToTheme(redSvg)).toContain("#C7000B");
   });
   it("ignores paints inside masks and clip paths", () => {
     const svg =
@@ -44,22 +45,13 @@ describe("adaptSvgToTheme", () => {
 });
 describe("needsLightBacking", () => {
   it("is false for tile and themable icons, true for raster icons", () => {
-    expect(needsLightBacking("sssaicode")).toBe(false);
+    expect(needsLightBacking("commandcode")).toBe(false);
     expect(needsLightBacking("openai")).toBe(false);
     expect(needsLightBacking("anthropic")).toBe(false);
-    expect(needsLightBacking("atlascloud")).toBe(true);
+    expect(needsLightBacking("huoshan")).toBe(true);
   });
   it("backs multi-color SVGs that keep near-black ink after adaptation", () => {
     // 近黑部分不改色、直接画在透明底上的多色图标，深色卡片上要垫浅色底
-    for (const name of [
-      "opencode",
-      "cubence",
-      "jiekou",
-      "aicoding",
-      "huggingface",
-      "lioncc",
-    ]) {
-      expect(needsLightBacking(name)).toBe(true);
-    }
+    expect(needsLightBacking("opencode")).toBe(true);
   });
 });

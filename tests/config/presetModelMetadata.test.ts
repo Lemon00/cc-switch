@@ -23,26 +23,21 @@ describe("preset model metadata sources", () => {
       expect(source.models.size).toBeGreaterThan(0);
     }
   });
-  it("keeps a partner's own window over the vendor default", () => {
-    // FluxA 转售的百度国际 team 部署：glm-5.2 是 500K，不是原厂的 1M。
+  it("keeps a provider preset's own window over the vendor default", () => {
+    // OpenCode Go 的 glm-5.3 是 1000000，高于/不同于 modelsDev 的默认占位值，预设应优先命中。
     const modelsDev: ModelsDevResponse = {
       zhipuai: {
         api: "https://open.bigmodel.cn/api/paas/v4",
-        models: { "glm-5.2": { limit: { context: 1000000 } } },
-      },
-      openrouter: {
-        models: {
-          "z-ai/glm-5.2": { canonical_model_id: "zhipuai/glm-5.2" },
-        },
+        models: { "glm-5.3": { limit: { context: 1048576 } } },
       },
     };
     expect(
-      resolveModelMetadata("glm-5.2", {
-        baseUrl: "https://api.baiduqianfan.ai/v2/tokenplan/team",
+      resolveModelMetadata("glm-5.3", {
+        baseUrl: "https://opencode.ai/zen/go/v1",
         presets: codexPresetModelSources(),
         modelsDev,
       })?.contextWindow,
-    ).toBe(500000);
+    ).toBe(1000000);
   });
   it("reads OpenCode limits from the preset for the same address", () => {
     expect(
@@ -58,12 +53,7 @@ describe("preset model metadata sources", () => {
   });
   it("caps GPT windows at the subscription window except on API-billed platforms", () => {
     // 这几家按 API 计费，GPT 窗口就是 OpenAI API 的 1.05M；其余（中转多走订阅）一律封顶。
-    const apiBilledHosts = new Set([
-      "openrouter.ai",
-      "ai-gateway.vercel.sh",
-      "api.cloudflare.com",
-      "inference.do-ai.run",
-    ]);
+    const apiBilledHosts = new Set(["openrouter.ai", "api.cloudflare.com"]);
     const windows: [string | null, string, number | undefined][] = [
       ...[codexPresetModelSources, opencodePresetModelSources].flatMap(
         (sources) =>
@@ -100,13 +90,5 @@ describe("preset model metadata sources", () => {
           !(host && apiBilledHosts.has(host)),
       ),
     ).toEqual([]);
-    // 当前保留的预设中，DigitalOcean 使用 API 窗口。
-    expect(
-      new Set(
-        gptWindows
-          .filter(([, , window]) => (window ?? 0) > GPT_CONTEXT_WINDOW_CAP)
-          .map(([host]) => host),
-      ),
-    ).toEqual(new Set(["inference.do-ai.run"]));
   });
 });

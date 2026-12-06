@@ -1,0 +1,20 @@
+{
+  "version": "1.0.4",
+  "items": [
+    {
+      "type": "improve",
+      "zh": "精简五客户端内置供应商预设至核心原厂与主流平台，保留完整自定义接入",
+      "en": "Slim built-in provider presets to core vendors and platforms while keeping full custom setup"
+    },
+    {
+      "type": "improve",
+      "zh": "Antigravity 预设收敛为仅保留官方登录与自定义，减少冗余列表干扰",
+      "en": "Keep only Google Official and custom config presets in Antigravity for a cleaner list"
+    },
+    {
+      "type": "improve",
+      "zh": "清理未使用的供应商图标与冗余移动端/托盘资源，显著缩减安装包体积",
+      "en": "Remove unused provider icons and redundant mobile/tray assets to reduce bundle size"
+    }
+  ]
+}

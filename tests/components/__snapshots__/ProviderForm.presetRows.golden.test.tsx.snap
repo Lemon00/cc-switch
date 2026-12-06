@@ -54,176 +54,151 @@ exports[`ProviderForm 预设新增行金标 > claude > Claude Official 1`] = `
 }
 `;
 
-exports[`ProviderForm 预设新增行金标 > claude > E-FlowCode 1`] = `
+exports[`ProviderForm 预设新增行金标 > claude > Command Code 1`] = `
 {
   "apiKeyLocations": [
     "settingsConfig.env.ANTHROPIC_AUTH_TOKEN",
   ],
   "row": {
-    "icon": "eflowcode",
-    "iconColor": "#000000",
-    "meta": {
-      "apiFormat": "anthropic",
-      "endpointAutoSelect": true,
-    },
-    "name": "E-FlowCode",
-    "notes": "",
-    "presetCategory": "third_party",
-    "presetId": "claude-e-flowcode",
-    "settingsConfig": {
-      "env": {
-        "ANTHROPIC_AUTH_TOKEN": "sk-golden-test",
-        "ANTHROPIC_BASE_URL": "https://e-flowcode.cc",
-        "CLAUDE_CODE_AUTO_MODE_SERVER": "0",
-        "ENABLE_TOOL_SEARCH": "true",
-      },
-    },
-    "websiteUrl": "https://e-flowcode.cc",
-  },
-}
-`;
-
-exports[`ProviderForm 预设新增行金标 > claude > Nvidia 1`] = `
-{
-  "apiKeyLocations": [
-    "settingsConfig.env.ANTHROPIC_AUTH_TOKEN",
-  ],
-  "row": {
-    "icon": "nvidia",
-    "iconColor": "#000000",
+    "icon": "commandcode",
+    "iconColor": "",
     "meta": {
       "apiFormat": "openai_chat",
       "endpointAutoSelect": true,
     },
-    "name": "Nvidia",
+    "name": "Command Code",
     "notes": "",
-    "presetCategory": "aggregator",
-    "presetId": "claude-nvidia",
+    "presetCategory": "third_party",
+    "presetId": "claude-command-code",
     "settingsConfig": {
       "env": {
         "ANTHROPIC_AUTH_TOKEN": "sk-golden-test",
-        "ANTHROPIC_BASE_URL": "https://integrate.api.nvidia.com",
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL": "moonshotai/kimi-k2.6",
-        "ANTHROPIC_DEFAULT_OPUS_MODEL": "moonshotai/kimi-k2.6",
-        "ANTHROPIC_DEFAULT_SONNET_MODEL": "moonshotai/kimi-k2.6",
-        "ANTHROPIC_MODEL": "moonshotai/kimi-k2.6",
+        "ANTHROPIC_BASE_URL": "https://api.commandcode.ai/provider",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek/deepseek-v4.1-flash[1m]",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": "deepseek/deepseek-v4.1-flash[1m]",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": "deepseek/deepseek-v4.1-flash[1m]",
+        "ANTHROPIC_MODEL": "deepseek/deepseek-v4.1-flash[1m]",
         "CLAUDE_CODE_AUTO_MODE_SERVER": "0",
       },
     },
-    "websiteUrl": "https://build.nvidia.com",
+    "websiteUrl": "https://commandcode.ai",
   },
 }
 `;
 
-exports[`ProviderForm 预设新增行金标 > claude > RelaxyCode 1`] = `
+exports[`ProviderForm 预设新增行金标 > claude > DeepSeek 1`] = `
 {
   "apiKeyLocations": [
     "settingsConfig.env.ANTHROPIC_AUTH_TOKEN",
   ],
   "row": {
-    "icon": "relaxcode",
-    "iconColor": "",
+    "icon": "deepseek",
+    "iconColor": "#1E88E5",
     "meta": {
       "apiFormat": "anthropic",
       "endpointAutoSelect": true,
     },
-    "name": "RelaxyCode",
+    "name": "DeepSeek",
     "notes": "",
-    "presetCategory": "third_party",
-    "presetId": "claude-relaxycode",
+    "presetCategory": "cn_official",
+    "presetId": "claude-deepseek",
     "settingsConfig": {
       "env": {
         "ANTHROPIC_AUTH_TOKEN": "sk-golden-test",
-        "ANTHROPIC_BASE_URL": "https://www.relaxycode.com",
+        "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-flash[1m]",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": "deepseek-flash[1m]",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": "deepseek-flash[1m]",
+        "ANTHROPIC_MODEL": "deepseek-flash[1m]",
         "CLAUDE_CODE_AUTO_MODE_SERVER": "0",
       },
     },
-    "websiteUrl": "https://www.relaxycode.com",
+    "websiteUrl": "https://platform.deepseek.com",
   },
 }
 `;
 
-exports[`ProviderForm 预设新增行金标 > codex > E-FlowCode 1`] = `
+exports[`ProviderForm 预设新增行金标 > claude > OpenRouter 1`] = `
+{
+  "apiKeyLocations": [
+    "settingsConfig.env.ANTHROPIC_AUTH_TOKEN",
+  ],
+  "row": {
+    "icon": "openrouter",
+    "iconColor": "#6566F1",
+    "meta": {
+      "apiFormat": "anthropic",
+      "endpointAutoSelect": true,
+    },
+    "name": "OpenRouter",
+    "notes": "",
+    "presetCategory": "aggregator",
+    "presetId": "claude-openrouter",
+    "settingsConfig": {
+      "env": {
+        "ANTHROPIC_AUTH_TOKEN": "sk-golden-test",
+        "ANTHROPIC_BASE_URL": "https://openrouter.ai/api",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": "anthropic/claude-haiku-5.5",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": "anthropic/claude-opus-5.5",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": "anthropic/claude-sonnet-5.5",
+        "ANTHROPIC_MODEL": "anthropic/claude-sonnet-5.5",
+        "CLAUDE_CODE_AUTO_MODE_SERVER": "0",
+      },
+    },
+    "websiteUrl": "https://openrouter.ai",
+  },
+}
+`;
+
+exports[`ProviderForm 预设新增行金标 > codex > DeepSeek 1`] = `
 {
   "apiKeyLocations": [
     "settingsConfig.auth.OPENAI_API_KEY",
   ],
   "row": {
-    "icon": "eflowcode",
-    "iconColor": "#000000",
+    "icon": "deepseek",
+    "iconColor": "#1E88E5",
     "meta": {
       "apiFormat": "openai_responses",
       "endpointAutoSelect": true,
     },
-    "name": "E-FlowCode",
+    "name": "DeepSeek",
     "notes": "",
-    "presetCategory": "third_party",
-    "presetId": "codex-e-flowcode",
+    "presetCategory": "cn_official",
+    "presetId": "codex-deepseek",
     "settingsConfig": {
       "auth": {
         "OPENAI_API_KEY": "sk-golden-test",
       },
       "config": "model_provider = "custom"
-model = "gpt-6.1-sol"
+model = "deepseek-flash"
 model_reasoning_effort = "high"
 
 [model_providers.custom]
-name = "E-FlowCode"
-base_url = "https://e-flowcode.cc/v1"
-wire_api = "responses"
-requires_openai_auth = true
-model_context_window = 1000000
-model_auto_compact_token_limit = 9000000",
-    },
-    "websiteUrl": "https://e-flowcode.cc",
-  },
-}
-`;
-
-exports[`ProviderForm 预设新增行金标 > codex > Nvidia 1`] = `
-{
-  "apiKeyLocations": [
-    "settingsConfig.auth.OPENAI_API_KEY",
-  ],
-  "row": {
-    "icon": "nvidia",
-    "iconColor": "#000000",
-    "meta": {
-      "apiFormat": "openai_chat",
-      "endpointAutoSelect": true,
-    },
-    "name": "Nvidia",
-    "notes": "",
-    "presetCategory": "aggregator",
-    "presetId": "codex-nvidia",
-    "settingsConfig": {
-      "auth": {
-        "OPENAI_API_KEY": "sk-golden-test",
-      },
-      "config": "model_provider = "custom"
-model = "moonshotai/kimi-k2.6"
-model_reasoning_effort = "high"
-
-[model_providers.custom]
-name = "nvidia"
-base_url = "https://integrate.api.nvidia.com/v1"
+name = "deepseek"
+base_url = "https://api.deepseek.com"
 wire_api = "responses"
 requires_openai_auth = true",
       "modelCatalog": {
         "models": [
           {
-            "contextWindow": 262144,
-            "displayName": "Kimi K2.6",
+            "contextWindow": 1048576,
+            "displayName": "DeepSeek V4.1 Flash",
             "inputModalities": [
               "text",
               "image",
             ],
-            "model": "moonshotai/kimi-k2.6",
+            "model": "deepseek-flash",
+            "reasoningLevels": [
+              "low",
+              "high",
+              "max",
+            ],
           },
         ],
       },
     },
-    "websiteUrl": "https://build.nvidia.com",
+    "websiteUrl": "https://platform.deepseek.com",
   },
 }
 `;
@@ -246,6 +221,109 @@ exports[`ProviderForm 预设新增行金标 > codex > OpenAI Official 1`] = `
       "config": "",
     },
     "websiteUrl": "https://chatgpt.com/codex",
+  },
+}
+`;
+
+exports[`ProviderForm 预设新增行金标 > codex > OpenCode Go 1`] = `
+{
+  "apiKeyLocations": [
+    "settingsConfig.auth.OPENAI_API_KEY",
+  ],
+  "row": {
+    "icon": "opencode",
+    "iconColor": "#211E1E",
+    "meta": {
+      "apiFormat": "openai_chat",
+      "codexChatReasoning": {
+        "effortParam": "reasoning_effort",
+        "effortValueMode": "zen",
+        "outputFormat": "reasoning_content",
+        "supportsEffort": true,
+        "supportsThinking": true,
+        "thinkingParam": "none",
+      },
+      "endpointAutoSelect": true,
+    },
+    "name": "OpenCode Go",
+    "notes": "",
+    "presetCategory": "third_party",
+    "presetId": "codex-opencode-go",
+    "settingsConfig": {
+      "auth": {
+        "OPENAI_API_KEY": "sk-golden-test",
+      },
+      "config": "model_provider = "custom"
+model = "glm-5.3"
+model_reasoning_effort = "high"
+
+[model_providers.custom]
+name = "opencode_go"
+base_url = "https://opencode.ai/zen/go/v1"
+wire_api = "responses"
+requires_openai_auth = true",
+      "modelCatalog": {
+        "models": [
+          {
+            "contextWindow": 1000000,
+            "defaultReasoningLevel": "high",
+            "displayName": "GLM 5.3",
+            "inputModalities": [
+              "text",
+            ],
+            "model": "glm-5.3",
+            "reasoningLevels": [
+              "low",
+              "high",
+              "max",
+            ],
+          },
+          {
+            "contextWindow": 1000000,
+            "defaultReasoningLevel": "high",
+            "displayName": "GLM 5.3 Flash",
+            "inputModalities": [
+              "text",
+              "image",
+            ],
+            "model": "glm-5.3-flash",
+            "reasoningLevels": [
+              "low",
+              "high",
+              "max",
+            ],
+          },
+          {
+            "contextWindow": 1048576,
+            "displayName": "Kimi K3.1 Pro",
+            "inputModalities": [
+              "text",
+              "image",
+            ],
+            "model": "kimi-k3.1-pro",
+            "reasoningLevels": [
+              "max",
+            ],
+          },
+          {
+            "contextWindow": 1048576,
+            "displayName": "DeepSeek V4.1 Flash",
+            "model": "deepseek-v4.1-flash",
+            "reasoningLevels": [
+              "low",
+              "high",
+              "max",
+            ],
+          },
+          {
+            "contextWindow": 1048576,
+            "displayName": "MiMo V2.6 Pro",
+            "model": "mimo-v2.6-pro",
+          },
+        ],
+      },
+    },
+    "websiteUrl": "https://opencode.ai/go",
   },
 }
 `;

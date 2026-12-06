@@ -12,27 +12,6 @@ const expectedChatPresets = new Map<
     contextWindows: Record<string, number>;
   }
 >([
-  // 火山 Agent Plan / Coding Plan 与 BytePlus 国际站（coding/v3）、智谱 GLM、
-  [
-    "Baidu Qianfan Coding Plan",
-    {
-      baseUrl: "https://qianfan.baidubce.com/v2/coding",
-      contextWindows: { "qianfan-code-latest": 131072 },
-    },
-  ],
-  [
-    "Baidu Qianfan Token Plan",
-    {
-      baseUrl: "https://qianfan.baidubce.com/v2/tokenplan/personal",
-      contextWindows: {
-        "deepseek-v4-flash": 1048576,
-        "deepseek-v4-flash-0731": 1048576,
-        "glm-5.2": 1048576,
-        "glm-5.1": 198000,
-        "kimi-k2.6": 262144,
-      },
-    },
-  ],
   [
     "StepFun",
     {
@@ -56,20 +35,6 @@ const expectedChatPresets = new Map<
     },
   ],
   [
-    "ModelScope",
-    {
-      baseUrl: "https://api-inference.modelscope.cn/v1",
-      contextWindows: { "ZhipuAI/GLM-5.2": 200000 },
-    },
-  ],
-  [
-    "BaiLing",
-    {
-      baseUrl: "https://api.ant-ling.com/v1",
-      contextWindows: { "Ling-2.6-1T": 262144 },
-    },
-  ],
-  [
     "SiliconFlow",
     {
       baseUrl: "https://api.siliconflow.cn/v1",
@@ -84,24 +49,10 @@ const expectedChatPresets = new Map<
     },
   ],
   [
-    "AtlasCloud",
-    {
-      baseUrl: "https://api.atlascloud.ai/v1",
-      contextWindows: { "zai-org/glm-5.3": 1048576 },
-    },
-  ],
-  [
     "Novita AI",
     {
       baseUrl: "https://api.novita.ai/openai/v1",
       contextWindows: { "zai-org/glm-5.3": 1048576 },
-    },
-  ],
-  [
-    "Nvidia",
-    {
-      baseUrl: "https://integrate.api.nvidia.com/v1",
-      contextWindows: { "moonshotai/kimi-k2.6": 262144 },
     },
   ],
   [
@@ -122,12 +73,6 @@ describe("Codex Chat provider presets", () => {
   it.each([
     ["StepFun API", "https://api.stepfun.com/v1", "step-3.7-flash"],
     ["StepFun API en", "https://api.stepfun.ai/v1", "step-3.7-flash"],
-    ["Baidu Qianfan", "https://qianfan.baidubce.com/v2", "deepseek-v4-flash"],
-    [
-      "Astron Coding Plan",
-      "https://maas-coding-api.cn-huabei-1.xf-yun.com/v1",
-      "astron-code-latest",
-    ],
   ])(
     "connects %s to its native Responses endpoint",
     (name, baseUrl, modelId) => {
@@ -206,11 +151,9 @@ describe("Codex Chat provider presets", () => {
       }
     >([
       // 官方 Codex 文档确认 Agent Plan /api/plan/v3 与 Coding Plan
-      // /api/coding/v3 均支持 Responses API；BytePlus 国际站 coding/v3
-      // 同（docs.byteplus.com/en/docs/ModelArk/2556056，2026-08-15 核实）
+      // /api/coding/v3 均支持 Responses API
       ["火山 Agent Plan", { contextWindows: { "ark-code-latest": 256000 } }],
       ["火山 Coding Plan", { contextWindows: { "ark-code-latest": 256000 } }],
-      ["BytePlus", { contextWindows: { "ark-code-latest": 256000 } }],
       [
         "Volcengine Doubao",
         { contextWindows: { "doubao-seed-2-1-pro-260915": 262144 } },
@@ -225,17 +168,6 @@ describe("Codex Chat provider presets", () => {
           },
         },
       ],
-      // 腾讯 TokenHub 官方 Codex 文档确认 hy3 原生 Responses（2026-07-14）
-      [
-        "Tencent Hunyuan",
-        {
-          contextWindows: {
-            hy3: 256000,
-            "hy3-preview": 256000,
-            "hy4-preview": 960000,
-          },
-        },
-      ],
       // DeepSeek 官方 Codex 文档的 V4.1 Flash 使用 deepseek-flash；
       // catalog 由后端按 deepseek.com host 镜像官方 models.json 生成
       [
@@ -246,7 +178,6 @@ describe("Codex Chat provider presets", () => {
           },
         },
       ],
-      ["Longcat", { contextWindows: { "LongCat-2.0": 1048576 } }],
       [
         "MiniMax",
         {

@@ -5,17 +5,18 @@ import { hasIcon, isTileIcon } from "@/icons/extracted";
 import { iconMetadata } from "@/icons/extracted/metadata";
 describe("ProviderIconBox", () => {
   it("lets icons with their own solid background fill the box", () => {
-    const { container } = render(<ProviderIconBox icon="88api" name="88API" />);
+    const { container } = render(
+      <ProviderIconBox icon="commandcode" name="Command Code" />,
+    );
     const box = container.firstElementChild as HTMLElement;
-    const img = box.querySelector("img") as HTMLImageElement;
+    const glyph = box.firstElementChild as HTMLElement;
     expect(box.className).not.toContain("border-border");
-    expect(img.style.width).toBe("32px");
-    expect(img.className).toContain("object-cover");
-    expect(img.className).not.toContain("object-contain");
+    expect(glyph.style.width).toBe("32px");
+    expect(glyph.className).toContain("object-cover");
   });
   it("keeps transparent logos small and centered inside a bordered box", () => {
     const { container } = render(
-      <ProviderIconBox icon="dmxapi" name="DMXAPI" />,
+      <ProviderIconBox icon="huoshan" name="Volcengine" />,
     );
     const box = container.firstElementChild as HTMLElement;
     const img = box.querySelector("img") as HTMLImageElement;
