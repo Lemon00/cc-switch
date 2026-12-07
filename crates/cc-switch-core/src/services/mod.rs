@@ -4,16 +4,23 @@ pub mod agy_models;
 pub mod auto_sync;
 pub mod claude_account;
 pub mod codex_oauth_models;
+pub mod configuration_plan;
+pub mod diagnostics;
 pub mod exchange_rates;
 pub mod failover;
 pub mod mcp;
 pub mod model_pricing;
+pub mod model_profiles;
 pub mod models_dev;
 pub mod omo;
 pub mod profile;
 pub mod prompt;
 pub mod provider;
 pub mod proxy;
+pub mod recovery;
+#[cfg(test)]
+mod reliability_tests;
+pub mod routing_policy;
 pub mod s3_auto_sync;
 pub mod session_common;
 #[cfg(feature = "session-monitor")]

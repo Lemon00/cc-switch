@@ -65,6 +65,9 @@ fn anthropic_image_to_responses_part(block: &Value) -> Option<Value> {
 }
 
 fn anthropic_document_to_responses_part(block: &Value) -> Option<Value> {
+    if let Some(text) = super::transform::plain_text_document(block) {
+        return Some(json!({"type": "input_text", "text": text}));
+    }
     let source = block.get("source")?;
     let filename = block
         .get("title")

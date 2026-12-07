@@ -195,6 +195,7 @@ impl Database {
                 [cutoff],
             )?;
             conn.execute("DELETE FROM proxy_request_traces WHERE request_id NOT IN (SELECT request_id FROM proxy_request_logs) AND client_request_id NOT IN (SELECT client_request_id FROM proxy_attempt_logs)", [])?;
+            conn.execute("DELETE FROM proxy_routing_decisions WHERE created_at < ?1 AND client_request_id NOT IN (SELECT client_request_id FROM proxy_request_traces) AND client_request_id NOT IN (SELECT client_request_id FROM proxy_attempt_logs)", [cutoff])?;
         }
         Ok(deleted)
     }

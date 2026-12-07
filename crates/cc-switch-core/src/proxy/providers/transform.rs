@@ -18,6 +18,23 @@ use std::borrow::Cow;
 
 const ANTHROPIC_BILLING_HEADER_PREFIX: &str = "x-anthropic-billing-header:";
 
+pub(super) fn plain_text_document(block: &Value) -> Option<String> {
+    let source = block.get("source")?;
+    if source.get("type").and_then(Value::as_str) != Some("text") {
+        return None;
+    }
+    let text = source.get("data")?.as_str()?;
+    let title = block
+        .get("title")
+        .or_else(|| block.get("filename"))
+        .and_then(Value::as_str)
+        .filter(|title| !title.is_empty());
+    Some(match title {
+        Some(title) => format!("{title}\n\n{text}"),
+        None => text.to_string(),
+    })
+}
+
 /// Strip only a leading Claude Code attribution line from system text.
 ///
 /// Claude Code can send dynamic `x-anthropic-billing-header` metadata at the
@@ -429,6 +446,11 @@ fn convert_message_to_openai(
             let block_type = block.get("type").and_then(|t| t.as_str()).unwrap_or("");
 
             match block_type {
+                "document" => {
+                    if let Some(text) = plain_text_document(block) {
+                        content_parts.push(json!({"type": "text", "text": text}));
+                    }
+                }
                 "text" => {
                     if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
                         content_parts.push(json!({"type": "text", "text": text}));

@@ -103,6 +103,13 @@ pub fn local_direct_pointer(app: &AppType) -> Option<String> {
     crate::settings::get_current_provider(app)
 }
 
+/// Raw database direct pointer for diagnostics and configuration fingerprints.
+/// Unlike `provider_for`, this does not repair dangling device settings or
+/// substitute a live proxy route.
+pub fn stored_direct_pointer(db: &Database, app: &AppType) -> Result<Option<String>, AppError> {
+    db.get_current_provider(app)
+}
+
 pub fn is_referenced(db: &Database, app: &AppType, id: &str) -> Result<bool, AppError> {
     if provider_for(db, app, Purpose::Direct)?.as_deref() == Some(id) {
         return Ok(true);

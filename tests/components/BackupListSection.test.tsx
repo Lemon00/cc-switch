@@ -5,31 +5,31 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { BackupListSection } from "@/components/settings/BackupListSection";
+import i18n from "i18next";
+import en from "@/i18n/locales/en.json";
 const mocks = vi.hoisted(() => ({
+  previewRestore: vi.fn(),
   restore: vi.fn(),
-  success: vi.fn(),
-  warning: vi.fn(),
-  error: vi.fn(),
   loadError: null as Error | null,
   refetch: vi.fn(),
 }));
-vi.mock("@/lib/toast", () => ({ toast: mocks }));
+vi.mock("@/lib/api/reliability", () => ({ reliabilityApi: mocks }));
 vi.mock("@/hooks/useBackupManager", () => ({
   useBackupManager: () => ({
     backups: [
       {
         filename: "selected.db",
         sizeBytes: 20,
-        createdAt: "2026-11-23T00:00:00Z",
+        createdAt: "2026-12-07T00:00:00Z",
       },
     ],
     isLoading: false,
     isError: !!mocks.loadError,
     error: mocks.loadError,
     refetch: mocks.refetch,
-    restore: mocks.restore,
     create: vi.fn(),
     rename: vi.fn(),
     remove: vi.fn(),
@@ -37,52 +37,116 @@ vi.mock("@/hooks/useBackupManager", () => ({
 }));
 vi.mock("@/components/settings/BackupStorageSection", () => ({
   BackupStorageSection: () => null,
-  formatBytes: (bytes: number) => String(bytes),
+  formatBytes: String,
 }));
-describe("BackupListSection restore result", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    mocks.loadError = null;
+
+const plan = {
+  schemaVersion: 1,
+  revision: "state",
+  backup: {
+    filename: "selected.db",
+    fingerprint: "file",
+    providers: 2,
+    mcpServers: 1,
+    prompts: 3,
+  },
+  effects: ["Current database will be backed up before replacement"],
+};
+function setup() {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
   });
-  it("shows list failures and provides a retry instead of reporting an empty list", () => {
-    mocks.loadError = new Error("Cannot read backup directory");
-    render(<BackupListSection onSettingsChange={vi.fn()} />);
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "Cannot read backup directory",
+  client.setQueryData(["providers", "claude"], "old-provider");
+  render(
+    <QueryClientProvider client={client}>
+      <BackupListSection onSettingsChange={vi.fn()} />
+    </QueryClientProvider>,
+  );
+  return client;
+}
+
+describe("BackupListSection restore flow", () => {
+  beforeEach(async () => {
+    i18n.addResourceBundle(
+      "en",
+      "translation",
+      { reliability: en.reliability, common: { retry: "Retry" } },
+      true,
+      true,
     );
-    fireEvent.click(within(screen.getByRole("alert")).getByRole("button"));
-    expect(mocks.refetch).toHaveBeenCalledOnce();
-    expect(screen.queryByText("No backups yet")).toBeNull();
+    await i18n.changeLanguage("en");
+    vi.resetAllMocks();
+    mocks.loadError = null;
+    mocks.previewRestore.mockResolvedValue(plan);
   });
-  it.each([undefined, "Database restored, but Prompt projection failed"])(
-    "shows the correct outcome when warning is %s",
-    async (warning) => {
-      mocks.restore.mockResolvedValue({ backupId: "safety.db", warning });
-      render(<BackupListSection onSettingsChange={vi.fn()} />);
+  it("keeps list failures visible and offers retry", () => {
+    mocks.loadError = new Error("Cannot read backup directory");
+    setup();
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent(mocks.loadError.message);
+    fireEvent.click(within(alert).getByRole("button"));
+    expect(mocks.refetch).toHaveBeenCalledOnce();
+  });
+  it.each(["succeeded", "partial", "conflict"])(
+    "previews first and retains the %s report while discarding stale query data",
+    async (status) => {
+      mocks.restore.mockResolvedValue({
+        schemaVersion: 1,
+        status,
+        safetyBackup: "safety.db",
+        recoveryAvailable: false,
+        steps: [
+          {
+            resource: "prompts",
+            status: status === "partial" ? "failed" : "completed",
+            detail: status === "partial" ? "Projection failed" : null,
+          },
+        ],
+      });
+      const client = setup();
       fireEvent.click(screen.getByRole("button", { name: "Restore" }));
-      const dialog = screen.getByRole("dialog");
-      fireEvent.click(
-        within(dialog).getByRole("button", {
-          name: "Restore",
-        }),
+      await screen.findByText(plan.effects[0]);
+      expect(mocks.restore).not.toHaveBeenCalled();
+      const apply = screen.getByRole("button", { name: "Restore backup" });
+      fireEvent.click(apply);
+      fireEvent.click(apply);
+      await waitFor(() => expect(mocks.restore).toHaveBeenCalledWith(plan));
+      expect(mocks.restore).toHaveBeenCalledTimes(1);
+      await waitFor(() =>
+        expect(screen.getByRole("status")).toHaveTextContent("safety.db"),
       );
       await waitFor(() =>
-        expect(mocks.restore).toHaveBeenCalledWith("selected.db"),
+        expect(client.getQueryData(["providers", "claude"])).toBeUndefined(),
       );
-      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-      if (warning) {
-        expect(mocks.warning).toHaveBeenCalledWith(warning, expect.any(Object));
-        expect(mocks.success).not.toHaveBeenCalled();
-      } else {
-        expect(mocks.success).toHaveBeenCalledWith(
-          "Restore successful! Safety backup created",
-          expect.objectContaining({
-            description: expect.stringContaining("safety.db"),
-          }),
+      if (status === "partial")
+        expect(screen.getByRole("status")).toHaveTextContent(
+          "Projection failed",
         );
-        expect(mocks.warning).not.toHaveBeenCalled();
-      }
-      expect(mocks.error).not.toHaveBeenCalled();
+      if (status !== "succeeded")
+        expect(
+          screen.getByRole("button", { name: "Preview again" }),
+        ).toBeEnabled();
+      expect(
+        screen.queryByRole("button", { name: "Restore backup" }),
+      ).toBeNull();
     },
   );
+  it("requires a fresh preview after a transport failure", async () => {
+    mocks.restore.mockRejectedValue(new Error("Connection lost"));
+    setup();
+    fireEvent.click(screen.getByRole("button", { name: "Restore" }));
+    await screen.findByText(plan.effects[0]);
+    fireEvent.click(screen.getByRole("button", { name: "Restore backup" }));
+    await screen.findByText("Connection lost");
+    expect(
+      screen.getByRole("button", { name: "Restore backup" }),
+    ).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Preview again" }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Restore backup" }),
+      ).toBeEnabled(),
+    );
+    expect(mocks.previewRestore).toHaveBeenCalledTimes(2);
+  });
 });

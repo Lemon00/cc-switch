@@ -594,6 +594,9 @@ impl RequestForwarder {
     /// 不计入熔断的失败（客户端错误、整流后仍被拒）：不记熔断器，这个请求记为失败。
     /// 占用的 HalfOpen 名额随这次尝试的 guard 归还。
     async fn finish_neutral_failure(&self, error: ProxyError, provider: &Provider) -> ForwardError {
+        if let Some(trace) = &self.trace {
+            trace.stop_routing("non_retryable_error");
+        }
         if self.routing_state_enabled() {
             self.record_failed_request(error.to_string()).await;
         }
@@ -728,6 +731,9 @@ impl RequestForwarder {
             // 上限检查：尊重用户在 AppProxyConfig.max_retries 上配置的「重试次数」。
             // 放在熔断器 allow 检查之前，避免在已经超限时还占用 HalfOpen 探测名额。
             if attempted_providers >= self.max_attempts {
+                if let Some(trace) = &self.trace {
+                    trace.stop_routing("retry_limit");
+                }
                 log::warn!(
                     "[{app_type_str}] 已达最大尝试次数上限 ({}/{}), 停止故障转移",
                     attempted_providers,
@@ -749,6 +755,9 @@ impl RequestForwarder {
             };
 
             if permit.as_ref().is_some_and(|permit| !permit.allowed) {
+                if let Some(trace) = &self.trace {
+                    trace.skip_provider(&provider.id);
+                }
                 // 熔断器没放行（Open 未到恢复时间，或 HalfOpen 的探测名额被占用）：
                 // 这家没有发出请求，留一行日志，和「试了但失败」区分开。
                 log::info!(
@@ -1257,6 +1266,9 @@ impl RequestForwarder {
         }
 
         if attempted_providers == 0 {
+            if let Some(trace) = &self.trace {
+                trace.stop_routing("no_eligible_provider");
+            }
             // providers 列表非空，但全部被熔断器拒绝（典型：HalfOpen 探测名额被占用）
             self.record_failed_request("所有供应商暂时不可用（熔断器限制）".to_string())
                 .await;
@@ -1268,6 +1280,9 @@ impl RequestForwarder {
         }
 
         // 所有供应商都失败了
+        if let Some(trace) = &self.trace {
+            trace.stop_routing("candidates_exhausted");
+        }
         self.record_failed_request("所有供应商都失败".to_string())
             .await;
 
@@ -1342,6 +1357,15 @@ impl RequestForwarder {
     ) -> Result<(ProxyResponse, Option<String>, Option<String>), ProxyError> {
         let started = std::time::Instant::now();
         let number = self.trace.as_ref().map(|trace| trace.next_attempt());
+        let mut cancellation = self.trace.as_ref().zip(number).map(|(trace, number)| {
+            trace.cancellation(
+                number,
+                attempt.app_type.as_str(),
+                &attempt.provider.id,
+                body["model"].as_str().unwrap_or("unknown"),
+                body["stream"].as_bool().unwrap_or(false),
+            )
+        });
         let result = self
             .forward_attempt(
                 attempt,
@@ -1350,6 +1374,9 @@ impl RequestForwarder {
                 omit_optional_param,
             )
             .await;
+        if let Some(guard) = &mut cancellation {
+            guard.disarm();
+        }
         if let (Some(trace), Some(number)) = (&self.trace, number) {
             let status = match &result {
                 Ok((response, _, _)) => response.status().as_u16(),
@@ -7208,6 +7235,98 @@ mod tests {
             forwarder(4, "route")
                 .stack_request(true)
                 .failover_chain(false)
+        }
+
+        #[tokio::test]
+        async fn policy_failover_persists_decision_and_binds_successful_fallback() {
+            use crate::database::usage::LogFilters;
+            use crate::services::routing_policy::{RoutingPolicy, Strategy};
+            for status in [401, 429] {
+                let db = Arc::new(Database::memory().unwrap());
+                let first = upstream(vec![error(status, "unavailable")]).await;
+                let second = upstream(vec![ok()]).await;
+                let pool = vec![provider("a", &first), provider("b", &second)];
+                for row in &pool {
+                    db.save_provider(&AppType::Claude, row).unwrap();
+                }
+                crate::services::routing_policy::save(
+                    &db,
+                    &AppType::Claude,
+                    &RoutingPolicy {
+                        strategy: Strategy::Priority,
+                        session_affinity: true,
+                        priority: vec!["a".into(), "b".into()],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let router = Arc::new(ProviderRouter::new(db.clone()));
+                let selection = router
+                    .select_model_pool_explained(
+                        &AppType::Claude,
+                        "group/m",
+                        pool.clone(),
+                        Some("private-session"),
+                    )
+                    .await
+                    .unwrap();
+                let trace = crate::proxy::request_trace::RequestTrace::new(db.clone(), true);
+                trace.set_routing(selection.decision, selection.binding);
+                let mut fwd = forwarder(2, "a")
+                    .stack_request(true)
+                    .failover_chain(true)
+                    .with_trace(trace.clone());
+                fwd.router = router.clone();
+                let result = send(&fwd, selection.providers, plain_body())
+                    .await
+                    .map_err(|e| e.error)
+                    .unwrap();
+                assert_eq!(result.provider.id, "b");
+                result.response.bytes_with_limit(1024 * 1024).await.unwrap();
+                trace.finish_attempt().await;
+                let logs = db
+                    .get_request_logs(
+                        &LogFilters {
+                            attempts: true,
+                            ..Default::default()
+                        },
+                        0,
+                        10,
+                    )
+                    .unwrap();
+                assert_eq!(logs.total, 2);
+                let detail = db
+                    .get_request_detail(&logs.data[0].request_id)
+                    .unwrap()
+                    .unwrap();
+                let decision = detail.routing_decision.unwrap();
+                assert_eq!(decision.order, ["a", "b"]);
+                assert_eq!(decision.selected_provider.as_deref(), Some("b"));
+                assert_eq!(decision.stop_reason.as_deref(), Some("response_completed"));
+                assert!(!serde_json::to_string(&decision)
+                    .unwrap()
+                    .contains("private-session"));
+                let next = router
+                    .select_model_pool_explained(
+                        &AppType::Claude,
+                        "group/m",
+                        pool,
+                        Some("private-session"),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(next.decision.affinity, "hit");
+                assert_eq!(next.providers[0].id, "b");
+                assert_eq!(
+                    db.get_usage_summary(None, None, None, None, None)
+                        .unwrap()
+                        .total_requests,
+                    0
+                );
+                for up in [&first, &second] {
+                    assert_eq!(up.requests.lock().await[0]["model"], "claude-sonnet-4-5");
+                }
+            }
         }
 
         #[tokio::test]

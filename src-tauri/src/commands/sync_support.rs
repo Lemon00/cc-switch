@@ -1,8 +1,6 @@
 use serde_json::{json, Value};
 
 use crate::error::AppError;
-use crate::services::{model_pricing, PromptService, ProviderService};
-use crate::settings;
 use crate::store::AppState;
 
 type PostSyncResult = Result<Result<(), AppError>, String>;
@@ -59,37 +57,19 @@ where
 }
 
 pub(crate) fn run_post_import_sync(app_state: &AppState) -> Result<(), AppError> {
-    let mut failures = Vec::new();
-
-    if let Err(error) = super::global_proxy::reload_proxy_from_database(&app_state.db) {
-        failures.push(format!("outbound proxy: {error}"));
-    }
-
-    if let Err(error) = ProviderService::sync_current_to_live(app_state) {
-        failures.push(format!("live configuration: {error}"));
-    }
-    if let Err(error) = PromptService::sync_all_to_live(app_state) {
-        failures.push(format!("prompts: {error}"));
-    }
-    if let Err(error) = model_pricing::sync_local_model_pricing(&app_state.db) {
-        failures.push(format!("model pricing: {error}"));
-    }
-    if let Err(error) = settings::reload_settings() {
-        failures.push(format!("settings cache: {error}"));
-    }
-
-    match app_state.db.get_log_config() {
-        Ok(log_config) => log::set_max_level(log_config.to_level_filter()),
-        Err(error) => {
-            log::set_max_level(log::LevelFilter::Info);
-            failures.push(format!("runtime log level: {error}"));
-        }
-    }
-    app_state.usage_cache.invalidate_all();
-
-    if failures.is_empty() {
+    let report = cc_switch_core::services::recovery::project_after_restore(app_state);
+    if report.succeeded() {
         Ok(())
     } else {
+        let failures: Vec<_> = report
+            .steps
+            .iter()
+            .filter_map(|step| {
+                step.detail
+                    .as_ref()
+                    .map(|detail| format!("{}: {detail}", step.resource))
+            })
+            .collect();
         Err(AppError::Message(format!(
             "部分导入后同步失败: {}",
             failures.join("; ")

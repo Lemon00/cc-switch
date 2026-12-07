@@ -83,6 +83,7 @@ pub(super) struct Data {
     pub logs: Option<PaginatedLogs>,
     pub proxy: String,
     pub outbound_proxy: Option<bool>,
+    pub backups: Vec<cc_switch_core::database::backup::BackupEntry>,
     pub mode: Option<cc_switch_core::mode::controller::AppModeView>,
     pub stack: Option<cc_switch_core::mode::stack::StackView>,
     pub warnings: Vec<String>,
@@ -182,6 +183,11 @@ impl Data {
             );
         }
         if page == Page::Config {
+            load!(
+                backups,
+                "数据库备份",
+                cc_switch_core::database::Database::list_backups()
+            );
             load!(
                 outbound_proxy,
                 "出站代理",

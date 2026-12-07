@@ -35,7 +35,7 @@ impl Field {
         }
     }
 
-    fn toggle(label: &str, enabled: bool) -> Self {
+    pub(super) fn toggle(label: &str, enabled: bool) -> Self {
         Self {
             toggle: true,
             ..Self::text(label, enabled.to_string())
@@ -61,6 +61,11 @@ pub(super) enum Kind {
     Listener(cc_switch_core::proxy_config::GlobalProxyConfig),
     ProxyParameters(cc_switch_core::proxy_config::AppProxyConfig),
     Outbound(Option<String>),
+    RoutingPolicy(
+        AppType,
+        cc_switch_core::services::routing_policy::PolicyView,
+    ),
+    FailoverOrder(AppType),
 }
 
 #[derive(Clone)]
@@ -311,7 +316,11 @@ impl Form {
                     .map_err(|e| e.to_string())?;
             }
             Kind::Zip => return Err("ZIP 安装需要指定应用".into()),
-            Kind::Listener(_) | Kind::ProxyParameters(_) | Kind::Outbound(_) => {
+            Kind::Listener(_)
+            | Kind::ProxyParameters(_)
+            | Kind::Outbound(_)
+            | Kind::RoutingPolicy(..)
+            | Kind::FailoverOrder(_) => {
                 return super::proxy::save(self, state);
             }
         }

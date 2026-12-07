@@ -18,6 +18,8 @@ pub(super) enum Intent {
     Sync,
     Update,
     Backup,
+    Diagnose,
+    RestoreBackup,
     StartProxy,
     StopProxy,
     PreviousPage,
@@ -36,6 +38,12 @@ pub(super) enum Intent {
     AdoptCatalog,
     CheckProvider,
     FetchModels,
+    RoutingPolicy,
+    FailoverStatus,
+    ToggleFailover,
+    ToggleFailoverMember,
+    FailoverOrder,
+    ModelProfiles,
 }
 
 pub(super) struct Binding {
@@ -61,6 +69,7 @@ pub(super) fn bindings(page: Page, app: &AppType) -> Vec<Binding> {
             add(KeyCode::Char('p'), "p", "供应商", Providers);
         }
         Page::Providers => {
+            add(KeyCode::Char('v'), "v", "模型能力档案", ModelProfiles);
             add(
                 KeyCode::Enter,
                 "Enter",
@@ -74,6 +83,13 @@ pub(super) fn bindings(page: Page, app: &AppType) -> Vec<Binding> {
                 Activate,
             );
             if app.supports_stack() {
+                add(
+                    KeyCode::Char('f'),
+                    "f",
+                    "加入/移出故障转移",
+                    ToggleFailoverMember,
+                );
+                add(KeyCode::Char('h'), "h", "队列与健康状态", FailoverStatus);
                 add(KeyCode::Char('g'), "g", "聚合成员", Aggregation);
                 add(KeyCode::Char('A'), "A", "聚合模式", AggregateMode);
                 add(KeyCode::Char('T'), "T", "路由模式", RouteMode);
@@ -115,12 +131,16 @@ pub(super) fn bindings(page: Page, app: &AppType) -> Vec<Binding> {
             add(KeyCode::Char('f'), "f", "发现技能", Discover);
         }
         Page::Proxy if app.supports_local_proxy() => {
+            add(KeyCode::Char('f'), "f", "队列与健康状态", FailoverStatus);
+            add(KeyCode::Char('F'), "F", "启停故障转移", ToggleFailover);
+            add(KeyCode::Char('o'), "o", "队列排序", FailoverOrder);
             add(KeyCode::Char('e'), "e", "监听配置", ProxyListener);
             add(KeyCode::Char('p'), "p", "请求参数", ProxyParameters);
             add(KeyCode::Char('s'), "s", "启动服务", StartProxy);
             add(KeyCode::Char('x'), "x", "停止服务", StopProxy);
         }
         Page::Aggregation if app.supports_stack() => {
+            add(KeyCode::Char('p'), "p", "聚合选路策略", RoutingPolicy);
             add(KeyCode::Char(' '), "Space", "加入/移出", ToggleMember);
             add(KeyCode::Enter, "Enter", "设为聚合默认", Activate);
             add(KeyCode::Char('a'), "a", "聚合模式", AggregateMode);
@@ -141,6 +161,8 @@ pub(super) fn bindings(page: Page, app: &AppType) -> Vec<Binding> {
         Page::Config => {
             add(KeyCode::Char('o'), "o", "出站代理地址", OutboundProxy);
             add(KeyCode::Char('b'), "b", "创建备份", Backup);
+            add(KeyCode::Char('d'), "d", "本地诊断", Diagnose);
+            add(KeyCode::Enter, "Enter", "预览并恢复所选备份", RestoreBackup);
         }
         _ => {}
     }

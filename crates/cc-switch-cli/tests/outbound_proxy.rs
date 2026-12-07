@@ -171,7 +171,7 @@ impl OutboundProxy {
                             .unwrap();
                         let request = read_http(&mut stream).unwrap();
                         let body = json!({"id":"resp_outbound_fixture", "object":"response",
-                            "status":"completed", "model":"fixture", "output":[],
+                            "status":"completed", "model":"fixture", "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}],
                             "usage":{"input_tokens":12,"output_tokens":5,"total_tokens":17}})
                         .to_string();
                         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
@@ -233,6 +233,30 @@ fn cli_loads_saved_outbound_proxy_before_starting_daemon() {
         None,
     );
     db.save_provider(&AppType::Codex, &provider).unwrap();
+    // The explicit probe takes the rescue-command entry, before ordinary
+    // startup. Verify it still loads the saved proxy and keeps stdout JSON.
+    let probe = fixture
+        .cli(&[
+            "models",
+            "verify",
+            "outbound-fixture",
+            "fixture",
+            "--yes",
+            "--json",
+        ])
+        .unwrap();
+    let probe: serde_json::Value = serde_json::from_str(&probe).unwrap();
+    assert_eq!(probe["success"], true);
+    let (probe_headers, probe_body) = outbound
+        .received
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert!(probe_headers
+        .starts_with("POST http://cli-outbound-fixture.invalid/v1/responses HTTP/1.1\r\n"));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&probe_body).unwrap()["model"],
+        "fixture"
+    );
     fixture
         .cli(&["provider", "switch", "outbound-fixture"])
         .unwrap();

@@ -982,6 +982,10 @@ fn convert_message_content_to_parts(
                 }));
             }
             "document" => {
+                if let Some(text) = super::transform::plain_text_document(block) {
+                    parts.push(json!({"text": text}));
+                    continue;
+                }
                 let source = block.get("source").ok_or_else(|| {
                     ProxyError::TransformError("Gemini document block missing source".to_string())
                 })?;

@@ -193,6 +193,40 @@ fn ensure_private_db_file(db_path: &std::path::Path, db_exists: bool) -> Result<
 }
 
 impl Database {
+    pub fn open_read_only() -> Result<Self, AppError> {
+        Self::open_existing_connection(true)
+    }
+
+    pub fn open_existing() -> Result<Self, AppError> {
+        Self::open_existing_connection(false)
+    }
+
+    fn open_existing_connection(read_only: bool) -> Result<Self, AppError> {
+        let path = get_app_config_dir().join("cc-switch.db");
+        let access = if read_only {
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+        } else {
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+        };
+        let conn =
+            Connection::open_with_flags(&path, access | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)
+                .map_err(|error| AppError::Database(error.to_string()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        if Self::get_user_version(&conn)? != SCHEMA_VERSION {
+            return Err(AppError::Database(
+                "Database schema requires migration; read-only inspection will not modify it"
+                    .into(),
+            ));
+        }
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            log_count_cache: Mutex::new(None),
+            route_revisions: Default::default(),
+            change_observer: Arc::new(NoOpDatabaseChangeObserver),
+        })
+    }
+
     pub fn route_revision(&self, app: &crate::app::AppType) -> u64 {
         self.route_revisions[app.clone() as usize].load(std::sync::atomic::Ordering::Acquire)
     }
@@ -203,7 +237,7 @@ impl Database {
 
     /// Called while holding the connection lock after a successful whole-DB replacement.
     /// Requests started against the previous database must not pass the revision gate.
-    fn invalidate_state_after_replacement(&self) {
+    pub fn invalidate_state_after_replacement(&self) {
         for app in crate::app::AppType::all() {
             self.advance_route_revision(&app);
         }

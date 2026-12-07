@@ -37,6 +37,9 @@ pub(super) enum Action {
     UpdateSkill(InstalledSkill),
     DeleteRepo(SkillRepo),
     Backup,
+    Diagnose,
+    PreviewRestore(String),
+    Restore(cc_switch_core::services::recovery::RestorePlan),
     StackMember {
         provider: Provider,
         enabled: bool,
@@ -49,6 +52,10 @@ pub(super) enum Action {
     AdoptCatalog,
     CheckProvider(Provider),
     FetchModels(Provider),
+    FailoverStatus,
+    ModelProfiles(Provider),
+    ToggleFailover,
+    ToggleFailoverMember(Provider),
 }
 
 impl Action {
@@ -74,10 +81,17 @@ impl Action {
             Self::InstallSkill(_) => "下载并安装技能",
             Self::UpdateSkill(_) => "更新技能",
             Self::Backup => "创建数据库备份",
+            Self::Diagnose => "本地只读诊断",
+            Self::PreviewRestore(_) => "预览备份恢复",
+            Self::Restore(_) => "恢复备份",
             Self::StackMember { .. } | Self::MoveStack { .. } => "更新聚合成员",
             Self::AdoptCatalog => "更新聚合模型目录",
             Self::CheckProvider(_) => "测试供应商连通性",
             Self::FetchModels(_) => "获取供应商模型列表",
+            Self::FailoverStatus => "查看故障转移队列和健康状态",
+            Self::ModelProfiles(_) => "查看模型能力档案",
+            Self::ToggleFailover => "切换故障转移开关",
+            Self::ToggleFailoverMember(_) => "更新故障转移队列",
         }
     }
 }
@@ -86,6 +100,7 @@ pub(super) struct Effect {
     pub message: String,
     pub discovered: Option<Vec<DiscoverableSkill>>,
     pub view: Option<(String, String)>,
+    pub restore_plan: Option<cc_switch_core::services::recovery::RestorePlan>,
 }
 
 impl Effect {
@@ -94,11 +109,13 @@ impl Effect {
             message: message.into(),
             discovered: None,
             view: None,
+            restore_plan: None,
         }
     }
 }
 
 pub(super) struct Completed {
+    pub refresh: bool,
     pub effect: Result<Effect, String>,
     pub data: Data,
     pub providers: Result<(Vec<Provider>, String), String>,
@@ -131,11 +148,21 @@ pub(super) fn run(
     log_page: u32,
 ) -> Completed {
     let saved = action.saves_form();
+    let refresh = !matches!(&action, Action::Diagnose | Action::PreviewRestore(_));
     let effect = execute(action, &state, &app);
     Completed {
+        refresh,
         effect,
-        data: Data::load(&state, &app, page, log_page),
-        providers: load_providers(&state, &app),
+        data: if refresh {
+            Data::load(&state, &app, page, log_page)
+        } else {
+            Data::default()
+        },
+        providers: if refresh {
+            load_providers(&state, &app)
+        } else {
+            Ok((Vec::new(), String::new()))
+        },
         saved,
     }
 }
@@ -154,6 +181,68 @@ pub(super) fn execute(action: Action, state: &AppState, app: &AppType) -> Result
         };
     }
     let message = match action {
+        Action::ModelProfiles(provider) => {
+            let report =
+                cc_switch_core::services::model_profiles::inspect(&state.db, app, &provider.id)?;
+            let mut effect = Effect::message(
+                "目录声明不代表客户端已验证；文本验证可用 CLI models verify 显式执行",
+            );
+            effect.view = Some((
+                format!("{} · 模型能力档案", provider.name),
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?,
+            ));
+            return Ok(effect);
+        }
+        Action::FailoverStatus => {
+            let status = cc_switch_core::block_on(
+                cc_switch_core::services::failover::queue::status(state, app),
+            )?;
+            let mut effect =
+                Effect::message("健康状态来自已记录的请求；实时熔断探测状态由代理维护");
+            effect.view = Some((
+                "故障转移队列与健康状态".into(),
+                serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?,
+            ));
+            return Ok(effect);
+        }
+        Action::ToggleFailover => {
+            cc_switch_core::block_on(async {
+                let enabled =
+                    cc_switch_core::services::failover::queue::enabled(state, app.as_str()).await?;
+                cc_switch_core::services::failover::queue::set_enabled(
+                    state,
+                    app.as_str(),
+                    !enabled,
+                    |_| {},
+                )
+                .await
+            })?;
+            "故障转移开关已更新".into()
+        }
+        Action::ToggleFailoverMember(provider) => {
+            cc_switch_core::block_on(async {
+                if state
+                    .db
+                    .is_in_failover_queue(app, &provider.id)
+                    .map_err(|e| e.to_string())?
+                {
+                    cc_switch_core::services::failover::queue::remove(
+                        state,
+                        app.as_str(),
+                        &provider.id,
+                    )
+                    .await
+                } else {
+                    cc_switch_core::services::failover::queue::add(
+                        state,
+                        app.as_str(),
+                        &provider.id,
+                    )
+                    .await
+                }
+            })?;
+            "故障转移队列已更新".into()
+        }
         Action::Refresh => {
             reload_settings()?;
             "已刷新".into()
@@ -168,6 +257,7 @@ pub(super) fn execute(action: Action, state: &AppState, app: &AppType) -> Result
                 message: text.clone(),
                 discovered: None,
                 view: Some((format!("{} · 连通性测试", provider.name), text)),
+                restore_plan: None,
             });
         }
         Action::FetchModels(provider) => {
@@ -180,6 +270,7 @@ pub(super) fn execute(action: Action, state: &AppState, app: &AppType) -> Result
                 message: text.clone(),
                 discovered: None,
                 view: Some((format!("{} · 可用模型", provider.name), text)),
+                restore_plan: None,
             });
         }
         Action::StackMember { provider, enabled } => {
@@ -423,6 +514,7 @@ pub(super) fn execute(action: Action, state: &AppState, app: &AppType) -> Result
                 message: "已读取技能文档".into(),
                 discovered: None,
                 view: Some((skill.name, content)),
+                restore_plan: None,
             });
         }
         Action::SyncSkills => {
@@ -447,6 +539,7 @@ pub(super) fn execute(action: Action, state: &AppState, app: &AppType) -> Result
                 message,
                 discovered: Some(report.skills),
                 view: None,
+                restore_plan: None,
             });
         }
         Action::InstallSkill(skill) => {
@@ -464,6 +557,39 @@ pub(super) fn execute(action: Action, state: &AppState, app: &AppType) -> Result
         Action::DeleteRepo(repo) => {
             call!(SkillService::delete_repo_checked(&state.db, &repo));
             "仓库已移除，已安装的技能保留".into()
+        }
+        Action::Diagnose => {
+            let report = cc_switch_core::services::diagnostics::inspect(Some(state), app);
+            return Ok(Effect {
+                message: "本地只读诊断完成".into(),
+                discovered: None,
+                view: Some((
+                    "配置诊断".into(),
+                    call!(serde_json::to_string_pretty(&report)),
+                )),
+                restore_plan: None,
+            });
+        }
+        Action::PreviewRestore(filename) => {
+            let plan = cc_switch_core::services::recovery::preview(state, &filename)?;
+            return Ok(Effect {
+                message: "恢复预览已准备".into(),
+                discovered: None,
+                view: None,
+                restore_plan: Some(plan),
+            });
+        }
+        Action::Restore(plan) => {
+            let report = cc_switch_core::services::recovery::restore(state, &plan);
+            return Ok(Effect {
+                message: format!("恢复结果：{}", report.status),
+                discovered: None,
+                view: Some((
+                    "备份恢复结果".into(),
+                    call!(serde_json::to_string_pretty(&report)),
+                )),
+                restore_plan: None,
+            });
         }
         Action::Backup => match call!(state.db.backup_database_file()) {
             Some(path) => format!("备份已创建：{}", path.display()),

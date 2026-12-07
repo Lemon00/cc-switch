@@ -73,12 +73,16 @@ TUI 与 CLI、桌面端共用核心服务、配置目录和数据库，遵循 `C
 | 本地路由 | Claude / Codex / DSH 下 `e` 全局监听地址与端口、`p` 当前应用的重试与超时；`s` 启动服务、`x` 停止并分离客户端 |
 | 供应商 › 聚合成员 | 空格加入 / 移出、`Enter` 设为默认并进入聚合、`v` 查看模型 ID、`K` / `J` 上移 / 下移、`c` 采用聚合模型目录；`a` 聚合、`t` 路由、`d` 直连；`Esc` 返回供应商页 |
 | 用量与日志 | 当前应用的数据库用量汇总、请求日志；`,` / `.` 翻页，每页 50 条，`Enter` 查看详情 |
-| 配置与备份 | `o` 设置全局出站代理地址；配置位置、`b` 创建 SQLite 一致性快照备份 |
+| 配置与备份 | `o` 设置全局出站代理地址；`d` 本地诊断；`b` 创建 SQLite 一致性快照备份；上下选择备份，`Enter` 预览恢复，`y` 确认 |
 | CLI 设置 | 代理用量记录、后台日志开关；空格切换，`Ctrl+S` 保存 |
 
 删除、切换供应商、启停代理、安装 / 更新远程技能等操作会显示具体对象并要求确认。耗时操作在后台执行，显示进度提示；完成前暂停其他操作，仍可打开帮助。
 
 ## 编辑与保存
+
+无桌面救援命令包括 `doctor --json`、`backup list/create/preview`、`backup restore --plan <file> --yes` 和 `config preview/apply`；参数、退出码及恢复边界见[配置救援手册](guides/configuration-rescue-zh.md)。
+
+阶段 B 增加 `routing show/set`、`models profile/apply/verify` 和 `failover list/health/add/remove/reorder/enable/disable`。供应商页 `v` 查看能力档案、`f` 管理队列成员、`h` 查看健康；本地路由页 `f` 查看状态、`F` 启停故障转移、`o` 排序；聚合成员页 `p` 编辑策略。完整参数和边界见[可解释路由手册](guides/explainable-routing-zh.md)。
 
 选择字段后按 `Enter` 编辑。单行按 `Enter`、多行按 `Ctrl+S` 应用到草稿；返回字段列表后再按 `Ctrl+S` 保存整个项目。`Esc` 取消，未保存的修改需确认丢弃。编辑支持方向键、Home/End、PageUp/PageDown、终端粘贴和 `Ctrl+U` 清空。
 

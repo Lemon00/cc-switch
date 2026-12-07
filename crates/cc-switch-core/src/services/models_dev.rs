@@ -37,6 +37,8 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_call: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning_options: Option<Vec<ReasoningOption>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     canonical_model_id: Option<String>,
@@ -109,7 +111,22 @@ pub async fn catalog() -> Result<Catalog, String> {
     if let Some(data) = cached {
         return Ok(data);
     }
-    let bytes = model_pricing::fetch_models_dev_bytes().await?;
+    let bytes = match model_pricing::fetch_models_dev_bytes().await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            // An expired but valid catalog is still useful offline. Preserve
+            // its timestamp so evidence views can show its actual freshness.
+            return tokio::task::spawn_blocking(move || {
+                let path = config::get_app_config_dir().join("models-dev-catalog-v1.json");
+                let cached: Option<Catalog> = std::fs::File::open(path)
+                    .ok()
+                    .and_then(|file| serde_json::from_reader(std::io::BufReader::new(file)).ok());
+                cached.filter(|data| !data.is_empty()).ok_or(error)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+    };
     tokio::task::spawn_blocking(move || {
         let data: Catalog = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         if data.is_empty() {

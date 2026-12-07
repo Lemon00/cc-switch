@@ -147,6 +147,7 @@ fn import_authorizer(context: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hoo
 
 /// Tables whose data rows are skipped when exporting for WebDAV sync.
 const SYNC_SKIP_TABLES: &[&str] = &[
+    "proxy_routing_decisions",
     "proxy_request_logs",
     "proxy_attempt_logs",
     "proxy_request_traces",
@@ -161,6 +162,7 @@ const SYNC_SKIP_TABLES: &[&str] = &[
 /// Tables whose local data is preserved from the live database during WebDAV import.
 /// Excludes ephemeral tables like provider_health that can safely rebuild at runtime.
 const SYNC_PRESERVE_TABLES: &[&str] = &[
+    "proxy_routing_decisions",
     "proxy_request_logs",
     "proxy_attempt_logs",
     "proxy_request_traces",
@@ -193,6 +195,34 @@ pub struct BackupEntry {
     pub created_at: String, // ISO 8601
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupPreview {
+    pub filename: String,
+    pub fingerprint: String,
+    pub schema_version: i32,
+    pub providers: u64,
+    pub mcp_servers: u64,
+    pub prompts: u64,
+}
+
+fn backup_fingerprint(path: &Path) -> Result<String, AppError> {
+    use sha2::{Digest, Sha256};
+    let mut file = fs::File::open(path).map_err(|error| AppError::io(path, error))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .map_err(|error| AppError::io(path, error))?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
 impl Database {
     /// 导出为 SQLite 兼容的 SQL 文本（内存字符串，完整导出）
     pub fn export_sql_string(&self) -> Result<String, AppError> {
@@ -204,6 +234,12 @@ impl Database {
     pub fn export_sql_string_for_sync(&self) -> Result<String, AppError> {
         let snapshot = self.snapshot_to_memory()?;
         Self::dump_sql(&snapshot, SYNC_SKIP_TABLES)
+    }
+
+    pub fn configuration_fingerprint(&self) -> Result<String, AppError> {
+        let snapshot = self.snapshot_to_memory()?;
+        let sql = Self::dump_sql_at(&snapshot, SYNC_SKIP_TABLES, "snapshot")?;
+        Ok(crate::live::engine::sha256_hex(sql.as_bytes()))
     }
 
     /// 导出为 SQLite 兼容的 SQL 文本
@@ -880,8 +916,19 @@ impl Database {
 
     /// 导出数据库为 SQL 文本
     fn dump_sql(conn: &Connection, skip_tables: &[&str]) -> Result<String, AppError> {
+        Self::dump_sql_at(
+            conn,
+            skip_tables,
+            &Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        )
+    }
+
+    fn dump_sql_at(
+        conn: &Connection,
+        skip_tables: &[&str],
+        timestamp: &str,
+    ) -> Result<String, AppError> {
         let mut output = String::new();
-        let timestamp = Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let user_version: i64 = conn
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .unwrap_or(0);
@@ -1167,9 +1214,55 @@ impl Database {
         self.restore_from_backup_with_hook(filename, |_| Ok(()))
     }
 
+    pub fn preview_backup(filename: &str) -> Result<BackupPreview, AppError> {
+        validate_backup_basename(filename)?;
+        let _backup_file_guard = lock_backup_file_operations()?;
+        let path = get_app_config_dir().join("backups").join(filename);
+        let fingerprint = backup_fingerprint(&path)?;
+        let (_temp, connection) = Self::prepare_backup(&path)?;
+        if backup_fingerprint(&path)? != fingerprint {
+            return Err(AppError::Conflict("备份在检查期间发生变化，请重试".into()));
+        }
+        let count = |table: &str| -> Result<u64, AppError> {
+            connection
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .map_err(Into::into)
+        };
+        Ok(BackupPreview {
+            filename: filename.into(),
+            fingerprint,
+            schema_version: Self::get_user_version(&connection)?,
+            providers: count("providers")?,
+            mcp_servers: count("mcp_servers")?,
+            prompts: count("prompts")?,
+        })
+    }
+
+    pub fn restore_from_backup_checked(
+        &self,
+        filename: &str,
+        fingerprint: &str,
+    ) -> Result<String, AppError> {
+        self.restore_backup_impl(filename, Some(fingerprint), |_| Ok(()))
+    }
+
     fn restore_from_backup_with_hook<F>(
         &self,
         filename: &str,
+        before_replace: F,
+    ) -> Result<String, AppError>
+    where
+        F: FnOnce(Option<&Path>) -> Result<(), AppError>,
+    {
+        self.restore_backup_impl(filename, None, before_replace)
+    }
+
+    fn restore_backup_impl<F>(
+        &self,
+        filename: &str,
+        expected: Option<&str>,
         before_replace: F,
     ) -> Result<String, AppError>
     where
@@ -1188,10 +1281,50 @@ impl Database {
             )));
         }
 
+        let fingerprint = backup_fingerprint(&backup_path)?;
+        if expected.is_some_and(|expected| expected != fingerprint) {
+            return Err(AppError::Conflict(
+                "备份已在预览后发生变化，请重新预览".into(),
+            ));
+        }
+        let (_temp_file, staging_conn) = Self::prepare_backup(&backup_path)?;
+        if backup_fingerprint(&backup_path)? != fingerprint {
+            return Err(AppError::Conflict(
+                "备份在恢复准备期间发生变化，请重试".into(),
+            ));
+        }
+
+        let safety_backup = {
+            let mut main_conn = lock_conn!(self.conn);
+            let safety_backup = Self::backup_database_file_from_conn(
+                &backup_file_guard,
+                &main_conn,
+                &[backup_path.as_path()],
+            )?;
+            before_replace(safety_backup.as_deref())?;
+            let backup = Backup::new(&staging_conn, &mut main_conn)
+                .map_err(|error| AppError::Database(error.to_string()))?;
+            Self::complete_backup(&backup, "恢复主数据库")?;
+            drop(backup);
+            self.invalidate_state_after_replacement();
+            safety_backup
+        };
+        let safety_id = safety_backup
+            .and_then(|path| {
+                path.file_stem()
+                    .map(|name| name.to_string_lossy().to_string())
+            })
+            .unwrap_or_default();
+        self.change_observer.database_replaced();
+        log::info!("Database restored from backup: {filename}, safety backup: {safety_id}");
+        Ok(safety_id)
+    }
+
+    fn prepare_backup(backup_path: &Path) -> Result<(NamedTempFile, Connection), AppError> {
         // Open read-only before creating the safety backup. `Connection::open`
         // would recreate a source removed by retention cleanup as an empty DB.
         let source_conn = Connection::open_with_flags(
-            &backup_path,
+            backup_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -1221,30 +1354,7 @@ impl Database {
         Self::validate_sqlite_integrity(&staging_conn)?;
         Self::validate_foreign_keys(&staging_conn)?;
 
-        // Keep one main-DB guard across the safety snapshot and final apply so
-        // the safety file exactly represents the state being replaced.
-        let safety_backup = {
-            let mut main_conn = lock_conn!(self.conn);
-            let safety_backup = Self::backup_database_file_from_conn(
-                &backup_file_guard,
-                &main_conn,
-                &[backup_path.as_path()],
-            )?;
-            before_replace(safety_backup.as_deref())?;
-            let backup = Backup::new(&staging_conn, &mut main_conn)
-                .map_err(|e| AppError::Database(e.to_string()))?;
-            Self::complete_backup(&backup, "恢复主数据库")?;
-            drop(backup);
-            self.invalidate_state_after_replacement();
-            safety_backup
-        };
-        let safety_id = safety_backup
-            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
-            .unwrap_or_default();
-
-        self.change_observer.database_replaced();
-        log::info!("Database restored from backup: {filename}, safety backup: {safety_id}");
-        Ok(safety_id)
+        Ok((temp_file, staging_conn))
     }
 
     /// Rename a backup file. Returns the new filename.

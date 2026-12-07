@@ -126,8 +126,13 @@ impl RequestContext {
         );
 
         let is_stack = stack.is_some();
+        let trace = super::request_trace::RequestTrace::new(
+            state.db.clone(),
+            super::response_processor::usage_logging_enabled(state),
+        );
         let (provider, providers, current_provider_id, request_model) = match stack {
             Some(target) => {
+                let fallback = target.provider.clone();
                 app_config.auto_failover_enabled = !target.candidates.is_empty();
                 let providers = if target.candidates.is_empty() {
                     vec![target.provider]
@@ -137,18 +142,27 @@ impl RequestContext {
                     } else {
                         &target.original_model
                     };
-                    state
+                    let selection = state
                         .provider_router
-                        .select_model_pool(&app_type, pool_name, target.candidates)
+                        .select_model_pool_explained(
+                            &app_type,
+                            pool_name,
+                            target.candidates,
+                            session_result
+                                .client_provided
+                                .then_some(session_id.as_str()),
+                        )
                         .await
                         .map_err(|e| match e {
                             crate::error::AppError::AllProvidersCircuitOpen => {
                                 ProxyError::AllProvidersCircuitOpen
                             }
                             _ => ProxyError::DatabaseError(e.to_string()),
-                        })?
+                        })?;
+                    trace.set_routing(selection.decision, selection.binding);
+                    selection.providers
                 };
-                let provider = providers[0].clone();
+                let provider = providers.first().cloned().unwrap_or(fallback);
                 log::debug!(
                     "[{}] Stacked model {} → provider {}, upstream model {}, session: {}",
                     tag,
@@ -228,10 +242,7 @@ impl RequestContext {
         };
 
         Ok(Self {
-            trace: super::request_trace::RequestTrace::new(
-                state.db.clone(),
-                super::response_processor::usage_logging_enabled(state),
-            ),
+            trace,
             start_time,
             app_config,
             provider,

@@ -37,6 +37,21 @@ pub(super) fn enrich(
             log.outcome = Some(outcome);
         }
     }
+    if let Some(id) = &log.client_request_id {
+        // Read-only CLI access must keep working before a writable host has
+        // added the optional diagnostic table to an older database.
+        let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='proxy_routing_decisions')", [], |row| row.get(0))?;
+        if exists {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT decision FROM proxy_routing_decisions WHERE client_request_id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            log.routing_decision = raw.and_then(|raw| serde_json::from_str(&raw).ok());
+        }
+    }
     Ok(())
 }
 
@@ -58,6 +73,10 @@ pub struct AttemptLog {
 }
 
 pub(super) fn create_tables(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS proxy_routing_decisions (
+        client_request_id TEXT PRIMARY KEY, decision TEXT NOT NULL, created_at INTEGER NOT NULL);",
+    )?;
     conn.execute_batch("CREATE TABLE IF NOT EXISTS proxy_attempt_logs (
         request_id TEXT PRIMARY KEY, client_request_id TEXT NOT NULL, attempt_number INTEGER NOT NULL,
         app_type TEXT NOT NULL, provider_id TEXT NOT NULL, model TEXT NOT NULL, request_model TEXT NOT NULL,
@@ -73,6 +92,22 @@ pub(super) fn create_tables(conn: &Connection) -> Result<(), AppError> {
 }
 
 impl Database {
+    pub fn save_routing_decision(
+        &self,
+        id: &str,
+        decision: &crate::proxy::routing_decision::RoutingDecision,
+    ) -> Result<(), AppError> {
+        let conn = lock_conn!(self.conn);
+        conn.execute(
+            "INSERT OR REPLACE INTO proxy_routing_decisions VALUES (?1,?2,?3)",
+            params![
+                id,
+                serde_json::to_string(decision).map_err(|e| AppError::Message(e.to_string()))?,
+                chrono::Utc::now().timestamp()
+            ],
+        )?;
+        Ok(())
+    }
     pub fn finish_attempt(
         &self,
         id: &str,

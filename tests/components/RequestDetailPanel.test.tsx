@@ -44,6 +44,30 @@ const renderWith = (request: RequestLog) => {
   );
 };
 describe("RequestDetailPanel", () => {
+  it("explains candidate order, exclusion and the retry stop reason", () => {
+    renderWith(
+      log({
+        routingDecision: {
+          schemaVersion: 1,
+          strategy: "priority",
+          pool: "group/m",
+          affinity: "hit",
+          candidates: [
+            { providerId: "a", reason: "eligible" },
+            { providerId: "b", reason: "circuit_open" },
+          ],
+          order: ["a", "c"],
+          selectedProvider: "c",
+          stopReason: "retry_limit",
+        },
+      }),
+    );
+    expect(screen.getByText("routing.priority")).toBeInTheDocument();
+    expect(screen.getByText("routing.hit")).toBeInTheDocument();
+    expect(screen.getByText("a → c")).toBeInTheDocument();
+    expect(screen.getByText("routing.circuit_open")).toBeInTheDocument();
+    expect(screen.getByText("routing.retry_limit")).toBeInTheDocument();
+  });
   it("shows speed, first token and duration for routed requests", () => {
     renderWith(log({}));
     expect(screen.getByText("usage.requestDetail")).toBeInTheDocument();

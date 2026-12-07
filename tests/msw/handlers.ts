@@ -46,6 +46,20 @@ const withJson = async <T>(request: Request): Promise<T> => {
 const success = <T>(payload: T) => HttpResponse.json(payload as any);
 
 export const handlers = [
+  http.post(`${TAURI_ENDPOINT}/get_aggregation_policy`, () =>
+    success({
+      revision: "snapshot",
+      schemaVersion: 1,
+      strategy: "round_robin",
+      sessionAffinity: false,
+      priority: [],
+    }),
+  ),
+  http.post(`${TAURI_ENDPOINT}/set_aggregation_policy`, () => success(null)),
+  http.post(`${TAURI_ENDPOINT}/configuration_restore_generation`, () =>
+    success(""),
+  ),
+  http.post(`${TAURI_ENDPOINT}/refresh_external_restore`, () => success(null)),
   http.post(`${TAURI_ENDPOINT}/fetch_models_dev`, () => success({})),
   http.post(`${TAURI_ENDPOINT}/sync_models_dev_pricing`, () =>
     success({

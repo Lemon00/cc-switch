@@ -1,4 +1,6 @@
 import { hasNativeProviderCatalog } from "@/config/appCapabilities";
+import { DiagnosticsDialog } from "@/components/diagnostics/DiagnosticsDialog";
+import { useRestoreGeneration } from "@/hooks/useRestoreGeneration";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { DeepLinkImportHost } from "@/components/DeepLinkImportHost";
 import { WhatsNewNotice } from "@/components/WhatsNewNotice";
@@ -173,6 +175,8 @@ function App() {
   const queryClient = useQueryClient();
   const { hasUpdate } = useUpdate();
   const [activeApp, setActiveApp] = useState<AppId>(readStoredApp);
+  const [diagnosticsApp, setDiagnosticsApp] = useState<AppId | null>(null);
+  useRestoreGeneration();
   const sharedFeatureApp = sharedFeatureAppOf(activeApp);
   const [requestedView, setCurrentView] = useState<View>(readStoredView);
   // 在渲染前校验所属应用，避免恢复旧导航或隐藏当前应用时先挂载错误的原生配置页。
@@ -1108,6 +1112,9 @@ function App() {
         </DropdownMenuTrigger>
       </HoverTip>
       <DropdownMenuContent align="end" className="min-w-[180px]">
+        <DropdownMenuItem onSelect={() => setDiagnosticsApp(activeApp)}>
+          {t("reliability.diagnostics", { defaultValue: "配置诊断与预览" })}
+        </DropdownMenuItem>
         <DropdownMenuItem onSelect={() => openPage("sessions")}>
           {t("appPage.viewSessions")}
         </DropdownMenuItem>
@@ -1607,6 +1614,25 @@ function App() {
       />
 
       <DeepLinkImportHost />
+      {diagnosticsApp && (
+        <DiagnosticsDialog
+          key={diagnosticsApp}
+          app={diagnosticsApp}
+          open
+          onClose={() => setDiagnosticsApp(null)}
+          providers={
+            diagnosticsApp === activeApp ? Object.values(providers) : []
+          }
+          onNavigate={(target) => {
+            if (target === "settings")
+              openSettings("appConfig", diagnosticsApp);
+            else if (target === "backups") openSettings("data");
+            else if (target === "routing") openSettings("routing");
+            else if (target === "providers") selectApp(diagnosticsApp);
+            else openPage(target);
+          }}
+        />
+      )}
       {settingsData && settingsData.firstRunNoticeConfirmed !== true && (
         <Suspense fallback={null}>
           <FirstRunNoticeDialog />

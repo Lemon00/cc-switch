@@ -33,7 +33,7 @@ flowchart TD
 ## 共享类型、能力与宿主能力
 
 - 核心应用身份在 [app.rs](../crates/cc-switch-core/src/app.rs)，`AppType::SUPPORTED` 收敛为 5 个客户端（`claude`、`codex`、`opencode`、`dsh`、`agy`）；`AppType::persisted()` 与 `all()` 均只列出这五个变体；`is_retired` 识别历史字符串，以跳过旧记录。共享供应商身份、图标、模型、定价等规则分别有独立模块。
-- 前端 [appCapabilities.ts](../src/config/appCapabilities.ts) 提供不依赖 React 的受管应用列表（`APP_IDS`）、路由与聚合能力（`MODE_APP_IDS` / `PROXY_APP_IDS` / `STACK_APP_IDS` 面向 Claude Code 和 Codex）、MCP/Skills 能力；[appConfig.tsx](../src/config/appConfig.tsx) 负责展示配置。
+- 前端 [appCapabilities.ts](../src/config/appCapabilities.ts) 提供不依赖 React 的受管应用列表（`APP_IDS`）、路由与聚合能力（`MODE_APP_IDS` / `PROXY_APP_IDS` / `STACK_APP_IDS` 面向 Claude Code、Codex 和 DSH）、MCP/Skills 能力；[appConfig.tsx](../src/config/appConfig.tsx) 负责展示配置。
 - `runtime_hooks` 定义宿主端口。core 的私有装配模块用 `WeakAppState` 建立故障转移执行器。GUI 与 CLI 各自注入事件接收器、认证与可选托盘通知。[端口定义](../crates/cc-switch-core/src/runtime_hooks.rs) · [装配实现](../crates/cc-switch-core/src/composition.rs)
 - [startup.rs](../crates/cc-switch-core/src/startup.rs) 装配数据库变更观察者及本地定价同步。数据库通过 [changes.rs](../crates/cc-switch-core/src/database/changes.rs) 通知外部，不在 DAO 内直接绑定某个云同步实现。
 

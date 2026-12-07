@@ -35,6 +35,80 @@ fn save_key() -> KeyEvent {
     KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)
 }
 
+#[test]
+fn routing_controls_open_shared_policy_and_failover_actions() {
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let mut app = app();
+    app.draft = None;
+    app.key(key(KeyCode::Char('v')), &state).unwrap();
+    assert!(matches!(app.pending.take(), Some(Action::ModelProfiles(_))));
+    app.key(key(KeyCode::Char('f')), &state).unwrap();
+    assert!(matches!(
+        app.pending.take(),
+        Some(Action::ToggleFailoverMember(_))
+    ));
+    app.page = Page::Proxy;
+    app.key(key(KeyCode::Char('f')), &state).unwrap();
+    assert!(matches!(app.pending.take(), Some(Action::FailoverStatus)));
+    app.key(
+        KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT),
+        &state,
+    )
+    .unwrap();
+    assert!(app.confirm.is_some());
+    app.key(key(KeyCode::Char('y')), &state).unwrap();
+    assert!(matches!(app.pending.take(), Some(Action::ToggleFailover)));
+    app.key(key(KeyCode::Char('o')), &state).unwrap();
+    assert!(matches!(
+        app.form.take().unwrap().kind,
+        form::Kind::FailoverOrder(_)
+    ));
+    app.page = Page::Aggregation;
+    app.key(key(KeyCode::Char('p')), &state).unwrap();
+    let form = app.form.take().unwrap();
+    assert!(
+        matches!(&form.kind, form::Kind::RoutingPolicy(_, view) if view.policy == Default::default() && !view.revision.is_empty())
+    );
+    assert_eq!(form.fields[0].value, "round_robin");
+}
+
+#[test]
+fn rescue_keys_select_backup_and_require_confirmation_before_restore() {
+    let mut app = app();
+    app.draft = None;
+    app.page = Page::Config;
+    app.data.backups = vec![cc_switch_core::database::backup::BackupEntry {
+        filename: "selected.db".into(),
+        size_bytes: 1,
+        created_at: "2026-12-07".into(),
+    }];
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    app.key(key(KeyCode::Char('d')), &state).unwrap();
+    assert!(matches!(app.pending.take(), Some(Action::Diagnose)));
+    app.key(key(KeyCode::Enter), &state).unwrap();
+    assert!(
+        matches!(app.pending.take(), Some(Action::PreviewRestore(name)) if name == "selected.db")
+    );
+    let plan = serde_json::from_value(json!({"schemaVersion":1,"revision":"test","backup":{"filename":"selected.db","fingerprint":"test","schemaVersion":1,"providers":1,"mcpServers":0,"prompts":0},"effects":["Create safety backup"]})).unwrap();
+    app.complete(actions::Completed {
+        refresh: false,
+        effect: Ok(actions::Effect {
+            message: "preview".into(),
+            discovered: None,
+            view: None,
+            restore_plan: Some(plan),
+        }),
+        data: Data::default(),
+        providers: Ok((vec![], String::new())),
+        saved: false,
+    });
+    assert!(app.pending.is_none());
+    assert!(app.confirm.is_some());
+    app.key(key(KeyCode::Char('y')), &state).unwrap();
+    assert!(matches!(app.pending, Some(Action::Restore(_))));
+    assert_eq!(app.providers.len(), 1);
+}
+
 fn row() -> Provider {
     let mut provider = Provider::with_id(
         "test".into(),
@@ -1267,7 +1341,7 @@ fn provider_mode_keys_and_local_routing_controls_are_separate() {
     app.key(key(KeyCode::Char('n')), &state).unwrap();
     app.key(key(KeyCode::Char('6')), &state).unwrap();
     app.pending = None;
-    for code in ['a', 't', 'd', 'g', 'A', 'T', 'D', 'o'] {
+    for code in ['a', 't', 'd', 'g', 'A', 'T', 'D'] {
         app.key(key(KeyCode::Char(code)), &state).unwrap();
         assert_eq!(app.page, Page::Proxy);
         assert!(app.confirm.is_none() && app.pending.is_none() && app.form.is_none());
@@ -1279,7 +1353,7 @@ fn provider_mode_keys_and_local_routing_controls_are_separate() {
         );
         app.key(key(KeyCode::Char('n')), &state).unwrap();
     }
-    for code in ['e', 'p'] {
+    for code in ['e', 'p', 'o'] {
         app.key(key(KeyCode::Char(code)), &state).unwrap();
         assert!(app.form.is_some());
         app.key(key(KeyCode::Esc), &state).unwrap();

@@ -6,6 +6,7 @@ export interface TokenUsage {
   cacheCreationTokens: number;
 }
 export interface RequestLog {
+  routingDecision?: import("@/lib/api/routing").RoutingDecision;
   clientRequestId?: string;
   attemptNumber?: number;
   httpStatus?: number;

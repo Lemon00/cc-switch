@@ -63,6 +63,46 @@ mod tests {
 
         assert!(require_failover_provider(&db, &AppType::Codex, &official.id).is_err());
     }
+
+    #[test]
+    fn queue_reorder_is_atomic_and_rejects_stale_or_duplicate_members() {
+        let db = Database::memory().unwrap();
+        for id in ["a", "b"] {
+            let mut row = Provider::with_id(id.into(), id.into(), json!({}), None);
+            row.in_failover_queue = true;
+            db.save_provider(&AppType::Claude, &row).unwrap();
+        }
+        db.reorder_failover_queue(&AppType::Claude, &["b".into(), "a".into()])
+            .unwrap();
+        for ids in [
+            vec!["a".into()],
+            vec!["a".into(), "a".into()],
+            vec!["a".into(), "unknown".into()],
+        ] {
+            assert!(db.reorder_failover_queue(&AppType::Claude, &ids).is_err());
+            assert_eq!(
+                db.get_failover_queue(&AppType::Claude)
+                    .unwrap()
+                    .iter()
+                    .map(|item| item.provider_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["b", "a"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn status_marks_unobserved_accounts_unknown_and_omits_notes() {
+        let state = crate::AppState::new(std::sync::Arc::new(Database::memory().unwrap()));
+        let mut row = Provider::with_id("a".into(), "A".into(), json!({}), None);
+        row.in_failover_queue = true;
+        row.notes = Some("private-note".into());
+        state.db.save_provider(&AppType::Claude, &row).unwrap();
+        let report = super::status(&state, &AppType::Claude).await.unwrap();
+        assert!(report["health"][0]["observation"].is_null());
+        assert!(!report.to_string().contains("private-note"));
+        assert_eq!(report["queue"][0]["providerId"], "a");
+    }
 }
 
 pub async fn list(
@@ -165,6 +205,46 @@ pub async fn enabled(state: &AppState, app_type: &str) -> Result<bool, String> {
         .map_err(|e| e.to_string())
 }
 
+pub async fn reorder(state: &AppState, app: &AppType, ids: &[String]) -> Result<(), String> {
+    require_failover_app(app.as_str())?;
+    let _guard = crate::mode::controller::lock_settled(state, app)
+        .await
+        .map_err(|e| e.to_string())?;
+    for id in ids {
+        require_failover_provider(&state.db, app, id)?;
+    }
+    state
+        .db
+        .reorder_failover_queue(app, ids)
+        .map_err(|e| e.to_string())
+}
+
+/// Read-only, secret-free status also usable while the desktop/daemon is away.
+/// Health is the persisted observation, not a live half-open permit snapshot.
+pub async fn status(state: &AppState, app: &AppType) -> Result<serde_json::Value, String> {
+    require_failover_app(app.as_str())?;
+    let mut queue = state
+        .db
+        .get_failover_queue(app)
+        .map_err(|e| e.to_string())?;
+    let mut health = Vec::new();
+    for item in &mut queue {
+        item.provider_notes = None;
+        let observation = state
+            .db
+            .get_provider_health(&item.provider_id, app)
+            .await
+            .map_err(|e| e.to_string())?;
+        let observed =
+            observation.last_success_at.is_some() || observation.last_failure_at.is_some();
+        health.push(serde_json::json!({ "providerId": item.provider_id,
+            "observation": observed.then(|| serde_json::json!({"isHealthy":observation.is_healthy,"consecutiveFailures":observation.consecutive_failures,"lastSuccessAt":observation.last_success_at,"lastFailureAt":observation.last_failure_at,"updatedAt":observation.updated_at})) }));
+    }
+    Ok(serde_json::json!({ "schemaVersion": 1, "app": app.as_str(),
+        "enabled": enabled(state, app.as_str()).await?, "queue": queue, "health": health,
+        "healthSource": "persisted_observation", "aggregation": crate::mode::stack::stack_mode_now(app) }))
+}
+
 /// Notify once, after persistence, while still holding the mode operation lock.
 pub async fn set_enabled(
     state: &AppState,
@@ -191,6 +271,9 @@ pub async fn set_enabled(
     }
     if !proxy_enabled {
         return Err("需要先让该应用进入路由模式，再开启故障转移".to_string());
+    }
+    if crate::mode::stack::stack_mode_now(&app_enum) {
+        return Err("聚合模式使用模型池自己的重试链；请先切换到路由模式再开启队列故障转移".into());
     }
     // Read only the queue, strictly: a corrupt member is not an empty queue,
     // and an unrelated corrupt row must not prevent enabling a healthy one.

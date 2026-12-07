@@ -203,9 +203,9 @@ describe("SwitchModePanel — Stack mode", () => {
       );
       expect(
         await screen.findByRole("combobox", {
-          name: "mode.stackSettings.routingStrategy",
+          name: "routing.strategy",
         }),
-      ).toHaveTextContent("mode.stackSettings.roundRobin");
+      ).toHaveTextContent("routing.round_robin");
       expect(
         screen.queryByRole("combobox", {
           name: "mode.stackSettings.subagentModel",

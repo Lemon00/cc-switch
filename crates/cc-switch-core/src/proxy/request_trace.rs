@@ -14,6 +14,70 @@ pub struct RequestTrace {
     next: AtomicU32,
     terminal: Mutex<Option<(String, u16, String)>>,
     secrets: Mutex<Vec<String>>,
+    routing: Mutex<Option<super::routing_decision::RoutingDecision>>,
+    binding: Mutex<Option<super::routing_decision::Binding>>,
+}
+
+/// Covers cancellation before response headers, when the response-body guard
+/// does not exist yet. An upstream may already have executed the request.
+pub struct AttemptCancellation {
+    trace: Arc<RequestTrace>,
+    number: u32,
+    app: String,
+    provider: String,
+    model: String,
+    streaming: bool,
+    started: std::time::Instant,
+    armed: bool,
+}
+
+impl AttemptCancellation {
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for AttemptCancellation {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.trace.fail(
+            "cancelled",
+            499,
+            "Client cancelled before response headers; upstream execution is unknown",
+        );
+        let trace = self.trace.clone();
+        let (number, app, provider, model, streaming, elapsed) = (
+            self.number,
+            self.app.clone(),
+            self.provider.clone(),
+            self.model.clone(),
+            self.streaming,
+            self.started.elapsed().as_millis() as u64,
+        );
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let error = ProxyError::ForwardFailed(
+                    "Client cancelled; upstream execution unknown".into(),
+                );
+                trace
+                    .attempt(
+                        number,
+                        &app,
+                        &provider,
+                        &model,
+                        &model,
+                        499,
+                        Some(&error),
+                        elapsed,
+                        streaming,
+                    )
+                    .await;
+                trace.finish_attempt().await;
+            });
+        }
+    }
 }
 
 impl RequestTrace {
@@ -25,13 +89,90 @@ impl RequestTrace {
             next: AtomicU32::new(0),
             terminal: Mutex::new(None),
             secrets: Mutex::new(Vec::new()),
+            routing: Mutex::new(None),
+            binding: Mutex::new(None),
         })
     }
     pub fn enabled(&self) -> bool {
         self.enabled && super::usage::logger::cli_usage_recording_enabled()
     }
+    pub fn set_routing(
+        &self,
+        decision: super::routing_decision::RoutingDecision,
+        binding: Option<super::routing_decision::Binding>,
+    ) {
+        *self.routing.lock().unwrap_or_else(|e| e.into_inner()) = Some(decision);
+        *self.binding.lock().unwrap_or_else(|e| e.into_inner()) = binding;
+    }
+    pub fn stop_routing(&self, reason: &str) {
+        if let Some(decision) = self
+            .routing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            if decision.stop_reason.is_none() {
+                decision.stop_reason = Some(reason.into());
+            }
+        }
+    }
+    pub fn skip_provider(&self, provider: &str) {
+        if let Some(decision) = self
+            .routing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            if let Some(candidate) = decision
+                .candidates
+                .iter_mut()
+                .find(|c| c.provider_id == provider)
+            {
+                candidate.reason = "probe_busy_or_circuit_open".into();
+            }
+        }
+    }
+    async fn persist_routing(&self) {
+        if !self.enabled() {
+            return;
+        }
+        let decision = self
+            .routing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(decision) = decision {
+            let db = self.db.clone();
+            let id = self.id.clone();
+            match tokio::task::spawn_blocking(move || db.save_routing_decision(&id, &decision))
+                .await
+            {
+                Ok(Ok(())) => {}
+                other => log::warn!("Routing decision write failed: {other:?}"),
+            }
+        }
+    }
     pub fn next_attempt(&self) -> u32 {
         self.next.fetch_add(1, Ordering::Relaxed) + 1
+    }
+    pub fn cancellation(
+        self: &Arc<Self>,
+        number: u32,
+        app: &str,
+        provider: &str,
+        model: &str,
+        streaming: bool,
+    ) -> AttemptCancellation {
+        AttemptCancellation {
+            trace: self.clone(),
+            number,
+            app: app.into(),
+            provider: provider.into(),
+            model: model.into(),
+            streaming,
+            started: std::time::Instant::now(),
+            armed: true,
+        }
     }
     pub fn remember_secrets(&self, values: &[String]) {
         let mut secrets = self.secrets.lock().unwrap_or_else(|e| e.into_inner());
@@ -57,6 +198,26 @@ impl RequestTrace {
         latency_ms: u64,
         streaming: bool,
     ) {
+        if let Some(binding) = self
+            .binding
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            if matches!(status, 401 | 403) {
+                binding.reject_account(provider);
+            }
+            binding.result((error.is_none() && status < 400).then_some(provider));
+        }
+        if let Some(decision) = self
+            .routing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            decision.selected_provider = Some(provider.into());
+        }
+        self.persist_routing().await;
         if !self.enabled() {
             return;
         }
@@ -93,6 +254,15 @@ impl RequestTrace {
         }
     }
     pub fn fail(&self, outcome: &str, code: u16, message: &str) {
+        self.stop_routing(outcome);
+        if let Some(binding) = self
+            .binding
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            binding.result(None);
+        }
         let mut terminal = self.terminal.lock().unwrap_or_else(|e| e.into_inner());
         if terminal.is_none() {
             *terminal = Some((outcome.into(), code, self.diagnostic(message)));
@@ -106,6 +276,8 @@ impl RequestTrace {
             .map_or(http_status, |entry| entry.1)
     }
     pub async fn finish_attempt(&self) {
+        self.stop_routing("response_completed");
+        self.persist_routing().await;
         if !self.enabled() {
             return;
         }
@@ -133,6 +305,12 @@ impl RequestTrace {
         }
     }
     pub async fn bind(&self, request_id: String, status: u16, http_status: Option<u16>) {
+        self.stop_routing(if status < 400 {
+            "response_completed"
+        } else {
+            "request_failed"
+        });
+        self.persist_routing().await;
         if !self.enabled() {
             return;
         }
@@ -176,6 +354,61 @@ impl RequestTrace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn cancellation_before_headers_records_unknown_execution_without_usage() {
+        let db = Arc::new(Database::memory().unwrap());
+        let trace = RequestTrace::new(db.clone(), true);
+        trace.set_routing(
+            super::super::routing_decision::RoutingDecision {
+                schema_version: 1,
+                strategy: "priority".into(),
+                pool: "group/m".into(),
+                affinity: "disabled".into(),
+                candidates: vec![],
+                order: vec!["p".into()],
+                selected_provider: None,
+                stop_reason: None,
+            },
+            None,
+        );
+        drop(trace.cancellation(trace.next_attempt(), "codex", "p", "m", true));
+        let filters = crate::database::usage::LogFilters {
+            attempts: true,
+            ..Default::default()
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let logs = db.get_request_logs(&filters, 0, 10).unwrap();
+                if let Some(log) = logs
+                    .data
+                    .first()
+                    .filter(|l| l.outcome.as_deref() == Some("cancelled"))
+                {
+                    assert_eq!(log.status_code, 499);
+                    assert_eq!(log.http_status, None);
+                    assert_eq!(
+                        log.routing_decision
+                            .as_ref()
+                            .unwrap()
+                            .stop_reason
+                            .as_deref(),
+                        Some("cancelled")
+                    );
+                    assert!(log.error_message.as_ref().unwrap().contains("unknown"));
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            db.get_usage_summary(None, None, None, None, None)
+                .unwrap()
+                .total_requests,
+            0
+        );
+    }
     #[tokio::test]
     async fn transport_error_has_no_upstream_http_status_and_redacts_known_secret() {
         let db = Arc::new(Database::memory().unwrap());

@@ -49,6 +49,7 @@ use cc_switch_core::{config, frontend_apps, AppState, AppType, ProviderService};
 
 mod diagnostics;
 mod provider_display;
+mod rescue;
 mod tui;
 
 #[cfg(windows)]
@@ -105,6 +106,21 @@ fn help() -> String {
         "  cc-switch-cli [--app claude|codex|opencode|dsh|agy] tui  # TUI 独立白名单，默认开放五种应用",
         "  cc-switch-cli version / --version / -V",
         "  cc-switch-cli config path",
+        "  cc-switch-cli [--app codex] doctor --json [--redacted]",
+        "  cc-switch-cli [--app codex] routing show|set <policy.json> --json",
+        "  cc-switch-cli [--app codex] models profile <provider-id> --json",
+        "  cc-switch-cli [--app codex] models apply <provider-id> <profile-revision> --json",
+        "  cc-switch-cli [--app codex] models verify <provider-id> <model> --yes --json  # 文本请求，可能计费",
+        "  cc-switch-cli [--app codex] failover list|health|enable|disable --json",
+        "  cc-switch-cli [--app codex] failover add|remove <provider-id> --json",
+        "  cc-switch-cli [--app codex] failover reorder <all-queue-ids...> --json",
+        "  cc-switch-cli backup list|create --json",
+        "  cc-switch-cli backup preview <filename> --json > restore-plan.json",
+        "  cc-switch-cli backup restore --plan restore-plan.json --yes --json",
+        "  cc-switch-cli [--app codex] config preview mode direct|route|aggregation [provider] --json",
+        "  cc-switch-cli [--app codex] config preview provider <id> --json",
+        "  cc-switch-cli [--app codex] config recover --preview --json",
+        "  cc-switch-cli config apply <plan.json> --yes --json",
     ]
     .join("\n")
         + "\n"
@@ -855,9 +871,16 @@ fn main() {
     env::set_var("CC_SWITCH_PROXY_HTTP1", "1");
     // 最先做：白名单、cli.json、数据库都按配置目录定位，而 GUI 里设的自定义
     // 目录只写在 Tauri Store 里。这里不先应用，CLI 就会和 GUI 各开一份数据库。
-    let _ = config::apply_startup_app_config_dir_override();
-
     let raw: Vec<String> = env::args().skip(1).collect();
+    if let Some(directory) = config::app_config_dir_override_from_env()
+        .or_else(config::read_app_config_dir_override_from_store)
+    {
+        config::set_app_config_dir_override(directory);
+    }
+    if let Some(code) = rescue::run(&raw) {
+        exit(code);
+    }
+    let _ = config::apply_startup_app_config_dir_override();
     // Informational commands remain usable when the application whitelist is empty.
     if raw.is_empty() || matches!(raw[0].as_str(), "--help" | "-h" | "help") {
         print!("{}", help());

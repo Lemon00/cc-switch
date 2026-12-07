@@ -3,6 +3,19 @@
 
 use crate::{app::AppType, database::Database, error::AppError};
 
+pub static OUTBOUND_PROXY_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn reload_outbound_http(db: &Database) -> Result<(), String> {
+    let _guard = OUTBOUND_PROXY_UPDATE
+        .lock()
+        .map_err(|_| "Global proxy configuration lock poisoned")?;
+    let url = db
+        .get_global_proxy_url()
+        .map_err(|error| error.to_string())?;
+    crate::proxy::http_client::validate_proxy(url.as_deref())?;
+    crate::proxy::http_client::apply_proxy(url.as_deref())
+}
+
 /// Initialize outbound networking identically for GUI and CLI startup.
 /// Only malformed URLs are cleared; an unavailable proxy is still valid configuration.
 pub fn init_outbound_http(db: &Database) -> Result<(), String> {

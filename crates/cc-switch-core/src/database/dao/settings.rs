@@ -57,6 +57,30 @@ impl Database {
         Ok(())
     }
 
+    pub fn set_setting_if_unchanged(
+        &self,
+        key: &str,
+        value: &str,
+        expected: Option<&str>,
+    ) -> Result<(), AppError> {
+        use rusqlite::OptionalExtension;
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: Option<String> = tx
+            .query_row("SELECT value FROM settings WHERE key=?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if current.as_deref() != expected {
+            return Err(AppError::Message(
+                "Setting changed; refresh before saving".into(),
+            ));
+        }
+        tx.execute("INSERT INTO settings (key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key,value])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     // --- 通用配置片段 (Common Config Snippet) ---
 
     /// 获取通用配置片段。

@@ -42,7 +42,7 @@ pub struct ProviderRouter {
     /// 熔断器管理器 - key 格式: "app_type:provider_id"
     circuit_breakers: Arc<RwLock<HashMap<String, Arc<CircuitBreaker>>>>,
     /// 每个应用、公共模型各自的轮询游标，与会话和默认路由无关。
-    model_turns: std::sync::Mutex<HashMap<String, usize>>,
+    scheduler: Arc<std::sync::Mutex<super::routing_decision::PoolScheduler>>,
 }
 
 impl ProviderRouter {
@@ -55,7 +55,7 @@ impl ProviderRouter {
         Self {
             db,
             circuit_breakers: Arc::new(RwLock::new(HashMap::new())),
-            model_turns: std::sync::Mutex::new(HashMap::new()),
+            scheduler: Arc::new(std::sync::Mutex::new(Default::default())),
         }
     }
 
@@ -68,32 +68,75 @@ impl ProviderRouter {
         model: &str,
         providers: Vec<Provider>,
     ) -> Result<Vec<Provider>, AppError> {
+        let selection = self
+            .select_model_pool_explained(app, model, providers, None)
+            .await?;
+        if selection.providers.is_empty() {
+            return Err(AppError::AllProvidersCircuitOpen);
+        }
+        Ok(selection.providers)
+    }
+
+    pub async fn select_model_pool_explained(
+        &self,
+        app: &AppType,
+        model: &str,
+        providers: Vec<Provider>,
+        session: Option<&str>,
+    ) -> Result<super::routing_decision::Selection, AppError> {
+        use super::routing_decision::{fingerprint, CandidateDecision, PoolScheduler};
+        let policy =
+            crate::services::routing_policy::get(&self.db, app).map_err(AppError::Message)?;
+        // Includes credentials, account identity, model capabilities and policy.
+        // Only the hash lives in memory; none of these values enters the trace.
+        let external_credentials: Vec<_> = providers
+            .iter()
+            .map(|provider| {
+                provider.settings_config["apiKeyEnv"]
+                    .as_str()
+                    .and_then(|name| std::env::var(name).ok())
+            })
+            .collect();
+        let generation = fingerprint(&(
+            &providers,
+            external_credentials,
+            &policy,
+            self.db.route_revision(app),
+            crate::services::recovery::generation(),
+        ));
         let mut ready = Vec::new();
+        let mut candidates = Vec::new();
         for provider in providers {
-            if provider_supports_failover(app, &provider)
-                && self
-                    .get_or_create_circuit_breaker(app, &provider.id)
-                    .await
-                    .is_selectable()
-                    .await
+            let reason = if !provider_supports_failover(app, &provider) {
+                "account_boundary"
+            } else if self
+                .get_or_create_circuit_breaker(app, &provider.id)
+                .await
+                .is_selectable()
+                .await
             {
+                "eligible"
+            } else {
+                "circuit_open"
+            };
+            candidates.push(CandidateDecision {
+                provider_id: provider.id.clone(),
+                reason: reason.into(),
+            });
+            if reason == "eligible" {
                 ready.push(provider);
             }
         }
-        if ready.is_empty() {
-            return Err(AppError::AllProvidersCircuitOpen);
-        }
-        let mut turns = self
-            .model_turns
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let turn = turns
-            .entry(format!("{}:{model}", app.as_str()))
-            .or_default();
-        let start = *turn % ready.len();
-        *turn = turn.wrapping_add(1);
-        ready.rotate_left(start);
-        Ok(ready)
+        Ok(PoolScheduler::select(
+            &self.scheduler,
+            app.as_str(),
+            model,
+            generation,
+            &policy,
+            session,
+            ready,
+            candidates,
+        ))
     }
 
     /// 选择可用的供应商（支持故障转移）
@@ -1176,5 +1219,66 @@ mod tests {
         for id in ["a", "b", "c"] {
             assert_eq!(counts[id], 20);
         }
+    }
+
+    #[tokio::test]
+    async fn persisted_priority_and_affinity_follow_config_and_restore_generations() {
+        use crate::services::routing_policy::{self, RoutingPolicy, Strategy};
+        let db = Arc::new(Database::memory().unwrap());
+        let mut pool: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|id| {
+                Provider::with_id(
+                    id.into(),
+                    id.into(),
+                    json!({"env":{"ANTHROPIC_AUTH_TOKEN":"old-key"}}),
+                    None,
+                )
+            })
+            .collect();
+        for p in &pool {
+            db.save_provider(&AppType::Claude, p).unwrap();
+        }
+        routing_policy::save(
+            &db,
+            &AppType::Claude,
+            &RoutingPolicy {
+                strategy: Strategy::Priority,
+                session_affinity: true,
+                priority: vec!["b".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let router = Arc::new(ProviderRouter::new(db.clone()));
+        let mut tasks = vec![];
+        for _ in 0..20 {
+            let router = router.clone();
+            let pool = pool.clone();
+            tasks.push(tokio::spawn(async move {
+                router
+                    .select_model_pool_explained(&AppType::Claude, "group/m", pool, Some("session"))
+                    .await
+                    .unwrap()
+            }));
+        }
+        for task in tasks {
+            assert_eq!(task.await.unwrap().providers[0].id, "b");
+        }
+        pool[1].settings_config["env"]["ANTHROPIC_AUTH_TOKEN"] = json!("new-key");
+        let changed = router
+            .select_model_pool_explained(&AppType::Claude, "group/m", pool.clone(), Some("session"))
+            .await
+            .unwrap();
+        assert_eq!(changed.decision.affinity, "invalidated");
+        db.invalidate_state_after_replacement();
+        let restored = router
+            .select_model_pool_explained(&AppType::Claude, "group/m", pool, Some("session"))
+            .await
+            .unwrap();
+        assert_eq!(restored.decision.affinity, "invalidated");
+        assert!(!serde_json::to_string(&restored.decision)
+            .unwrap()
+            .contains("new-key"));
     }
 }

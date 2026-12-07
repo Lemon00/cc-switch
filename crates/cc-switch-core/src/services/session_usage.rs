@@ -1024,7 +1024,14 @@ fn sync_single_file(
             msg.message_id
         );
 
-        match upsert_session_log_entry_with_failure(&tx, &request_id, msg, *timing, &mut pricing_cache, failures.contains_key(&request_id)) {
+        match upsert_session_log_entry_with_failure(
+            &tx,
+            &request_id,
+            msg,
+            *timing,
+            &mut pricing_cache,
+            failures.contains_key(&request_id),
+        ) {
             // 补全已有的行也算进 imported：数据变了，界面要跟着刷新
             Ok(SessionRowOutcome::Inserted | SessionRowOutcome::Updated) => {
                 imported += 1;

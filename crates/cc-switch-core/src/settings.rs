@@ -1093,6 +1093,27 @@ fn settings_store() -> &'static RwLock<AppSettings> {
     SETTINGS_STORE.get_or_init(|| RwLock::new(AppSettings::load_from_file()))
 }
 
+pub fn refresh_settings_read_only() -> Result<(), AppError> {
+    let path = AppSettings::settings_path()
+        .ok_or_else(|| AppError::Config("无法获取用户主目录".into()))?;
+    let mut next = AppSettings::default();
+    let result = match path.try_exists() {
+        Ok(false) => Ok(()),
+        Ok(true) => reload_settings_from_path(&path, &mut next),
+        Err(error) => Err(AppError::io(&path, error)),
+    };
+    if result.is_err() {
+        SETTINGS_STORE.get_or_init(|| {
+            SETTINGS_BACKUP_PENDING.store(true, Ordering::SeqCst);
+            RwLock::new(AppSettings::default())
+        });
+        return result;
+    }
+    let store = SETTINGS_STORE.get_or_init(|| RwLock::new(next.clone()));
+    *store.write().unwrap_or_else(|error| error.into_inner()) = next;
+    Ok(())
+}
+
 pub fn resolve_override_path(raw: &str) -> PathBuf {
     let join_home = |home: PathBuf, suffix: &str| {
         suffix

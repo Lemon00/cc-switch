@@ -181,6 +181,49 @@ function useDetailSections(request: RequestLog) {
         defaultValue: request.outcome,
       }),
     });
+  if (request.routingDecision) {
+    const decision = request.routingDecision;
+    basic.push(
+      {
+        key: "strategy",
+        label: t("routing.strategy"),
+        value: t(`routing.${decision.strategy}`),
+      },
+      {
+        key: "affinity",
+        label: t("routing.affinity"),
+        value: t(`routing.${decision.affinity}`),
+      },
+      {
+        key: "candidateOrder",
+        label: t("routing.order"),
+        value: decision.order.join(" → ") || "—",
+      },
+      {
+        key: "selected",
+        label: t("routing.selected"),
+        value: decision.selectedProvider || "—",
+      },
+      {
+        key: "stopReason",
+        label: t("routing.stop"),
+        value: decision.stopReason
+          ? t(`routing.${decision.stopReason}`, {
+              defaultValue: decision.stopReason,
+            })
+          : "—",
+      },
+    );
+    decision.candidates
+      .filter((candidate) => candidate.reason !== "eligible")
+      .forEach((candidate) =>
+        basic.push({
+          key: `excluded-${candidate.providerId}`,
+          label: candidate.providerId,
+          value: t(`routing.${candidate.reason}`),
+        }),
+      );
+  }
   const tokens: DetailRow[] = [
     {
       key: "fresh",

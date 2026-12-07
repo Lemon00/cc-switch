@@ -70,6 +70,7 @@ interface ProviderCardActionsProps {
   onTest?: () => void;
   isTesting?: boolean;
   onConfigureUsage?: () => void;
+  onModelProfiles?: () => void;
   onOpenTerminal?: () => void;
   /** 这张卡打开的终端是否与 CC Switch 的切换隔离（见 terminalIsIsolated），决定提示里带不带「环境隔离」 */
   openTerminalIsolated?: boolean;
@@ -85,6 +86,7 @@ export function ProviderCardActions({
   onTest,
   isTesting,
   onConfigureUsage,
+  onModelProfiles,
   onOpenTerminal,
   openTerminalIsolated,
   openTerminalDisabledReason,
@@ -196,6 +198,11 @@ export function ProviderCardActions({
           </DropdownMenuTrigger>
         </HoverTip>
         <DropdownMenuContent align="end" className="min-w-[180px]">
+          {onModelProfiles && (
+            <DropdownMenuItem onSelect={onModelProfiles}>
+              {t("modelProfiles.title")}
+            </DropdownMenuItem>
+          )}
           {menuItems.map((item) => (
             <ModeMenuItem key={item.key} item={item} />
           ))}

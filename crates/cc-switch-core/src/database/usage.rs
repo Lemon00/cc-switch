@@ -361,6 +361,8 @@ pub struct PaginatedLogs {
 #[serde(rename_all = "camelCase")]
 pub struct RequestLogDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_decision: Option<crate::proxy::routing_decision::RoutingDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_request_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt_number: Option<u32>,
@@ -418,6 +420,7 @@ pub struct RequestLogDetail {
 /// 不需要 provider_name 时（如 backfill）SELECT `NULL AS provider_name` 占位即可。
 fn row_to_request_log_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestLogDetail> {
     Ok(RequestLogDetail {
+        routing_decision: None,
         client_request_id: None,
         attempt_number: None,
         http_status: None,

@@ -280,6 +280,7 @@ impl App {
                 .map(|(i, _)| i)
                 .collect(),
             Page::Usage => (0..self.data.logs.as_ref().map_or(0, |p| p.data.len())).collect(),
+            Page::Config => (0..self.data.backups.len()).collect(),
             _ => vec![],
         }
     }
@@ -564,6 +565,72 @@ impl App {
         use Intent::*;
         let index = self.selected_index();
         match intent {
+            ModelProfiles => {
+                if let Some(index) = index {
+                    self.queue(Action::ModelProfiles(self.providers[index].clone()));
+                }
+                return Ok(());
+            }
+            RoutingPolicy => {
+                let snapshot =
+                    cc_switch_core::services::routing_policy::view(&state.db, &self.app())?;
+                let policy = &snapshot.policy;
+                let strategy = match policy.strategy {
+                    cc_switch_core::services::routing_policy::Strategy::RoundRobin => "round_robin",
+                    _ => "priority",
+                };
+                self.form = Some(Form::new(
+                    "聚合策略 · 仅同模型池；绑定空闲 30 分钟失效",
+                    vec![
+                        form::Field::text("策略 round_robin / priority", strategy),
+                        form::Field::toggle(
+                            "会话绑定（无稳定会话标识时降级）",
+                            policy.session_affinity,
+                        ),
+                        form::Field::text(
+                            "优先级供应商 ID（空格分隔；未列出沿用成员顺序）",
+                            policy.priority.join(" "),
+                        ),
+                    ],
+                    form::Kind::RoutingPolicy(self.app(), snapshot),
+                ));
+                return Ok(());
+            }
+            FailoverStatus => {
+                self.queue(Action::FailoverStatus);
+                return Ok(());
+            }
+            ToggleFailover => {
+                self.confirm_action(
+                    "切换当前应用的故障转移开关？启用需要先进入路由模式。",
+                    Action::ToggleFailover,
+                );
+                return Ok(());
+            }
+            ToggleFailoverMember => {
+                if let Some(index) = index {
+                    self.queue(Action::ToggleFailoverMember(self.providers[index].clone()));
+                }
+                return Ok(());
+            }
+            FailoverOrder => {
+                let ids = state
+                    .db
+                    .get_failover_queue(&self.app())
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(|item| item.provider_id)
+                    .collect::<Vec<_>>();
+                self.form = Some(Form::new(
+                    "故障转移队列顺序",
+                    vec![form::Field::text(
+                        "全部队列供应商 ID（空格分隔；左侧优先）",
+                        ids.join(" "),
+                    )],
+                    form::Kind::FailoverOrder(self.app()),
+                ));
+                return Ok(());
+            }
             Search => {
                 self.filtering = true;
                 return Ok(());
@@ -634,6 +701,18 @@ impl App {
             }
             Backup => {
                 self.queue(Action::Backup);
+                return Ok(());
+            }
+            Diagnose => {
+                self.queue(Action::Diagnose);
+                return Ok(());
+            }
+            RestoreBackup => {
+                if let Some(index) = self.selected_index() {
+                    self.queue(Action::PreviewRestore(
+                        self.data.backups[index].filename.clone(),
+                    ));
+                }
                 return Ok(());
             }
             Sync => {
@@ -899,18 +978,31 @@ impl App {
 
     fn complete(&mut self, completed: actions::Completed) {
         self.busy = None;
-        self.data = completed.data;
-        match completed.providers {
-            Ok((providers, current)) => {
-                self.providers = providers;
-                self.current = current;
+        if completed.refresh {
+            self.data = completed.data;
+            match completed.providers {
+                Ok((providers, current)) => {
+                    self.providers = providers;
+                    self.current = current;
+                }
+                Err(error) => self.data.warnings.push(error),
             }
-            Err(error) => self.data.warnings.push(error),
         }
         match completed.effect {
             Ok(effect) => {
                 self.error = false;
                 self.status = effect.message;
+                if let Some(plan) = effect.restore_plan {
+                    let text = format!(
+                        "恢复 {}？\n供应商 {} · MCP {} · 提示词 {}\n{}",
+                        plan.backup.filename,
+                        plan.backup.providers,
+                        plan.backup.mcp_servers,
+                        plan.backup.prompts,
+                        plan.effects.join("\n")
+                    );
+                    self.confirm_action(text, Action::Restore(plan));
+                }
                 if let Some(skills) = effect.discovered {
                     self.discovered = skills;
                     self.selected = 0;

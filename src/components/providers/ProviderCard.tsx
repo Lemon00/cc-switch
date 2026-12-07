@@ -48,6 +48,7 @@ import {
 } from "./OpenTerminalDialog";
 import type { CardChip, CardPresentation, CardTone } from "./presentation";
 import { ProviderCardActions } from "./ProviderCardActions";
+import { ModelProfilesDialog } from "./ModelProfilesDialog";
 interface DragHandleProps {
   attributes: DraggableAttributes;
   listeners: DraggableSyntheticListeners;
@@ -184,6 +185,7 @@ export function ProviderCard({
   isTesting,
   dragHandleProps,
 }: ProviderCardProps) {
+  const [profilesOpen, setProfilesOpen] = useState(false);
   const { t } = useTranslation();
   const codexOfficialIdentity = resolveCodexOfficialIdentity(appId, provider);
   const isBoundCodexOfficial = codexOfficialIdentity === "managed_account";
@@ -576,6 +578,7 @@ export function ProviderCard({
             </div>
           </div>
           <ProviderCardActions
+            onModelProfiles={() => setProfilesOpen(true)}
             providerName={provider.name}
             presentation={presentation}
             onEdit={() => onEdit(provider)}
@@ -618,6 +621,14 @@ export function ProviderCard({
             inline={false}
           />
         </div>
+      )}
+      {profilesOpen && (
+        <ModelProfilesDialog
+          key={`${appId}:${provider.id}`}
+          app={appId}
+          providerId={provider.id}
+          onClose={() => setProfilesOpen(false)}
+        />
       )}
     </div>
   );

@@ -24,6 +24,8 @@ mod profile;
 mod prompt;
 mod provider;
 mod proxy;
+mod reliability;
+mod routing;
 #[cfg(feature = "session-monitor")]
 mod session_manager;
 mod settings;
@@ -65,6 +67,8 @@ pub use profile::*;
 pub use prompt::*;
 pub use provider::*;
 pub use proxy::*;
+pub use reliability::*;
+pub use routing::*;
 #[cfg(feature = "session-monitor")]
 pub use session_manager::*;
 pub use settings::*;

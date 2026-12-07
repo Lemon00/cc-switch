@@ -2774,7 +2774,10 @@ fn chat_sse_to_response_value(body: &str) -> Result<Value, ProxyError> {
             // finish_reason 首个非 null 即锁定（对齐 streaming.rs 的 first-wins：
             // 多 finish_reason 上游的尾块 "stop" 不能覆盖先到的 "tool_calls"）
             if finish_reason.is_null() {
-                if let Some(fr) = choice.get("finish_reason").filter(|v| !v.is_null()) {
+                if let Some(fr) = choice
+                    .get("finish_reason")
+                    .filter(|value| value.as_str().is_some_and(|reason| !reason.is_empty()))
+                {
                     finish_reason = fr.clone();
                 }
             }
@@ -3362,6 +3365,17 @@ data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"
         let response = chat_sse_to_response_value(sse).unwrap();
 
         assert_eq!(response["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    #[test]
+    fn chat_sse_to_response_value_empty_finish_is_not_completion() {
+        let partial = "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"\"}]}\n\n";
+        assert!(chat_sse_to_response_value(partial).is_err());
+        let complete = format!("{partial}data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\n");
+        assert_eq!(
+            chat_sse_to_response_value(&complete).unwrap()["choices"][0]["finish_reason"],
+            "tool_calls"
+        );
     }
 
     #[test]

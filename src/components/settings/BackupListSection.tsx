@@ -22,6 +22,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { useBackupManager } from "@/hooks/useBackupManager";
+import { BackupRestoreDialog } from "@/components/diagnostics/BackupRestoreDialog";
 import { toast } from "@/lib/toast";
 import { extractErrorMessage } from "@/utils/errorUtils";
 import { Check, Download, Pencil, RotateCcw, Trash2, X } from "lucide-react";
@@ -76,47 +77,16 @@ export function BackupListSection({
     refetch,
     create,
     isCreating,
-    restore,
-    isRestoring,
     rename,
     isRenaming,
     remove,
     isDeleting,
   } = useBackupManager();
   const [confirmFilename, setConfirmFilename] = useState<string | null>(null);
+  const isRestoring = confirmFilename !== null;
   const [deleteFilename, setDeleteFilename] = useState<string | null>(null);
   const [editingFilename, setEditingFilename] = useState<string | null>(null);
   const [editValue, setEditValue] = useState("");
-  const handleRestore = async () => {
-    if (!confirmFilename) return;
-    try {
-      const result = await restore(confirmFilename);
-      setConfirmFilename(null);
-      if (result.warning) {
-        toast.warning(result.warning, { duration: 10000, closeButton: true });
-        return;
-      }
-      toast.success(
-        t("settings.backupManager.restoreSuccess", {
-          defaultValue: "Restore successful! Safety backup created",
-        }),
-        {
-          description: result.backupId
-            ? `${t("settings.backupManager.safetyBackupId", { defaultValue: "Safety Backup ID" })}: ${result.backupId}`
-            : undefined,
-          duration: 6000,
-          closeButton: true,
-        },
-      );
-    } catch (error) {
-      const detail =
-        extractErrorMessage(error) ||
-        t("settings.backupManager.restoreFailed", {
-          defaultValue: "Restore failed",
-        });
-      toast.error(detail);
-    }
-  };
   const handleStartRename = (filename: string) => {
     setEditingFilename(filename);
     setEditValue(getDisplayName(filename));
@@ -416,45 +386,10 @@ export function BackupListSection({
 
       <BackupStorageSection />
 
-      {/* Restore Confirmation Dialog */}
-      <Dialog
-        open={!!confirmFilename}
-        onOpenChange={(open) => !open && setConfirmFilename(null)}
-      >
-        <DialogContent className="max-w-md" zIndex="alert">
-          <DialogHeader>
-            <DialogTitle>
-              {t("settings.backupManager.confirmTitle", {
-                defaultValue: "Confirm Restore",
-              })}
-            </DialogTitle>
-            <DialogDescription>
-              {t("settings.backupManager.confirmMessage", {
-                defaultValue:
-                  "Restoring this backup will overwrite the current database. A safety backup will be created first.",
-              })}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => setConfirmFilename(null)}
-              disabled={isRestoring}
-            >
-              {t("common.cancel", { defaultValue: "Cancel" })}
-            </Button>
-            <Button onClick={handleRestore} disabled={isRestoring}>
-              {isRestoring
-                ? t("settings.backupManager.restoring", {
-                    defaultValue: "Restoring...",
-                  })
-                : t("settings.backupManager.restore", {
-                    defaultValue: "Restore",
-                  })}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <BackupRestoreDialog
+        filename={confirmFilename}
+        onClose={() => setConfirmFilename(null)}
+      />
 
       {/* Delete Confirmation Dialog */}
       <Dialog

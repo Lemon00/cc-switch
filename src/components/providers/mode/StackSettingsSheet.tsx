@@ -1,3 +1,4 @@
+import { RoutingPolicyFields } from "./RoutingPolicyFields";
 import { AutoFailoverConfigPanel } from "@/components/proxy/AutoFailoverConfigPanel";
 import type { StackAppId } from "@/config/appCapabilities";
 import { APP_DISPLAY_NAME } from "@/components/shell/AppGlyph";
@@ -99,27 +100,7 @@ export function StackSettingsSheet({
           <SheetDescription>{APP_DISPLAY_NAME[app]}</SheetDescription>
         </SheetHeader>
         <SheetBody className="space-y-3">
-          <div className="space-y-1.5">
-            <p className="text-caption font-semibold text-fg-2">
-              {t("mode.stackSettings.routingStrategy")}
-            </p>
-            <Select value="round_robin">
-              <SelectTrigger
-                className="h-9"
-                aria-label={t("mode.stackSettings.routingStrategy")}
-              >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="round_robin">
-                  {t("mode.stackSettings.roundRobin")}
-                </SelectItem>
-              </SelectContent>
-            </Select>
-            <p className="text-caption text-fg-2">
-              {t("mode.stackSettings.routingDescription")}
-            </p>
-          </div>
+          {open && <RoutingPolicyFields key={app} app={app} />}
           <AutoFailoverConfigPanel appType={app} aggregation />
           {app === "codex" && (
             <>

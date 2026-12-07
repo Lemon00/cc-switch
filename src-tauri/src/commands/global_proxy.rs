@@ -5,26 +5,18 @@
 use super::run_db_task;
 use crate::proxy::http_client;
 use crate::store::AppState;
+use cc_switch_core::startup::OUTBOUND_PROXY_UPDATE as PROXY_CONFIG_UPDATE;
 use serde::Serialize;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 // The HTTP clients are process-wide, so their persisted configuration and
 // runtime update must share one lock across all command invocations.
-static PROXY_CONFIG_UPDATE: Mutex<()> = Mutex::new(());
 
 /// Rebuild outbound clients from the restored database under the same lock as
 /// interactive proxy saves. Do not rewrite the restored value on failure.
 pub(crate) fn reload_proxy_from_database(db: &crate::database::Database) -> Result<(), String> {
-    let _guard = PROXY_CONFIG_UPDATE
-        .lock()
-        .map_err(|_| "Global proxy configuration lock poisoned".to_string())?;
-    let url = db
-        .get_global_proxy_url()
-        .map_err(|error| error.to_string())?;
-    http_client::validate_proxy(url.as_deref())?;
-    http_client::apply_proxy(url.as_deref())
+    cc_switch_core::startup::reload_outbound_http(db)
 }
 
 fn save_and_apply_proxy(
@@ -116,6 +108,7 @@ pub async fn set_global_proxy_url(
 mod tests {
     use super::*;
     use crate::database::Database;
+    use std::sync::Mutex;
     use std::sync::{mpsc, Arc};
 
     #[test]

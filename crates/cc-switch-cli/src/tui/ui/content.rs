@@ -117,7 +117,7 @@ fn home(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 
 fn config(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let dir = super::super::super::app_dir();
-    let rows = vec![
+    let mut rows = vec![
         vec![
             "出站代理".into(),
             match app.data.outbound_proxy {
@@ -142,12 +142,26 @@ fn config(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         ],
         vec!["备份目录".into(), dir.join("backups").display().to_string()],
     ];
+    let backup_start = rows.len();
+    rows.extend(app.data.backups.iter().map(|backup| {
+        vec![
+            backup.filename.clone(),
+            format!(
+                "{} · {} bytes · Enter 预览恢复",
+                backup.created_at, backup.size_bytes
+            ),
+        ]
+    }));
     table(
         frame,
         area,
         &["项目", "配置 / 路径"],
         rows,
-        usize::MAX,
+        if app.data.backups.is_empty() {
+            usize::MAX
+        } else {
+            backup_start + app.selected
+        },
         vec![Constraint::Length(12), Constraint::Min(10)],
         theme,
         false,

@@ -20,13 +20,21 @@ pub mod native_models;
 
 fn api_failure(row: &Value) -> Option<super::session_usage_failure::SessionFailure> {
     use super::session_usage_failure::SessionFailure;
-    if !matches!(row["type"].as_str(), Some("PLANNER_RESPONSE" | "ERROR_MESSAGE")) {
+    if !matches!(
+        row["type"].as_str(),
+        Some("PLANNER_RESPONSE" | "ERROR_MESSAGE")
+    ) {
         return None;
     }
     let failure = row.get("error").and_then(SessionFailure::from_value)?;
     // ERROR_MESSAGE is also used for tool failures; a status in tool output does
     // not make it an API request. Native transport errors carry this prefix.
-    if row["type"] == "ERROR_MESSAGE" && !failure.message.to_ascii_lowercase().starts_with("api error") {
+    if row["type"] == "ERROR_MESSAGE"
+        && !failure
+            .message
+            .to_ascii_lowercase()
+            .starts_with("api error")
+    {
         return None;
     }
     Some(failure)
@@ -265,7 +273,9 @@ fn import_records_with_cursor(
             .filter_map(|step| Some((step.index, step.generation.timing?))),
     );
     let exported = rows.iter().filter_map(|row| {
-        if row["type"] != "PLANNER_RESPONSE" || (row["status"] != "DONE" && api_failure(row).is_none()) {
+        if row["type"] != "PLANNER_RESPONSE"
+            || (row["status"] != "DONE" && api_failure(row).is_none())
+        {
             return None;
         }
         let step = row["step_index"].as_u64()?;
@@ -302,7 +312,10 @@ fn import_records_with_cursor(
     let mut conn = lock_conn!(db.conn);
     let tx = conn.transaction()?;
     let mut pricing_cache = HashMap::new();
-    let failures: HashMap<_, _> = ordered.iter().filter_map(|row| Some((row["step_index"].as_u64()?, api_failure(row)?))).collect();
+    let failures: HashMap<_, _> = ordered
+        .iter()
+        .filter_map(|row| Some((row["step_index"].as_u64()?, api_failure(row)?)))
+        .collect();
     let mut usage_steps = std::collections::HashSet::new();
     let (mut imported, mut skipped) = (0, 0);
     for (step, [input, output, cache, write], recorded_model, created_at, recovered_only) in
@@ -382,8 +395,12 @@ fn import_records_with_cursor(
         else {
             continue;
         };
-        if usage_steps.contains(&step) { continue; }
-        let Some(failure) = failures.get(&step).cloned() else { continue; };
+        if usage_steps.contains(&step) {
+            continue;
+        }
+        let Some(failure) = failures.get(&step).cloned() else {
+            continue;
+        };
         let display = known_model(row)
             .map(str::to_owned)
             .or_else(|| model_by_step.get(&step).cloned())

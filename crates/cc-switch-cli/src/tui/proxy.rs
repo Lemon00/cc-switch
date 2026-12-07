@@ -141,6 +141,38 @@ pub(super) fn save(form: &Form, state: &AppState) -> Result<String, String> {
     let _guard =
         super::super::lock_proxy_control(&super::super::app_dir().join("cli-control.lock"))?;
     match &form.kind {
+        Kind::RoutingPolicy(app, original) => {
+            use cc_switch_core::services::routing_policy::{self, Strategy};
+            let current = routing_policy::get(&state.db, app)?;
+            if current != original.policy {
+                return Err("策略已被修改，请刷新后重试".into());
+            }
+            let mut next = current;
+            next.strategy = match form.fields[0].value.trim() {
+                "round_robin" => Strategy::RoundRobin,
+                "priority" => Strategy::Priority,
+                _ => return Err("策略必须为 round_robin 或 priority".into()),
+            };
+            next.session_affinity = form.fields[1].value == "true";
+            next.priority = form.fields[2]
+                .value
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
+            routing_policy::save_checked(&state.db, app, &next, &original.revision)?;
+            Ok("聚合策略已保存，下次请求生效".into())
+        }
+        Kind::FailoverOrder(app) => {
+            let ids = form.fields[0]
+                .value
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            cc_switch_core::block_on(cc_switch_core::services::failover::queue::reorder(
+                state, app, &ids,
+            ))?;
+            Ok("故障转移队列顺序已保存".into())
+        }
         Kind::Listener(_) => {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

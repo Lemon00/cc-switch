@@ -22,6 +22,35 @@ pub struct FailoverQueueItem {
 }
 
 impl Database {
+    /// Reorder exactly the current queue in one transaction. A stale list must
+    /// not remove a member another frontend just added.
+    pub fn reorder_failover_queue(&self, app: &AppType, ids: &[String]) -> Result<(), AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction()?;
+        let existing: std::collections::BTreeSet<String> = {
+            let mut stmt =
+                tx.prepare("SELECT id FROM providers WHERE app_type=?1 AND in_failover_queue=1")?;
+            let rows = stmt
+                .query_map([app], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            rows
+        };
+        let requested: std::collections::BTreeSet<_> = ids.iter().cloned().collect();
+        if requested.len() != ids.len() || existing != requested {
+            return Err(AppError::Message(
+                "Queue changed or contains duplicate/unknown IDs; refresh before reordering".into(),
+            ));
+        }
+        for (index, id) in ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE providers SET sort_index=?3 WHERE app_type=?1 AND id=?2",
+                rusqlite::params![app, id, index],
+            )?;
+        }
+        tx.commit()?;
+        self.advance_route_revision(app);
+        Ok(())
+    }
     /// 获取故障转移队列（按 sort_index 排序）
     pub fn get_failover_queue(
         &self,
