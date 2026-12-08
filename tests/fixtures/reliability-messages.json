@@ -1,0 +1,27 @@
+{
+  "invalid": {
+    "key": "diagnostic.config.invalid",
+    "text": "配置文件无法解析；请先修复语法或从备份恢复",
+    "params": {}
+  },
+  "count": {
+    "key": "evidence.provider_count",
+    "text": "供应商数量：1",
+    "params": { "count": 1 }
+  },
+  "field": {
+    "key": "field.claude_protocol",
+    "text": "env.供应商协议与兼容字段",
+    "params": {}
+  },
+  "remember": {
+    "key": "effect.remember",
+    "text": "仅记住目标供应商；客户端尚未接入，现有客户端配置保持不变。需另行预览并应用路由或聚合模式后生效",
+    "params": {}
+  },
+  "restore": {
+    "key": "effect.safety_backup",
+    "text": "恢复前保存当前数据库的一致性备份；保留被选中的源备份",
+    "params": {}
+  }
+}

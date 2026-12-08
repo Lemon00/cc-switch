@@ -200,6 +200,64 @@ fn real_cli_diagnoses_without_initializing_and_restores_a_previewed_database() {
     assert!(!db
         .is_in_failover_queue(&AppType::Codex, "original")
         .unwrap());
+    // Legacy plans with plain message strings still apply, while a detached
+    // selection must not return the success exit code or claim activation.
+    let (code, mut preview) = run(
+        home.path(),
+        &[
+            "config", "preview", "provider", "original", "--app", "codex", "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{preview}");
+    for field in ["fields", "effects"] {
+        for message in preview[field].as_array_mut().unwrap() {
+            *message = message["text"].clone();
+        }
+    }
+    fs::write(&plan, preview.to_string()).unwrap();
+    let (code, applied) = run(
+        home.path(),
+        &["config", "apply", plan.to_str().unwrap(), "--yes", "--json"],
+    );
+    assert_eq!(code, 0, "{applied}");
+    let native = home.path().join(".codex/config.toml");
+    let native_before = fs::read(&native).unwrap();
+    let mut deferred = changed.clone();
+    deferred.id = "deferred".into();
+    db.save_provider(&AppType::Codex, &deferred).unwrap();
+    let live_path = home.path().join(".cc-switch/live-state.json");
+    fs::write(
+        &live_path,
+        json!({"version":1,"apps":{"codex":{
+            "mode":"proxy","attached":false,"proxy_route":"original","file_owner":"original"
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let (code, preview) = run(
+        home.path(),
+        &[
+            "config", "preview", "provider", "deferred", "--app", "codex", "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{preview}");
+    fs::write(&plan, preview.to_string()).unwrap();
+    let (code, report) = run(
+        home.path(),
+        &["config", "apply", plan.to_str().unwrap(), "--yes", "--json"],
+    );
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(report["status"], "deferred");
+    assert!(report["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|step| step["resource"] == "verification" && step["status"] == "remembered"));
+    assert_eq!(fs::read(native).unwrap(), native_before);
+    let live: cc_switch_core::mode::state::LiveState =
+        serde_json::from_slice(&fs::read(live_path).unwrap()).unwrap();
+    assert_eq!(live.apps["codex"].proxy_route.as_deref(), Some("deferred"));
+    assert!(!live.apps["codex"].attached);
     fs::write(
         home.path().join(".cc-switch/settings.json"),
         b"broken settings",

@@ -10,6 +10,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DiagnosticsDialog } from "@/components/diagnostics/DiagnosticsDialog";
 import i18n from "i18next";
 import en from "@/i18n/locales/en.json";
+import zh from "@/i18n/locales/zh.json";
+import messages from "../fixtures/reliability-messages.json";
 const api = vi.hoisted(() => ({ diagnose: vi.fn(), exportReport: vi.fn() }));
 vi.mock("@/lib/api/reliability", () => ({ reliabilityApi: api }));
 const report = {
@@ -24,8 +26,8 @@ const report = {
       code: "config.invalid",
       stage: "configuration",
       status: "error",
-      summary: "Invalid native config",
-      evidence: [],
+      summary: messages.invalid,
+      evidence: [messages.count],
       actions: ["restore_backup"],
     },
   ],
@@ -67,11 +69,30 @@ describe("diagnostics", () => {
     const view = setup();
     await screen.findByText("inspection failed");
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    await screen.findByText(/Invalid native config/);
+    await screen.findByText(/The configuration file could not be parsed/);
     fireEvent.click(
       screen.getAllByRole("button", { name: "Backup and restore" })[0],
     );
     expect(view.navigate).toHaveBeenCalledWith("backups");
+  });
+  it("renders core message keys and parameters in the selected language", async () => {
+    api.diagnose.mockResolvedValue(report);
+    i18n.addResourceBundle(
+      "zh",
+      "translation",
+      { reliability: zh.reliability },
+      true,
+      true,
+    );
+    setup();
+    await screen.findByText(/The configuration file could not be parsed/);
+    expect(screen.getByText("Providers: 1")).toBeVisible();
+    expect(screen.queryByText(messages.invalid.text)).toBeNull();
+    await act(async () => {
+      await i18n.changeLanguage("zh");
+    });
+    expect(screen.getByText(/配置文件无法解析/)).toBeVisible();
+    expect(screen.getByText("供应商数量：1")).toBeVisible();
   });
   it("does not export a late report after leaving the client", async () => {
     api.diagnose.mockResolvedValue(report);

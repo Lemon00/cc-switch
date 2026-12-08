@@ -498,6 +498,10 @@ impl ProxyServer {
             // 请求会在路由层 404，绕过本地代理的统计、整流和故障转移。
             // 提高默认请求体大小限制（避免 413 Payload Too Large）
             .layer(DefaultBodyLimit::max(handlers::MAX_REQUEST_BODY_BYTES))
+            .layer(middleware::from_fn_with_state(
+                super::restore::RestoreRuntime::new(self.state.db.clone()),
+                super::restore::refresh_before_request,
+            ))
             // 拒绝网页发来的请求（最外层，读请求体之前）：见 browser_guard
             .layer(middleware::from_fn_with_state(
                 self.state.clone(),

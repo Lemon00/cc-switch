@@ -18,6 +18,7 @@ import {
 } from "@/lib/api/reliability";
 import { resetQueriesAfterRestore } from "@/lib/query/invalidation";
 import { extractErrorMessage } from "@/utils/errorUtils";
+import { reliabilityText } from "@/lib/reliabilityText";
 
 export function OperationResult({ report }: { report: OperationReport }) {
   const { t } = useTranslation();
@@ -175,10 +176,14 @@ export function ConfigurationPlanDialog({
                 </li>
               ))}
             </ul>
-            <p>{plan.fields.join(" · ")}</p>
+            <p>
+              {plan.fields
+                .map((field) => reliabilityText(t, field))
+                .join(" · ")}
+            </p>
             <ul>
-              {plan.effects.map((effect) => (
-                <li key={effect}>{effect}</li>
+              {plan.effects.map((effect, index) => (
+                <li key={index}>{reliabilityText(t, effect)}</li>
               ))}
             </ul>
           </div>

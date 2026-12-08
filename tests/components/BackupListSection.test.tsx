@@ -10,6 +10,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { BackupListSection } from "@/components/settings/BackupListSection";
 import i18n from "i18next";
 import en from "@/i18n/locales/en.json";
+import messages from "../fixtures/reliability-messages.json";
 const mocks = vi.hoisted(() => ({
   previewRestore: vi.fn(),
   restore: vi.fn(),
@@ -50,7 +51,7 @@ const plan = {
     mcpServers: 1,
     prompts: 3,
   },
-  effects: ["Current database will be backed up before replacement"],
+  effects: [messages.restore],
 };
 function setup() {
   const client = new QueryClient({
@@ -105,7 +106,8 @@ describe("BackupListSection restore flow", () => {
       });
       const client = setup();
       fireEvent.click(screen.getByRole("button", { name: "Restore" }));
-      await screen.findByText(plan.effects[0]);
+      await screen.findByText(en.reliability.messages.effect.safety_backup);
+      expect(screen.queryByText(messages.restore.text)).not.toBeInTheDocument();
       expect(mocks.restore).not.toHaveBeenCalled();
       const apply = screen.getByRole("button", { name: "Restore backup" });
       fireEvent.click(apply);
@@ -135,7 +137,7 @@ describe("BackupListSection restore flow", () => {
     mocks.restore.mockRejectedValue(new Error("Connection lost"));
     setup();
     fireEvent.click(screen.getByRole("button", { name: "Restore" }));
-    await screen.findByText(plan.effects[0]);
+    await screen.findByText(en.reliability.messages.effect.safety_backup);
     fireEvent.click(screen.getByRole("button", { name: "Restore backup" }));
     await screen.findByText("Connection lost");
     expect(

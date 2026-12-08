@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::report_text::ReportText;
 use crate::database::Database;
 use crate::live::engine::{read_current, sha256_hex, DeviceStore};
 use crate::mode::state::{AppLiveState, LiveState};
@@ -26,8 +27,8 @@ pub struct DiagnosticCheck {
     pub code: String,
     pub stage: String,
     pub status: CheckStatus,
-    pub summary: String,
-    pub evidence: Vec<String>,
+    pub summary: ReportText,
+    pub evidence: Vec<ReportText>,
     pub actions: Vec<String>,
 }
 
@@ -60,7 +61,7 @@ impl DiagnosticReport {
             .collect();
         for check in &mut report.checks {
             check.evidence.clear();
-            check.summary = crate::diagnostic_text(&check.summary);
+            check.summary = check.summary.redacted();
         }
         report
     }
@@ -71,14 +72,14 @@ impl DiagnosticReport {
         stage: &str,
         status: CheckStatus,
         summary: &str,
-        evidence: Vec<String>,
+        evidence: Vec<ReportText>,
         actions: &[&str],
     ) {
         self.checks.push(DiagnosticCheck {
             code: code.into(),
             stage: stage.into(),
             status,
-            summary: summary.into(),
+            summary: ReportText::message(format!("diagnostic.{code}"), summary),
             evidence,
             actions: actions.iter().map(|action| (*action).into()).collect(),
         });
@@ -227,7 +228,7 @@ pub fn inspect(state: Option<&AppState>, app: &AppType) -> DiagnosticReport {
             "client",
             CheckStatus::Ok,
             "已找到客户端启动入口",
-            vec![path.display().to_string()],
+            vec![path.display().to_string().into()],
             &[],
         );
     } else {
@@ -265,7 +266,7 @@ pub fn inspect(state: Option<&AppState>, app: &AppType) -> DiagnosticReport {
     let mut fingerprints = Vec::new();
     for (index, path) in paths.iter().enumerate() {
         report.config_paths.push(path.display().to_string());
-        let evidence = vec![path.display().to_string()];
+        let evidence = vec![path.display().to_string().into()];
         match read_current(path) {
             Ok(Some(bytes)) => {
                 fingerprints.push(json!([path, sha256_hex(&bytes)]));
@@ -299,7 +300,7 @@ pub fn inspect(state: Option<&AppState>, app: &AppType) -> DiagnosticReport {
                 let required = index == 0 || app == &AppType::Dsh;
                 report.add(
                     if parent_invalid {
-                        "config.path_invalid"
+                        "config.path_blocked"
                     } else {
                         "config.missing"
                     },
@@ -354,7 +355,7 @@ pub fn inspect(state: Option<&AppState>, app: &AppType) -> DiagnosticReport {
     let overrides: Vec<_> = variables
         .iter()
         .filter(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-        .map(|name| (*name).to_string())
+        .map(|name| ReportText::from(*name))
         .collect();
     if !overrides.is_empty() {
         report.add(
@@ -423,7 +424,8 @@ pub fn inspect(state: Option<&AppState>, app: &AppType) -> DiagnosticReport {
         );
     }
     if app == &AppType::Codex && live.attached {
-        report.add("catalog.reload_unverified", "model", CheckStatus::Warning, "正在运行的 Codex 是否已重读目录尚未验证；TUI 托管守护进程需重启，桌面/插件需彻底退出后重开", vec![format!("目录与登录代次：{}", super::provider::codex_client_catalog::revision())], &["restart_client"]);
+        let revision = super::provider::codex_client_catalog::revision();
+        report.add("catalog.reload_unverified", "model", CheckStatus::Warning, "正在运行的 Codex 是否已重读目录尚未验证；TUI 托管守护进程需重启，桌面/插件需彻底退出后重开", vec![ReportText::message("evidence.catalog_revision", format!("目录与登录代次：{revision}")).param("revision", revision)], &["restart_client"]);
     }
     report.add(
         "network.not_checked",
@@ -509,7 +511,11 @@ fn inspect_provider(
                 "provider",
                 CheckStatus::Ok,
                 "供应商配置可读取",
-                vec![format!("供应商数量：{}", providers.len())],
+                vec![ReportText::message(
+                    "evidence.provider_count",
+                    format!("供应商数量：{}", providers.len()),
+                )
+                .param("count", providers.len())],
                 &[],
             );
         }
@@ -553,8 +559,28 @@ fn inspect_routing(report: &mut DiagnosticReport, state: &AppState, live: &AppLi
         "routing",
         CheckStatus::Ok,
         &format!("当前模式：{mode}"),
-        vec![format!("客户端已接入：{}", live.attached)],
+        vec![ReportText::message(
+            if live.attached {
+                "evidence.attached"
+            } else {
+                "evidence.detached"
+            },
+            format!("客户端已接入：{}", live.attached),
+        )],
         &[],
+    );
+    let mode_key = if live.mode_state().is_proxy() {
+        if live.stack.enabled {
+            "aggregation"
+        } else {
+            "route"
+        }
+    } else {
+        "direct"
+    };
+    report.checks.last_mut().unwrap().summary = ReportText::message(
+        format!("diagnostic.route.mode.{mode_key}"),
+        format!("当前模式：{mode}"),
     );
     let address = config.listen_address.trim().trim_matches(['[', ']']);
     let address = if address.eq_ignore_ascii_case("localhost") {
@@ -591,7 +617,10 @@ fn inspect_routing(report: &mut DiagnosticReport, state: &AppState, live: &AppLi
             "routing",
             CheckStatus::Ok,
             "已验证 CC Switch 本地路由服务",
-            vec![format!("端口：{}", config.listen_port)],
+            vec![
+                ReportText::message("evidence.port", format!("端口：{}", config.listen_port))
+                    .param("port", config.listen_port),
+            ],
             &[],
         );
     } else {
@@ -618,7 +647,10 @@ fn inspect_routing(report: &mut DiagnosticReport, state: &AppState, live: &AppLi
                 "routing",
                 CheckStatus::Error,
                 "监听端口不可用，且未验证为 CC Switch 服务",
-                vec![format!("端口：{}", config.listen_port)],
+                vec![
+                    ReportText::message("evidence.port", format!("端口：{}", config.listen_port))
+                        .param("port", config.listen_port),
+                ],
                 &["review_routing", "preview_direct"],
             ),
         }

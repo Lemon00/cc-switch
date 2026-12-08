@@ -10,6 +10,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigurationPlanDialog } from "@/components/diagnostics/ConfigurationPlanDialog";
 import i18n from "i18next";
 import en from "@/i18n/locales/en.json";
+import messages from "../fixtures/reliability-messages.json";
 import type {
   ConfigurationAction,
   ConfigurationPlan,
@@ -67,6 +68,33 @@ function setup() {
   };
 }
 describe("configuration plans", () => {
+  it("translates the actual core preview and never reports a remembered selection as applied", async () => {
+    api.preview.mockResolvedValue({
+      ...plan(claude),
+      fields: [messages.field],
+      effects: [messages.remember],
+    });
+    api.apply.mockResolvedValue({
+      schemaVersion: 1,
+      status: "deferred",
+      steps: [{ resource: "verification", status: "remembered", detail: null }],
+      safetyBackup: null,
+      recoveryAvailable: false,
+    });
+    const view = setup();
+    await screen.findByText(en.reliability.messages.effect.remember);
+    expect(
+      screen.getByText(en.reliability.messages.field.claude_protocol),
+    ).toBeVisible();
+    expect(screen.queryByText(messages.remember.text)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Apply changes" }));
+    await screen.findByText(en.reliability.result.deferred);
+    expect(screen.getByRole("status")).toHaveTextContent(
+      en.reliability.step.remembered,
+    );
+    expect(screen.queryByText("Operation succeeded")).toBeNull();
+    expect(view.applied).not.toHaveBeenCalled();
+  });
   beforeEach(async () => {
     vi.resetAllMocks();
     i18n.addResourceBundle(

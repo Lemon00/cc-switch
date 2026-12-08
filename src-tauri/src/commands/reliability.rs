@@ -84,10 +84,7 @@ pub async fn refresh_external_restore(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let result = super::run_db_task(&state, move |state| {
-        cc_switch_core::settings::refresh_settings_read_only()
-            .map_err(|error| error.to_string())?;
-        cc_switch_core::startup::reload_outbound_http(&state.db)?;
-        state.db.invalidate_state_after_replacement();
+        recovery::refresh_runtime(&state.db)?;
         state.usage_cache.invalidate_all();
         Ok(())
     })

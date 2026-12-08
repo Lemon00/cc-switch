@@ -32,7 +32,8 @@
       "partial": "Partially completed; review the individual results",
       "failed": "Operation failed",
       "conflict": "Configuration changed; preview again",
-      "recovery_required": "Operation incomplete; recovery required"
+      "recovery_required": "Operation incomplete; recovery required",
+      "deferred": "Selection saved but not active in the client. Preview and apply route or aggregation mode."
     },
     "check": {
       "ok": "OK",
@@ -51,7 +52,8 @@
       "recovered": "Recovered",
       "warning": "Warning",
       "conflict": "Version conflict",
-      "recovery_required": "Recovery required"
+      "recovery_required": "Recovery required",
+      "remembered": "Selection remembered; client not attached"
     },
     "resource": {
       "configuration": "Configuration",
@@ -67,6 +69,104 @@
       "settings_cache": "Settings cache",
       "log_configuration": "Log configuration",
       "restore_notification": "Restore notification"
+    },
+    "messages": {
+      "diagnostic": {
+        "snapshot": {
+          "busy": "Configuration is being applied or restored. Retry shortly.",
+          "changed": "Configuration changed during inspection. Results may span different versions; inspect again."
+        },
+        "settings": {
+          "unreadable": "Local settings could not be read or parsed. Check settings.json."
+        },
+        "client": {
+          "found": "A client launcher was found.",
+          "not_found": "No client launcher was found in PATH or common installation directories. Check its installation in app management.",
+          "version_unverified": "Read-only diagnostics do not launch the client. Check its version explicitly in app management.",
+          "launch_scoped": "Antigravity provider settings apply only to terminals opened from its card."
+        },
+        "config": {
+          "path_invalid": "The configuration path could not be resolved. Check the configured directory.",
+          "path_blocked": "A regular file occupies the configuration directory path.",
+          "readable": "The configuration file is readable and its syntax is valid.",
+          "invalid": "The configuration file could not be parsed. Fix its syntax or restore a backup.",
+          "missing": "The configuration file does not exist yet. Add and apply a provider to get started.",
+          "unreadable": "The configuration file could not be read. Check its path and permissions.",
+          "environment_override": "Host environment variables may affect the client. Terminal and desktop environments can differ.",
+          "mode_mismatch": "Client routing fields differ from the saved attachment state, possibly due to external edits. Preview and reapply the mode."
+        },
+        "state": {
+          "invalid": "Device state is unreadable, damaged, or incompatible. Preserve the file and check the device directory and application version. Database backups do not contain device state."
+        },
+        "operation": {
+          "pending": "A previous configuration operation is unfinished. Recovery completes published changes while preserving external edits."
+        },
+        "database": {
+          "unavailable": "The provider database is missing or cannot be opened read-only. Add a provider or restore a database backup."
+        },
+        "catalog": {
+          "reload_unverified": "Catalog reload in the running Codex client is unverified. Restart its managed daemon; fully close and reopen desktop apps and editor extensions."
+        },
+        "network": {
+          "not_checked": "This is a read-only local check. Run a provider test explicitly to verify authentication, model availability, and protocol compatibility."
+        },
+        "provider": {
+          "missing": "No providers have been added. Add one, preview its configuration, then apply it to the client.",
+          "not_selected": "Providers exist, but none has been applied.",
+          "reference_missing": "The provider referenced by the current mode no longer exists.",
+          "configured": "Provider configuration is readable.",
+          "unreadable": "Provider data or the current provider selection could not be read."
+        },
+        "route": {
+          "config_invalid": "Local routing settings could not be read.",
+          "mode": {
+            "direct": "Current mode: direct",
+            "route": "Current mode: route",
+            "aggregation": "Current mode: aggregation"
+          },
+          "address_invalid": "The listen address is not a valid IP address.",
+          "listener_unverified": "The listen address is not a loopback address. Verify the service on the routing status page.",
+          "ready": "The CC Switch local routing service was verified.",
+          "stopped": "The current mode requires local routing, but the service is stopped.",
+          "port_occupied": "The listen port is occupied, and the listener was not verified as CC Switch.",
+          "bind_failed": "The listen port is unavailable, and no CC Switch service was verified.",
+          "detached": "Routing mode is saved, but the client is not attached."
+        }
+      },
+      "evidence": {
+        "catalog_revision": "Catalog and login revision: {{revision}}",
+        "provider_count": "Providers: {{count}}",
+        "attached": "Client attached: yes",
+        "detached": "Client attached: no",
+        "port": "Port: {{port}}"
+      },
+      "field": {
+        "claude_env": "env.ANTHROPIC_*",
+        "claude_protocol": "Provider protocol and compatibility fields in env",
+        "claude_model": "model / modelPicker",
+        "codex_provider": "model_provider / model_providers.custom",
+        "codex_model": "model / review_model",
+        "codex_auth": "Provider authentication fields in auth.json",
+        "codex_catalog": "Model catalog",
+        "dsh_provider": "Provider entries in managed profiles",
+        "dsh_models": "Model lists and default models",
+        "opencode_provider": "The target provider entry in provider"
+      },
+      "effect": {
+        "owned_fields": "Lists files and fields this operation may affect. Updates follow field ownership and leave unchanged fields untouched.",
+        "revision": "The preview version is checked when applying. External edits require a new preview.",
+        "file_backup": "Original client files are backed up before their first write. Incomplete writes can be recovered from the operation journal.",
+        "direct": "Restores the saved direct provider and preserves routing and aggregation membership settings.",
+        "attach": "Starts or connects to the local routing service and updates client configuration.",
+        "remember": "Remembers the target provider. The detached client keeps its current configuration. Preview and apply route or aggregation mode to activate this selection.",
+        "provider": "Applies the target provider, updating the routing target in route mode.",
+        "recover": "Completes published operations, discards unpublished operations, and preserves externally edited files.",
+        "restart_codex": "After applying, restart the Codex managed daemon. Fully close and reopen desktop apps and editor extensions.",
+        "safety_backup": "Creates a consistent backup of the current database before restoring, and preserves the selected source backup.",
+        "replace_database": "Replaces providers, MCP, Skills, prompts, settings, and usage records in the database.",
+        "project_restore": "Resynchronizes client configuration, prompts, and pricing caches using existing device directories and modes, reporting each result.",
+        "backup_scope": "Database backups do not include complete client directories, conversation text, or skill file contents."
+      }
     }
   },
   "app": {

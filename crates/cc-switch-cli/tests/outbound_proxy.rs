@@ -54,6 +54,7 @@ impl Fixture {
             .args(args)
             .env("CC_SWITCH_TEST_HOME", &self.home)
             .env("CC_SWITCH_CONFIG_DIR", &self.config)
+            .env("DSH_HOME", self.home.join(".dsh"))
             .env("TEMP", self.home.join("tmp"))
             .env("TMP", self.home.join("tmp"))
             .env("TMPDIR", self.home.join("tmp"))
@@ -260,6 +261,12 @@ fn cli_loads_saved_outbound_proxy_before_starting_daemon() {
     fixture
         .cli(&["provider", "switch", "outbound-fixture"])
         .unwrap();
+    let restored_outbound = OutboundProxy::start();
+    db.set_global_proxy_url(Some(&restored_outbound.url))
+        .unwrap();
+    let backup: serde_json::Value =
+        serde_json::from_str(&fixture.cli(&["backup", "create", "--json"]).unwrap()).unwrap();
+    db.set_global_proxy_url(Some(&outbound.url)).unwrap();
     fs::write(
         fixture.config.join("live-state.json"),
         json!({"version":1,"apps":{"codex":{
@@ -315,6 +322,71 @@ fn cli_loads_saved_outbound_proxy_before_starting_daemon() {
         db.get_global_proxy_url().unwrap().as_deref(),
         Some(outbound.url.as_str())
     );
+
+    let plan = fixture
+        .cli(&[
+            "backup",
+            "preview",
+            backup["filename"].as_str().unwrap(),
+            "--json",
+        ])
+        .unwrap();
+    let plan_path = fixture.home.join("restore-plan.json");
+    fs::write(&plan_path, plan).unwrap();
+    let report: serde_json::Value = serde_json::from_str(
+        &fixture
+            .cli(&[
+                "backup",
+                "restore",
+                "--plan",
+                plan_path.to_str().unwrap(),
+                "--yes",
+                "--json",
+            ])
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["status"], "succeeded");
+    assert_eq!(
+        db.get_global_proxy_url().unwrap().as_deref(),
+        Some(restored_outbound.url.as_str())
+    );
+    // No sleep or manual daemon restart: the very next request must use A.
+    let send = || {
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(client, "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nAuthorization: Bearer fixture-local\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        read_http(&mut client).unwrap()
+    };
+    assert!(send().0.starts_with("HTTP/1.1 200"));
+    restored_outbound
+        .received
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert!(
+        outbound.received.try_recv().is_err(),
+        "request used the previous outbound proxy"
+    );
+    // Failed runtime reloads reject traffic and remain retryable in the same generation.
+    db.set_global_proxy_url(Some("invalid://proxy")).unwrap();
+    fs::write(
+        fixture.config.join("restore-generation"),
+        "00000000-0000-4000-8000-000000000001",
+    )
+    .unwrap();
+    let (headers, response) = send();
+    assert!(headers.starts_with("HTTP/1.1 503"), "{headers}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&response).unwrap()["error"]["type"],
+        "restored_configuration_unavailable"
+    );
+    assert!(restored_outbound.received.try_recv().is_err());
+    db.set_global_proxy_url(Some(&restored_outbound.url))
+        .unwrap();
+    assert!(send().0.starts_with("HTTP/1.1 200"));
+    restored_outbound
+        .received
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
     fixture.cli(&["proxy", "disable"]).unwrap();
     fixture.daemon_started = false;
     assert!(!fixture.config.join("cli-proxy.pid").exists());

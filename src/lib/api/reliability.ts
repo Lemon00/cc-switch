@@ -1,6 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { AppId } from "./types";
 
+export type ReportText =
+  | string
+  | {
+      key: string;
+      text: string;
+      params?: Record<string, string | number | boolean>;
+    };
+
 export type ConfigurationAction =
   | {
       kind: "mode";
@@ -16,8 +24,8 @@ export interface ConfigurationPlan {
   revision: string;
   action: ConfigurationAction;
   files: string[];
-  fields: string[];
-  effects: string[];
+  fields: ReportText[];
+  effects: ReportText[];
 }
 
 export interface OperationReport {
@@ -39,8 +47,8 @@ export interface DiagnosticReport {
     code: string;
     stage: string;
     status: "ok" | "warning" | "error" | "unknown";
-    summary: string;
-    evidence: string[];
+    summary: ReportText;
+    evidence: ReportText[];
     actions: string[];
   }[];
 }
@@ -56,7 +64,7 @@ export interface RestorePlan {
     mcpServers: number;
     prompts: number;
   };
-  effects: string[];
+  effects: ReportText[];
 }
 
 export const reliabilityApi = {

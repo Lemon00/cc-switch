@@ -18,6 +18,7 @@ import {
 import type { Provider } from "@/types";
 import { extractErrorMessage } from "@/utils/errorUtils";
 import { ConfigurationPlanDialog } from "./ConfigurationPlanDialog";
+import { reliabilityText } from "@/lib/reliabilityText";
 
 export function DiagnosticsDialog({
   app,
@@ -141,12 +142,12 @@ export function DiagnosticsDialog({
                         defaultValue: check.status,
                       })}
                     </strong>{" "}
-                    · {check.summary}
+                    · {reliabilityText(t, check.summary)}
                   </p>
                   <p className="text-xs text-muted-foreground">{check.code}</p>
-                  {check.evidence.map((evidence) => (
-                    <p key={evidence} className="break-all text-xs">
-                      {evidence}
+                  {check.evidence.map((evidence, index) => (
+                    <p key={index} className="break-all text-xs">
+                      {reliabilityText(t, evidence)}
                     </p>
                   ))}
                   {check.actions.includes("manage_apps") && (

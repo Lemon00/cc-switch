@@ -4,7 +4,8 @@ use crate::database::{backup::BackupPreview, Database};
 use crate::live::engine::sha256_hex;
 use crate::{AppState, AppType};
 
-use super::configuration_plan::{state_revision, OperationReport};
+use super::configuration_plan::{file_revision, OperationReport};
+use super::report_text::ReportText;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -12,13 +13,15 @@ pub struct RestorePlan {
     pub schema_version: u32,
     pub revision: String,
     pub backup: BackupPreview,
-    pub effects: Vec<String>,
+    pub effects: Vec<ReportText>,
 }
 
 fn revision(state: &AppState) -> Result<String, String> {
     let mut snapshots = Vec::new();
     for app in AppType::all() {
-        snapshots.push(state_revision(state, &app)?);
+        // The current rows are the data being repaired. Fingerprint their raw
+        // database representation below instead of requiring valid provider JSON.
+        snapshots.push(file_revision(&app)?);
     }
     snapshots.push(
         state
@@ -52,10 +55,22 @@ pub fn preview(state: &AppState, filename: &str) -> Result<RestorePlan, String> 
         revision: before,
         backup,
         effects: vec![
-            "恢复前保存当前数据库的一致性备份；保留被选中的源备份".into(),
-            "覆盖数据库中的供应商、MCP、Skills、提示词、设置与用量记录".into(),
-            "按现有设备目录和模式重新同步客户端配置、提示词及价格缓存；逐项报告结果".into(),
-            "数据库备份不包含完整客户端目录、会话正文或技能文件内容".into(),
+            ReportText::message(
+                "effect.safety_backup",
+                "恢复前保存当前数据库的一致性备份；保留被选中的源备份",
+            ),
+            ReportText::message(
+                "effect.replace_database",
+                "覆盖数据库中的供应商、MCP、Skills、提示词、设置与用量记录",
+            ),
+            ReportText::message(
+                "effect.project_restore",
+                "按现有设备目录和模式重新同步客户端配置、提示词及价格缓存；逐项报告结果",
+            ),
+            ReportText::message(
+                "effect.backup_scope",
+                "数据库备份不包含完整客户端目录、会话正文或技能文件内容",
+            ),
         ],
     })
 }
@@ -101,6 +116,21 @@ pub fn project_after_restore(state: &AppState) -> OperationReport {
     );
     state.usage_cache.invalidate_all();
     report
+}
+
+/// Refresh process-local state before accepting work against an externally
+/// restored database. Callers must retry failures without advancing generation.
+pub fn refresh_runtime(db: &Database) -> Result<(), String> {
+    let _dataset = crate::dataset::read().map_err(|error| error.to_string())?;
+    crate::settings::refresh_settings_read_only().map_err(|error| error.to_string())?;
+    crate::startup::reload_outbound_http(db)?;
+    db.invalidate_state_after_replacement();
+    log::set_max_level(
+        db.get_log_config()
+            .map_err(|error| error.to_string())?
+            .to_level_filter(),
+    );
+    Ok(())
 }
 
 pub fn restore(state: &AppState, plan: &RestorePlan) -> OperationReport {

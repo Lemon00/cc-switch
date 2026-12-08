@@ -32,7 +32,8 @@
       "partial": "部分完成，请检查逐项结果",
       "failed": "操作失败",
       "conflict": "配置已变化，请重新预览",
-      "recovery_required": "操作未完成，需要恢复"
+      "recovery_required": "操作未完成，需要恢复",
+      "deferred": "已记住选择，尚未应用到客户端；请预览并应用路由或聚合模式"
     },
     "check": {
       "ok": "正常",
@@ -51,7 +52,8 @@
       "recovered": "已恢复",
       "warning": "注意",
       "conflict": "版本冲突",
-      "recovery_required": "需要恢复"
+      "recovery_required": "需要恢复",
+      "remembered": "仅记住选择，客户端尚未接入"
     },
     "resource": {
       "configuration": "配置",
@@ -67,6 +69,104 @@
       "settings_cache": "设置缓存",
       "log_configuration": "日志配置",
       "restore_notification": "恢复通知"
+    },
+    "messages": {
+      "diagnostic": {
+        "snapshot": {
+          "busy": "配置正在提交或恢复，请稍后重新检测",
+          "changed": "检查期间配置发生变化，结果可能来自不同版本，请重新检测"
+        },
+        "settings": {
+          "unreadable": "本机设置无法读取或解析，请先检查 settings.json"
+        },
+        "client": {
+          "found": "已找到客户端启动入口",
+          "not_found": "当前 PATH 与常用安装目录中未找到客户端；可在应用管理中检查安装位置",
+          "version_unverified": "本地只读诊断不执行客户端程序；版本可在应用管理中主动检测",
+          "launch_scoped": "Antigravity 供应商仅作用于从卡片打开的终端"
+        },
+        "config": {
+          "path_invalid": "无法确定配置路径，请检查配置目录",
+          "path_blocked": "配置目录被普通文件占用",
+          "readable": "配置文件可读取且语法有效",
+          "invalid": "配置文件无法解析；请先修复语法或从备份恢复",
+          "missing": "配置文件尚不存在；首次使用可添加并应用供应商",
+          "unreadable": "配置文件无法读取，请检查路径及权限",
+          "environment_override": "当前宿主存在可能影响客户端的环境变量；终端与桌面继承的环境可能不同",
+          "mode_mismatch": "客户端路由字段与保存的接入状态不一致，可能被外部程序改写；请预览后重新应用模式"
+        },
+        "state": {
+          "invalid": "设备状态无法读取、损坏或版本不兼容；请保留该文件并检查设备配置目录及程序版本。数据库备份不包含设备状态"
+        },
+        "operation": {
+          "pending": "上一次配置操作尚未完成；恢复会补完已开始发布的操作并保留外部修改"
+        },
+        "database": {
+          "unavailable": "供应商数据库不存在或无法只读打开；可先添加供应商，或从数据库备份恢复"
+        },
+        "catalog": {
+          "reload_unverified": "正在运行的 Codex 是否已重读目录尚未验证；TUI 托管守护进程需重启，桌面/插件需彻底退出后重开"
+        },
+        "network": {
+          "not_checked": "本次为本地只读检查；鉴权、模型存在性和协议兼容需主动执行供应商测试"
+        },
+        "provider": {
+          "missing": "尚未添加供应商：添加后预览配置，再应用到客户端",
+          "not_selected": "已有供应商但尚未应用",
+          "reference_missing": "当前模式引用的供应商已不存在",
+          "configured": "供应商配置可读取",
+          "unreadable": "供应商数据或当前供应商指针无法读取"
+        },
+        "route": {
+          "config_invalid": "无法读取本地路由设置",
+          "mode": {
+            "direct": "当前模式：直连",
+            "route": "当前模式：路由",
+            "aggregation": "当前模式：聚合"
+          },
+          "address_invalid": "监听地址不是有效 IP 地址",
+          "listener_unverified": "监听地址不是本机回环地址；请通过路由状态页确认服务",
+          "ready": "已验证 CC Switch 本地路由服务",
+          "stopped": "当前模式需要本地路由，但服务未运行",
+          "port_occupied": "监听端口不可用，且未验证为 CC Switch 服务",
+          "bind_failed": "监听端口不可用，且未验证为 CC Switch 服务",
+          "detached": "已保存路由模式，但客户端配置尚未接入"
+        }
+      },
+      "evidence": {
+        "catalog_revision": "目录与登录代次：{{revision}}",
+        "provider_count": "供应商数量：{{count}}",
+        "attached": "客户端已接入：是",
+        "detached": "客户端已接入：否",
+        "port": "端口：{{port}}"
+      },
+      "field": {
+        "claude_env": "env.ANTHROPIC_*",
+        "claude_protocol": "env.供应商协议与兼容字段",
+        "claude_model": "model / modelPicker",
+        "codex_provider": "model_provider / model_providers.custom",
+        "codex_model": "model / review_model",
+        "codex_auth": "auth.json 中的供应商鉴权字段",
+        "codex_catalog": "模型目录",
+        "dsh_provider": "各受管理 profile 的供应商节点",
+        "dsh_models": "模型列表与默认模型",
+        "opencode_provider": "provider 中的目标供应商条目"
+      },
+      "effect": {
+        "owned_fields": "列出本操作可能影响的文件和字段范围；按现有字段所有权更新，无变化的字段不重复写入",
+        "revision": "提交时校验预览版本；外部修改后需要重新预览",
+        "file_backup": "客户端文件首次写入前保留原始字节备份；跨文件写入失败可从操作记录恢复",
+        "direct": "恢复已保存的直连供应商；保留路由与聚合成员设置",
+        "attach": "启动或连接本地路由服务，并更新客户端配置",
+        "remember": "仅记住目标供应商；客户端尚未接入，现有客户端配置保持不变。需另行预览并应用路由或聚合模式后生效",
+        "provider": "应用目标供应商；路由模式下更新路由目标",
+        "recover": "已发布的操作继续完成；尚未发布的操作丢弃；外部改写的文件保留现场",
+        "restart_codex": "完成后重启 Codex 托管守护进程；桌面与编辑器插件需彻底退出后重开",
+        "safety_backup": "恢复前保存当前数据库的一致性备份；保留被选中的源备份",
+        "replace_database": "覆盖数据库中的供应商、MCP、Skills、提示词、设置与用量记录",
+        "project_restore": "按现有设备目录和模式重新同步客户端配置、提示词及价格缓存；逐项报告结果",
+        "backup_scope": "数据库备份不包含完整客户端目录、会话正文或技能文件内容"
+      }
     }
   },
   "app": {

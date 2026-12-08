@@ -20,6 +20,7 @@ pub mod proxy;
 pub mod recovery;
 #[cfg(test)]
 mod reliability_tests;
+pub mod report_text;
 pub mod routing_policy;
 pub mod s3_auto_sync;
 pub mod session_common;

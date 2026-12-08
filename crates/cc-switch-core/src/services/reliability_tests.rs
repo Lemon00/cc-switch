@@ -360,3 +360,156 @@ fn restore_rejects_stale_database_modified_backup_and_future_schema() {
         .unwrap()
         .is_some());
 }
+
+#[test]
+#[serial]
+fn restore_repairs_malformed_current_rows_and_still_rejects_changed_snapshots() {
+    let home = Home::new();
+    let state = home.state();
+    provider(&state, "original");
+    let source = state.db.backup_database_file().unwrap().unwrap();
+    let filename = source.file_name().unwrap().to_str().unwrap();
+    let source_bytes = fs::read(&source).unwrap();
+    // Even an unrelated application's broken row must be recoverable.
+    state
+        .db
+        .save_provider(
+            &AppType::OpenCode,
+            &Provider::with_id("bad".into(), "bad".into(), json!({}), None),
+        )
+        .unwrap();
+    state
+        .db
+        .conn
+        .lock()
+        .unwrap()
+        .execute("UPDATE providers SET settings_config='broken-json'", [])
+        .unwrap();
+    let plan = recovery::preview(&state, filename).unwrap();
+    state
+        .db
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE providers SET settings_config='different-broken-json' WHERE id='bad'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(recovery::restore(&state, &plan).status, "conflict");
+    let plan = recovery::preview(&state, filename).unwrap();
+    let report = recovery::restore(&state, &plan);
+    assert!(report.succeeded(), "{report:?}");
+    assert!(state
+        .db
+        .get_provider_by_id("original", &AppType::Claude)
+        .unwrap()
+        .is_some());
+    assert!(state
+        .db
+        .get_all_providers(&AppType::OpenCode)
+        .unwrap()
+        .is_empty());
+    assert_eq!(fs::read(&source).unwrap(), source_bytes);
+    assert!(source
+        .parent()
+        .unwrap()
+        .join(report.safety_backup.unwrap())
+        .is_file());
+}
+
+#[test]
+#[serial]
+fn detached_provider_plan_reports_deferred_until_client_is_attached() {
+    let home = Home::new();
+    let state = home.state();
+    provider(&state, "first");
+    provider(&state, "second");
+    crate::ProviderService::switch(&state, AppType::Claude, "first").unwrap();
+    let native = crate::config::get_claude_settings_path();
+    let original = fs::read(&native).unwrap();
+    let store = DeviceStore::for_device();
+    fs::write(
+        store.state_path(),
+        json!({"version":1,"apps":{"claude":{
+            "mode":"proxy","attached":false,"proxy_route":"first","file_owner":"first"
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let plan = plans::preview(&state, action("second")).unwrap();
+    assert!(plan
+        .effects
+        .iter()
+        .any(|effect| effect.text().contains("仅记住")));
+    let report = crate::block_on(plans::apply(&state, &plan, true));
+    assert_eq!(report.status, "deferred", "{report:?}");
+    assert!(!report.succeeded());
+    assert!(report
+        .steps
+        .iter()
+        .any(|step| step.resource == "verification" && step.status == "remembered"));
+    assert_eq!(fs::read(&native).unwrap(), original);
+    let live = diagnostics::read_live_state().unwrap();
+    assert_eq!(live.apps["claude"].proxy_route.as_deref(), Some("second"));
+    assert!(!live.apps["claude"].attached);
+    // A subsequent explicit direct-mode plan applies the saved direct provider.
+    let direct = plans::preview(
+        &state,
+        plans::ConfigurationAction::Mode {
+            app: AppType::Claude,
+            target: plans::TargetMode::Direct,
+            provider_id: None,
+        },
+    )
+    .unwrap();
+    assert!(crate::block_on(plans::apply(&state, &direct, true)).succeeded());
+    let plan = plans::preview(&state, action("second")).unwrap();
+    assert!(crate::block_on(plans::apply(&state, &plan, true)).succeeded());
+    assert!(fs::read_to_string(native).unwrap().contains("second"));
+}
+
+#[test]
+#[serial]
+fn reliability_messages_match_the_renderer_contract() {
+    let home = Home::new();
+    let state = home.state();
+    provider(&state, "original");
+    crate::ProviderService::switch(&state, AppType::Claude, "original").unwrap();
+    fs::write(crate::config::get_claude_settings_path(), b"invalid config").unwrap();
+    let report = diagnostics::inspect(Some(&state), &AppType::Claude);
+    let invalid = &report
+        .checks
+        .iter()
+        .find(|check| check.code == "config.invalid")
+        .unwrap()
+        .summary;
+    let count = &report
+        .checks
+        .iter()
+        .find(|check| check.code == "provider.configured")
+        .unwrap()
+        .evidence[0];
+    fs::write(
+        DeviceStore::for_device().state_path(),
+        json!({"version":1,"apps":{"claude":{
+            "mode":"proxy","attached":false,"proxy_route":"original","file_owner":"original"
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let plan = plans::preview(&state, action("original")).unwrap();
+    let source = state.db.backup_database_file().unwrap().unwrap();
+    let restore = recovery::preview(&state, source.file_name().unwrap().to_str().unwrap()).unwrap();
+    let actual = json!({"invalid": invalid, "count": count, "field": plan.fields[1], "remember": plan.effects.last().unwrap(), "restore": restore.effects[0]});
+    let expected: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/reliability-messages.json"
+    ))
+    .unwrap();
+    assert_eq!(actual, expected);
+    assert!(report
+        .redacted()
+        .checks
+        .iter()
+        .all(|check| check.evidence.is_empty()));
+}

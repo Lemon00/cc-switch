@@ -30,6 +30,7 @@ pub mod provider_router;
 pub mod providers;
 pub mod request_trace;
 pub mod response_processor;
+mod restore;
 pub mod routing_decision;
 pub mod server;
 pub mod session;

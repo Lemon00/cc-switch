@@ -63,7 +63,9 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- --test-threads
 cargo test --locked --manifest-path crates/cc-switch-cli/Cargo.toml -- --test-threads=1
 ```
 
-CLI 常规测试包含 [outbound_proxy.rs](../crates/cc-switch-cli/tests/outbound_proxy.rs)：它使用 Cargo 构建的真实 CLI 和隔离配置启动后台代理，确认数据库保存的出站 HTTP 代理实际接收到请求，并覆盖合法但不可达地址保留、无效地址清理和停止后的 PID/端口释放。仅测试核心初始化函数或本机上游直连，不能替代这项宿主入口回归。单独运行：
+CLI 常规测试包含 [outbound_proxy.rs](../crates/cc-switch-cli/tests/outbound_proxy.rs)：它使用 Cargo 构建的真实 CLI 和隔离配置启动后台代理，确认数据库保存的出站 HTTP 代理实际接收到请求，并覆盖合法但不可达地址保留、无效地址清理和停止后的 PID/端口释放。仅测试核心初始化函数或本机上游直连，不能替代这项宿主入口回归。
+
+该用例也通过真实 `backup preview/restore` 命令检查：恢复后第一条请求使用恢复的出站代理；运行时重载失败返回 503，修复后相同恢复代次可重试。[rescue.rs](../crates/cc-switch-cli/tests/rescue.rs) 验证旧字符串计划兼容，以及未接入客户端时的 `deferred` 结果、退出码和原生文件不变。单独运行出站代理用例：
 
 ```bash
 cargo test --locked --manifest-path crates/cc-switch-cli/Cargo.toml --test outbound_proxy -- --test-threads=1
@@ -72,6 +74,8 @@ cargo test --locked --manifest-path crates/cc-switch-cli/Cargo.toml --test outbo
 首次编译桌面 crate 前需准备 `dist/`：可运行 `pnpm build:renderer`，纯后端测试也可仅创建空目录（PowerShell：`New-Item -ItemType Directory -Force dist`；POSIX：`mkdir -p dist`）。空目录不能代替实际前端构建或桌面验收。
 
 涉及进程环境、全局设置缓存或共享目录的 Rust 用例使用串行执行。测试夹具必须创建自身依赖的配置、应用安装目录并恢复环境；例如深链接夹具显式写入默认设置，Antigravity MCP 落盘用例先创建隔离安装目录。缺失文件应留给专门的失败场景测试，不应靠真实用户配置补齐。不要为运行测试修改 shell 的 `HOME` 或 `USERPROFILE`；需要改变这些变量的用例由自身 guard 管理。
+
+诊断与预览的消息契约保存在 [reliability-messages.json](../tests/fixtures/reliability-messages.json)。核心测试从真实诊断/预览生成消息并核对该夹具，界面测试使用同一夹具验证翻译、参数和切换语言，避免手写英文 mock 掩盖后端中文消息。价格同步回归在本机不可达代理下验证过期缓存只用于离线查看，不改写价格或成功时间，并验证失败后可立即重试。
 
 GNU 宿主工具链和 DLL/清单问题见 [Windows GNU 构建](windows-gnu-build.md)。共享 `CARGO_TARGET_DIR` 时 Cargo 会等待其他任务的构建锁；不要并发启动重复编译，也不要删除正在使用的锁文件。
 

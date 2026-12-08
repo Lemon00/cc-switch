@@ -14,6 +14,7 @@ import { reliabilityApi, type OperationReport } from "@/lib/api/reliability";
 import { resetQueriesAfterRestore } from "@/lib/query/invalidation";
 import { extractErrorMessage } from "@/utils/errorUtils";
 import { OperationResult } from "./ConfigurationPlanDialog";
+import { reliabilityText } from "@/lib/reliabilityText";
 
 export function BackupRestoreDialog({
   filename,
@@ -110,8 +111,8 @@ export function BackupRestoreDialog({
               })}
             </p>
             <ul>
-              {preview.data.effects.map((effect) => (
-                <li key={effect}>{effect}</li>
+              {preview.data.effects.map((effect, index) => (
+                <li key={index}>{reliabilityText(t, effect)}</li>
               ))}
             </ul>
           </div>

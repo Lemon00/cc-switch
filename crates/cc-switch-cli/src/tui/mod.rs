@@ -999,7 +999,11 @@ impl App {
                         plan.backup.providers,
                         plan.backup.mcp_servers,
                         plan.backup.prompts,
-                        plan.effects.join("\n")
+                        plan.effects
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("\n")
                     );
                     self.confirm_action(text, Action::Restore(plan));
                 }

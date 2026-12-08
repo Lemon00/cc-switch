@@ -277,7 +277,7 @@ mod tests {
         // becoming effective or turn a partial restore into silent success.
         let path = crate::config::get_claude_settings_path();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, "broken json").unwrap();
+        std::fs::write(&path, "broken json").unwrap();
         for proxy in [Some("http://127.0.0.1:28182"), None] {
             http_client::apply_proxy(Some("http://127.0.0.1:28181")).unwrap();
             saved.set_global_proxy_url(proxy).unwrap();
@@ -286,7 +286,8 @@ mod tests {
                 .import_sql_string(&saved.export_sql_string().unwrap())
                 .unwrap();
             let error = super::run_post_import_sync(&state).unwrap_err().to_string();
-            assert!(error.contains("live configuration"), "{error}");
+            assert!(error.contains("client_configuration:"), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"broken json");
             assert_eq!(state.db.get_global_proxy_url().unwrap().as_deref(), proxy);
             assert_eq!(http_client::get_current_proxy_url().as_deref(), proxy);
         }
@@ -296,6 +297,7 @@ mod tests {
     #[serial_test::serial]
     fn invalid_restored_proxy_is_reported_without_losing_the_saved_value() {
         let _home = crate::commands::startup_tests::TestHome::new();
+        let previous_proxy = crate::proxy::http_client::get_current_proxy_url();
         let state = crate::store::AppState::new(std::sync::Arc::new(
             crate::database::Database::memory().unwrap(),
         ));
@@ -304,7 +306,11 @@ mod tests {
             .set_global_proxy_url(Some("ftp://invalid.example"))
             .unwrap();
         let error = super::run_post_import_sync(&state).unwrap_err().to_string();
-        assert!(error.contains("outbound proxy"), "{error}");
+        assert!(error.contains("outbound_proxy:"), "{error}");
+        assert_eq!(
+            crate::proxy::http_client::get_current_proxy_url(),
+            previous_proxy
+        );
         assert_eq!(
             state.db.get_global_proxy_url().unwrap().as_deref(),
             Some("ftp://invalid.example")

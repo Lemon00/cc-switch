@@ -88,6 +88,12 @@ static FETCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub async fn catalog() -> Result<Catalog, String> {
+    load_catalog(true).await
+}
+
+// Offline evidence is useful for inspection, but must never become a successful
+// price synchronization. Both callers may still reuse the one-hour fresh cache.
+async fn load_catalog(allow_stale: bool) -> Result<Catalog, String> {
     let _guard = FETCH_LOCK.lock().await;
     let cached = tokio::task::spawn_blocking(|| {
         let path = config::get_app_config_dir().join("models-dev-catalog-v1.json");
@@ -114,6 +120,9 @@ pub async fn catalog() -> Result<Catalog, String> {
     let bytes = match model_pricing::fetch_models_dev_bytes().await {
         Ok(bytes) => bytes,
         Err(error) => {
+            if !allow_stale {
+                return Err(error);
+            }
             // An expired but valid catalog is still useful offline. Preserve
             // its timestamp so evidence views can show its actual freshness.
             return tokio::task::spawn_blocking(move || {
@@ -355,7 +364,7 @@ pub async fn sync_pricing(db: Arc<Database>, force: bool) -> Result<SyncResult, 
         });
     }
     let result: Result<SyncResult, String> = async {
-        let catalog = catalog().await?;
+        let catalog = load_catalog(false).await?;
         let db_write = db.clone();
         tokio::task::spawn_blocking(move || {
             let latest =
@@ -403,6 +412,84 @@ pub async fn sync_pricing(db: Arc<Database>, force: bool) -> Result<SyncResult, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn offline_catalog_does_not_overwrite_prices_or_delay_retry() {
+        use std::{fs, time::SystemTime};
+        let _home = crate::test_support::TestHome::new();
+        struct ProxyGuard(Option<String>);
+        impl Drop for ProxyGuard {
+            fn drop(&mut self) {
+                crate::proxy::http_client::apply_proxy(self.0.as_deref()).unwrap();
+            }
+        }
+        let _proxy = ProxyGuard(crate::proxy::http_client::get_current_proxy_url());
+        let unavailable = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", unavailable.local_addr().unwrap());
+        drop(unavailable);
+        crate::proxy::http_client::apply_proxy(Some(&url)).unwrap();
+        let db = Arc::new(Database::memory().unwrap());
+        model_pricing::update_model_pricing(
+            &db,
+            ModelPricingInfo {
+                model_id: "gpt-review".into(),
+                display_name: "Review".into(),
+                input_cost_per_million: "9".into(),
+                output_cost_per_million: "10".into(),
+                cache_read_cost_per_million: "0".into(),
+                cache_creation_cost_per_million: "0".into(),
+            },
+        )
+        .unwrap();
+        model_pricing::record_models_dev_sync_result(&db, Some(1234), None).unwrap();
+        let path = config::get_app_config_dir().join("models-dev-catalog-v1.json");
+        let data = r#"{"openai":{"models":{"gpt-review":{"cost":{"input":1,"output":2}}}}}"#;
+        fs::write(&path, data).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new()
+                    .set_modified(SystemTime::now() - Duration::from_secs(30 * 86400)),
+            )
+            .unwrap();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        crate::block_on(async {
+            assert!(
+                !catalog().await.unwrap().is_empty(),
+                "offline evidence remains readable"
+            );
+            assert_eq!(path.metadata().unwrap().modified().unwrap(), modified);
+            for force in [true, false] {
+                assert!(sync_pricing(db.clone(), force).await.is_err());
+                let state = model_pricing::get_models_dev_sync_state(&db).unwrap();
+                assert_eq!(state.config.last_sync_at, Some(1234));
+                assert!(state.config.last_sync_error.is_some());
+                let input: String = db.conn.lock().unwrap().query_row("SELECT input_cost_per_million FROM model_pricing WHERE model_id='gpt-review'", [], |row| row.get(0)).unwrap();
+                assert_eq!(input, "9");
+                let file: Value = serde_json::from_slice(
+                    &fs::read(model_pricing::model_pricing_file_path()).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(file["models"][0]["inputCostPerMillion"], "9");
+            }
+            // A successful refresh is still eligible immediately after failure.
+            fs::write(&path, data).unwrap();
+            let result = sync_pricing(db.clone(), false).await.unwrap();
+            assert!(!result.skipped);
+            assert_eq!(result.changed, 1);
+            let state = model_pricing::get_models_dev_sync_state(&db).unwrap();
+            assert!(state.config.last_sync_at.unwrap() > 1234);
+            assert!(state.config.last_sync_error.is_none());
+            // Invalid/missing cache must not hide a fetch failure either.
+            fs::write(&path, "invalid JSON").unwrap();
+            assert!(catalog().await.is_err());
+            fs::remove_file(path).unwrap();
+            assert!(catalog().await.is_err());
+        });
+    }
     #[test]
     fn catalog_drops_metadata_and_preserves_model_parameters() {
         let data: Catalog = serde_json::from_str(r#"{"openai":{"name":"OpenAI","npm":"unused","models":{"gpt-5":{"name":"GPT 5","description":"large unused metadata","limit":{"context":128000},"cost":{"input":1,"output":2}}}}}"#).unwrap();
