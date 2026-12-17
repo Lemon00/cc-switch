@@ -120,10 +120,7 @@ impl Snapshot {
             (&mut self.weekly, &previous.weekly),
         ] {
             let Some(earlier) = earlier else { continue };
-            if window
-                .as_ref()
-                .is_none_or(|next| earlier.outranks(next))
-            {
+            if window.as_ref().is_none_or(|next| earlier.outranks(next)) {
                 *window = Some(earlier.clone());
                 kept = true;
             }
@@ -206,7 +203,7 @@ impl Snapshot {
         let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
         let active = header("x-codex-active-limit")
             .map(str::trim)
-            .filter(|limit| !limit.is_empty() && *limit != "codex");
+            .filter(|limit| !limit.is_empty() && !limit.eq_ignore_ascii_case("codex"));
         for prefix in active.into_iter().chain(["codex"]) {
             let mut reported = false;
             let mut snapshot = Self::empty(now);
@@ -290,14 +287,31 @@ impl QuotaCache {
 
     /// Records the usage headers of one response. A model with its own limit gets
     /// its own entry, so its reading never replaces the shared one.
-    fn store_response(&self, key: &str, model: Option<&str>, snapshot: Snapshot) {
-        if !snapshot.model_scoped {
-            self.store(key.to_string(), snapshot);
-        } else if let Some(model) = model.filter(|_| snapshot.windows().next().is_some()) {
-            self.store(model_key(key, model), snapshot);
+    fn store_response(&self, key: &str, model: Option<&str>, mut snapshot: Snapshot) {
+        let mut accounts = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
+        if snapshot.model_scoped {
+            let Some(model) = model.filter(|_| snapshot.windows().next().is_some()) else {
+                return;
+            };
+            let scoped_key = model_key(key, model);
+            if let Some(previous) = accounts.get(&scoped_key) {
+                snapshot.merge_previous(&previous.snapshot);
+            }
+            self.insert(&mut accounts, scoped_key, snapshot);
+        } else {
+            if let Some(previous) = accounts.get(key) {
+                snapshot.merge_previous(&previous.snapshot);
+            }
+            self.insert(&mut accounts, key.to_string(), snapshot);
+            // The upstream has switched this model back to the shared account
+            // limit. Do not let an older model-scoped reading shadow it.
+            if let Some(model) = model {
+                accounts.remove(&model_key(key, model));
+            }
         }
     }
 
+    #[cfg(test)]
     fn store(&self, key: String, mut snapshot: Snapshot) {
         let mut accounts = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(previous) = accounts.get(&key) {
@@ -531,14 +545,23 @@ pub async fn admit(
         .get("chatgpt-account-id")
         .and_then(|value| value.to_str().ok());
     cache()
-        .admit_with(account_key(token, account_id), request_model, &config, now_unix(), || {
-            query_codex_usage(token, account_id, "codex", "ChatGPT login needs refreshing")
-        })
+        .admit_with(
+            account_key(token, account_id),
+            request_model,
+            &config,
+            now_unix(),
+            || query_codex_usage(token, account_id, "codex", "ChatGPT login needs refreshing"),
+        )
         .await
 }
 
 /// Records the usage headers of an official response (success or error).
-pub fn observe_response(token: &str, request_headers: &HeaderMap, request_model: Option<&str>, response: &HeaderMap) {
+pub fn observe_response(
+    token: &str,
+    request_headers: &HeaderMap,
+    request_model: Option<&str>,
+    response: &HeaderMap,
+) {
     if !crate::settings::get_settings()
         .codex_quota_protection
         .enabled
@@ -717,6 +740,18 @@ mod tests {
     }
 
     #[test]
+    fn codex_active_limit_value_is_case_insensitive() {
+        let uppercase = headers(&[
+            ("x-codex-active-limit", "CODEX"),
+            ("x-codex-primary-used-percent", "96"),
+            ("x-codex-primary-window-minutes", "300"),
+        ]);
+        let snapshot = Snapshot::from_headers(&uppercase, NOW).unwrap();
+        assert!(!snapshot.model_scoped);
+        assert_eq!(snapshot.five_hour, window(96.0, None));
+    }
+
+    #[test]
     fn responses_without_usage_headers_keep_the_cached_reading() {
         assert_eq!(Snapshot::from_headers(&HeaderMap::new(), NOW), None);
         // A monthly-only account still reports usage, just no protected window.
@@ -848,6 +883,41 @@ mod tests {
             })
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn shared_limit_response_invalidates_old_model_scoped_snapshot() {
+        let cache = QuotaCache::default();
+        let config = enabled();
+        cache.store_response(
+            "account",
+            Some("gpt-6.2-sol"),
+            Snapshot {
+                five_hour: window(10.0, None),
+                model_scoped: true,
+                ..Snapshot::empty(NOW)
+            },
+        );
+        cache.store_response(
+            "account",
+            Some("gpt-6.2-sol"),
+            Snapshot {
+                five_hour: window(95.0, None),
+                model_scoped: false,
+                ..Snapshot::empty(NOW + 1)
+            },
+        );
+
+        let result = cache
+            .admit_with(
+                "account".into(),
+                Some("gpt-6.2-sol"),
+                &config,
+                NOW + 2,
+                || async { panic!("fresh shared response must be used instead of a new lookup") },
+            )
+            .await;
+        assert!(matches!(result, Err(ProxyError::CodexQuotaProtection(_))));
     }
 
     #[tokio::test]
@@ -1240,7 +1310,11 @@ mod tests {
         // Case A: model-specific 95% unreset expires after 301s while shared is fresh at 10% -> must still block.
         cache.store_response("a", Some("gpt-spark"), model_reading("95", "300", NOW));
         let later = NOW + SNAPSHOT_TTL_SECS + 1;
-        cache.store_response("a", None, reading(window(10.0, Some(reset)), None, later - 2));
+        cache.store_response(
+            "a",
+            None,
+            reading(window(10.0, Some(reset)), None, later - 2),
+        );
         assert!(cache
             .admit_with("a".into(), Some("gpt-spark"), &config, later, || async {
                 Ok(quota(Some(10.0), None))
@@ -1250,7 +1324,11 @@ mod tests {
 
         // Case B: model-specific 10% expires after 301s while shared is fresh at 98% -> must NOT wrongly block gpt-spark-ok.
         cache.store_response("a", Some("gpt-spark-ok"), model_reading("10", "300", NOW));
-        cache.store_response("a", None, reading(window(98.0, Some(reset)), None, later - 1));
+        cache.store_response(
+            "a",
+            None,
+            reading(window(98.0, Some(reset)), None, later - 1),
+        );
         assert!(cache
             .admit_with("a".into(), Some("gpt-spark-ok"), &config, later, || async {
                 Ok(quota(Some(98.0), None))

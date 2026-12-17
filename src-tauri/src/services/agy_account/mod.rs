@@ -303,7 +303,9 @@ impl AgyAccountManager {
 
     async fn expire_pending_login(&self) {
         let mut pending = self.pending.lock().await;
-        let expired = pending.iter().find(|(_, entry)| Instant::now() >= entry.deadline)
+        let expired = pending
+            .iter()
+            .find(|(_, entry)| Instant::now() >= entry.deadline)
             .map(|(id, _)| id.clone());
         let entry = expired.and_then(|id| pending.remove(&id));
         drop(pending);
@@ -365,10 +367,15 @@ impl AgyAccountManager {
         if !keychain::supported() {
             return Err(keychain::unsupported_error());
         }
-        if clear_keychain {
-            self.require_stopped().await?;
-        }
+        // Cancel our own login child first: the process detector must only see
+        // unrelated agy/Antigravity processes, not a pending flow we own.
         let carried_restore = self.drain_pending().await;
+        if clear_keychain {
+            if let Err(error) = self.require_stopped().await {
+                self.restore_if_empty(carried_restore).await;
+                return Err(error);
+            }
+        }
         let (baseline, restore, saw_logged_out, already_signed_in) = {
             let mut store = self.store.lock().await;
             let (raw, live) = self.read_live_with_raw(&store, true).await?;
@@ -472,8 +479,11 @@ impl AgyAccountManager {
         if !keychain::supported() {
             return Err(keychain::unsupported_error());
         }
-        self.require_stopped().await?;
         let carried_restore = self.drain_pending().await;
+        if let Err(error) = self.require_stopped().await {
+            self.restore_if_empty(carried_restore).await;
+            return Err(error);
+        }
         {
             let mut store = self.store.lock().await;
             let (raw, live) = self.read_live_with_raw(&store, true).await?;
@@ -547,23 +557,26 @@ impl AgyAccountManager {
         self.require_stopped().await?;
         let mut pending = self.pending.lock().await;
         let now = Instant::now();
-        let path = pending.values_mut().find_map(|entry| {
-            if now >= entry.deadline {
-                return None;
-            }
-            match &mut entry.kind {
-                PendingLoginKind::Keychain {
-                    exit_status: slot @ Some(_),
-                    ..
-                } => {
-                    let file = ExitStatusFile::new();
-                    let path = file.0.clone();
-                    *slot = Some(file);
-                    Some(path)
+        let path = pending
+            .values_mut()
+            .find_map(|entry| {
+                if now >= entry.deadline {
+                    return None;
                 }
-                _ => None,
-            }
-        }).ok_or_else(login_ended)?;
+                match &mut entry.kind {
+                    PendingLoginKind::Keychain {
+                        exit_status: slot @ Some(_),
+                        ..
+                    } => {
+                        let file = ExitStatusFile::new();
+                        let path = file.0.clone();
+                        *slot = Some(file);
+                        Some(path)
+                    }
+                    _ => None,
+                }
+            })
+            .ok_or_else(login_ended)?;
         Ok((guard, path))
     }
 
@@ -882,7 +895,11 @@ impl AgyAccountManager {
     }
 
     /// Keep native login stable through dispatch. A terminal must never cancel a pending login.
-    pub(crate) async fn prepare_terminal(&self, account_id: Option<&str>, confirmed: bool) -> Result<tokio::sync::MutexGuard<'_, ()>, AppError> {
+    pub(crate) async fn prepare_terminal(
+        &self,
+        account_id: Option<&str>,
+        confirmed: bool,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, AppError> {
         let guard = self.idle_login_operation().await?;
         if let Some(id) = account_id {
             self.switch_to_inner(id, confirmed).await?;
@@ -932,13 +949,13 @@ impl AgyAccountManager {
             }
         }
 
-        self.require_stopped().await?;
-
-        // 所有校验都通过后，再等旧 ACP 完全退出，避免被拒绝或无需切换的操作打断进行中的登录，
-        // 也不在持 store 锁时等待外部子进程。
+        // 所有账号/确认校验都通过后，先取消本应用启动的 pending ACP，避免进程检查把
+        // 自己的后台登录误判为外部 agy；随后仍检查用户独立启动的 agy/Antigravity。
+        // 不在持 store 锁时等待外部子进程。
         for entry in self.pending.lock().await.values() {
             entry.cancel_and_wait().await;
         }
+        self.require_stopped().await?;
 
         let mut store = self.store.lock().await;
         let target = store
@@ -1051,7 +1068,9 @@ impl AgyAccountManager {
 
     /// Native quota commands may refresh and persist credentials. Keep them in
     /// the same transition boundary as login/switch, including process exit.
-    pub(crate) async fn quota_operation(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, AppError> {
+    pub(crate) async fn quota_operation(
+        &self,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, AppError> {
         self.idle_login_operation().await
     }
 
@@ -1129,7 +1148,12 @@ impl AgyAccountManager {
         let Some(account) = store.accounts.get_mut(account_id) else {
             return;
         };
-        if account.last_quota.as_ref().and_then(|saved| saved.queried_at) > quota.queried_at {
+        if account
+            .last_quota
+            .as_ref()
+            .and_then(|saved| saved.queried_at)
+            > quota.queried_at
+        {
             return;
         }
         account.last_quota = Some(quota.clone());
@@ -1598,15 +1622,19 @@ fn is_agy_process(line: &str) -> bool {
     return std::path::Path::new(line.trim())
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("agy") || name.eq_ignore_ascii_case("antigravity"));
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("agy") || name.eq_ignore_ascii_case("antigravity")
+        });
 }
 
 pub fn agy_running() -> Result<bool, AppError> {
-    let unavailable = || AppError::localized(
+    let unavailable = || {
+        AppError::localized(
         "agy.account.process_check_failed",
         "无法确认 agy 或 Antigravity 是否已退出，已暂停切换账号。请检查系统进程查询权限后重试。",
         "Could not check whether agy and Antigravity have exited. Check process query permissions before switching accounts.",
-    );
+    )
+    };
     #[cfg(windows)]
     let output = {
         use std::os::windows::process::CommandExt;
@@ -1617,12 +1645,16 @@ pub fn agy_running() -> Result<bool, AppError> {
             .output()
     };
     #[cfg(not(windows))]
-    let output = std::process::Command::new("ps").args(["-e", "-o", "comm="]).output();
+    let output = std::process::Command::new("ps")
+        .args(["-e", "-o", "comm="])
+        .output();
     let output = output.map_err(|_| unavailable())?;
     if !output.status.success() {
         return Err(unavailable());
     }
-    Ok(String::from_utf8_lossy(&output.stdout).lines().any(is_agy_process))
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(is_agy_process))
 }
 
 #[cfg(test)]

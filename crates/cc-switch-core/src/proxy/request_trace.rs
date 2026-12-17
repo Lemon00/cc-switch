@@ -83,10 +83,16 @@ impl Drop for AttemptCancellation {
 
 impl RequestTrace {
     pub fn set_usage_identity(&self, id: Option<String>) {
-        *self.usage_identity.lock().unwrap_or_else(|e| e.into_inner()) = id;
+        *self
+            .usage_identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = id;
     }
     pub fn usage_identity(&self) -> Option<String> {
-        self.usage_identity.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.usage_identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn new(db: Arc<Database>, enabled: bool) -> Arc<Self> {

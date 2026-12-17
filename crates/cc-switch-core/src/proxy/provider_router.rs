@@ -177,7 +177,9 @@ impl ProviderRouter {
         let mut total_providers = 0usize;
         let mut circuit_open_count = 0usize;
         let agy_route = if auto_failover_enabled && *app_type == AppType::Agy {
-            let current = current_provider.as_ref().ok_or(AppError::NoProvidersConfigured)?;
+            let current = current_provider
+                .as_ref()
+                .ok_or(AppError::NoProvidersConfigured)?;
             if !provider_supports_failover(app_type, current) {
                 return Err(AppError::NoProvidersConfigured);
             }
@@ -739,16 +741,24 @@ mod tests {
         let db = Arc::new(Database::memory().unwrap());
         let router = ProviderRouter::new(db.clone());
         let gateway = |id: &str, protocol: &str| {
-            Provider::with_id(id.into(), id.into(), json!({
-                "env": {"GEMINI_API_KEY": "test", "GOOGLE_GEMINI_BASE_URL": "https://example.org"},
-                "gateway": {"wireProtocol": protocol}
-            }), None)
+            Provider::with_id(
+                id.into(),
+                id.into(),
+                json!({
+                    "env": {"GEMINI_API_KEY": "test", "GOOGLE_GEMINI_BASE_URL": "https://example.org"},
+                    "gateway": {"wireProtocol": protocol}
+                }),
+                None,
+            )
         };
         for protocol in ["genai", "openai"] {
-            db.save_provider(&AppType::Agy, &gateway(protocol, protocol)).unwrap();
+            db.save_provider(&AppType::Agy, &gateway(protocol, protocol))
+                .unwrap();
             db.add_to_failover_queue(&AppType::Agy, protocol).unwrap();
             let current = Some(gateway("route", "openai"));
-            let selected = router.select_providers_with_current(&AppType::Agy, current, true).await;
+            let selected = router
+                .select_providers_with_current(&AppType::Agy, current, true)
+                .await;
             if protocol == "genai" {
                 assert!(matches!(selected, Err(AppError::NoProvidersConfigured)));
             } else {
@@ -757,9 +767,10 @@ mod tests {
                 assert_eq!(providers[0].id, "openai");
             }
         }
-        let providers = router.select_providers_with_current(
-            &AppType::Agy, Some(gateway("route", "genai")), true,
-        ).await.unwrap();
+        let providers = router
+            .select_providers_with_current(&AppType::Agy, Some(gateway("route", "genai")), true)
+            .await
+            .unwrap();
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].id, "genai");
     }

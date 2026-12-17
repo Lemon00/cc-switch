@@ -1,0 +1,25 @@
+{
+  "version": "1.0.5",
+  "items": [
+    {
+      "type": "new",
+      "zh": "新增 Antigravity 网关与账号、额度和代理工作流",
+      "en": "Add Antigravity gateway, account, quota and proxy workflows"
+    },
+    {
+      "type": "improve",
+      "zh": "增强 Codex 协议转换、推理档位和额度保护",
+      "en": "Improve Codex protocol transforms, reasoning levels and quota protection"
+    },
+    {
+      "type": "improve",
+      "zh": "扩展 CLI/TUI 会话、用量汇总和五客户端管理",
+      "en": "Expand CLI/TUI sessions, usage summaries and five-app management"
+    },
+    {
+      "type": "fix",
+      "zh": "加强路由、流式响应、失败恢复和数据一致性",
+      "en": "Harden routing, streaming, failure recovery and data consistency"
+    }
+  ]
+}

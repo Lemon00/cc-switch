@@ -16,7 +16,7 @@ use super::{
     forwarder::{ActiveConnectionGuard, CodexUpstreamFormat},
     handler_config::{
         claude_stream_usage_event_filter, codex_stream_usage_event_filter, CLAUDE_PARSER_CONFIG,
-        CODEX_PARSER_CONFIG, OPENAI_PARSER_CONFIG, GEMINI_PARSER_CONFIG,
+        CODEX_PARSER_CONFIG, GEMINI_PARSER_CONFIG, OPENAI_PARSER_CONFIG,
     },
     handler_context::RequestContext,
     providers::{
@@ -3100,8 +3100,20 @@ async fn log_usage(
         return;
     }
     super::response_processor::log_usage_internal(
-        trace, state, provider_id, fast, app_type, model, request_model, outbound_model,
-        usage, latency_ms, first_token_ms, is_streaming, status_code, session_id,
+        trace,
+        state,
+        provider_id,
+        fast,
+        app_type,
+        model,
+        request_model,
+        outbound_model,
+        usage,
+        latency_ms,
+        first_token_ms,
+        is_streaming,
+        status_code,
+        session_id,
     )
     .await;
 }
@@ -4628,8 +4640,11 @@ pub async fn handle_agy(
     let extensions = parts.extensions;
     let mut body_bytes = read_request_body_limited(req_body, MAX_REQUEST_BODY_BYTES).await?;
     if let Some(encoding) = get_content_encoding(&headers) {
-        if let Some(decoded) = decompress_body_with_limit(&encoding, &body_bytes, MAX_REQUEST_BODY_BYTES)
-            .map_err(|e| ProxyError::Internal(format!("Invalid encoded Antigravity request: {e}")))? {
+        if let Some(decoded) =
+            decompress_body_with_limit(&encoding, &body_bytes, MAX_REQUEST_BODY_BYTES).map_err(
+                |e| ProxyError::InvalidRequest(format!("Invalid encoded Antigravity request: {e}")),
+            )?
+        {
             body_bytes = decoded.into();
         }
     }
@@ -4637,7 +4652,7 @@ pub async fn handle_agy(
         Value::Null
     } else {
         serde_json::from_slice(&body_bytes)
-            .map_err(|e| ProxyError::Internal(format!("Failed to parse request body: {e}")))?
+            .map_err(|e| ProxyError::InvalidRequest(format!("Failed to parse request body: {e}")))?
     };
 
     let mut body = body;
@@ -4697,7 +4712,8 @@ pub async fn handle_agy(
     if genai {
         // 用量记成会话日志里的那一步，会话导入见到同 ID 就跳过（openai 请求没有会话标识，
         // 成功的不记，见 `log_usage_internal`）
-        ctx.trace.set_usage_identity(crate::proxy::providers::agy::session_usage_id(path, &body));
+        ctx.trace
+            .set_usage_identity(crate::proxy::providers::agy::session_usage_id(path, &body));
     }
 
     if genai && method == http::Method::GET && path == "/v1beta/models" {
@@ -4720,10 +4736,11 @@ pub async fn handle_agy(
         }
     }
 
-    let is_stream = path.ends_with(":streamGenerateContent") || body
-        .get("stream")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let is_stream = path.ends_with(":streamGenerateContent")
+        || body
+            .get("stream")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
     let forwarder = ctx.create_forwarder(&state);
     let mut result = match forwarder

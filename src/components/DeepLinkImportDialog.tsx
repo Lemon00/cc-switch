@@ -70,7 +70,6 @@ async function loadLinkIcon(url: string): Promise<string | undefined> {
   }
 }
 function initialActivation(request: DeepLinkImportRequest): boolean {
-  if (request.resource === "provider" && request.app === "agy") return false;
   if (
     request.resource === "provider" &&
     request.app &&

@@ -11,7 +11,7 @@ import { toast } from "@/lib/toast";
 import type { Settings } from "@/types";
 import { syncCurrentProvidersLiveSafe } from "@/utils/postChangeSync";
 import { useQueryClient } from "@tanstack/react-query";
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import {
   useDirectorySettings,
@@ -88,11 +88,20 @@ export function useSettings(): UseSettingsResult {
   const { data } = useSettingsQuery();
   const saveMutation = useSaveSettingsMutation();
   const queryClient = useQueryClient();
+  const formCommittedRef = useRef<Partial<Settings>>({});
+  useEffect(() => {
+    formCommittedRef.current = {};
+  }, [data]);
   const persistPatch = useCallback(
-    async (patch: Partial<Settings>, confirmed: Partial<Settings>) => {
+    async (
+      patch: Partial<Settings>,
+      confirmed: Partial<Settings>,
+      options?: { onAutoLaunchError?: (error: unknown) => void },
+    ) => {
       const previous = {
         ...data,
         ...queryClient.getQueryData<Settings>(["settings"]),
+        ...formCommittedRef.current,
         ...confirmed,
       };
       await saveMutation.mutateAsync(patch);
@@ -110,7 +119,11 @@ export function useSettings(): UseSettingsResult {
           };
           await saveMutation.mutateAsync(rollback);
           Object.assign(confirmed, rollback);
-          throw error;
+          if (options?.onAutoLaunchError) {
+            options.onAutoLaunchError(error);
+          } else {
+            throw error;
+          }
         }
       }
       return previous;
@@ -333,9 +346,14 @@ export function useSettings(): UseSettingsResult {
             ...sanitizeDirectoryFields(mergedSettings),
             language: mergedSettings.language,
           };
+          // Diff the form against the revision it was rendered from plus fields
+          // already committed by saveSettings while a refetch is still pending.
+          // Explicit overrides are always included; persistPatch merges them
+          // with queue-confirmed data.
           const previousSettings = {
             ...data,
             ...sanitizeDirectoryFields(data),
+            ...formCommittedRef.current,
           };
           const patch: Partial<Settings> = Object.fromEntries(
             Object.entries(payload).filter(
@@ -345,7 +363,23 @@ export function useSettings(): UseSettingsResult {
                   JSON.stringify(previousSettings[key as keyof Settings]),
             ),
           );
-          const previous = await persistPatch(patch, confirmed);
+          let autoLaunchError: unknown;
+          const previous = await persistPatch(patch, confirmed, {
+            onAutoLaunchError: (error) => {
+              autoLaunchError = error;
+              toast.error(
+                t("notifications.settingsSaveFailed", {
+                  defaultValue: "保存设置失败: {{error}}",
+                  error: (error as Error)?.message ?? String(error),
+                }),
+              );
+            },
+          });
+          Object.assign(formCommittedRef.current, patch);
+          if (autoLaunchError) {
+            formCommittedRef.current.launchOnStartup =
+              previous.launchOnStartup ?? false;
+          }
           const appDirChanged =
             sanitizedAppDir !== (previousAppDir ?? undefined);
           if (appDirChanged) {
@@ -403,7 +437,7 @@ export function useSettings(): UseSettingsResult {
           }
           // 任一 app 的目录覆盖发生变化后，立即把当前状态投影到新的 live 目录。
           // 如果插件同步已经执行过 syncCurrentProvidersLiveSafe，则跳过避免重复
-          const previousDirs = sanitizeDirectoryFields(data);
+          const previousDirs = sanitizeDirectoryFields(previous);
           const dirChanged = (field: DirectoryField) =>
             payload[field] !== previousDirs[field];
           if (
@@ -421,7 +455,7 @@ export function useSettings(): UseSettingsResult {
             }
           }
           setRequiresRestart(appDirChanged);
-          if (!options?.silent) {
+          if (!options?.silent && !autoLaunchError) {
             toast.success(
               t("notifications.settingsSaved", {
                 defaultValue: "设置已保存",

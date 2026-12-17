@@ -1257,8 +1257,20 @@ mod tests {
                 ..Default::default()
             };
             log_usage_internal(
-                Some(trace), &state, "relay", false, "codex", "model", "model", "model",
-                usage, 10, None, true, 200, None,
+                Some(trace),
+                &state,
+                "relay",
+                false,
+                "codex",
+                "model",
+                "model",
+                "model",
+                usage,
+                10,
+                None,
+                true,
+                200,
+                None,
             )
             .await;
         }
@@ -1283,13 +1295,28 @@ mod tests {
                 trace.fail("read_error", 502, "connection reset");
             }
             log_usage_internal(
-                Some(trace), &state, "relay", false, "agy", "model", "model", "model",
-                TokenUsage::default(), 10, None, true, 200, None,
+                Some(trace),
+                &state,
+                "relay",
+                false,
+                "agy",
+                "model",
+                "model",
+                "model",
+                TokenUsage::default(),
+                10,
+                None,
+                true,
+                200,
+                None,
             )
             .await;
         }
         let logs = db.get_request_logs(&Default::default(), 0, 10).unwrap();
-        assert_eq!(logs.total, 1, "only the failed request belongs in proxy logs");
+        assert_eq!(
+            logs.total, 1,
+            "only the failed request belongs in proxy logs"
+        );
         let log = &logs.data[0];
         assert_eq!(log.status_code, 502);
         assert_eq!(log.http_status, Some(200));
@@ -1317,23 +1344,45 @@ mod tests {
                     ..Default::default()
                 };
                 log_usage_internal(
-                    Some(trace), &state, "relay", false, app, "model", "model", "model",
-                    usage, 10, None, true, 200, None,
+                    Some(trace),
+                    &state,
+                    "relay",
+                    false,
+                    app,
+                    "model",
+                    "model",
+                    "model",
+                    usage,
+                    10,
+                    None,
+                    true,
+                    200,
+                    None,
                 )
                 .await;
                 if failed {
                     let conn = db.conn.lock().unwrap();
-                    let receipts: i64 = conn.query_row(
-                        "SELECT COUNT(*) FROM session_usage_dedup WHERE request_id=?1",
-                        [id], |row| row.get(0),
-                    ).unwrap();
+                    let receipts: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM session_usage_dedup WHERE request_id=?1",
+                            [id],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
                     assert_eq!(receipts, 0, "{app}: native import must still be possible");
                 }
             }
             let logs = db.get_request_logs(&Default::default(), 0, 10).unwrap();
             assert_eq!(logs.total, 2);
             let success = logs.data.iter().find(|row| row.request_id == id).unwrap();
-            assert_eq!((success.status_code, success.input_tokens, success.output_tokens), (200, 10, 8));
+            assert_eq!(
+                (
+                    success.status_code,
+                    success.input_tokens,
+                    success.output_tokens
+                ),
+                (200, 10, 8)
+            );
             let failure = logs.data.iter().find(|row| row.status_code == 504).unwrap();
             assert_eq!(failure.outcome.as_deref(), Some("timeout"));
             assert_eq!(failure.output_tokens, 1);

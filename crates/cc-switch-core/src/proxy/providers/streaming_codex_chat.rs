@@ -192,20 +192,16 @@ impl ChatToResponsesState {
 
             if let Some(tool_calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                 events.extend(self.flush_inline_think_at_boundary());
-                if !tool_calls.is_empty() && self.text.added && !self.text.done {
-                    for tool_call in tool_calls {
-                        let chat_index = self.resolve_tool_key(tool_call);
-                        if !self.tools.contains_key(&chat_index) {
-                            self.text.tools_started_after_text.insert(chat_index);
-                        }
-                    }
-                }
+                let text_was_active = self.text.added && !self.text.done;
                 let reasoning_for_tool_call = self.current_reasoning_text();
                 events.extend(self.finalize_reasoning());
                 for tool_call in tool_calls {
-                    events.extend(
-                        self.push_tool_call_delta(tool_call, reasoning_for_tool_call.as_deref()),
-                    );
+                    let (chat_index, is_new, tool_events) =
+                        self.push_tool_call_delta(tool_call, reasoning_for_tool_call.as_deref());
+                    if text_was_active && is_new {
+                        self.text.tools_started_after_text.insert(chat_index);
+                    }
+                    events.extend(tool_events);
                     if self.completed {
                         return events;
                     }
@@ -408,13 +404,22 @@ impl ChatToResponsesState {
         }
     }
 
-    fn push_tool_call_delta(&mut self, tool_call: &Value, reasoning: Option<&str>) -> Vec<Bytes> {
+    fn push_tool_call_delta(
+        &mut self,
+        tool_call: &Value,
+        reasoning: Option<&str>,
+    ) -> (usize, bool, Vec<Bytes>) {
         let chat_index = self.resolve_tool_key(tool_call);
-        if !self.tools.contains_key(&chat_index) && self.tools.len() >= MAX_RESPONSE_TOOLS {
-            return vec![self.failed_event(
-                "Upstream response exceeded the tool count limit".to_string(),
-                Some("response_limit_exceeded".to_string()),
-            )];
+        let is_new = !self.tools.contains_key(&chat_index);
+        if is_new && self.tools.len() >= MAX_RESPONSE_TOOLS {
+            return (
+                chat_index,
+                is_new,
+                vec![self.failed_event(
+                    "Upstream response exceeded the tool count limit".to_string(),
+                    Some("response_limit_exceeded".to_string()),
+                )],
+            );
         }
         let id_delta = tool_call
             .get("id")
@@ -483,7 +488,7 @@ impl ChatToResponsesState {
 
         events.extend(self.flush_ready_tool_calls());
 
-        events
+        (chat_index, is_new, events)
     }
 
     fn flush_ready_tool_calls(&mut self) -> Vec<Bytes> {

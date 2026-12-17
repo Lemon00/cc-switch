@@ -20,6 +20,10 @@ let settingsFormMock: any;
 let directorySettingsMock: any;
 let metadataMock: any;
 let serverSettings: Settings;
+let queryClientMock: {
+  getQueryData: (...args: unknown[]) => unknown;
+  invalidateQueries: () => Promise<void>;
+};
 vi.mock("sonner", () => ({
   toast: {
     error: (...args: unknown[]) => toastErrorMock(...args),
@@ -48,10 +52,7 @@ vi.mock("@tanstack/react-query", async () => {
   );
   return {
     ...actual,
-    useQueryClient: () => ({
-      getQueryData: (...args: unknown[]) => getQueryDataMock(...args),
-      invalidateQueries: async () => {},
-    }),
+    useQueryClient: () => queryClientMock,
   };
 });
 vi.mock("@/lib/api", () => ({
@@ -123,6 +124,25 @@ const createMetadataMock = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 describe("useSettings hook", () => {
+  it("continues directory synchronization when OS auto-launch sync fails", async () => {
+    vi.mocked(settingsApi.setAutoLaunch).mockRejectedValueOnce(
+      Error("OS denied"),
+    );
+    settingsFormMock = createSettingsFormMock({
+      settings: {
+        ...serverSettings,
+        launchOnStartup: true,
+        codexConfigDir: "/new/codex",
+      },
+    });
+    const { result } = renderHook(() => useSettings());
+    await act(async () => {
+      await result.current.saveSettings(undefined, { silent: true });
+    });
+    expect(syncCurrentProvidersLiveMock).toHaveBeenCalledTimes(1);
+    expect(toastErrorMock).toHaveBeenCalled();
+  });
+
   it("rolls back only auto-launch before a queued manual retry", async () => {
     serverSettings.launchOnStartup = false;
     const disk = { ...serverSettings };
@@ -189,6 +209,47 @@ describe("useSettings hook", () => {
       );
     },
   );
+
+  it("saves reverting the same field before query data refetches", async () => {
+    const disk = { ...serverSettings };
+    mutateAsyncMock.mockImplementation(async (patch) => {
+      Object.assign(disk, patch);
+      return true;
+    });
+    settingsFormMock = createSettingsFormMock({
+      settings: {
+        ...serverSettings,
+        codexConfigDir: "/new/codex",
+      },
+    });
+    const { result, rerender } = renderHook(() => useSettings());
+
+    await act(async () => {
+      await result.current.saveSettings(undefined, { silent: true });
+    });
+    expect(mutateAsyncMock).toHaveBeenNthCalledWith(1, {
+      codexConfigDir: "/new/codex",
+    });
+    expect(disk.codexConfigDir).toBe("/new/codex");
+
+    // Simulate reverting the form field before useSettingsQuery delivers a refetched `data`.
+    settingsFormMock = createSettingsFormMock({
+      settings: {
+        ...serverSettings,
+        codexConfigDir: "/server/codex",
+      },
+    });
+    rerender();
+
+    await act(async () => {
+      await result.current.saveSettings(undefined, { silent: true });
+    });
+    expect(mutateAsyncMock).toHaveBeenNthCalledWith(2, {
+      codexConfigDir: "/server/codex",
+    });
+    expect(disk.codexConfigDir).toBe("/server/codex");
+    expect(syncCurrentProvidersLiveMock).toHaveBeenCalledTimes(2);
+  });
   beforeEach(() => {
     vi.mocked(settingsApi.setAutoLaunch).mockReset().mockResolvedValue(true);
     mutateAsyncMock.mockReset();
@@ -201,6 +262,10 @@ describe("useSettings hook", () => {
     getCurrentMock.mockReset();
     getAllMock.mockReset();
     getQueryDataMock.mockReset();
+    queryClientMock = {
+      getQueryData: (...args: unknown[]) => getQueryDataMock(...args),
+      invalidateQueries: async () => {},
+    };
     toastErrorMock.mockReset();
     toastSuccessMock.mockReset();
     window.localStorage.clear();

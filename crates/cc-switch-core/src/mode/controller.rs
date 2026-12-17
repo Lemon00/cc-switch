@@ -21,8 +21,8 @@
 use serde_json::{json, Value};
 
 use crate::app_config::AppType;
-use crate::services::provider::{claude_direct, agy_direct};
 use crate::live::project::agy::{self as agy_project, AgyProjection};
+use crate::services::provider::{agy_direct, claude_direct};
 
 use crate::error::AppError;
 use crate::live::engine::DeviceStore;
@@ -596,9 +596,29 @@ fn write_direct(
     let attached = matches!(live_now, LiveNow::Proxy { .. });
     match app {
         AppType::Agy => {
-            let target_projection = direct.as_ref().map(agy_direct::projection).transpose().map_err(err)?.unwrap_or_default();
-            let patch = agy_project::direct_patch(live_now.agy_exclusive_owner().as_ref(), &target_projection);
-            agy_direct::run(&state.db, op_name, Some(&patch), pending_target).map_err(err)?;
+            if !attached {
+                commit_state(state, app, &pending_target)?;
+                return Ok(());
+            }
+
+            let empty = agy_project::AgyProjection::default();
+            let target_projection = usable_direct(app, direct.as_ref())
+                .and_then(|provider| agy_direct::projection(provider).ok());
+            let target_projection = target_projection.as_ref().unwrap_or(&empty);
+            let owner = live_now.agy_exclusive_owner();
+            let patch = agy_project::direct_patch(owner.as_ref(), target_projection);
+            if let Err(error) =
+                agy_direct::run(&state.db, op_name, Some(&patch), pending_target.clone())
+            {
+                if matches!(op_name, op::EXIT | op::DETACH) {
+                    log::warn!("写回直连的 AGY 配置失败，只清理路由相关字段: {error}");
+                    let fallback = agy_project::direct_patch(owner.as_ref(), &empty);
+                    agy_direct::run(&state.db, op_name, Some(&fallback), pending_target)
+                        .map_err(err)?;
+                } else {
+                    return Err(err(error));
+                }
+            }
         }
         AppType::Dsh if attached => {
             crate::dsh_config::write_router(&state.db, op_name, None, pending_target)
@@ -2698,35 +2718,69 @@ mod mode_tests {
         let _home = Home::new();
         let (send, recv) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
             let state = runtime.block_on(state_without_providers());
             let app = AppType::Agy;
             let path = crate::agy_config::gateway_config_path();
             let read = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
             for (id, protocol) in [("first", "genai"), ("second", "openai"), ("third", "genai")] {
-                let provider = Provider::with_id(id.into(), id.into(), json!({
-                    "env":{"GEMINI_API_KEY":"fixture", "GOOGLE_GEMINI_BASE_URL":"https://example.test"},
-                    "gateway":{"wireProtocol":protocol,"models":["example"],"modelOptions":{"example":{"effortVariants":["low","high"]}}}
-                }), None);
+                let provider = Provider::with_id(
+                    id.into(),
+                    id.into(),
+                    json!({
+                        "env":{"GEMINI_API_KEY":"fixture", "GOOGLE_GEMINI_BASE_URL":"https://example.test"},
+                        "gateway":{"wireProtocol":protocol,"models":["example"],"modelOptions":{"example":{"effortVariants":["low","high"]}}}
+                    }),
+                    None,
+                );
                 ProviderService::add(&state, app.clone(), provider, true).unwrap();
                 send.send(id).unwrap();
             }
             assert_eq!(read()["gateway"]["wireProtocol"], "genai");
             ProviderService::switch(&state, app.clone(), "second").unwrap();
             assert_eq!(read()["gateway"]["wireProtocol"], "openai");
-            assert_eq!(state.db.get_current_provider(&app).unwrap().as_deref(), Some("second"));
+            assert_eq!(
+                state.db.get_current_provider(&app).unwrap().as_deref(),
+                Some("second")
+            );
             send.send("switch").unwrap();
-            runtime.block_on(enter_with_route(&state, &app, true, Some("first"))).unwrap();
+            runtime
+                .block_on(enter_with_route(&state, &app, true, Some("first")))
+                .unwrap();
             for id in ["second", "third"] {
-                runtime.block_on(set_stack_member(&state, &app, id, true)).unwrap();
+                runtime
+                    .block_on(set_stack_member(&state, &app, id, true))
+                    .unwrap();
             }
             let check = |expected: usize| {
                 let view = stack_views(&state, &app).unwrap();
                 let published = stack::agy_published_now(&state.db).unwrap();
                 assert_eq!(published.len(), expected);
-                let ids: Vec<_> = view.members.iter().flat_map(|member| &member.model_ids).cloned().collect();
-                assert_eq!(ids, published.iter().map(|entry| entry["modelId"].as_str().unwrap()).collect::<Vec<_>>());
-                assert_eq!(view.members.iter().find(|member| member.route).unwrap().member_models, 2);
+                let ids: Vec<_> = view
+                    .members
+                    .iter()
+                    .flat_map(|member| &member.model_ids)
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    ids,
+                    published
+                        .iter()
+                        .map(|entry| entry["modelId"].as_str().unwrap())
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    view.members
+                        .iter()
+                        .find(|member| member.route)
+                        .unwrap()
+                        .member_models,
+                    2
+                );
             };
             check(2);
             ProviderService::switch(&state, app.clone(), "second").unwrap();
@@ -2744,8 +2798,19 @@ mod mode_tests {
             assert!(!state.db.provider_exists("second", &app).unwrap());
             send.send("delete").unwrap();
         });
-        for expected in ["first", "second", "third", "switch", "delete member", "detach", "delete"] {
-            assert_eq!(recv.recv_timeout(std::time::Duration::from_secs(10)), Ok(expected));
+        for expected in [
+            "first",
+            "second",
+            "third",
+            "switch",
+            "delete member",
+            "detach",
+            "delete",
+        ] {
+            assert_eq!(
+                recv.recv_timeout(std::time::Duration::from_secs(10)),
+                Ok(expected)
+            );
         }
         worker.join().unwrap();
     }
@@ -5000,7 +5065,6 @@ model_provider = "c"
         );
         assert!(!text.contains("sk-a"), "{text}");
     }
-
 
     #[tokio::test]
     #[serial]

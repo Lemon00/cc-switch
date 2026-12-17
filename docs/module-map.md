@@ -80,7 +80,7 @@
 - `src/lib/query/invalidation.ts` 区分写后取消旧读再失效与身份变化后重置；`useProfileCacheBridge.ts`、`useUsageCacheBridge.ts`（`src/hooks/`）将宿主事件接入 Query。
 - `src/lib/query/lastGoodReset.ts` 共享同一 QueryCache 的身份重置监听；原生订阅事件只带修订号，`read_subscription_snapshot` 校验当前进程内快照，不接受跨账号推送值。
 - `src/lib/localCache.ts`、`src/lib/windowActivity.ts` 与 `src/lib/query/polling.ts`：本地缓存、窗口可见性与轮询间隔边界。
-- `src/hooks/useTauriEvent.ts`、`useLastValidValue.ts`、`useLatestRef.ts`、`useDelayedFlag.ts` 等通用 hook。
+- `src/hooks/useTauriEvent.ts`、`useLatestRef.ts`、`useDelayedFlag.ts` 等通用 hook。
 - `src/types.ts`、`src/types/`、`src/lib/api/types.ts`，以及后端对应命令签名。
 
 **重点：** 切应用时串缓存、旧请求覆盖新数据、卸载后更新、重复监听、过度轮询、错误被吞、类型断言掩盖运行时数据不符。

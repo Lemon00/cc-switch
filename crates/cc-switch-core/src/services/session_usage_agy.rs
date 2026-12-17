@@ -137,14 +137,7 @@ fn sync_agy_usage_from_files(
             size,
             native_state: &parser_state,
         });
-        match import_records_with_cursor(
-            db,
-            &session_id,
-            &rows,
-            transcript,
-            &native,
-            sync_cursor,
-        ) {
+        match import_records_with_cursor(db, &session_id, &rows, transcript, &native, sync_cursor) {
             Ok((imported, skipped)) => {
                 result.imported += imported;
                 result.skipped += skipped;
@@ -344,7 +337,6 @@ fn import_records_with_cursor(
             )
         });
 
-
     let mut conn = lock_conn!(db.conn);
     let tx = conn.transaction()?;
     let mut removed = 0;
@@ -361,8 +353,14 @@ fn import_records_with_cursor(
     let mut pricing_cache = HashMap::new();
     let mut failed_usage_steps = HashSet::new();
     let (mut imported, mut skipped) = (0, 0);
-    for (step, [input, output, cache, write], recorded_model, created_at, recovered_only, failure)
-        in exported.chain(native_only)
+    for (
+        step,
+        [input, output, cache, write],
+        recorded_model,
+        created_at,
+        recovered_only,
+        failure,
+    ) in exported.chain(native_only)
     {
         if input == 0 && output == 0 && cache == 0 && write == 0 {
             continue;
@@ -381,7 +379,10 @@ fn import_records_with_cursor(
         // A proxy row carries exact timing/provider attribution. Do not rewrite
         // its normalized counters or resurrect it after detail retention.
         let proxy: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM proxy_request_logs WHERE request_id=?1 AND COALESCE(data_source,'proxy')='proxy')", [&id], |r| r.get(0))?;
-        if proxy { skipped += 1; continue; }
+        if proxy {
+            skipped += 1;
+            continue;
+        }
         // `model` 存 ID（对得上定价和其它应用的统计），`request_model` 留显示名。
         if fresh == 0 && recovered_only {
             skipped += 1;
@@ -457,10 +458,13 @@ fn import_records_with_cursor(
         // Keep its existing key unless the step also has a response or proxy copy.
         if responses.contains(&step)
             || crate::database::usage::archived_session_request_exists(
-                &tx, "agy_session", &crate::database::usage::native_failure_id(&request_id),
+                &tx,
+                "agy_session",
+                &crate::database::usage::native_failure_id(&request_id),
             )?
         {
-            request_id = super::session_usage_failure::failure_key(&tx, "agy_session", &request_id)?;
+            request_id =
+                super::session_usage_failure::failure_key(&tx, "agy_session", &request_id)?;
         }
         let display = known_model(row)
             .map(str::to_owned)
@@ -575,11 +579,28 @@ mod tests {
             if native_first {
                 assert_eq!(import(failed.clone()), 1);
             }
-            UsageLogger::new(&db).log_with_calculation(
-                "agy:test:1".into(), "relay".into(), "agy".into(), "m".into(), "m".into(),
-                "m".into(), false, TokenUsage { input_tokens: 2, output_tokens: 1, ..Default::default() },
-                20, None, 504, None, None, true,
-            ).unwrap();
+            UsageLogger::new(&db)
+                .log_with_calculation(
+                    "agy:test:1".into(),
+                    "relay".into(),
+                    "agy".into(),
+                    "m".into(),
+                    "m".into(),
+                    "m".into(),
+                    false,
+                    TokenUsage {
+                        input_tokens: 2,
+                        output_tokens: 1,
+                        ..Default::default()
+                    },
+                    20,
+                    None,
+                    504,
+                    None,
+                    None,
+                    true,
+                )
+                .unwrap();
             assert_eq!(import(failed.clone()), 0);
             assert_eq!(import(retry.clone()), 1);
             assert_eq!(import(failed.clone()), 0);
@@ -730,7 +751,11 @@ mod tests {
         let parent = "21b06a6b-4e97-41ba-8b29-84dbc4ee6880";
         let child = "9e681e68-d071-46cd-9fbb-50bc13a63952";
         let transcript = |session: &str, steps: usize| {
-            let logs = dir.path().join("brain").join(session).join(".system_generated/logs");
+            let logs = dir
+                .path()
+                .join("brain")
+                .join(session)
+                .join(".system_generated/logs");
             std::fs::create_dir_all(&logs).unwrap();
             let path = logs.join("transcript_full.jsonl");
             let text: String = (1..=steps).map(|step| {
@@ -743,17 +768,21 @@ mod tests {
         };
         let files = vec![transcript(parent, 2), transcript(child, 3)];
         let sync = |db: &Database| sync_agy_usage_from_files(db, files.clone()).unwrap();
-        let check = |db: &Database| {
-            let counts: (i64, i64, i64) = db.conn.lock().unwrap().query_row(
+        let check =
+            |db: &Database| {
+                let counts: (i64, i64, i64) = db.conn.lock().unwrap().query_row(
                 "SELECT COUNT(*), SUM(input_tokens), SUM(output_tokens) FROM proxy_request_logs
                  WHERE data_source = 'agy_session'", [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             ).unwrap();
-            assert_eq!(counts, (3, 21, 9));
-        };
+                assert_eq!(counts, (3, 21, 9));
+            };
         let old = Database::memory().unwrap();
         assert_eq!(sync(&old).imported, 5);
-        let summary = |db: &Database| db.get_usage_summary(None, None, Some("agy"), None, None).unwrap();
+        let summary = |db: &Database| {
+            db.get_usage_summary(None, None, Some("agy"), None, None)
+                .unwrap()
+        };
         let before = summary(&old);
         assert_eq!(before.total_requests, 5);
         let cost = before.total_cost.parse::<f64>().unwrap();
@@ -761,13 +790,20 @@ mod tests {
         let proxy = Database::memory().unwrap();
         assert_eq!(sync(&proxy).imported, 5);
         let proxy_id = format!("agy:{child}:1");
-        proxy.conn.lock().unwrap().execute(
-            "UPDATE proxy_request_logs SET data_source='proxy' WHERE request_id=?1", [&proxy_id],
-        ).unwrap();
+        proxy
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE proxy_request_logs SET data_source='proxy' WHERE request_id=?1",
+                [&proxy_id],
+            )
+            .unwrap();
         let conversations = dir.path().join("conversations");
         std::fs::create_dir_all(&conversations).unwrap();
         let path = conversations.join(format!("{child}.db"));
-        let native = native_models::write_test_database(&path, &[(1, 1, "a"), (2, 2, "a"), (3, 3, "a")]);
+        let native =
+            native_models::write_test_database(&path, &[(1, 1, "a"), (2, 2, "a"), (3, 3, "a")]);
         for (step, origin) in [(1, parent), (2, parent), (3, child)] {
             native_models::set_test_step_usage(&native, step, step as u64, 3, origin);
         }
@@ -795,10 +831,16 @@ mod tests {
             assert_eq!(sync(db).imported, 0);
             check(db);
         }
-        let source: String = proxy.conn.lock().unwrap().query_row(
-            "SELECT data_source FROM proxy_request_logs WHERE request_id=?1", [&proxy_id],
-            |row| row.get(0),
-        ).unwrap();
+        let source: String = proxy
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT data_source FROM proxy_request_logs WHERE request_id=?1",
+                [&proxy_id],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert_eq!(source, "proxy");
     }
 

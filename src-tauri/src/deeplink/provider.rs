@@ -997,7 +997,9 @@ fn agy_model_table(
     use serde_json::{Map, Value};
     let gateway = gateway.filter(|value| !value.is_null());
     if gateway.is_some_and(|value| !value.is_object()) {
-        return Err(AppError::InvalidInput("Antigravity config/gateway must be an object".into()));
+        return Err(AppError::InvalidInput(
+            "Antigravity config/gateway must be an object".into(),
+        ));
     }
     let field = |name: &str| gateway.and_then(|value| value.get(name));
     let input = json!({
@@ -1005,26 +1007,48 @@ fn agy_model_table(
         "modelOptions": field("modelOptions"),
     });
     crate::services::provider::agy_direct::validate_gateway_options(Some(&input), true)?;
-    let default = requested.map(str::trim).filter(|id| !id.is_empty())
+    let default = requested
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
         .or_else(|| input["defaultModel"].as_str());
-    let listed = input["models"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let listed = input["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
     let mut seen = std::collections::HashSet::new();
-    let models: Vec<_> = default.into_iter().chain(listed).map(str::trim)
-        .filter(|id| !id.is_empty() && seen.insert(*id)).collect();
+    let models: Vec<_> = default
+        .into_iter()
+        .chain(listed)
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && seen.insert(*id))
+        .collect();
     let mut table = Map::new();
-    let Some(first) = models.first() else { return Ok(table) };
+    let Some(first) = models.first() else {
+        return Ok(table);
+    };
     let mut options = Map::new();
     for &id in &models {
         let given = &input["modelOptions"][id];
         let mut own = Map::new();
-        for key in ["displayName", "maxTokens", "maxOutputTokens", "supportsThinking",
-                    "supportsImages", "effortVariants", "defaultEffort"] {
+        for key in [
+            "displayName",
+            "maxTokens",
+            "maxOutputTokens",
+            "supportsThinking",
+            "supportsImages",
+            "effortVariants",
+            "defaultEffort",
+        ] {
             if !given[key].is_null() {
                 own.insert(key.to_string(), given[key].clone());
             }
         }
-        if let Some(Value::Object(known)) = cc_switch_core::live::project::agy::gemini_4_model_options(id) {
-            let custom_limits = own.contains_key("maxTokens") || own.contains_key("maxOutputTokens");
+        if let Some(Value::Object(known)) =
+            cc_switch_core::live::project::agy::gemini_4_model_options(id)
+        {
+            let custom_limits =
+                own.contains_key("maxTokens") || own.contains_key("maxOutputTokens");
             for (key, value) in known {
                 if !custom_limits || !matches!(key.as_str(), "maxTokens" | "maxOutputTokens") {
                     own.entry(key).or_insert(value);
@@ -1054,7 +1078,10 @@ fn merge_agy_config(
         ));
     }
     let table = agy_model_table(config.get("gateway"), request.model.as_deref())?;
-    if let Some(model) = table.get("defaultModel").and_then(serde_json::Value::as_str) {
+    if let Some(model) = table
+        .get("defaultModel")
+        .and_then(serde_json::Value::as_str)
+    {
         request.model = Some(model.to_owned());
     }
     if request.model.is_none() {

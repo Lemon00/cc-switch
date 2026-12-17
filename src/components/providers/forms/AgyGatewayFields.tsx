@@ -690,7 +690,9 @@ export function AgyGatewayFields({
                         <ReasoningLevelsPicker
                           options={effortLevels}
                           levels={row.effortVariants}
-                          defaultLevel={row.defaultEffort}
+                          defaultLevel={
+                            index === 0 ? row.defaultEffort : undefined
+                          }
                           // 默认档位只对默认模型（第一行）有用
                           onDefaultLevelChange={
                             index === 0

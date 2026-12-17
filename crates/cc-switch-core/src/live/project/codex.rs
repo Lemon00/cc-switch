@@ -1113,7 +1113,6 @@ mod tests {
                 other => panic!("{id}: expected custom route, got {other:?}"),
             }
         }
-
     }
 
     #[test]

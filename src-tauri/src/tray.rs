@@ -949,7 +949,11 @@ fn tray_usage_source_with_default(
 ) -> Option<TrayUsageSource> {
     if *app_type != AppType::Codex && provider.is_codex_oauth() {
         let meta = provider.meta.as_ref()?;
-        if meta.usage_script.as_ref().is_some_and(|script| !script.enabled) {
+        if meta
+            .usage_script
+            .as_ref()
+            .is_some_and(|script| !script.enabled)
+        {
             return None;
         }
         return meta
@@ -3806,7 +3810,10 @@ mod tests {
     fn claude_codex_oauth_tray_resolves_unbound_cards_without_falling_back_to_claude() {
         let mut card = codex_provider(None, None);
         card.meta.as_mut().unwrap().provider_type = Some("codex_oauth".into());
-        assert_eq!(tray_usage_source_with_default(&AppType::Claude, &card, || None), None);
+        assert_eq!(
+            tray_usage_source_with_default(&AppType::Claude, &card, || None),
+            None
+        );
         assert_eq!(
             tray_usage_source_with_default(&AppType::Claude, &card, || Some("account".into())),
             Some(TrayUsageSource::ManagedCodex("account".into()))
@@ -3827,12 +3834,27 @@ mod tests {
             provider.meta.as_mut().unwrap().provider_type = Some("codex_oauth".into());
             provider
         };
-        let label = |provider: &Provider| title(usage_view(&cache, &en(), &AppType::Claude, provider, &provider.id)).map(|(text,_)| text);
-        cache.put_subscription(AppType::Claude, make_quota("claude", true, vec![tier(TIER_FIVE_HOUR,99.0)]));
+        let label = |provider: &Provider| {
+            title(usage_view(
+                &cache,
+                &en(),
+                &AppType::Claude,
+                provider,
+                &provider.id,
+            ))
+            .map(|(text, _)| text)
+        };
+        cache.put_subscription(
+            AppType::Claude,
+            make_quota("claude", true, vec![tier(TIER_FIVE_HOUR, 99.0)]),
+        );
         let current = card("new", None);
         assert_eq!(label(&current), None);
         for (id, used) in [("new", 25.0), ("old", 80.0)] {
-            cache.put_codex_oauth(id.into(), make_quota("codex_oauth",true,vec![tier(TIER_FIVE_HOUR,used)]));
+            cache.put_codex_oauth(
+                id.into(),
+                make_quota("codex_oauth", true, vec![tier(TIER_FIVE_HOUR, used)]),
+            );
         }
         assert_eq!(label(&current).as_deref(), Some("5-hour 75% left"));
         assert_eq!(label(&card("new", Some(false))), None);

@@ -1677,19 +1677,31 @@ fn agy_deeplink_keeps_only_listed_model_options_and_honors_url_default() {
         "config": {"model": {"name": "legacy"}}
     }).to_string());
     for (suffix, expected) in [("", "second"), ("&model=first", "first")] {
-        let request = parse_deeplink_url(&format!("ccswitch://v1/import?resource=provider&app=agy&name=Test&config={config}{suffix}")).unwrap();
+        let request = parse_deeplink_url(&format!(
+            "ccswitch://v1/import?resource=provider&app=agy&name=Test&config={config}{suffix}"
+        ))
+        .unwrap();
         let merged = parse_and_merge_config(&request).unwrap();
         assert_eq!(merged.model.as_deref(), Some(expected));
-        let provider = super::provider::build_provider_from_request(&AppType::Agy, &merged).unwrap();
+        let provider =
+            super::provider::build_provider_from_request(&AppType::Agy, &merged).unwrap();
         let gateway = &provider.settings_config["gateway"];
         assert_eq!(gateway["defaultModel"], expected);
         assert_eq!(gateway["models"][0], expected);
         assert_eq!(gateway["models"].as_array().unwrap().len(), 2);
-        assert_eq!(gateway["modelOptions"], serde_json::json!({"second": {"effortVariants": ["low", "high"], "defaultEffort": "high"}}));
+        assert_eq!(
+            gateway["modelOptions"],
+            serde_json::json!({"second": {"effortVariants": ["low", "high"], "defaultEffort": "high"}})
+        );
         assert!(gateway.get("caCertPath").is_none() && gateway.get("customHeaders").is_none());
     }
-    let invalid = BASE64_URL_SAFE_NO_PAD.encode(r#"{"gateway":{"models":["bad"],"modelOptions":{"bad":{"defaultEffort":"invalid"}}}}"#);
-    let request = parse_deeplink_url(&format!("ccswitch://v1/import?resource=provider&app=agy&name=Test&config={invalid}")).unwrap();
+    let invalid = BASE64_URL_SAFE_NO_PAD.encode(
+        r#"{"gateway":{"models":["bad"],"modelOptions":{"bad":{"defaultEffort":"invalid"}}}}"#,
+    );
+    let request = parse_deeplink_url(&format!(
+        "ccswitch://v1/import?resource=provider&app=agy&name=Test&config={invalid}"
+    ))
+    .unwrap();
     assert!(parse_and_merge_config(&request).is_err());
 }
 
@@ -1846,13 +1858,14 @@ fn agy_deeplink_enabled_key_provider_writes_gateway_and_private_launch_config() 
     )
     .unwrap();
     assert_eq!(current.as_deref(), Some(id.as_str()));
-    let live: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(crate::agy_config::gateway_config_path()).unwrap(),
-    ).unwrap();
+    let live: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(crate::agy_config::gateway_config_path()).unwrap())
+            .unwrap();
     assert_eq!(live["models"]["defaultModelId"], "link-model");
     assert_eq!(live["gateway"]["enabled"], true);
     for require_keychain in [true, false] {
-        let result = cc_switch_core::block_on(crate::commands::lock_native_login(&state, require_keychain));
+        let result =
+            cc_switch_core::block_on(crate::commands::lock_native_login(&state, require_keychain));
         assert!(result.is_err());
     }
     assert!(!crate::agy_config::settings_path().exists());
@@ -1865,13 +1878,7 @@ fn agy_deeplink_enabled_key_provider_writes_gateway_and_private_launch_config() 
     let launch = crate::services::provider::agy_direct::terminal_launch(&row).unwrap();
     assert!(launch.env.iter().all(|(_, value)| value.is_none()));
     let private: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(
-            launch
-                .gemini_dir
-                .unwrap()
-                .join("config/config.json"),
-        )
-        .unwrap(),
+        &std::fs::read(launch.gemini_dir.unwrap().join("config/config.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(private["models"], live["models"]);

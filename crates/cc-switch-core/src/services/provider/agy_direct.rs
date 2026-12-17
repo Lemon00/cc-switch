@@ -6,12 +6,14 @@ use crate::agy_config;
 use crate::app_config::AppType;
 use crate::database::Database;
 use crate::error::AppError;
-use crate::provider::Provider;
-use crate::live::project::agy::{AgyProjection, direct_patch, EFFORT_LEVELS, WIRE_GENAI, WIRE_OPENAI};
 use crate::live::engine::LiveFile;
 use crate::live::patch::LivePatch;
+use crate::live::project::agy::{
+    direct_patch, AgyProjection, EFFORT_LEVELS, WIRE_GENAI, WIRE_OPENAI,
+};
 use crate::mode::operation::{AppWrite, FileChange, OperationReport};
 use crate::mode::state::{op, PendingTarget};
+use crate::provider::Provider;
 
 pub fn is_official(provider: &Provider) -> bool {
     // Provider names are user editable and must never silently select OAuth.
@@ -114,14 +116,22 @@ pub fn migrate_legacy_launcher(db: &Database) -> Result<(), AppError> {
 }
 
 fn native_login_card(provider: &Provider) -> bool {
-    is_official(provider) && provider.meta.as_ref().and_then(|meta| meta.managed_account_id_for("agy_oauth")).is_none() && projection(provider).is_ok()
+    is_official(provider)
+        && provider
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.managed_account_id_for("agy_oauth"))
+            .is_none()
+        && projection(provider).is_ok()
 }
 
 pub(super) fn last_login_card(db: &Database, id: &str) -> Result<bool, AppError> {
     let rows = db.get_provider_rows(&AppType::Agy)?.readable;
     Ok(rows.get(id).is_some_and(native_login_card)
         && rows.values().any(|row| !is_official(row))
-        && !rows.values().any(|row| row.id != id && native_login_card(row)))
+        && !rows
+            .values()
+            .any(|row| row.id != id && native_login_card(row)))
 }
 
 pub(super) fn ensure_login_card(db: &Database) -> Result<(), AppError> {
@@ -137,7 +147,10 @@ pub(super) fn missing_login_card(
 ) -> Result<Option<Provider>, AppError> {
     let app = AppType::Agy;
     let rows = db.get_provider_rows(&app)?.readable;
-    let mut providers = rows.values().filter(|row| pending.is_none_or(|next| next.id != row.id)).chain(pending);
+    let mut providers = rows
+        .values()
+        .filter(|row| pending.is_none_or(|next| next.id != row.id))
+        .chain(pending);
     if !providers.clone().any(|row| !is_official(row)) || providers.any(native_login_card) {
         return Ok(None);
     }
@@ -257,7 +270,10 @@ fn validate_model_options(value: Option<&Value>) -> Result<(), AppError> {
         let limit = |key: &str, zh: &str, en: &str| match options.get(key) {
             None | Some(Value::Null) => Ok(None),
             // IPC 和表单用 JavaScript Number；更大的整数不能无损往返。
-            Some(value) => match value.as_u64().filter(|n| (1..=9_007_199_254_740_991).contains(n)) {
+            Some(value) => match value
+                .as_u64()
+                .filter(|n| (1..=9_007_199_254_740_991).contains(n))
+            {
                 Some(value) => Ok(Some(value)),
                 None => Err(invalid(model, zh, en)),
             },
@@ -340,42 +356,84 @@ fn validate_model_options(value: Option<&Value>) -> Result<(), AppError> {
     Ok(())
 }
 
-
 pub fn projection(provider: &Provider) -> Result<AgyProjection, AppError> {
-    Ok(AgyProjection::of(live_settings(provider)?.as_ref(), is_official(provider)))
+    Ok(AgyProjection::of(
+        live_settings(provider)?.as_ref(),
+        is_official(provider),
+    ))
 }
 
 pub fn can_route(provider: &Provider) -> bool {
     // 路由选择和转发都会检查；保留完整校验，但无需构造直连和聚合两份模型表。
-    !is_official(provider) && live_settings(provider).is_ok_and(|settings| {
-        let present = |path: &str| settings.pointer(path).and_then(Value::as_str)
-            .is_some_and(|text| !text.trim().is_empty());
-        present("/env/GEMINI_API_KEY") && !present("/gateway/caCertPath")
-    })
+    !is_official(provider)
+        && live_settings(provider).is_ok_and(|settings| {
+            let present = |path: &str| {
+                settings
+                    .pointer(path)
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| !text.trim().is_empty())
+            };
+            present("/env/GEMINI_API_KEY") && !present("/gateway/caCertPath")
+        })
 }
 
-pub fn config_file() -> LiveFile { LiveFile::private(agy_config::gateway_config_path()) }
+pub fn config_file() -> LiveFile {
+    LiveFile::private(agy_config::gateway_config_path())
+}
 
-pub fn run(db: &Database, op: &str, patch: Option<&dyn LivePatch>, target: PendingTarget) -> Result<OperationReport, AppError> {
+pub fn run(
+    db: &Database,
+    op: &str,
+    patch: Option<&dyn LivePatch>,
+    target: PendingTarget,
+) -> Result<OperationReport, AppError> {
     let write = AppWrite::begin(db, "agy")?;
-    let changes: Vec<_> = patch.into_iter().map(|patch| FileChange { file: config_file(), patch }).collect();
+    let changes: Vec<_> = patch
+        .into_iter()
+        .map(|patch| FileChange {
+            file: config_file(),
+            patch,
+        })
+        .collect();
     write.run(op, &changes, target)
 }
 
-pub fn switch_to(db: &Database, prev: Option<&Provider>, target: &Provider) -> Result<OperationReport, AppError> {
+pub fn switch_to(
+    db: &Database,
+    prev: Option<&Provider>,
+    target: &Provider,
+) -> Result<OperationReport, AppError> {
     write(db, prev, target, Some(&target.id))
 }
 
-pub fn reapply(db: &Database, prev: Option<&Provider>, target: &Provider) -> Result<OperationReport, AppError> {
+pub fn reapply(
+    db: &Database,
+    prev: Option<&Provider>,
+    target: &Provider,
+) -> Result<OperationReport, AppError> {
     write(db, prev, target, None)
 }
 
-fn write(db: &Database, prev: Option<&Provider>, target: &Provider, pointer: Option<&str>) -> Result<OperationReport, AppError> {
+fn write(
+    db: &Database,
+    prev: Option<&Provider>,
+    target: &Provider,
+    pointer: Option<&str>,
+) -> Result<OperationReport, AppError> {
     let target = projection(target)?;
-    let prev = prev.map(projection).transpose()?;
+    let prev = prev.and_then(|provider| projection(provider).ok());
     let patch = direct_patch(prev.as_ref(), &target);
     let untouched = target.is_login() && !config_file().path.exists();
-    run(db, if pointer.is_some() { op::SWITCH } else { op::APPLY }, (!untouched).then_some(&patch as &dyn LivePatch), PendingTarget::pointer(pointer.map(str::to_string)))
+    run(
+        db,
+        if pointer.is_some() {
+            op::SWITCH
+        } else {
+            op::APPLY
+        },
+        (!untouched).then_some(&patch as &dyn LivePatch),
+        PendingTarget::pointer(pointer.map(str::to_string)),
+    )
 }
 
 #[cfg(test)]
@@ -392,9 +450,13 @@ mod tests {
     #[test]
     fn agy_gateway_limits_survive_a_javascript_round_trip() {
         let valid = |context: u64, output: u64| {
-            validate_gateway_options(Some(&json!({"modelOptions": {"x": {
-                "maxTokens":context, "maxOutputTokens":output
-            }}})), true).is_ok()
+            validate_gateway_options(
+                Some(&json!({"modelOptions": {"x": {
+                    "maxTokens":context, "maxOutputTokens":output
+                }}})),
+                true,
+            )
+            .is_ok()
         };
         assert!(valid(9_007_199_254_740_991, 1));
         assert!(!valid(9_007_199_254_740_992, 1));
@@ -405,14 +467,20 @@ mod tests {
     fn agy_route_check_matches_the_validated_projection() {
         let mut row = provider("Relay");
         for gateway in [
-            json!({}), json!({"caCertPath":" "}), json!({"caCertPath":"custom.pem"}),
-            json!({"wireProtocol":" openai "}), json!({"wireProtocol":"invalid"}),
-            json!({"models":[1]}), json!({"modelOptions":{"a":{"maxTokens":0}}}),
+            json!({}),
+            json!({"caCertPath":" "}),
+            json!({"caCertPath":"custom.pem"}),
+            json!({"wireProtocol":" openai "}),
+            json!({"wireProtocol":"invalid"}),
+            json!({"models":[1]}),
+            json!({"modelOptions":{"a":{"maxTokens":0}}}),
         ] {
             row.settings_config["gateway"] = gateway;
-            assert_eq!(can_route(&row), projection(&row).is_ok_and(|p| {
-                !p.is_login() && !p.exclusive.contains_key("caCertPath")
-            }));
+            assert_eq!(
+                can_route(&row),
+                projection(&row)
+                    .is_ok_and(|p| { !p.is_login() && !p.exclusive.contains_key("caCertPath") })
+            );
         }
         row.settings_config = json!({"env":{}});
         assert!(!can_route(&row));

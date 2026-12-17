@@ -778,9 +778,11 @@ pub(crate) const LEGACY_DSH_IDS: &str = "SELECT 'dsh:' || substr(request_id,
           = 'session:dsh:' || provider_id || ':'";
 
 fn native_identity_filter(alias: &str) -> String {
-    format!("NOT ({alias}.app_type='dsh' AND {alias}.data_source IS 'dsh_session'
+    format!(
+        "NOT ({alias}.app_type='dsh' AND {alias}.data_source IS 'dsh_session'
         AND {alias}.status_code >= 200 AND {alias}.status_code < 300
-        AND {alias}.request_id GLOB 'dsh:?*' AND {alias}.request_id IN ({LEGACY_DSH_IDS}))")
+        AND {alias}.request_id GLOB 'dsh:?*' AND {alias}.request_id IN ({LEGACY_DSH_IDS}))"
+    )
 }
 
 pub fn effective_usage_log_filter(log_alias: &str) -> String {
@@ -1258,8 +1260,14 @@ pub fn usage_range_start(range: &str) -> Result<i64, String> {
     };
     let day = Local::now().date_naive() - chrono::Days::new(days);
     let midnight = day.and_hms_opt(0, 0, 0).unwrap();
-    (0..1440).find_map(|minutes| Local.from_local_datetime(&(midnight + chrono::Duration::minutes(minutes))).earliest())
-        .map(|time| time.timestamp()).ok_or_else(|| format!("无法确定本地日期 {day} 的起点"))
+    (0..1440)
+        .find_map(|minutes| {
+            Local
+                .from_local_datetime(&(midnight + chrono::Duration::minutes(minutes)))
+                .earliest()
+        })
+        .map(|time| time.timestamp())
+        .ok_or_else(|| format!("无法确定本地日期 {day} 的起点"))
 }
 
 fn local_day_start_rfc3339(day: NaiveDate) -> String {
@@ -2563,7 +2571,9 @@ impl Database {
             Some(info) => info,
             None => return Ok(false),
         };
-        let model = log.pricing_model.as_deref()
+        let model = log
+            .pricing_model
+            .as_deref()
             .filter(|model| !is_placeholder_pricing_model(model))
             .unwrap_or_else(|| {
                 if is_placeholder_pricing_model(&log.model) {
@@ -2572,7 +2582,12 @@ impl Database {
                     &log.model
                 }
             });
-        crate::proxy::usage::codex_pricing::adjust_context(&mut pricing, &log.app_type, model, log.input_tokens);
+        crate::proxy::usage::codex_pricing::adjust_context(
+            &mut pricing,
+            &log.app_type,
+            model,
+            log.input_tokens,
+        );
         let multiplier =
             rust_decimal::Decimal::from_str(&log.cost_multiplier).unwrap_or_else(|e| {
                 log::warn!(
@@ -2899,11 +2914,45 @@ fn dotted_claude_pricing_alias(model_id: &str) -> Option<String> {
     let model_id = model_id.to_ascii_lowercase();
     let rest = model_id.strip_prefix("claude-")?;
     let other_family = [
-        "abab", "ark-code", "arctic", "astron", "codex", "command-r", "deepseek", "doubao",
-        "ernie", "gemini", "gemma", "glm", "gpt", "grok", "hermes", "hy3", "hunyuan", "jamba",
-        "kimi", "lfm", "llama", "longcat", "mercury", "mimo", "minimax", "mistral", "mixtral",
-        "moonshot", "nemotron", "nova-", "openai", "qianfan", "qwen", "seed-", "solar", "stepfun",
-    ].iter().any(|marker| rest.starts_with(marker));
+        "abab",
+        "ark-code",
+        "arctic",
+        "astron",
+        "codex",
+        "command-r",
+        "deepseek",
+        "doubao",
+        "ernie",
+        "gemini",
+        "gemma",
+        "glm",
+        "gpt",
+        "grok",
+        "hermes",
+        "hy3",
+        "hunyuan",
+        "jamba",
+        "kimi",
+        "lfm",
+        "llama",
+        "longcat",
+        "mercury",
+        "mimo",
+        "minimax",
+        "mistral",
+        "mixtral",
+        "moonshot",
+        "nemotron",
+        "nova-",
+        "openai",
+        "qianfan",
+        "qwen",
+        "seed-",
+        "solar",
+        "stepfun",
+    ]
+    .iter()
+    .any(|marker| rest.starts_with(marker));
     (rest.contains('.') && !other_family).then(|| model_id.replace('.', "-"))
 }
 
@@ -3077,19 +3126,31 @@ fn model_pricing_candidates(model_id: &str) -> Vec<PricingCandidate> {
     let alias = match cleaned.as_str() {
         "deepseek-v4.1-flash-1017" | "deepseek-v4p1-flash" => Some("deepseek-v4.1-flash"),
         "glm-5p3" => Some("glm-5.3"),
-        "m3.1-flash" if raw.rsplit_once('/').is_some_and(|(path, _)| path.rsplit('/').next() == Some("minimax")) => Some("minimax-m3.1-flash"),
+        "m3.1-flash"
+            if raw
+                .rsplit_once('/')
+                .is_some_and(|(path, _)| path.rsplit('/').next() == Some("minimax")) =>
+        {
+            Some("minimax-m3.1-flash")
+        }
         _ => None,
     };
     let mut candidates = Vec::new();
     if alias.is_some() && raw != cleaned {
-        candidates.push(PricingCandidate { model_id: raw, allow_prefix_match: false });
+        candidates.push(PricingCandidate {
+            model_id: raw,
+            allow_prefix_match: false,
+        });
     }
     let mut queue = VecDeque::from([PricingCandidate {
         model_id: cleaned,
         allow_prefix_match: alias.is_none(),
     }]);
     if let Some(model_id) = alias {
-        queue.push_back(PricingCandidate { model_id: model_id.to_owned(), allow_prefix_match: false });
+        queue.push_back(PricingCandidate {
+            model_id: model_id.to_owned(),
+            allow_prefix_match: false,
+        });
     }
 
     while let Some(candidate) = queue.pop_front() {
@@ -3699,15 +3760,27 @@ mod tests {
         {
             let conn = lock_conn!(db.conn);
             for (id, source) in [("dsh:one", "proxy"), ("dsh:two", "dsh_session")] {
-                insert_usage_log(&conn, id, "dsh", "p", "same", source, 1000, 4, 2, 0, 0, 200, "1")?;
+                insert_usage_log(
+                    &conn, id, "dsh", "p", "same", source, 1000, 4, 2, 0, 0, 200, "1",
+                )?;
             }
             let key = DedupKey {
-                app_type: "dsh", data_source: "dsh_session", model: "same", created_at: 1000,
-                input_tokens: 4, output_tokens: 2, cache_read_tokens: 0, cache_creation_tokens: 0,
+                app_type: "dsh",
+                data_source: "dsh_session",
+                model: "same",
+                created_at: 1000,
+                input_tokens: 4,
+                output_tokens: 2,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
             };
             assert!(!has_matching_proxy_usage_log(&conn, &key)?);
         }
-        assert_eq!(db.get_usage_summary(None, None, Some("dsh"), None, None)?.total_requests, 2);
+        assert_eq!(
+            db.get_usage_summary(None, None, Some("dsh"), None, None)?
+                .total_requests,
+            2
+        );
         Ok(())
     }
 
@@ -3721,13 +3794,18 @@ mod tests {
             ("dsh:two", "dsh_session", "dsh", 1000),
             ("session:dsh:p:two", "proxy", "codex", 1000),
         ] {
-            conn.execute("INSERT INTO proxy_request_logs
+            conn.execute(
+                "INSERT INTO proxy_request_logs
                 (request_id, app_type, model, input_tokens, output_tokens, cache_read_tokens,
                  cache_creation_tokens, status_code, created_at, data_source)
                 VALUES (?1, ?2, 'same', 4, 2, 0, 0, 200, ?3, ?4)",
-                params![id, app, timestamp, source])?;
+                params![id, app, timestamp, source],
+            )?;
         }
-        for filter in [effective_usage_log_filter("l"), effective_usage_log_filter_for_range(&conn, "l", None, None)?] {
+        for filter in [
+            effective_usage_log_filter("l"),
+            effective_usage_log_filter_for_range(&conn, "l", None, None)?,
+        ] {
             let ids: String = conn.query_row(&format!("SELECT group_concat(request_id) FROM proxy_request_logs l WHERE data_source='dsh_session' AND {filter}"), [], |row| row.get(0))?;
             assert_eq!(ids, "dsh:two");
         }
@@ -4616,14 +4694,34 @@ mod tests {
         {
             let conn = lock_conn!(db.conn);
             conn.execute("DELETE FROM model_pricing", [])?;
-            let price = |model: &str, cost: &str| conn.execute(
-                "INSERT INTO model_pricing (model_id,display_name,input_cost_per_million,output_cost_per_million) VALUES (?1,?1,?2,'0')", params![model,cost]);
-            for (alias, base) in [(snapshot,"deepseek-v4.1-flash"), ("accounts/fireworks/models/glm-5p3","glm-5.3"), ("minimax/m3.1-flash", "minimax-m3.1-flash")] {
+            let price = |model: &str, cost: &str| {
+                conn.execute(
+                "INSERT INTO model_pricing (model_id,display_name,input_cost_per_million,output_cost_per_million) VALUES (?1,?1,?2,'0')", params![model,cost])
+            };
+            for (alias, base) in [
+                (snapshot, "deepseek-v4.1-flash"),
+                ("accounts/fireworks/models/glm-5p3", "glm-5.3"),
+                ("minimax/m3.1-flash", "minimax-m3.1-flash"),
+            ] {
                 price(&format!("{base}-other"), "9")?;
                 assert!(find_model_pricing_row(&conn, alias)?.is_none());
                 price(base, "2")?;
                 assert_eq!(find_model_pricing_row(&conn, alias)?.unwrap().0, "2");
-                insert_usage_log(&conn, alias, "dsh", "_dsh_session", alias, "dsh_session", 1000, 1_000_000,0,0,0,200,"0")?;
+                insert_usage_log(
+                    &conn,
+                    alias,
+                    "dsh",
+                    "_dsh_session",
+                    alias,
+                    "dsh_session",
+                    1000,
+                    1_000_000,
+                    0,
+                    0,
+                    0,
+                    200,
+                    "0",
+                )?;
             }
             assert!(find_model_pricing_row(&conn, "deepseek-v4.1-flash-9999")?.is_none());
             assert!(find_model_pricing_row(&conn, "other/m3.1-flash")?.is_none());

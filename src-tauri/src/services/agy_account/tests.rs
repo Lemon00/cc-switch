@@ -97,7 +97,9 @@ mod switching {
             assert!(is_agy_process(r#""AGY.EXE","321","Console""#));
             assert!(is_agy_process(r#""Antigravity.exe","654","Console""#));
             assert!(!is_agy_process(r#""not-agy.exe","321","agy.exe""#));
-            assert!(!is_agy_process(r#""antigravity-helper.exe","654","Console""#));
+            assert!(!is_agy_process(
+                r#""antigravity-helper.exe","654","Console""#
+            ));
         }
         #[cfg(target_os = "linux")]
         {
@@ -137,9 +139,15 @@ mod switching {
         set_live(&login, &credential("alice", "a1"));
         manager.running = || Ok(true);
         manager.switch_to("alice").await.unwrap();
-        assert!(matches!(manager.start_login().await, Err(AppError::Localized { key, .. }) if key == "agy.account.running"));
-        assert!(matches!(manager.start_login_acp(std::path::Path::new("unused")).await, Err(AppError::Localized { key, .. }) if key == "agy.account.running"));
-        assert!(matches!(manager.switch_to("bob").await, Err(AppError::Localized { key, .. }) if key == "agy.account.running"));
+        assert!(
+            matches!(manager.start_login().await, Err(AppError::Localized { key, .. }) if key == "agy.account.running")
+        );
+        assert!(
+            matches!(manager.start_login_acp(std::path::Path::new("unused")).await, Err(AppError::Localized { key, .. }) if key == "agy.account.running")
+        );
+        assert!(
+            matches!(manager.switch_to("bob").await, Err(AppError::Localized { key, .. }) if key == "agy.account.running")
+        );
         manager.running = || Err(AppError::Message("probe unavailable".into()));
         assert!(manager.start_login().await.is_err());
         assert!(!manager.has_pending_login().await);
@@ -957,9 +965,15 @@ async fn last_quota_reads_stored_snapshot_without_touching_keychain() {
     older.queried_at = Some(1);
     manager.record_quota("alice", &older).await;
     for id in ["alice", "bob"] {
-        let result = crate::services::agy_quota::snapshot(&manager, Some(id), Some("gateway".into())).await.unwrap();
+        let result =
+            crate::services::agy_quota::snapshot(&manager, Some(id), Some("gateway".into()))
+                .await
+                .unwrap();
         assert_eq!(result.success, id == "alice");
-        assert_eq!(result.queried_at, (id == "alice").then_some(1_700_000_000_000));
+        assert_eq!(
+            result.queried_at,
+            (id == "alice").then_some(1_700_000_000_000)
+        );
         assert_eq!(result.credential_message.as_deref(), Some("gateway"));
     }
     let alice = manager.last_quota("alice").await.expect("stored snapshot");
@@ -1252,7 +1266,13 @@ mod running_guard_and_scope {
             set_live(&login, &credential("alice", "a1"));
             let start = manager.start_login().await.unwrap();
             assert!(live_sub(&login).is_none());
-            manager.pending.lock().await.get_mut(&start.flow_id).unwrap().deadline = Instant::now();
+            manager
+                .pending
+                .lock()
+                .await
+                .get_mut(&start.flow_id)
+                .unwrap()
+                .deadline = Instant::now();
             match next {
                 "quota" => drop(manager.quota_operation().await.unwrap()),
                 "status" => drop(manager.status().await.unwrap()),
@@ -1674,7 +1694,11 @@ mod acp {
             resolve_in_app_login_mode(&bin).await,
             Some(InAppLoginMode::AcpLogin)
         );
-        std::fs::write(&bin, format!("{legacy}if \"%1\"==\"login\" echo --no-browser\r\n")).unwrap();
+        std::fs::write(
+            &bin,
+            format!("{legacy}if \"%1\"==\"login\" echo --no-browser\r\n"),
+        )
+        .unwrap();
         let mode = resolve_in_app_login_mode(&bin).await.unwrap();
         assert_eq!(mode, InAppLoginMode::CliLoginNoBrowser);
         assert_eq!(mode.args(), &["login", "--no-browser"]);
@@ -1858,13 +1882,18 @@ exit 2
                 if let Ok(text) = std::fs::read_to_string(pid_file) {
                     if text.ends_with('\n') {
                         if let Ok(pid) = text.trim().parse::<i32>() {
-                            if pid > 0 { return pid; }
+                            if pid > 0 {
+                                return pid;
+                            }
                         }
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            panic!("Timed out waiting for a complete PID: {}", pid_file.display());
+            panic!(
+                "Timed out waiting for a complete PID: {}",
+                pid_file.display()
+            );
         }
 
         async fn assert_process_exited(pid: i32, context: &str) {
@@ -3072,8 +3101,12 @@ async fn agy_quota_operation_serializes_switch_cycle_and_removal() {
     set_live(&login, &credential("alice", "fresh"));
     let operation = manager.quota_operation().await.unwrap();
     let blocked = std::time::Duration::from_millis(20);
-    assert!(tokio::time::timeout(blocked, manager.switch_to("bob")).await.is_err());
-    assert!(tokio::time::timeout(blocked, manager.remove("alice")).await.is_err());
+    assert!(tokio::time::timeout(blocked, manager.switch_to("bob"))
+        .await
+        .is_err());
+    assert!(tokio::time::timeout(blocked, manager.remove("alice"))
+        .await
+        .is_err());
     drop(operation);
     for id in ["bob", "alice"] {
         manager.switch_to(id).await.unwrap();

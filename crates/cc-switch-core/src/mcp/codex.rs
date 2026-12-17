@@ -434,7 +434,8 @@ pub fn sync_single_server_to_codex(id: &str, server_spec: &Value) -> Result<(), 
     upsert_mcp_server_table(&mut doc, id, toml_table)?;
 
     // 写回文件
-    let new_text = crate::codex_config::preserve_codex_unmanaged_mcp_servers(&live_text, &doc.to_string())?;
+    let new_text =
+        crate::codex_config::preserve_codex_unmanaged_mcp_servers(&live_text, &doc.to_string())?;
     crate::config::write_text_file_private(&config_path, &new_text)?;
 
     Ok(())
@@ -468,7 +469,8 @@ pub fn remove_server_from_codex(id: &str) -> Result<(), AppError> {
     remove_mcp_server_from_doc(&mut doc, id)?;
 
     // 写回文件
-    let new_text = crate::codex_config::preserve_codex_unmanaged_mcp_servers(&content, &doc.to_string())?;
+    let new_text =
+        crate::codex_config::preserve_codex_unmanaged_mcp_servers(&content, &doc.to_string())?;
     crate::config::write_text_file_private(&config_path, &new_text)?;
 
     Ok(())

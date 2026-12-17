@@ -3637,12 +3637,17 @@ impl Database {
 
         // Prune duplicate-sensitive session rows before deleting their proxy counterparts.
         conn.execute(
-            &format!("CREATE INDEX IF NOT EXISTS idx_request_logs_prunable_sessions_v2
+            &format!(
+                "CREATE INDEX IF NOT EXISTS idx_request_logs_prunable_sessions_v2
                       ON proxy_request_logs(created_at)
-                      WHERE data_source IN ({DEDUP_SESSION_SOURCES_SQL})"),
+                      WHERE data_source IN ({DEDUP_SESSION_SOURCES_SQL})"
+            ),
             [],
         )?;
-        conn.execute("DROP INDEX IF EXISTS idx_request_logs_prunable_sessions", [])?;
+        conn.execute(
+            "DROP INDEX IF EXISTS idx_request_logs_prunable_sessions",
+            [],
+        )?;
 
         conn.execute("DROP INDEX IF EXISTS idx_request_logs_dedup_lookup", [])
             .map_err(|e| AppError::Database(format!("删除旧使用量去重索引失败: {e}")))?;

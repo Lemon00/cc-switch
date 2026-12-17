@@ -738,13 +738,16 @@ impl CodexSyncPass {
                     .or_default()
                     .push(path.clone());
             }
-            pass.cursors.insert(path, super::session_usage::SyncCursor {
-                last_modified: row.get(1)?,
-                last_line_offset: row.get(2)?,
-                last_byte_offset: row.get(3)?,
-                parser_state: row.get(4)?,
-                ..Default::default()
-            });
+            pass.cursors.insert(
+                path,
+                super::session_usage::SyncCursor {
+                    last_modified: row.get(1)?,
+                    last_line_offset: row.get(2)?,
+                    last_byte_offset: row.get(3)?,
+                    parser_state: row.get(4)?,
+                    ..Default::default()
+                },
+            );
         }
         Ok(pass)
     }
@@ -2402,7 +2405,10 @@ fn sync_single_codex_file(
 
     // Windows may keep mtime unchanged while Codex holds its write handle open.
     // Legacy cursors have no byte offset: rescan once to catch up and persist it.
-    let last_byte_offset = pass.cursors.get(&file_path_str).and_then(|cursor| cursor.last_byte_offset);
+    let last_byte_offset = pass
+        .cursors
+        .get(&file_path_str)
+        .and_then(|cursor| cursor.last_byte_offset);
     let legacy = last_offset > 0
         && pass
             .cursors
@@ -2942,7 +2948,10 @@ mod tests {
         let pass = CodexSyncPass::load(&db, &files)?;
         assert_eq!(pass.cursors.len(), 3);
         assert_eq!(pass.cursors[&current].last_byte_offset, Some(20));
-        assert_eq!(pass.cursors["/current/plain.jsonl"].last_byte_offset, Some(50));
+        assert_eq!(
+            pass.cursors["/current/plain.jsonl"].last_byte_offset,
+            Some(50)
+        );
         assert_eq!(
             get_codex_sync_state(&db, Path::new(&current), &pass)?,
             (11, 9)
@@ -4887,7 +4896,8 @@ mod tests {
     }
 
     #[test]
-    fn codex_long_context_uses_total_input_and_does_not_mutate_cached_prices() -> Result<(), AppError> {
+    fn codex_long_context_uses_total_input_and_does_not_mutate_cached_prices(
+    ) -> Result<(), AppError> {
         let db = Database::memory()?;
         let dir = tempdir().unwrap();
         let file = rollout_path(dir.path(), PARENT_ID);

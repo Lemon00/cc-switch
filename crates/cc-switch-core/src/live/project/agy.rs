@@ -705,7 +705,13 @@ mod tests {
         assert_eq!(list[1]["displayName"], "Explicit");
         assert_eq!(list[72]["modelId"], "vendor/model-0070");
         assert_eq!(list[4001]["modelId"], "vendor/model-3999");
-        assert_eq!(projection.route_models.unwrap()["list"].as_array().unwrap().len(), 4003);
+        assert_eq!(
+            projection.route_models.unwrap()["list"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4003
+        );
     }
 
     #[test]
@@ -999,7 +1005,8 @@ mod tests {
         if std::env::var_os("CC_SWITCH_UPDATE_GOLDEN").is_some() {
             std::fs::write(&path, &expected).unwrap();
         }
-        let fixture: Map<String, Value> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let fixture: Map<String, Value> =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(fixture, all);
         assert!(gemini_4_model_options("gemini-4-neon-high").is_none());
     }
@@ -1122,7 +1129,8 @@ mod tests {
     #[test]
     fn openai_proxy_contract_publishes_stack_models_when_route_has_no_models() {
         let route = AgyProjection::of(&relay(json!({ "wireProtocol": "openai" })), false);
-        let mut contract = AgyProjection::proxy_contract(&route, "http://127.0.0.1:15721", "PROXY_MANAGED");
+        let mut contract =
+            AgyProjection::proxy_contract(&route, "http://127.0.0.1:15721", "PROXY_MANAGED");
         let member_entries = vec![json!({
             "modelId": "member/gpt-4o",
             "displayName": "Member GPT-4o"

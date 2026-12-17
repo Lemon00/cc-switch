@@ -221,6 +221,25 @@ fn provider_fields_preserve_metadata_auth_and_toml_comments() {
 }
 
 #[test]
+fn agy_editor_reads_model_from_gateway_and_config_shapes() {
+    let mut draft = draft();
+    draft.app = AppType::Agy;
+    for (settings, expected) in [
+        (
+            json!({"gateway":{"models":["gateway-model"]}}),
+            "gateway-model",
+        ),
+        (
+            json!({"config":{"model":{"name":"config-model"}}}),
+            "config-model",
+        ),
+    ] {
+        draft.provider.settings_config = settings;
+        assert_eq!(draft.field_text(3), expected);
+    }
+}
+
+#[test]
 fn agy_model_clear_removes_legacy_fallback_and_preserves_other_settings() {
     let mut draft = draft();
     draft.app = AppType::Agy;
@@ -232,6 +251,53 @@ fn agy_model_clear_removes_legacy_fallback_and_preserves_other_settings() {
     assert_eq!(draft.field_text(3), "");
     assert_eq!(draft.provider.settings_config["config"]["theme"], "dark");
     assert_eq!(draft.provider.settings_config["env"]["GEMINI_API_KEY"], "k");
+}
+
+#[test]
+fn agy_default_model_edit_preserves_gateway_models() {
+    let mut draft = draft();
+    draft.app = AppType::Agy;
+    draft.provider.settings_config = json!({
+        "env": {"GEMINI_API_KEY": "test-key"},
+        "gateway": {
+            "models": ["model-a", "model-b"],
+            "defaultModel": "model-b",
+            "wireProtocol": "openai"
+        }
+    });
+
+    draft.apply_field(3, "model-c").unwrap();
+    assert_eq!(
+        draft.provider.settings_config["gateway"]["defaultModel"],
+        "model-c"
+    );
+    assert_eq!(
+        draft.provider.settings_config["gateway"]["models"],
+        json!(["model-a", "model-b", "model-c"])
+    );
+
+    draft.apply_field(3, "model-b").unwrap();
+    assert_eq!(
+        draft.provider.settings_config["gateway"]["defaultModel"],
+        "model-b"
+    );
+    assert_eq!(
+        draft.provider.settings_config["gateway"]["models"],
+        json!(["model-a", "model-b", "model-c"])
+    );
+
+    draft.apply_field(3, "").unwrap();
+    assert!(draft.provider.settings_config["gateway"]
+        .get("defaultModel")
+        .is_none());
+    assert_eq!(
+        draft.provider.settings_config["gateway"]["models"],
+        json!(["model-a", "model-b", "model-c"])
+    );
+    assert_eq!(
+        draft.provider.settings_config["gateway"]["wireProtocol"],
+        "openai"
+    );
 }
 
 #[test]
@@ -449,9 +515,10 @@ fn provider_save_roundtrip_uses_core_editor_and_preserves_live_changes() {
     );
     state.db.save_provider(&AppType::Agy, &agy).unwrap();
     let mut draft = ProviderDraft::open(&state, AppType::Agy, &agy.id).unwrap();
+    draft.apply_field(3, "agy-model").unwrap();
     draft.apply_field(1, "https://agy.example").unwrap();
     draft.apply_field(2, "agy-key").unwrap();
-    draft.apply_field(3, "agy-model").unwrap();
+    assert_eq!(draft.field_text(3), "agy-model");
     draft.save(&state).unwrap();
     let saved = state
         .db

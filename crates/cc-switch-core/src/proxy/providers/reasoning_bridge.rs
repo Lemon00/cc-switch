@@ -18,13 +18,19 @@ use serde_json::{json, Value};
 
 pub const OPENAI_REASONING_ITEM_PREFIX: &str = "ccswitch-openai-reasoning-v1:";
 
-const REPLAYABLE_REASONING_FIELDS: &[&str] = &["type", "id", "summary", "content", "encrypted_content"];
+const REPLAYABLE_REASONING_FIELDS: &[&str] =
+    &["type", "id", "summary", "content", "encrypted_content"];
 
 fn sanitize_reasoning_item(item: &Value) -> Value {
     let mut sanitized = serde_json::Map::new();
-    let encrypted = item.get("encrypted_content").and_then(Value::as_str).is_some_and(|value| !value.is_empty());
+    let encrypted = item
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.is_empty());
     for field in REPLAYABLE_REASONING_FIELDS {
-        if *field == "content" && encrypted { continue; }
+        if *field == "content" && encrypted {
+            continue;
+        }
         if let Some(value) = item.get(*field) {
             sanitized.insert((*field).to_string(), value.clone());
         }
@@ -33,7 +39,8 @@ fn sanitize_reasoning_item(item: &Value) -> Value {
 }
 
 pub fn reasoning_summary_text(item: &Value) -> String {
-    let summary = item.get("summary")
+    let summary = item
+        .get("summary")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()

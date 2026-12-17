@@ -344,11 +344,7 @@ export function SettingsPage({
             ]),
           ),
         );
-        toast.error(
-          t("settings.saveFailedGeneric", {
-            defaultValue: "保存失败，请重试",
-          }),
-        );
+        // autoSaveSettings reports the underlying failure itself; avoid a duplicate toast.
         return false;
       } finally {
         for (const key of currentKeys()) pendingFields.current.delete(key);

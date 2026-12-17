@@ -23,6 +23,11 @@ pub fn run(raw: &[String]) -> Option<i32> {
         }
         app_name = Some(arguments.remove(index));
     }
+    if let Err(error) = normalize_all_option(&mut arguments) {
+        if option_error.is_none() {
+            option_error = Some(error);
+        }
+    }
     let recognized = matches!(
         arguments.first().map(String::as_str),
         Some("doctor" | "backup" | "failover" | "routing" | "models" | "sessions" | "usage")
@@ -61,6 +66,30 @@ pub fn run(raw: &[String]) -> Option<i32> {
             1
         }
     })
+}
+
+fn normalize_all_option(arguments: &mut Vec<String>) -> Result<(), String> {
+    let positions: Vec<usize> = arguments
+        .iter()
+        .enumerate()
+        .filter_map(|(index, argument)| (argument == "--all").then_some(index))
+        .collect();
+    if positions.len() > 1 {
+        return Err("--all 不能重复".into());
+    }
+    let Some(index) = positions.first().copied() else {
+        return Ok(());
+    };
+    arguments.remove(index);
+    if arguments
+        .first()
+        .is_some_and(|command| command == "sessions")
+    {
+        arguments.insert(1, "--all".to_string());
+        Ok(())
+    } else {
+        Err("--all 只能用于 sessions 命令".into())
+    }
 }
 
 fn select_app(name: Option<&str>) -> Result<AppType, String> {
@@ -216,5 +245,51 @@ fn execute(arguments: &[String], app_name: Option<&str>) -> Result<(Value, i32),
             serialized(report, code)
         }
         _ => Err("用法：doctor [--redacted]；backup list|create|preview <filename>|restore --plan <file> --yes；config preview mode <direct|route|aggregation> [provider]|provider <id>；config recover --preview；config apply <plan.json> --yes；routing show|set <policy.json>；models profile <id>|apply <id> <revision>|verify <id> <model> --yes；failover list|health|enable|disable|add <id>|remove <id>|reorder <ids...>。可追加 --app <app> 和 --json。".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_all_option;
+
+    #[test]
+    fn accepts_documented_global_all_sessions_syntax() {
+        let mut args = ["--all", "sessions", "list"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        normalize_all_option(&mut args).unwrap();
+        assert_eq!(args, ["sessions", "--all", "list"]);
+    }
+
+    #[test]
+    fn moves_all_after_sessions_when_already_present() {
+        let mut args = ["sessions", "sync-usage", "--all"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        normalize_all_option(&mut args).unwrap();
+        assert_eq!(args, ["sessions", "--all", "sync-usage"]);
+    }
+
+    #[test]
+    fn rejects_all_for_non_session_commands() {
+        let mut args = ["--all", "doctor"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert!(normalize_all_option(&mut args).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_all_option() {
+        let mut args = ["--all", "sessions", "list", "--all"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            normalize_all_option(&mut args).unwrap_err(),
+            "--all 不能重复"
+        );
     }
 }

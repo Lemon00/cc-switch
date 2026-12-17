@@ -132,7 +132,12 @@ fn merge_sync_step(
 /// Keep the OS lock across cursor reads, imports and updates, including GUI rebuilds.
 /// The file stays in place; the OS releases ownership on process exit.
 pub fn lock_session_files() -> Result<fs::File, AppError> {
-    let path = crate::config::get_app_config_dir().join("session-usage.lock");
+    lock_session_files_in(&crate::config::get_app_config_dir())
+}
+
+fn lock_session_files_in(config_dir: &Path) -> Result<fs::File, AppError> {
+    crate::config::ensure_app_config_dir(config_dir)?;
+    let path = config_dir.join("session-usage.lock");
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -1513,6 +1518,15 @@ pub fn get_data_source_breakdown(db: &Database) -> Result<Vec<DataSourceSummary>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_lock_creates_a_missing_config_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let config_dir = temp.path().join("missing").join("config");
+        let lock = lock_session_files_in(&config_dir).unwrap();
+        assert!(config_dir.join("session-usage.lock").is_file());
+        drop(lock);
+    }
 
     #[test]
     fn claude_api_errors_survive_zero_usage_and_preserve_billed_tokens() -> Result<(), AppError> {

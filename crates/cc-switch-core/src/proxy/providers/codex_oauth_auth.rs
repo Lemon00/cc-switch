@@ -420,7 +420,9 @@ impl CodexOAuthManager {
     pub fn default_id_on_disk(data_dir: &std::path::Path) -> Option<String> {
         let file = std::fs::File::open(data_dir.join("codex_oauth_auth.json")).ok()?;
         let store: CodexOAuthStore = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
-        store.default_account_id.filter(|id| store.accounts.contains_key(id))
+        store
+            .default_account_id
+            .filter(|id| store.accounts.contains_key(id))
             .or_else(|| Self::fallback_default_account_id(&store.accounts))
     }
 

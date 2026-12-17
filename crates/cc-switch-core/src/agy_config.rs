@@ -37,7 +37,9 @@ pub fn customizations_dir() -> PathBuf {
     get_home_dir().join(".gemini").join("config")
 }
 
-pub fn gateway_config_path() -> PathBuf { customizations_dir().join("config.json") }
+pub fn gateway_config_path() -> PathBuf {
+    customizations_dir().join("config.json")
+}
 
 pub fn settings_path() -> PathBuf {
     agy_dir().join("settings.json")
@@ -81,7 +83,9 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 
 /// 从 live 读回编辑器用的 `{ env, config }`。Key 不在任何文件里，所以 `env` 恒为空。
 pub fn read_live_settings() -> Result<Value, AppError> {
-    if let Some(settings) = read_gateway_settings()? { return Ok(settings); }
+    if let Some(settings) = read_gateway_settings()? {
+        return Ok(settings);
+    }
     let settings_file = settings_path();
     if !settings_file.exists() {
         return Err(AppError::localized(
@@ -270,14 +274,22 @@ pub fn validate_gateway_launch(official: bool) -> Result<(), AppError> {
 
 fn validate_gateway_launch_at(admin: &Path, user: &Path, official: bool) -> Result<(), AppError> {
     for (path, check) in [(admin, !admin.as_os_str().is_empty()), (user, official)] {
-        if !check { continue; }
+        if !check {
+            continue;
+        }
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(AppError::io(path, error)),
         };
-        let doc: Value = serde_json::from_slice(&bytes).map_err(|error| AppError::Config(format!("{}: {error}", path.display())))?;
-        if !doc.is_object() { return Err(AppError::Config(format!("{}: expected a JSON object", path.display()))); }
+        let doc: Value = serde_json::from_slice(&bytes)
+            .map_err(|error| AppError::Config(format!("{}: {error}", path.display())))?;
+        if !doc.is_object() {
+            return Err(AppError::Config(format!(
+                "{}: expected a JSON object",
+                path.display()
+            )));
+        }
         if doc.pointer("/gateway/enabled").and_then(Value::as_bool) == Some(true) {
             return Err(if path == admin {
                 AppError::localized("agy.gateway.admin_conflict",
@@ -463,11 +475,27 @@ fn prepare_private_config(
     gateway: &crate::live::project::agy::AgyProjection,
 ) -> Result<(), AppError> {
     fs::create_dir_all(shared).map_err(|e| AppError::io(shared, e))?;
-    if fs::symlink_metadata(private).is_ok_and(|meta| meta.file_type().is_symlink()) || is_junction(private) {
+    if fs::symlink_metadata(private).is_ok_and(|meta| meta.file_type().is_symlink())
+        || is_junction(private)
+    {
         remove_link(private)?;
     }
     fs::create_dir_all(private).map_err(|e| AppError::io(private, e))?;
 
+    // Hard links are ordinary files in metadata, so remember which entries this
+    // profile owns. That lets later launches refresh replaced files and remove
+    // stale links without overwriting files created by the user in the profile.
+    let manifest = private
+        .parent()
+        .unwrap_or(private)
+        .join(".cc-switch-managed-config-links.json");
+    let managed: std::collections::HashSet<String> = match fs::read(&manifest) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|error| AppError::Config(format!("Invalid AGY link manifest: {error}")))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(error) => return Err(AppError::io(&manifest, error)),
+    };
+    let mut next_managed = std::collections::HashSet::new();
     let mut names = std::collections::HashSet::new();
     for entry in fs::read_dir(shared).map_err(|e| AppError::io(shared, e))? {
         let entry = entry.map_err(|e| AppError::io(shared, e))?;
@@ -475,15 +503,24 @@ fn prepare_private_config(
         if name == "config.json" {
             continue;
         }
+        let name_text = name.to_string_lossy().into_owned();
         let target = entry.path();
         let link = private.join(&name);
-        names.insert(name);
+        names.insert(name.clone());
         match fs::symlink_metadata(&link) {
             Ok(meta) if meta.file_type().is_symlink() || is_junction(&link) => {
                 if fs::read_link(&link).ok().as_deref() == Some(target.as_path()) {
+                    next_managed.insert(name_text);
                     continue;
                 }
                 remove_link(&link)?;
+            }
+            Ok(meta) if managed.contains(&name_text) => {
+                if meta.is_dir() {
+                    fs::remove_dir(&link).map_err(|error| AppError::io(&link, error))?;
+                } else {
+                    fs::remove_file(&link).map_err(|error| AppError::io(&link, error))?;
+                }
             }
             Ok(_) => {
                 log::warn!(
@@ -492,26 +529,48 @@ fn prepare_private_config(
                 );
                 continue;
             }
-            Err(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(AppError::io(&link, error)),
         }
         if target.is_dir() {
             create_dir_link(&target, &link)?;
         } else {
             create_file_link(&target, &link)?;
         }
+        next_managed.insert(name_text);
     }
-    // 共享目录里已经没有的项，删掉指向它的旧链接。
+    // Remove entries we previously linked but that no longer exist in the shared
+    // customization directory. Also clean up legacy symbolic links without a manifest.
     for entry in fs::read_dir(private)
         .map_err(|e| AppError::io(private, e))?
         .flatten()
     {
         let link = entry.path();
-        let is_link = fs::symlink_metadata(&link)
-            .is_ok_and(|meta| meta.file_type().is_symlink() || is_junction(&link));
-        if is_link && !names.contains(&entry.file_name()) {
+        let name = entry.file_name();
+        let name_text = name.to_string_lossy();
+        let metadata = fs::symlink_metadata(&link).ok();
+        if managed.contains(name_text.as_ref()) && !names.contains(&name) {
+            if metadata
+                .as_ref()
+                .is_some_and(|meta| meta.is_dir() && !is_junction(&link))
+            {
+                fs::remove_dir(&link).map_err(|error| AppError::io(&link, error))?;
+            } else {
+                remove_link(&link)?;
+            }
+        } else if metadata
+            .as_ref()
+            .is_some_and(|meta| meta.file_type().is_symlink() || is_junction(&link))
+            && !names.contains(&name)
+        {
             remove_link(&link)?;
         }
     }
+    let mut manifest_names: Vec<_> = next_managed.into_iter().collect();
+    manifest_names.sort();
+    let manifest_bytes =
+        serde_json::to_vec(&manifest_names).map_err(|error| AppError::Config(error.to_string()))?;
+    atomic_write_private(&manifest, &manifest_bytes)?;
 
     let shared_config = shared.join("config.json");
     let base = match fs::read(&shared_config) {
@@ -520,7 +579,25 @@ fn prepare_private_config(
         Err(error) => return Err(AppError::io(&shared_config, error)),
     };
     let own = private.join("config.json");
-    let patch = crate::live::project::agy::direct_patch(None, gateway);
+    // A private Key profile must not inherit the shared direct card's exclusive
+    // CA setting. Supply the current live owner so direct_patch removes that
+    // value without disturbing unrelated top-level user configuration.
+    let previous = base
+        .as_deref()
+        .map(|bytes| {
+            let document: Value = serde_json::from_slice(bytes)
+                .map_err(|error| AppError::Config(format!("Invalid agy config.json: {error}")))?;
+            let mut exclusive = serde_json::Map::new();
+            if let Some(value) = document.get("caCertPath") {
+                exclusive.insert("caCertPath".into(), value.clone());
+            }
+            Ok::<_, AppError>(crate::live::project::agy::AgyProjection {
+                exclusive,
+                ..Default::default()
+            })
+        })
+        .transpose()?;
+    let patch = crate::live::project::agy::direct_patch(previous.as_ref(), gateway);
     let bytes = patch.apply(&own, base.as_deref()).map_err(AppError::from)?;
     if fs::read(&own).ok().as_deref() != Some(bytes.as_slice()) {
         atomic_write_private(&own, &bytes)?;
@@ -910,10 +987,14 @@ mod tests {
         let user = dir.path().join("config.json");
         let enabled = r#"{"gateway":{"enabled":true}}"#;
         fs::write(&user, enabled).unwrap();
-        let conflict = validate_gateway_launch_at(&admin, &user, true).unwrap_err().to_string();
+        let conflict = validate_gateway_launch_at(&admin, &user, true)
+            .unwrap_err()
+            .to_string();
         validate_gateway_launch_at(&admin, &user, false).unwrap();
         fs::write(&admin, enabled).unwrap();
-        let policy = validate_gateway_launch_at(&admin, &user, true).unwrap_err().to_string();
+        let policy = validate_gateway_launch_at(&admin, &user, true)
+            .unwrap_err()
+            .to_string();
         assert_ne!(conflict, policy);
         assert!(validate_gateway_launch_at(&admin, &user, false).is_err());
         assert_eq!(fs::read_to_string(&admin).unwrap(), enabled);
@@ -922,7 +1003,10 @@ mod tests {
 
     #[test]
     fn key_profile_patch_removes_legacy_model_overrides() {
-        let doc = patched(&key_profile_patch(), r#"{"theme":"dark","model":"old","modelProvider":"gemini"}"#);
+        let doc = patched(
+            &key_profile_patch(),
+            r#"{"theme":"dark","model":"old","modelProvider":"gemini"}"#,
+        );
         assert_eq!(doc, json!({"theme":"dark"}));
     }
 
@@ -1046,17 +1130,29 @@ mod integration_tests {
         for row in [&login, &relay] {
             assert!(ProviderService::add(&state, AppType::Agy, row.clone(), true).unwrap());
             ProviderService::switch(&state, AppType::Agy, &row.id).unwrap();
-            assert_eq!(provider_for(&db, &AppType::Agy, Purpose::Direct).unwrap().as_deref(), Some(row.id.as_str()));
+            assert_eq!(
+                provider_for(&db, &AppType::Agy, Purpose::Direct)
+                    .unwrap()
+                    .as_deref(),
+                Some(row.id.as_str())
+            );
         }
         assert!(ProviderService::delete(&state, AppType::Agy, "login").is_err());
         ProviderService::switch(&state, AppType::Agy, "login").unwrap();
-        assert_eq!(provider_for(&db, &AppType::Agy, Purpose::Direct).unwrap().as_deref(), Some("login"));
+        assert_eq!(
+            provider_for(&db, &AppType::Agy, Purpose::Direct)
+                .unwrap()
+                .as_deref(),
+            Some("login")
+        );
 
         prepare_launch(&relay.id, &relay.settings_config).unwrap();
         assert_eq!(fs::read_to_string(settings_path()).unwrap(), original);
         assert_eq!(fs::read_to_string(&sibling).unwrap(), "{\"keep\":true}");
         for file in walk(home.path()) {
-            if file == key_profile_dir("relay").join("config/config.json") { continue; }
+            if file == key_profile_dir("relay").join("config/config.json") {
+                continue;
+            }
             let text = fs::read(&file).unwrap_or_default();
             assert!(
                 !String::from_utf8_lossy(&text).contains("fixture"),
@@ -1078,6 +1174,11 @@ mod integration_tests {
         let shared = customizations_dir();
         fs::create_dir_all(&shared).unwrap();
         fs::write(shared.join("mcp_config.json"), "{}").unwrap();
+        fs::write(
+            shared.join("config.json"),
+            r#"{"caCertPath":"/account-a/custom-ca.pem","keep":"shared"}"#,
+        )
+        .unwrap();
         let prompt = crate::prompt_files::prompt_file_path(&AppType::Agy).unwrap();
         fs::write(&prompt, "rules").unwrap();
         let row = relay("relay");
@@ -1085,7 +1186,13 @@ mod integration_tests {
         let launch = prepare_launch(&row.id, &row.settings_config).unwrap();
         let dir = key_profile_dir("relay");
         assert_eq!(launch.gemini_dir.as_deref(), Some(dir.as_path()));
-        assert_eq!(launch.env, LAUNCH_CLEARED_ENV.iter().map(|name| (*name, None)).collect::<Vec<_>>());
+        assert_eq!(
+            launch.env,
+            LAUNCH_CLEARED_ENV
+                .iter()
+                .map(|name| (*name, None))
+                .collect::<Vec<_>>()
+        );
         let private = dir.join("antigravity-cli/settings.json");
         let doc = read_json(&private);
         assert!(doc.get("modelProvider").is_none());
@@ -1098,11 +1205,44 @@ mod integration_tests {
         assert!(!String::from_utf8_lossy(&fs::read(&private).unwrap()).contains("fixture"));
         assert!(!dir.join("config").is_symlink());
         let gateway = dir.join("config/config.json");
-        assert!(fs::read_to_string(&gateway).unwrap().contains("fixture"));
+        let private_gateway = read_json(&gateway);
+        assert!(private_gateway.to_string().contains("fixture"));
+        assert!(private_gateway.get("caCertPath").is_none());
+        assert_eq!(private_gateway["keep"], "shared");
         #[cfg(unix)]
-        assert_eq!(fs::metadata(gateway).unwrap().permissions().mode() & 0o777, 0o600);
-        assert!(!shared.join("config.json").exists());
+        assert_eq!(
+            fs::metadata(gateway).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::read_to_string(shared.join("config.json")).unwrap(),
+            r#"{"caCertPath":"/account-a/custom-ca.pem","keep":"shared"}"#
+        );
         assert!(dir.join("config/mcp_config.json").is_file());
+
+        // A previously managed hard link must refresh after an atomic source
+        // replacement and be removed when the shared customization disappears.
+        let shared_file = shared.join("mcp_config.json");
+        let private_file = dir.join("config/mcp_config.json");
+        fs::remove_file(&private_file).unwrap();
+        fs::hard_link(&shared_file, &private_file).unwrap();
+        let replacement = shared.join("mcp_config.next");
+        fs::write(&replacement, "{\"updated\":true}").unwrap();
+        fs::remove_file(&shared_file).unwrap();
+        fs::rename(&replacement, &shared_file).unwrap();
+        let manifest = dir.join(".cc-switch-managed-config-links.json");
+        fs::write(&manifest, r#"["mcp_config.json"]"#).unwrap();
+        prepare_launch(&row.id, &row.settings_config).unwrap();
+        assert_eq!(
+            fs::read_to_string(&private_file).unwrap(),
+            "{\"updated\":true}"
+        );
+        fs::remove_file(&shared_file).unwrap();
+        prepare_launch(&row.id, &row.settings_config).unwrap();
+        assert!(!private_file.exists());
+        assert!(!fs::read_to_string(&manifest)
+            .unwrap()
+            .contains("mcp_config.json"));
         // The global prompt lives in the shared customization root, so the
         // private profile loads it too.
         assert_eq!(prompt, shared.join("AGENTS.md"));
@@ -1303,7 +1443,9 @@ mod integration_tests {
                     .await
                     .unwrap();
                 for id in ["relay-b", "relay-c"] {
-                    set_stack_member(&s_enter, &AppType::Agy, id, true).await.unwrap();
+                    set_stack_member(&s_enter, &AppType::Agy, id, true)
+                        .await
+                        .unwrap();
                 }
             });
         });
@@ -1321,10 +1463,18 @@ mod integration_tests {
             crate::block_on(crate::mode::controller::detach_all_checked(&s_detach)).unwrap();
         });
 
-        assert!(db.get_provider_by_id("relay-b", &AppType::Agy).unwrap().is_none());
-        assert!(db.get_provider_by_id("relay-c", &AppType::Agy).unwrap().is_none());
+        assert!(db
+            .get_provider_by_id("relay-b", &AppType::Agy)
+            .unwrap()
+            .is_none());
+        assert!(db
+            .get_provider_by_id("relay-c", &AppType::Agy)
+            .unwrap()
+            .is_none());
         assert_eq!(
-            provider_for(&db, &AppType::Agy, Purpose::Direct).unwrap().as_deref(),
+            provider_for(&db, &AppType::Agy, Purpose::Direct)
+                .unwrap()
+                .as_deref(),
             Some("relay-a")
         );
         let live = read_json(&gateway_config_path());
@@ -1368,19 +1518,32 @@ mod integration_tests {
             "INSERT ON providers WHEN NEW.id = 'agy-official'",
             "UPDATE OF is_current ON providers WHEN NEW.is_current = 1",
         ] {
-            db.conn.lock().unwrap().execute_batch(&format!(
-                "CREATE TRIGGER fail_import BEFORE {failure}
+            db.conn
+                .lock()
+                .unwrap()
+                .execute_batch(&format!(
+                    "CREATE TRIGGER fail_import BEFORE {failure}
                  BEGIN SELECT RAISE(FAIL, 'import unavailable'); END;"
-            )).unwrap();
+                ))
+                .unwrap();
             let error = ProviderService::import_default_config(&state, app.clone()).unwrap_err();
             assert!(error.to_string().contains("import unavailable"), "{error}");
-            assert!(ProviderService::should_import_default_config_on_startup(&state, &app).unwrap());
+            assert!(
+                ProviderService::should_import_default_config_on_startup(&state, &app).unwrap()
+            );
             assert!(provider_for(&db, &app, Purpose::Direct).unwrap().is_none());
             assert_eq!(read_json(&gateway_config_path()), original);
-            db.conn.lock().unwrap().execute_batch("DROP TRIGGER fail_import").unwrap();
+            db.conn
+                .lock()
+                .unwrap()
+                .execute_batch("DROP TRIGGER fail_import")
+                .unwrap();
         }
         assert!(ProviderService::import_default_config(&state, app.clone()).unwrap());
-        assert_eq!(db.get_current_provider(&app).unwrap().as_deref(), Some("default"));
+        assert_eq!(
+            db.get_current_provider(&app).unwrap().as_deref(),
+            Some("default")
+        );
         assert!(db.provider_exists("agy-official", &app).unwrap());
         assert_eq!(read_json(&gateway_config_path()), original);
     }

@@ -5293,7 +5293,9 @@ impl ProviderService {
     ) -> Result<bool, AppError> {
         let _dataset = crate::dataset::read()?;
         match (app_type, editor) {
-            (AppType::Agy, Some(editor)) => Self::save_agy_from_editor(state, provider, editor, EditorSaveKind::Add, None),
+            (AppType::Agy, Some(editor)) => {
+                Self::save_agy_from_editor(state, provider, editor, EditorSaveKind::Add, None)
+            }
             (AppType::Claude, Some(editor)) => {
                 Self::add_claude_from_editor(state, provider, editor)
             }
@@ -5335,7 +5337,15 @@ impl ProviderService {
             .filter(|id| *id != provider.id)
             .map(|id| state.usage_cache.script_identity_change(&app_type, id));
         match (app_type, editor) {
-            (AppType::Agy, Some(editor)) if original_id.is_none_or(|id| id == provider.id) => Self::save_agy_from_editor(state, provider, editor, EditorSaveKind::Update, expected),
+            (AppType::Agy, Some(editor)) if original_id.is_none_or(|id| id == provider.id) => {
+                Self::save_agy_from_editor(
+                    state,
+                    provider,
+                    editor,
+                    EditorSaveKind::Update,
+                    expected,
+                )
+            }
             (AppType::Claude, Some(editor))
                 if original_id.is_none_or(|original| original == provider.id) =>
             {
@@ -5357,26 +5367,53 @@ impl ProviderService {
         }
     }
 
-    fn save_agy_from_editor(state: &AppState, mut provider: Provider, editor: EditorSave, kind: EditorSaveKind, expected: Option<&Provider>) -> Result<bool, AppError> {
+    fn save_agy_from_editor(
+        state: &AppState,
+        mut provider: Provider,
+        editor: EditorSave,
+        kind: EditorSaveKind,
+        expected: Option<&Provider>,
+    ) -> Result<bool, AppError> {
         let app = AppType::Agy;
         let _guard = crate::mode::controller::lock_settled_blocking(state, &app)?;
         kind.validate_target(state, &app, &provider.id)?;
         let existing = state.db.get_provider_by_id(&provider.id, &app)?;
         Self::validate_edit_snapshot(existing.as_ref(), expected)?;
-        let plan = agy_editor::plan_save(&provider.settings_config, &editor.base, editor.on_conflict)?;
+        let plan =
+            agy_editor::plan_save(&provider.settings_config, &editor.base, editor.on_conflict)?;
         provider.settings_config = plan.row_settings;
         Self::validate_provider_settings(&app, &provider)?;
         let target = agy_direct::projection(&provider)?;
         let mode = crate::mode::current::mode_state(&app);
         let key_fields = kind.writes_key_fields(state, &app, &mode, &provider.id)?;
-        let previous = crate::mode::current::direct_provider(&state.db, &app)?.as_ref().map(agy_direct::projection).transpose()?;
+        let previous = crate::mode::current::direct_provider(&state.db, &app)?
+            .as_ref()
+            .and_then(|provider| agy_direct::projection(provider).ok());
         let patch = crate::live::project::agy::direct_patch(previous.as_ref(), &target);
-        let patch = agy_editor::ConfigWrite { edits: Some(&plan.edits), key_fields: key_fields.then_some(&patch) };
+        let patch = agy_editor::ConfigWrite {
+            edits: Some(&plan.edits),
+            key_fields: key_fields.then_some(&patch),
+        };
         let pointer = (key_fields && kind == EditorSaveKind::Add).then(|| provider.id.clone());
         state.db.save_provider(&app, &provider)?;
         let written = if key_fields || !plan.edits.is_empty() {
-            agy_direct::run(&state.db, crate::mode::state::op::APPLY, Some(&patch), crate::mode::state::PendingTarget::pointer(pointer)).map(|_| ())
-        } else { Ok(()) }.and_then(|_| if key_fields { Ok(()) } else { Self::resync_proxy_for_saved_row(state, &app, &provider) });
+            agy_direct::run(
+                &state.db,
+                crate::mode::state::op::APPLY,
+                Some(&patch),
+                crate::mode::state::PendingTarget::pointer(pointer),
+            )
+            .map(|_| ())
+        } else {
+            Ok(())
+        }
+        .and_then(|_| {
+            if key_fields {
+                Ok(())
+            } else {
+                Self::resync_proxy_for_saved_row(state, &app, &provider)
+            }
+        });
         Self::keep_row_if_written(state, &app, &provider.id, existing.as_ref(), written)?;
         agy_direct::ensure_login_card(&state.db)?;
         Ok(true)
@@ -5858,7 +5895,13 @@ impl ProviderService {
             } else {
                 Ok(())
             };
-            Self::keep_row_if_written(state, &app_type, &provider.id, existing_provider.as_ref(), written)?;
+            Self::keep_row_if_written(
+                state,
+                &app_type,
+                &provider.id,
+                existing_provider.as_ref(),
+                written,
+            )?;
             agy_direct::ensure_login_card(&state.db)?;
             return Ok(true);
         }
@@ -6047,10 +6090,13 @@ impl ProviderService {
         }
 
         if app_type == AppType::Agy && agy_direct::last_login_card(&state.db, id)? {
-            return Err(AppError::localized("agy.gateway.last_login", "仍有网关卡，请保留一张可切回原生登录的官方卡。", "Keep a native sign-in card while gateway cards exist."));
+            return Err(AppError::localized(
+                "agy.gateway.last_login",
+                "仍有网关卡，请保留一张可切回原生登录的官方卡。",
+                "Keep a native sign-in card while gateway cards exist.",
+            ));
         }
-        if crate::mode::current::is_referenced(&state.db, &app_type, id)?
-        {
+        if crate::mode::current::is_referenced(&state.db, &app_type, id)? {
             return Err(AppError::Message(
                 "无法删除当前正在使用的供应商".to_string(),
             ));
@@ -7027,7 +7073,9 @@ impl ProviderService {
                 }
             }
 
-            AppType::Agy => { agy_direct::projection(provider)?; },
+            AppType::Agy => {
+                agy_direct::projection(provider)?;
+            }
 
             AppType::OpenCode => {
                 // OpenCode uses a different config structure: { npm, options, models }

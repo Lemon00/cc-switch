@@ -1014,17 +1014,19 @@ pub fn write_codex_live_atomic(
         Some(s) => s.to_string(),
         None => String::new(),
     };
-    let cfg_text = if let Some(old_bytes) = &_old_config {
-        let old_text = std::str::from_utf8(old_bytes).map_err(|e| {
+    let old_text = match &_old_config {
+        Some(old_bytes) => std::str::from_utf8(old_bytes).map_err(|e| {
             AppError::io(
                 &config_path,
                 std::io::Error::new(std::io::ErrorKind::InvalidData, e),
             )
-        })?;
-        preserve_codex_unmanaged_mcp_servers(old_text, &cfg_text)?
-    } else {
-        cfg_text
+        })?,
+        // No live config means there is no snapshot to preserve; the empty
+        // document still lets the shared merge strip stale Codex-owned entries
+        // that may have arrived in the proposed snapshot.
+        None => "",
     };
+    let cfg_text = preserve_codex_unmanaged_mcp_servers(old_text, &cfg_text)?;
     if !cfg_text.trim().is_empty() {
         toml::from_str::<toml::Table>(&cfg_text).map_err(|e| AppError::toml(&config_path, e))?;
     }
@@ -1763,7 +1765,12 @@ fn codex_catalog_model_specs(settings: &Value) -> Vec<CodexCatalogModelSpec> {
             .filter(|level| !level.is_empty())
             .map(str::to_string);
 
-        let tool_mode = model_config.get("toolMode").or_else(|| model_config.get("tool_mode")).and_then(Value::as_str).filter(|m| matches!(*m, "direct" | "code_mode_only")).map(str::to_string);
+        let tool_mode = model_config
+            .get("toolMode")
+            .or_else(|| model_config.get("tool_mode"))
+            .and_then(Value::as_str)
+            .filter(|m| matches!(*m, "direct" | "code_mode_only"))
+            .map(str::to_string);
         specs.push(CodexCatalogModelSpec {
             tool_mode,
             model: model.to_string(),
@@ -2983,7 +2990,11 @@ fn is_codex_official_mirror(entry: &Value, model: &str, official: &Value) -> boo
 
 /// The catalog for one provider's models: its official vendor catalog when the
 /// gateway ships one, otherwise the profile's template.
-fn apply_codex_tool_modes(entries: &mut [Value], specs: &[CodexCatalogModelSpec], profile: CodexCatalogToolProfile) {
+fn apply_codex_tool_modes(
+    entries: &mut [Value],
+    specs: &[CodexCatalogModelSpec],
+    profile: CodexCatalogToolProfile,
+) {
     if profile != CodexCatalogToolProfile::NativeResponses {
         return;
     }
@@ -3688,7 +3699,13 @@ fn build_simplified_catalog_from_texts(config_text: &str, catalog_text: &str) ->
                         restored["defaultReasoningLevel"] = json!(default);
                     }
                 }
-                if let Some(mode) = entry.get("cc_switch_tool_mode").and_then(Value::as_str).filter(|m| matches!(*m, "direct" | "code_mode_only")) { restored["toolMode"] = json!(mode); }
+                if let Some(mode) = entry
+                    .get("cc_switch_tool_mode")
+                    .and_then(Value::as_str)
+                    .filter(|m| matches!(*m, "direct" | "code_mode_only"))
+                {
+                    restored["toolMode"] = json!(mode);
+                }
                 entries.push(restored);
                 continue;
             }
@@ -3696,7 +3713,13 @@ fn build_simplified_catalog_from_texts(config_text: &str, catalog_text: &str) ->
 
         let mut obj = serde_json::Map::new();
         obj.insert("model".to_string(), json!(model));
-        if let Some(mode) = entry.get("cc_switch_tool_mode").and_then(Value::as_str).filter(|m| matches!(*m, "direct" | "code_mode_only")) { obj.insert("toolMode".into(), json!(mode)); }
+        if let Some(mode) = entry
+            .get("cc_switch_tool_mode")
+            .and_then(Value::as_str)
+            .filter(|m| matches!(*m, "direct" | "code_mode_only"))
+        {
+            obj.insert("toolMode".into(), json!(mode));
+        }
 
         if let Some(display_name) = entry
             .get("display_name")
@@ -4044,8 +4067,8 @@ mod tests {
     command = "keep"
     "#;
 
-        let preserved =
-            preserve_codex_unmanaged_mcp_servers("model = \"gpt-5\"\n", proposed).expect("preserve");
+        let preserved = preserve_codex_unmanaged_mcp_servers("model = \"gpt-5\"\n", proposed)
+            .expect("preserve");
         let doc: toml::Table = toml::from_str(&preserved).expect("parse preserved");
 
         assert!(doc["mcp_servers"].get("node_repl").is_none());
@@ -4101,6 +4124,37 @@ mod tests {
             Some(false)
         );
         assert_eq!(doc["model"].as_str(), Some("gpt-5"));
+    }
+
+    #[test]
+    #[serial]
+    fn atomic_codex_write_without_live_config_strips_snapshot_codex_owned_mcp() {
+        let home = CodexLiveTestHome::new();
+        let codex_dir = home._dir.path().join(".codex");
+        std::fs::create_dir_all(&codex_dir).expect("create codex dir");
+        let config_path = codex_dir.join("config.toml");
+        assert!(!config_path.exists());
+
+        write_codex_live_atomic(
+            &json!({}),
+            Some(concat!(
+                "model = \"gpt-5\"\n",
+                "[mcp_servers.node_repl]\n",
+                "command = \"C:/stale-runtime/node_repl.exe\"\n",
+                "[mcp_servers.computer-use]\n",
+                "command = \"./stale/SkyComputerUseClient\"\n",
+                "[mcp_servers.keep]\n",
+                "command = \"keep\"\n",
+            )),
+        )
+        .expect("atomic write without prior config");
+
+        let written = std::fs::read_to_string(&config_path).expect("read written config");
+        let doc: toml::Table = toml::from_str(&written).expect("parse written config");
+        assert_eq!(doc["model"].as_str(), Some("gpt-5"));
+        assert!(doc["mcp_servers"].get("node_repl").is_none());
+        assert!(doc["mcp_servers"].get("computer-use").is_none());
+        assert_eq!(doc["mcp_servers"]["keep"]["command"].as_str(), Some("keep"));
     }
 
     #[test]
@@ -5055,15 +5109,28 @@ experimental_bearer_token = "stale-table-key"
 
     #[test]
     fn catalog_audio_requires_a_declaration() {
-        for profile in [CodexCatalogToolProfile::NativeResponses, CodexCatalogToolProfile::ProxyChat] {
-            let entries = catalog_for(json!([
-                {"model":"voice-only", "inputModalities":["text","audio"]},
-                {"model":"multimodal", "inputModalities":["text","image","audio"]},
-                {"model":"plain"}
-            ]), "", profile);
-            assert_eq!(entries[0]["input_modalities"], json!(["text","audio"]));
-            assert_eq!(entries[1]["input_modalities"], json!(["text","image","audio"]));
-            assert!(!entries[2]["input_modalities"].as_array().unwrap().contains(&json!("audio")));
+        for profile in [
+            CodexCatalogToolProfile::NativeResponses,
+            CodexCatalogToolProfile::ProxyChat,
+        ] {
+            let entries = catalog_for(
+                json!([
+                    {"model":"voice-only", "inputModalities":["text","audio"]},
+                    {"model":"multimodal", "inputModalities":["text","image","audio"]},
+                    {"model":"plain"}
+                ]),
+                "",
+                profile,
+            );
+            assert_eq!(entries[0]["input_modalities"], json!(["text", "audio"]));
+            assert_eq!(
+                entries[1]["input_modalities"],
+                json!(["text", "image", "audio"])
+            );
+            assert!(!entries[2]["input_modalities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("audio")));
         }
     }
 
@@ -7838,12 +7905,9 @@ model_catalog_json = "cc-switch-model-catalog.json"
             },
         ];
 
-        let native = codex_catalog_from_specs_for_row(
-            &specs,
-            "",
-            CodexCatalogToolProfile::NativeResponses,
-        )
-        .unwrap();
+        let native =
+            codex_catalog_from_specs_for_row(&specs, "", CodexCatalogToolProfile::NativeResponses)
+                .unwrap();
         let native_rows = native["models"].as_array().unwrap();
         assert_eq!(native_rows[0]["tool_mode"], "code_mode_only");
         assert_eq!(native_rows[0]["cc_switch_tool_mode"], "code_mode_only");
@@ -7855,12 +7919,8 @@ model_catalog_json = "cc-switch-model-catalog.json"
         assert_eq!(restored_rows[0]["toolMode"], "code_mode_only");
         assert!(restored_rows[1].get("toolMode").is_none());
 
-        let chat = codex_catalog_from_specs_for_row(
-            &specs,
-            "",
-            CodexCatalogToolProfile::ProxyChat,
-        )
-        .unwrap();
+        let chat = codex_catalog_from_specs_for_row(&specs, "", CodexCatalogToolProfile::ProxyChat)
+            .unwrap();
         let chat_rows = chat["models"].as_array().unwrap();
         assert!(chat_rows[0].get("tool_mode").is_none());
         assert!(chat_rows[0].get("cc_switch_tool_mode").is_none());

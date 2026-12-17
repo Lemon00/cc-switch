@@ -86,8 +86,14 @@ pub async fn agy_account_last_quota(
     account_id: Option<String>,
     state: tauri::State<'_, AgyAccountState>,
 ) -> Result<Option<crate::services::subscription::SubscriptionQuota>, String> {
-    let _operation = state.0.quota_operation().await.map_err(|error| error.to_string())?;
-    let reason = crate::agy_config::validate_gateway_launch(true).err().map(|error| error.to_string());
+    let _operation = state
+        .0
+        .quota_operation()
+        .await
+        .map_err(|error| error.to_string())?;
+    let reason = crate::agy_config::validate_gateway_launch(true)
+        .err()
+        .map(|error| error.to_string());
     Ok(crate::services::agy_quota::snapshot(&state.0, account_id.as_deref(), reason).await)
 }
 
@@ -113,7 +119,11 @@ pub async fn agy_account_open_login_terminal(
     app_state: tauri::State<'_, crate::store::AppState>,
 ) -> Result<(), String> {
     let _gateway = lock_native_login(&app_state, true).await?;
-    let (_transition, exit_file) = state.0.renew_login_exit_file().await.map_err(|error| error.to_string())?;
+    let (_transition, exit_file) = state
+        .0
+        .renew_login_exit_file()
+        .await
+        .map_err(|error| error.to_string())?;
     open_agy_login_terminal(Some(exit_file)).await
 }
 
@@ -155,7 +165,12 @@ fn format_unix_login_command(bin: Option<&Path>, proxy_vars: &[(&str, String)]) 
         }
         None => TOOL.to_string(),
     };
-    let mut parts = vec!["env -u GEMINI_API_KEY -u GOOGLE_GEMINI_BASE_URL".to_string()];
+    let clear_env = cc_switch_core::agy_config::LAUNCH_CLEARED_ENV
+        .iter()
+        .map(|name| format!("-u {name}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut parts = vec![format!("env {clear_env}")];
     for (key, value) in proxy_vars {
         let escaped = value.replace('\'', "'\\''");
         parts.push(format!("{key}='{escaped}'"));
@@ -218,7 +233,7 @@ pub(crate) async fn open_terminal_with_bin(
             bin,
             Vec::new(),
             proxy_vars,
-            &["GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"],
+            cc_switch_core::agy_config::LAUNCH_CLEARED_ENV,
             exit_file,
         )
         .await

@@ -97,6 +97,11 @@ export function ReasoningLevelsPicker({
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const selected = (levels ?? []).filter((level) => options.includes(level));
+  // A saved default is meaningful only while it is one of the selected levels
+  // available under the current protocol. Otherwise show Auto rather than a
+  // stale value that the Select cannot represent.
+  const effectiveDefaultLevel =
+    defaultLevel && selected.includes(defaultLevel) ? defaultLevel : undefined;
 
   const toggleLevel = (level: string) => {
     const picked = selected.includes(level)
@@ -124,10 +129,10 @@ export function ReasoningLevelsPicker({
     selected.length > 0 ? (
       <>
         <div>{selected.join(", ")}</div>
-        {defaultLevel && (
+        {effectiveDefaultLevel && (
           <div>
             {t("codexConfig.defaultReasoningLevelTip", {
-              level: defaultLevel,
+              level: effectiveDefaultLevel,
               defaultValue: "Default level: {{level}}",
             })}
           </div>
@@ -212,7 +217,7 @@ export function ReasoningLevelsPicker({
               })}
             </span>
             <Select
-              value={defaultLevel ?? AUTO_DEFAULT_REASONING_LEVEL}
+              value={effectiveDefaultLevel ?? AUTO_DEFAULT_REASONING_LEVEL}
               onValueChange={(value) =>
                 onDefaultLevelChange(
                   value === AUTO_DEFAULT_REASONING_LEVEL ? undefined : value,
