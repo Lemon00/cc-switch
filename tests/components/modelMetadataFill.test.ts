@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  fillAgyModel,
   fillCodexCatalogModel,
   fillOpenCodeModel,
 } from "@/components/providers/forms/modelMetadataFill";
@@ -105,5 +106,28 @@ describe("fillOpenCodeModel", () => {
   });
   it("leaves the model untouched when nothing is known", () => {
     expect(fillOpenCodeModel({ name: "m" }, {})).toEqual({ name: "m" });
+  });
+});
+
+describe("fillAgyModel", () => {
+  it("does not infer a non-positive output limit from invalid context values", () => {
+    for (const maxTokens of ["1", "-1", "not-a-number"]) {
+      const result = fillAgyModel({ model: "m", maxTokens }, metadata, [
+        "low",
+        "medium",
+        "high",
+      ]);
+      expect("maxOutputTokens" in result).toBe(false);
+    }
+  });
+
+  it("fills a positive output limit for a valid context window", () => {
+    expect(
+      fillAgyModel({ model: "m", maxTokens: "100" }, metadata, [
+        "low",
+        "medium",
+        "high",
+      ]),
+    ).toMatchObject({ maxOutputTokens: "50" });
   });
 });

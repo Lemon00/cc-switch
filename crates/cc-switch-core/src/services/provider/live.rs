@@ -942,7 +942,16 @@ pub fn import_default_config(state: &AppState, app_type: AppType) -> Result<bool
                 "custom"
             }
         } else if matches!(app_type, AppType::Agy) {
-            if provider.settings_config.pointer("/env/GEMINI_API_KEY").and_then(Value::as_str).is_some_and(|key| !key.trim().is_empty()) { "custom" } else { "official" }
+            if provider
+                .settings_config
+                .pointer("/env/GEMINI_API_KEY")
+                .and_then(Value::as_str)
+                .is_some_and(|key| !key.trim().is_empty())
+            {
+                "custom"
+            } else {
+                "official"
+            }
         } else {
             "custom"
         }
@@ -951,10 +960,15 @@ pub fn import_default_config(state: &AppState, app_type: AppType) -> Result<bool
 
     let mut imported = vec![provider];
     if app_type == AppType::Agy {
-        imported.extend(super::agy_direct::missing_login_card(&state.db, imported.first())?);
+        imported.extend(super::agy_direct::missing_login_card(
+            &state.db,
+            imported.first(),
+        )?);
     }
     let current = Some(imported[0].id.as_str());
-    state.db.save_providers_with_current(&app_type, &imported, current)?;
+    state
+        .db
+        .save_providers_with_current(&app_type, &imported, current)?;
     crate::settings::set_current_provider(&app_type, current)?;
 
     Ok(true) // 真正导入了

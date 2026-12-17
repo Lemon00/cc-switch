@@ -497,7 +497,15 @@ pub(super) fn scoop_app_from_shim_text(text: &str) -> Option<String> {
             window[0].eq_ignore_ascii_case("apps") && window[2].eq_ignore_ascii_case("current")
         })
         .map(|window| window[1].to_owned())
-        .filter(|app| !app.is_empty())
+        .filter(|app| valid_scoop_app_name(app))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn valid_scoop_app_name(app: &str) -> bool {
+    !app.is_empty()
+        && app
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'+'))
 }
 
 /// Quote shell metacharacters in paths and package names while keeping simple words readable.
@@ -642,6 +650,9 @@ pub(super) fn scoop_shim_app(bin_path: &str) -> Option<String> {
 /// root 没装 scoop 本体等）时返回 None，由上层给出 unmanaged 提示，绝不回 npm。
 #[cfg(target_os = "windows")]
 pub(super) fn scoop_update_command(bin_path: &str, app: &str) -> Option<String> {
+    if !valid_scoop_app_name(app) {
+        return None;
+    }
     let scoop = sibling_bin_with_ext(bin_path, "scoop", &["cmd", "exe"])?;
     Some(format!("{} update {app}", win_quote_path_for_batch(&scoop)))
 }
@@ -1162,4 +1173,23 @@ pub(super) fn is_conflicting(installs: &[ToolInstallation]) -> bool {
     let runnable_mixed =
         installs.iter().any(|i| i.runnable) && installs.iter().any(|i| !i.runnable);
     distinct_versions.len() > 1 || runnable_mixed
+}
+
+#[cfg(test)]
+mod scoop_app_tests {
+    use super::scoop_app_from_shim_text;
+
+    #[test]
+    fn scoop_shim_app_rejects_batch_metacharacters() {
+        assert_eq!(
+            scoop_app_from_shim_text(
+                r#"path = "C:\Scoop\apps\safe-app_1.2+3\current\bin\agy.exe""#
+            ),
+            Some("safe-app_1.2+3".into())
+        );
+        assert_eq!(
+            scoop_app_from_shim_text(r#"path = "C:\Scoop\apps\bad & whoami\current\bin\agy.exe""#),
+            None
+        );
+    }
 }

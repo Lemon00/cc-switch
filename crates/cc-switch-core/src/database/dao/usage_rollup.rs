@@ -3,7 +3,9 @@
 //! Aggregates proxy_request_logs into daily rollups and prunes old detail rows.
 
 use crate::database::sql_helpers::{fresh_input_sql, INPUT_TOKEN_SEMANTICS_FRESH};
-use crate::database::usage::{effective_usage_log_filter, DEDUP_SESSION_SOURCES_SQL, LEGACY_DSH_IDS};
+use crate::database::usage::{
+    effective_usage_log_filter, DEDUP_SESSION_SOURCES_SQL, LEGACY_DSH_IDS,
+};
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use chrono::{Duration, Local, TimeZone};
@@ -209,9 +211,11 @@ impl Database {
         // A session row can match a proxy row from a different batch. Archive
         // sessions first while their proxy counterparts are still available.
         let selected = conn.execute(
-            &format!("INSERT INTO temp.usage_prune_batch SELECT rowid FROM proxy_request_logs
+            &format!(
+                "INSERT INTO temp.usage_prune_batch SELECT rowid FROM proxy_request_logs
              WHERE data_source IN ({DEDUP_SESSION_SOURCES_SQL})
-               AND created_at < ?1 ORDER BY created_at LIMIT ?2"),
+               AND created_at < ?1 ORDER BY created_at LIMIT ?2"
+            ),
             params![cutoff, BATCH_SIZE],
         )?;
         if selected == 0
@@ -400,7 +404,9 @@ mod tests {
         assert_eq!(after.total_cost, before.total_cost);
         let conn = lock_conn!(db.conn);
         assert!(crate::database::usage::archived_session_request_exists(
-            &conn, "dsh_session", "dsh:256"
+            &conn,
+            "dsh_session",
+            "dsh:256"
         )?);
         Ok(())
     }

@@ -495,7 +495,9 @@ pub fn ensure_app_config_dir(path: &Path) -> Result<(), AppError> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(path).map_err(|error| AppError::io(path, error))
+    builder
+        .create(path)
+        .map_err(|error| AppError::io(path, error))
 }
 
 /// 获取应用配置文件路径

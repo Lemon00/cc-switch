@@ -100,7 +100,10 @@ fn models_from_response(
     let mut models: Vec<FetchedModel> = if let Some(data) = resp.data {
         data.into_iter()
             .filter(|model| include_non_chat_models || !is_non_chat_model(model))
-            .map(|model| FetchedModel { id: model.id, owned_by: model.owned_by })
+            .map(|model| FetchedModel {
+                id: model.id,
+                owned_by: model.owned_by,
+            })
             .collect()
     } else {
         catalog_model_ids(resp.models, api_format == Some("google-generative-ai"))

@@ -190,11 +190,13 @@ impl<'a> UsageLogger<'a> {
                 return Ok(None);
             }
             // 原生失败记录可能先到。只替换同一步的失败，不覆盖已经成功的重试。
-            if native_failure && conn.execute(
-                "DELETE FROM proxy_request_logs WHERE request_id=?1 AND data_source=?2
+            if native_failure
+                && conn.execute(
+                    "DELETE FROM proxy_request_logs WHERE request_id=?1 AND data_source=?2
                  AND status_code NOT BETWEEN 200 AND 299",
-                rusqlite::params![log.request_id, source],
-            )? > 0 {
+                    rusqlite::params![log.request_id, source],
+                )? > 0
+            {
                 conn.execute(
                     "DELETE FROM session_usage_dedup WHERE data_source=?1 AND request_id=?2",
                     rusqlite::params![source, log.request_id],
@@ -206,7 +208,8 @@ impl<'a> UsageLogger<'a> {
         let (request_id, replace_session_log, collision) = match existing {
             None => (primary, false, false),
             Some((data_source, _existing_semantic))
-                if data_source.as_deref() == Some("session_log") || native_source.is_some_and(|s| data_source.as_deref() == Some(s)) =>
+                if data_source.as_deref() == Some("session_log")
+                    || native_source.is_some_and(|s| data_source.as_deref() == Some(s)) =>
             {
                 (primary, true, false)
             }
@@ -495,13 +498,10 @@ impl<'a> UsageLogger<'a> {
             log::warn!("[USG-002] 模型定价未找到，成本将记录为 0: {pricing_model}");
         }
 
-        let multiplier = super::codex_pricing::proxy_multiplier(&app_type, &pricing_model, fast, Decimal::ONE);
-        let cost = CostCalculator::try_calculate_for_app(
-            &app_type,
-            &usage,
-            pricing.as_ref(),
-            multiplier,
-        );
+        let multiplier =
+            super::codex_pricing::proxy_multiplier(&app_type, &pricing_model, fast, Decimal::ONE);
+        let cost =
+            CostCalculator::try_calculate_for_app(&app_type, &usage, pricing.as_ref(), multiplier);
 
         let log = RequestLog {
             request_id,

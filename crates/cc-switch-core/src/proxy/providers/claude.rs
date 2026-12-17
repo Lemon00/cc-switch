@@ -371,7 +371,9 @@ pub fn transform_claude_request_for_api_format(
                 codex_fast_mode,
             )?;
             if explicit_cache_key.is_none() && !is_codex_oauth && !body_has_previous_response_id {
-                if let Some(stable_key) = super::transform_responses::derive_stable_responses_prompt_cache_key(&result) {
+                if let Some(stable_key) =
+                    super::transform_responses::derive_stable_responses_prompt_cache_key(&result)
+                {
                     result["prompt_cache_key"] = Value::String(stable_key);
                 }
             }
@@ -845,7 +847,10 @@ impl ProviderAdapter for ClaudeAdapter {
             )],
             AuthStrategy::GoogleWithBearer => vec![
                 (HeaderName::from_static("authorization"), hv(&bearer)?),
-                (HeaderName::from_static("x-goog-api-key"), hv(&auth.api_key)?),
+                (
+                    HeaderName::from_static("x-goog-api-key"),
+                    hv(&auth.api_key)?,
+                ),
             ],
             AuthStrategy::GoogleOAuth => {
                 let token = auth.access_token.as_ref().unwrap_or(&auth.api_key);
@@ -1489,19 +1494,31 @@ mod tests {
     fn test_build_url_strips_full_endpoint_suffixes_longest_first() {
         let adapter = ClaudeAdapter::new();
         assert_eq!(
-            adapter.build_url("https://relay.example.com/claude/v1/messages", "/v1/messages"),
+            adapter.build_url(
+                "https://relay.example.com/claude/v1/messages",
+                "/v1/messages"
+            ),
             "https://relay.example.com/v1/messages"
         );
         assert_eq!(
-            adapter.build_url("https://relay.example.com/V1/Messages/?foo=bar", "/v1/messages"),
+            adapter.build_url(
+                "https://relay.example.com/V1/Messages/?foo=bar",
+                "/v1/messages"
+            ),
             "https://relay.example.com/v1/messages"
         );
         assert_eq!(
-            adapter.build_url("https://relay.example.com/v1/chat/completions", "/v1/messages"),
+            adapter.build_url(
+                "https://relay.example.com/v1/chat/completions",
+                "/v1/messages"
+            ),
             "https://relay.example.com/v1/messages"
         );
         assert_eq!(
-            adapter.build_url("https://relay.example.com/api/chat/completions/", "/v1/messages"),
+            adapter.build_url(
+                "https://relay.example.com/api/chat/completions/",
+                "/v1/messages"
+            ),
             "https://relay.example.com/api/v1/messages"
         );
     }
@@ -2201,7 +2218,6 @@ mod tests {
         .unwrap();
         assert!(without_session.get("prompt_cache_key").is_none());
     }
-
 
     #[test]
     fn test_transform_claude_request_for_codex_oauth_keeps_explicit_cache_key() {

@@ -23,7 +23,9 @@ pub(crate) async fn snapshot(
         Some(id) => manager.last_quota(id).await,
         None => None,
     };
-    let Some(reason) = reason else { return saved; };
+    let Some(reason) = reason else {
+        return saved;
+    };
     let mut result = saved.unwrap_or_else(|| SubscriptionQuota::not_found("agy"));
     result.credential_message = Some(reason);
     Some(result)
@@ -43,7 +45,10 @@ pub(crate) async fn query(
         .ok_or_else(|| "Antigravity identity is changing; retry the query".to_string())?;
     if let Err(error) = crate::agy_config::validate_gateway_launch(true) {
         let result = snapshot(manager, requested, Some(error.to_string())).await;
-        if !state.usage_cache.accepts_subscription(&AppType::Agy, ticket) {
+        if !state
+            .usage_cache
+            .accepts_subscription(&AppType::Agy, ticket)
+        {
             return Err("Antigravity identity changed; retry the query".into());
         }
         return Ok(result.unwrap_or_else(|| SubscriptionQuota::not_found("agy")));

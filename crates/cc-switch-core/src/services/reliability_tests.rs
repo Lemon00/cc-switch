@@ -536,17 +536,27 @@ fn diagnostic_detects_agy_proxy_placeholder_without_false_positive_mismatch() {
     );
     gateway.category = Some("third_party".into());
     crate::ProviderService::add(&state, AppType::Agy, gateway, false).unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     crate::block_on(async {
         let mut proxy = state.db.get_global_proxy_config().await.unwrap();
         proxy.listen_port = port;
         state.db.update_global_proxy_config(proxy).await.unwrap();
-        let provider = plans::preview(&state, plans::ConfigurationAction::Provider {
-            app: AppType::Agy,
-            provider_id: "agy-gw".into(),
-        }).unwrap();
+        let provider = plans::preview(
+            &state,
+            plans::ConfigurationAction::Provider {
+                app: AppType::Agy,
+                provider_id: "agy-gw".into(),
+            },
+        )
+        .unwrap();
         assert_eq!(provider.fields.len(), 2);
-        assert!(!serde_json::to_string(&provider).unwrap().contains("sk-real-agy-key"));
+        assert!(!serde_json::to_string(&provider)
+            .unwrap()
+            .contains("sk-real-agy-key"));
         assert!(plans::apply(&state, &provider, false).await.succeeded());
 
         // Enter proxy mode for AGY -> writes PROXY_MANAGED contract to config.json.
@@ -561,10 +571,15 @@ fn diagnostic_detects_agy_proxy_placeholder_without_false_positive_mismatch() {
         .unwrap();
         let applied = plans::apply(&state, &mode_plan, false).await;
         assert!(applied.succeeded(), "{applied:?}");
-        assert!(state.proxy_service.live_has_proxy_placeholder(&AppType::Agy));
+        assert!(state
+            .proxy_service
+            .live_has_proxy_placeholder(&AppType::Agy));
         let report = diagnostics::inspect(Some(&state), &AppType::Agy);
         assert!(
-            !report.checks.iter().any(|c| c.code == "config.mode_mismatch"),
+            !report
+                .checks
+                .iter()
+                .any(|c| c.code == "config.mode_mismatch"),
             "attached AGY proxy mode must not emit config.mode_mismatch: {report:?}"
         );
 

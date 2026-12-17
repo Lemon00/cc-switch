@@ -1188,20 +1188,30 @@ pub async fn open_provider_terminal(
     // 获取提供商配置
     // Serialize AGY card edits and gateway transitions with the final preflight and dispatch.
     let _agy_guard = if app_type == AppType::Agy {
-        Some(crate::mode::controller::lock_settled(state.inner(), &app_type).await.map_err(|e| e.to_string())?)
-    } else { None };
+        Some(
+            crate::mode::controller::lock_settled(state.inner(), &app_type)
+                .await
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
     let row = if app_type == AppType::Agy {
-        state.db.get_provider_by_id(&providerId, &app_type).map_err(|e| e.to_string())?
+        state
+            .db
+            .get_provider_by_id(&providerId, &app_type)
+            .map_err(|e| e.to_string())?
     } else {
         ProviderService::refresh(state.inner(), app_type.clone())
-            .map_err(|e| format!("获取提供商列表失败: {e}"))?.shift_remove(&providerId)
+            .map_err(|e| format!("获取提供商列表失败: {e}"))?
+            .shift_remove(&providerId)
     };
-    let provider = row.as_ref().ok_or_else(|| format!("提供商 {providerId} 不存在"))?;
+    let provider = row
+        .as_ref()
+        .ok_or_else(|| format!("提供商 {providerId} 不存在"))?;
 
     let mut launch = match app_type {
-        AppType::Agy => {
-            agy_terminal_launch(provider)?
-        }
+        AppType::Agy => agy_terminal_launch(provider)?,
         AppType::Codex => codex_terminal_launch(state.db.as_ref(), provider)?,
         AppType::Claude => {
             use crate::services::provider::claude_official::{terminal_account, AccountTerminal};
@@ -1253,10 +1263,24 @@ pub async fn open_provider_terminal(
     let _login = if app_type == AppType::Agy {
         let bound = checked_agy_binding(provider, agyAccountId.as_deref())?;
         if crate::services::provider::agy_direct::is_official(provider) {
-            let _identity = bound.as_ref().map(|_| state.usage_cache.subscription_identity_change(&AppType::Agy));
-            Some(agy_accounts.0.prepare_terminal(bound.as_deref(), confirmAgySwitch.unwrap_or(false)).await.map_err(|error| error.to_string())?)
-        } else { None }
-    } else { None };
+            let _identity = bound.as_ref().map(|_| {
+                state
+                    .usage_cache
+                    .subscription_identity_change(&AppType::Agy)
+            });
+            Some(
+                agy_accounts
+                    .0
+                    .prepare_terminal(bound.as_deref(), confirmAgySwitch.unwrap_or(false))
+                    .await
+                    .map_err(|error| error.to_string())?,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     launch_provider_terminal(&launch, launch_cwd.as_deref())
         .map_err(|e| format!("启动终端失败: {e}"))?;
 
@@ -1636,20 +1660,32 @@ fn claude_account_terminal_launch(config_dir: Option<PathBuf>) -> ProviderLaunch
 }
 
 /// Compare the current binding with what was shown in the confirmation dialog.
-fn checked_agy_binding(provider: &crate::provider::Provider, expected: Option<&str>) -> Result<Option<String>, String> {
-    let bound = provider.meta.as_ref().and_then(|meta| meta.managed_account_id_for("agy_oauth"))
-        .filter(|id| !id.trim().is_empty() && crate::services::provider::agy_direct::is_official(provider));
+fn checked_agy_binding(
+    provider: &crate::provider::Provider,
+    expected: Option<&str>,
+) -> Result<Option<String>, String> {
+    let bound = provider
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.managed_account_id_for("agy_oauth"))
+        .filter(|id| {
+            !id.trim().is_empty() && crate::services::provider::agy_direct::is_official(provider)
+        });
     if bound.as_deref() != expected {
-        return Err(crate::error::AppError::localized("agy.account.binding_changed",
+        return Err(crate::error::AppError::localized(
+            "agy.account.binding_changed",
             "Antigravity 绑定账号已变化，请重新打开终端确认框。",
-            "The Antigravity account binding changed. Reopen the terminal dialog to confirm it.").to_string());
+            "The Antigravity account binding changed. Reopen the terminal dialog to confirm it.",
+        )
+        .to_string());
     }
     if bound.is_some() && !crate::services::agy_quota::native_login_uses_keychain() {
         return Err(crate::error::AppError::localized(
             "agy.account.binding_unavailable",
             "当前登录方式不能切换到绑定账号，已取消启动。",
             "The current login method cannot switch to the bound account. Launch cancelled.",
-        ).to_string());
+        )
+        .to_string());
     }
     Ok(bound)
 }
@@ -3895,19 +3931,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
 
-        assert_eq!(provider_command_flag_for_shell_with_home("/bin/bash", Some(home)), "-ic");
-        assert_eq!(provider_command_flag_for_shell_with_home("/bin/zsh", Some(home)), "-lic");
-        assert_eq!(provider_command_flag_for_shell_with_home("/bin/sh", Some(home)), "-c");
+        assert_eq!(
+            provider_command_flag_for_shell_with_home("/bin/bash", Some(home)),
+            "-ic"
+        );
+        assert_eq!(
+            provider_command_flag_for_shell_with_home("/bin/zsh", Some(home)),
+            "-lic"
+        );
+        assert_eq!(
+            provider_command_flag_for_shell_with_home("/bin/sh", Some(home)),
+            "-c"
+        );
 
         for login_rc in [".bash_profile", ".bash_login", ".profile"] {
             let sub = home.join(login_rc.trim_start_matches('.'));
             std::fs::create_dir_all(&sub).unwrap();
             std::fs::write(sub.join(login_rc), "alias claude='claude --fast'\n").unwrap();
-            assert_eq!(provider_command_flag_for_shell_with_home("/bin/bash", Some(&sub)), "-lic");
+            assert_eq!(
+                provider_command_flag_for_shell_with_home("/bin/bash", Some(&sub)),
+                "-lic"
+            );
 
             // Adding .bashrc makes Linux non-login interactive shell prefer -ic.
             std::fs::write(sub.join(".bashrc"), "alias claude='claude --rc'\n").unwrap();
-            assert_eq!(provider_command_flag_for_shell_with_home("/bin/bash", Some(&sub)), "-ic");
+            assert_eq!(
+                provider_command_flag_for_shell_with_home("/bin/bash", Some(&sub)),
+                "-ic"
+            );
         }
     }
 

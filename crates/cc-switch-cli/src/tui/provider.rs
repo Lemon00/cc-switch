@@ -266,8 +266,23 @@ impl ProviderDraft {
                             (field == 3 && self.app == AppType::Agy)
                                 .then(|| {
                                     settings
-                                        .pointer("/env/GEMINI_MODEL")
+                                        .pointer("/gateway/defaultModel")
                                         .and_then(Value::as_str)
+                                        .or_else(|| {
+                                            settings
+                                                .pointer("/gateway/models/0")
+                                                .and_then(Value::as_str)
+                                        })
+                                        .or_else(|| {
+                                            settings
+                                                .pointer("/config/model/name")
+                                                .and_then(Value::as_str)
+                                        })
+                                        .or_else(|| {
+                                            settings
+                                                .pointer("/env/GEMINI_MODEL")
+                                                .and_then(Value::as_str)
+                                        })
                                 })
                                 .flatten()
                         })
@@ -374,6 +389,33 @@ impl ProviderDraft {
                 } else {
                     set_json_text(&mut next, &path, text)?;
                 }
+                if field == 2 && self.app == AppType::Agy && !text.trim().is_empty() {
+                    let legacy_model = next
+                        .pointer("/config/model/name")
+                        .and_then(Value::as_str)
+                        .filter(|model| !model.is_empty())
+                        .map(str::to_owned);
+                    if let Some(model) = legacy_model {
+                        let gateway = next
+                            .as_object_mut()
+                            .ok_or("供应商配置必须是 JSON 对象")?
+                            .entry("gateway")
+                            .or_insert_with(|| json!({}))
+                            .as_object_mut()
+                            .ok_or("网关必须是 JSON 对象")?;
+                        if !gateway.contains_key("defaultModel") && !gateway.contains_key("models")
+                        {
+                            gateway.insert("defaultModel".into(), json!(model));
+                            gateway.insert("models".into(), json!([model]));
+                        }
+                        if let Some(model_config) = next
+                            .pointer_mut("/config/model")
+                            .and_then(Value::as_object_mut)
+                        {
+                            model_config.remove("name");
+                        }
+                    }
+                }
                 if field == 3 && self.app == AppType::Agy {
                     if path.first() == Some(&"gateway") {
                         if let Some(model) = next
@@ -382,10 +424,35 @@ impl ProviderDraft {
                         {
                             model.remove("name");
                         }
-                        if !text.is_empty() {
-                            let gateway = next["gateway"]
-                                .as_object_mut()
-                                .ok_or("网关必须是 JSON 对象")?;
+                        let gateway = next["gateway"]
+                            .as_object_mut()
+                            .ok_or("网关必须是 JSON 对象")?;
+                        if text.is_empty() {
+                            let current_default = gateway
+                                .get("defaultModel")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    gateway
+                                        .get("models")
+                                        .and_then(Value::as_array)
+                                        .and_then(|models| models.first())
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned)
+                                });
+                            gateway.remove("defaultModel");
+                            // If editing created the sole model, clearing the
+                            // field should remove that synthetic entry. Keep an
+                            // existing multi-model catalog intact.
+                            if gateway.get("models").and_then(Value::as_array).is_some_and(
+                                |models| {
+                                    models.len() == 1
+                                        && models[0].as_str() == current_default.as_deref()
+                                },
+                            ) {
+                                gateway.remove("models");
+                            }
+                        } else {
                             let models = gateway
                                 .entry("models")
                                 .or_insert_with(|| json!([]))
@@ -394,6 +461,7 @@ impl ProviderDraft {
                             if !models.iter().any(|model| model.as_str() == Some(text)) {
                                 models.push(json!(text));
                             }
+                            gateway.insert("defaultModel".into(), json!(text));
                         }
                     }
                     if let Some(env) = next.get_mut("env").and_then(Value::as_object_mut) {

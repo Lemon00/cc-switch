@@ -89,10 +89,18 @@ export function fillAgyModel<T extends AgyFillableModel>(
   if (isBlank(row.maxTokens) && metadata.contextWindow) {
     next.maxTokens = String(metadata.contextWindow);
   }
-  if (isBlank(row.maxOutputTokens) && metadata.maxOutputTokens && context) {
-    next.maxOutputTokens = String(
-      Math.min(metadata.maxOutputTokens, Math.floor(context / 2)),
-    );
+  const metadataOutputLimit = metadata.maxOutputTokens;
+  if (
+    isBlank(row.maxOutputTokens) &&
+    Number.isFinite(context) &&
+    context !== undefined &&
+    context >= 2 &&
+    metadataOutputLimit !== undefined &&
+    Number.isFinite(metadataOutputLimit) &&
+    metadataOutputLimit > 0
+  ) {
+    const outputLimit = Math.min(metadataOutputLimit, Math.floor(context / 2));
+    if (outputLimit > 0) next.maxOutputTokens = String(outputLimit);
   }
   // 图片输入只往「支持」补；openai 协议下后端不投影，照存不影响
   if (metadata.inputModalities?.includes("image")) next.supportsImages = true;

@@ -3444,5 +3444,4 @@ data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":
             json!([{"type":"tool_result","tool_use_id":"c1","content":"ok"}])
         );
     }
-
 }

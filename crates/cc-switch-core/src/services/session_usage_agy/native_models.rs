@@ -319,7 +319,9 @@ fn read_missing_usage(
         else {
             continue;
         };
-        if metadata.generation.as_ref()
+        if metadata
+            .generation
+            .as_ref()
             .and_then(|reference| uuid::Uuid::parse_str(&reference.source_session).ok())
             .is_some_and(|origin| Some(origin) != current)
         {

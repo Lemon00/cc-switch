@@ -5060,7 +5060,8 @@ mod tests {
             "usage": {"input_tokens": 10, "output_tokens": 2}
         });
 
-        let anthropic = responses_to_anthropic_with_web_search_options(response, None, None).unwrap();
+        let anthropic =
+            responses_to_anthropic_with_web_search_options(response, None, None).unwrap();
         assert_eq!(anthropic["content"].as_array().unwrap().len(), 2);
         let thinking = anthropic["content"][0].clone();
         assert_eq!(thinking["type"], "thinking");
@@ -6171,7 +6172,8 @@ mod tests {
             ]
         });
 
-        let result = anthropic_to_responses(input, Some("stable-session-key"), true, false).unwrap();
+        let result =
+            anthropic_to_responses(input, Some("stable-session-key"), true, false).unwrap();
 
         assert_eq!(result["prompt_cache_key"], json!("stable-session-key"));
         let input_items = result["input"].as_array().unwrap();

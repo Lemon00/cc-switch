@@ -153,7 +153,12 @@ pub const CODEX_PARSER_CONFIG: UsageParserConfig = UsageParserConfig {
 pub const GEMINI_PARSER_CONFIG: UsageParserConfig = UsageParserConfig {
     stream_parser: TokenUsage::from_gemini_stream_chunks,
     response_parser: TokenUsage::from_gemini_response,
-    model_extractor: |events, fallback| TokenUsage::from_gemini_stream_chunks(events).and_then(|u| u.model).filter(|m| !m.is_empty()).unwrap_or_else(|| fallback.to_owned()),
+    model_extractor: |events, fallback| {
+        TokenUsage::from_gemini_stream_chunks(events)
+            .and_then(|u| u.model)
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| fallback.to_owned())
+    },
     stream_event_filter: Some(|data| data.contains("usageMetadata")),
     app_type_str: "agy",
 };

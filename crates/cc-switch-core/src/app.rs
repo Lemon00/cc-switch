@@ -65,7 +65,10 @@ impl AppType {
                 native_catalog: true,
                 ..native
             },
-            Self::Agy => AppCapabilities { local_proxy: true, ..native },
+            Self::Agy => AppCapabilities {
+                local_proxy: true,
+                ..native
+            },
         }
     }
     pub fn is_additive_mode(&self) -> bool {

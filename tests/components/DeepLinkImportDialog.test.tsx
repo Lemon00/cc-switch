@@ -827,7 +827,7 @@ describe("DeepLinkImportDialog", () => {
       expect(sent[0].enabled).toBe(true);
     });
     it.each([true, false])(
-      "requires an explicit AGY activation choice: %s",
+      "starts from the AGY link activation and allows opting out: %s",
       async (activate) => {
         const sent = captureImport();
         const user = userEvent.setup();
@@ -837,15 +837,16 @@ describe("DeepLinkImportDialog", () => {
           name: "deeplink.import",
         });
         const toggle = screen.getByRole("switch");
-        expect(toggle).not.toBeChecked();
+        expect(toggle).toBeChecked();
         expect(
-          screen.queryByText("deeplink.providerEnabledWarning"),
-        ).not.toBeInTheDocument();
-        if (activate) {
+          screen.getByText("deeplink.providerEnabledWarning"),
+        ).toBeInTheDocument();
+        if (!activate) {
           await user.click(toggle);
+          expect(toggle).not.toBeChecked();
           expect(
-            screen.getByText("deeplink.providerEnabledWarning"),
-          ).toBeInTheDocument();
+            screen.queryByText("deeplink.providerEnabledWarning"),
+          ).not.toBeInTheDocument();
         }
         await user.click(importButton);
         await waitFor(() => expect(sent).toHaveLength(1));

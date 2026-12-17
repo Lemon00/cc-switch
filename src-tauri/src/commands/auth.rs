@@ -207,13 +207,16 @@ pub async fn auth_start_login(
             }
             let surface = crate::commands::agy_account::resolve_login_surface().await;
             let login_mode = match &surface {
-                LoginSurface::Terminal(bin) => crate::services::agy_account::acp_login::resolve_in_app_login_mode(bin).await,
+                LoginSurface::Terminal(bin) => {
+                    crate::services::agy_account::acp_login::resolve_in_app_login_mode(bin).await
+                }
                 _ => None,
             };
             let _gateway = crate::commands::agy_account::lock_native_login(
                 &app_state,
                 matches!(&surface, LoginSurface::Terminal(_)),
-            ).await?;
+            )
+            .await?;
             match surface {
                 LoginSurface::Terminal(bin) => {
                     if let Some(mode) = login_mode {
@@ -608,7 +611,8 @@ pub async fn auth_set_default_account(
 
         // 切 agy 的全局登录（写钥匙串）
         AUTH_PROVIDER_AGY_OAUTH => {
-            let _gateway = crate::commands::agy_account::lock_native_login(&app_state, true).await?;
+            let _gateway =
+                crate::commands::agy_account::lock_native_login(&app_state, true).await?;
             agy_state
                 .0
                 .switch_to(&account_id)

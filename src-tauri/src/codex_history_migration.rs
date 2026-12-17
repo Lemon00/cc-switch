@@ -5,10 +5,10 @@
 
 use crate::app_config::AppType;
 use crate::codex_config::{
-    is_known_cc_switch_legacy_codex_model_provider_id, CC_SWITCH_LEGACY_CODEX_MODEL_PROVIDER_IDS,
+    get_codex_config_dir, is_known_cc_switch_legacy_codex_model_provider_id,
+    read_codex_config_text, CC_SWITCH_CODEX_MODEL_PROVIDER_ID,
+    CC_SWITCH_CODEX_OFFICIAL_PROXY_PROVIDER_ID, CC_SWITCH_LEGACY_CODEX_MODEL_PROVIDER_IDS,
     LEGACY_CC_SWITCH_CODEX_MODEL_PROVIDER_ID,
-    get_codex_config_dir, read_codex_config_text, CC_SWITCH_CODEX_MODEL_PROVIDER_ID,
-    CC_SWITCH_CODEX_OFFICIAL_PROXY_PROVIDER_ID,
 };
 use crate::codex_rollout_file;
 use crate::codex_state_db::{codex_state_db_is_lockable, codex_state_db_paths};

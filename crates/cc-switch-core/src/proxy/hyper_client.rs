@@ -784,16 +784,16 @@ fn tls_server_name(host: &str) -> Result<rustls::pki_types::ServerName<'static>,
 /// proxy MITM CAs (e.g. Clash, mitmproxy) installed in the system
 /// keychain are trusted through the CONNECT tunnel.
 fn shared_tls_config() -> rustls::ClientConfig {
-        let mut root_store = rustls::RootCertStore::empty();
-        // Baseline: Mozilla/webpki roots
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        // Native system certs (includes user-installed proxy CAs)
-        let native = rustls_native_certs::load_native_certs();
-        let (added, _errors) = root_store.add_parsable_certificates(native.certs);
-        log::debug!("[HyperClient] TLS root store: webpki + {added} native certs");
-        rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth()
+    let mut root_store = rustls::RootCertStore::empty();
+    // Baseline: Mozilla/webpki roots
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    // Native system certs (includes user-installed proxy CAs)
+    let native = rustls_native_certs::load_native_certs();
+    let (added, _errors) = root_store.add_parsable_certificates(native.certs);
+    log::debug!("[HyperClient] TLS root store: webpki + {added} native certs");
+    rustls::ClientConfig::builder()
+        .with_root_certificates(root_store)
+        .with_no_client_auth()
 }
 
 fn global_tls_connector() -> &'static tokio_rustls::TlsConnector {

@@ -182,7 +182,11 @@ pub fn chat_file_from_input_file(part: &Value) -> Option<Value> {
 pub(crate) fn chat_input_audio_from_part(part: &Value) -> Option<Value> {
     if let Some(input_audio) = part.get("input_audio").filter(|value| value.is_object()) {
         let data = input_audio.get("data")?.as_str()?.trim();
-        let format = input_audio.get("format")?.as_str()?.trim().to_ascii_lowercase();
+        let format = input_audio
+            .get("format")?
+            .as_str()?
+            .trim()
+            .to_ascii_lowercase();
         let mime = format!("audio/{format}");
         let format = chat_audio_format_from_mime(&mime)?;
         return (!data.is_empty()).then(|| json!({"data": data, "format": format}));
@@ -1084,7 +1088,10 @@ mod tests {
         assert_eq!(audio("data:application/octet-stream;base64,AAAA"), None);
         assert_eq!(audio("data:audio/wav;base64,"), None);
         assert_eq!(audio("data:audio/unknown;base64,AAAA"), None);
-        assert_eq!(chat_input_audio_from_part(&json!({"input_audio":{"data":"  ","format":"wav"}})), None);
+        assert_eq!(
+            chat_input_audio_from_part(&json!({"input_audio":{"data":"  ","format":"wav"}})),
+            None
+        );
         assert_eq!(audio("https://example.com/a.wav"), None);
         assert_eq!(
             chat_input_audio_from_part(&json!({

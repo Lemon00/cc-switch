@@ -1618,7 +1618,11 @@ impl SkillService {
                 if let Some(deployment) =
                     Self::inspect_skill_destination(&dest, &destination, &skill.directory)?
                 {
-                    let deployment = if Self::requires_copy(&app) { SkillDeployment::Copy } else { deployment };
+                    let deployment = if Self::requires_copy(&app) {
+                        SkillDeployment::Copy
+                    } else {
+                        deployment
+                    };
                     deployments.push((destination.clone(), deployment));
                 }
                 native_targets.push((destination, Self::sync_method_for(&app)));
@@ -2398,7 +2402,11 @@ impl SkillService {
     }
 
     fn sync_method_for(app: &AppType) -> SyncMethod {
-        if Self::requires_copy(app) { SyncMethod::Copy } else { Self::get_sync_method() }
+        if Self::requires_copy(app) {
+            SyncMethod::Copy
+        } else {
+            Self::get_sync_method()
+        }
     }
 
     /// 同步 Skill 到应用目录（使用 symlink 或 copy）
@@ -6276,7 +6284,9 @@ mod tests {
         let _guard = TestHomeGuard::set(temp.path());
         let directory = "agy-demo";
         let source = SkillService::get_ssot_dir().unwrap().join(directory);
-        let dest = SkillService::get_app_skills_dir(&AppType::Agy).unwrap().join(directory);
+        let dest = SkillService::get_app_skills_dir(&AppType::Agy)
+            .unwrap()
+            .join(directory);
         write_skill(&source, "before");
         fs::create_dir_all(dest.parent().unwrap()).unwrap();
         SkillService::create_symlink(&source, &dest).unwrap();
@@ -6293,11 +6303,17 @@ mod tests {
         let update = temp.path().join("updated");
         write_skill(&update, "after");
         let deployment = SkillService::inspect_skill_destination(&source, &dest, directory)
-            .unwrap().unwrap();
+            .unwrap()
+            .unwrap();
         SkillService::update_managed_skill_files(
-            &update, &source, directory, &[(dest.clone(), deployment)],
-            &[(dest.clone(), SkillService::sync_method_for(&AppType::Agy))], || Ok(())
-        ).unwrap();
+            &update,
+            &source,
+            directory,
+            &[(dest.clone(), deployment)],
+            &[(dest.clone(), SkillService::sync_method_for(&AppType::Agy))],
+            || Ok(()),
+        )
+        .unwrap();
         assert!(!SkillService::is_symlink(&dest));
         assert!(read_dest().contains("after"));
     }

@@ -53,6 +53,7 @@ pub(super) fn repair(
                 && codex_pricing::supports_tiers(&event.model)
         })
         .collect::<Vec<_>>();
+    let mut updated_any = false;
     for batch in events.chunks(CODEX_INSERT_BATCH_SIZE) {
         let conn = lock_conn!(db.conn);
         let tx = conn.unchecked_transaction()?;
@@ -83,8 +84,9 @@ pub(super) fn repair(
 
             // Only replace the old estimate, a zero amount or the standard rate
             // just calculated by startup backfill. Preserve custom historical costs.
-            tx.prepare_cached(
-                "UPDATE proxy_request_logs SET input_cost_usd=?1, output_cost_usd=?2,
+            let changed = tx
+                .prepare_cached(
+                    "UPDATE proxy_request_logs SET input_cost_usd=?1, output_cost_usd=?2,
                     cache_read_cost_usd=?3, cache_creation_cost_usd=?4,
                     total_cost_usd=?5, cost_multiplier=?6
                  WHERE request_id=?7 AND app_type='codex' AND data_source='codex_session'
@@ -93,27 +95,31 @@ pub(super) fn repair(
                     AND input_token_semantics=?14 AND pricing_model IS NULL
                     AND CAST(cost_multiplier AS REAL)=1
                     AND CAST(total_cost_usd AS REAL) IN (0, CAST(?15 AS REAL), CAST(?16 AS REAL))",
-            )?
-            .execute(rusqlite::params![
-                costs[0],
-                costs[1],
-                costs[2],
-                costs[3],
-                costs[4],
-                multiplier.to_string(),
-                format!("{CODEX_THREAD_REQUEST_ID_PREFIX}:{id}:{suffix}"),
-                model,
-                timestamp.timestamp(),
-                usage.input_tokens,
-                usage.output_tokens,
-                usage.cache_read_tokens,
-                usage.cache_creation_tokens,
-                INPUT_TOKEN_SEMANTICS_TOTAL,
-                legacy[4],
-                standard[4]
-            ])?;
+                )?
+                .execute(rusqlite::params![
+                    costs[0],
+                    costs[1],
+                    costs[2],
+                    costs[3],
+                    costs[4],
+                    multiplier.to_string(),
+                    format!("{CODEX_THREAD_REQUEST_ID_PREFIX}:{id}:{suffix}"),
+                    model,
+                    timestamp.timestamp(),
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cache_read_tokens,
+                    usage.cache_creation_tokens,
+                    INPUT_TOKEN_SEMANTICS_TOTAL,
+                    legacy[4],
+                    standard[4]
+                ])?;
+            updated_any |= changed > 0;
         }
         tx.commit()?;
+    }
+    if updated_any {
+        crate::usage_events::notify_log_recorded();
     }
     Ok(())
 }

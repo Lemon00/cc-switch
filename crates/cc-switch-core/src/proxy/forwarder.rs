@@ -2534,16 +2534,34 @@ impl RequestForwarder {
 
         if *app_type == AppType::Agy {
             if !crate::services::provider::agy_direct::can_route(provider) {
-                return Err(ProxyError::AuthError("Antigravity native sign-in cannot be routed".into()));
+                return Err(ProxyError::AuthError(
+                    "Antigravity native sign-in cannot be routed".into(),
+                ));
             }
             for (name, value) in super::providers::agy::upstream_headers(provider) {
                 // Connection/framing and local router credentials cannot be overridden.
-                let name = http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| ProxyError::InvalidRequest("Invalid gateway header name".into()))?;
-                if matches!(name.as_str(), "host" | "content-length" | "connection" | "transfer-encoding" | "x-cc-switch-token") { continue; }
-                let value = http::HeaderValue::from_str(&value).map_err(|_| ProxyError::InvalidRequest("Invalid gateway header value".into()))?;
+                let name = http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                    ProxyError::InvalidRequest("Invalid gateway header name".into())
+                })?;
+                if matches!(
+                    name.as_str(),
+                    "host"
+                        | "content-length"
+                        | "connection"
+                        | "transfer-encoding"
+                        | "x-cc-switch-token"
+                ) {
+                    continue;
+                }
+                let value = http::HeaderValue::from_str(&value).map_err(|_| {
+                    ProxyError::InvalidRequest("Invalid gateway header value".into())
+                })?;
                 ordered_headers.insert(name, value);
             }
-            if crate::live::project::agy::key_only_in_goog_header(crate::live::project::agy::row_wire_protocol(&provider.settings_config), &base_url) {
+            if crate::live::project::agy::key_only_in_goog_header(
+                crate::live::project::agy::row_wire_protocol(&provider.settings_config),
+                &base_url,
+            ) {
                 ordered_headers.remove(http::header::AUTHORIZATION);
             }
         }
@@ -3139,10 +3157,7 @@ mod tests {
         // 签名整流维持原门控（不放行 OpenRouter）。
         assert!(thinking_rectifiers_allowed(Some(ProviderType::OpenRouter)));
         assert!(!uses_anthropic_rectifiers(Some(ProviderType::OpenRouter)));
-        for ty in [
-            ProviderType::Claude,
-            ProviderType::ClaudeAuth,
-        ] {
+        for ty in [ProviderType::Claude, ProviderType::ClaudeAuth] {
             assert!(thinking_rectifiers_allowed(Some(ty)), "{ty:?}");
             assert!(uses_anthropic_rectifiers(Some(ty)), "{ty:?}");
         }

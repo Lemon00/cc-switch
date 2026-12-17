@@ -165,7 +165,7 @@ fn build(provider: &Provider, live_text: &str) -> Result<CodexTerminalLaunch, Ap
             set(&mut launch, "model_provider", toml_string(id));
             set(
                 &mut launch,
-                &format!("model_providers.{id}"),
+                &provider_override_path(id),
                 render_table(&table),
             );
         }
@@ -183,7 +183,7 @@ fn build(provider: &Provider, live_text: &str) -> Result<CodexTerminalLaunch, Ap
                 }
                 set(
                     &mut launch,
-                    &format!("model_providers.{id}"),
+                    &provider_override_path(id),
                     render_table(table),
                 );
             }
@@ -458,6 +458,10 @@ fn toml_string(text: &str) -> String {
     }
 }
 
+fn provider_override_path(id: &str) -> String {
+    format!("model_providers.{}", toml_key(id))
+}
+
 fn toml_key(key: &str) -> String {
     let bare = !key.is_empty()
         && key
@@ -524,6 +528,18 @@ base_url = "https://api.moonshot.cn/v1"
 wire_api = "responses"
 requires_openai_auth = true
 "#;
+
+    #[test]
+    fn custom_provider_override_quotes_non_bare_ids_as_one_toml_key() {
+        let path = provider_override_path("my.provider name");
+        let doc = format!("{path} = {{ name = 'test' }}")
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert_eq!(
+            doc["model_providers"]["my.provider name"]["name"].as_str(),
+            Some("test")
+        );
+    }
 
     #[test]
     fn third_party_card_overrides_route_and_passes_key_by_env() {

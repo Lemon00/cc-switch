@@ -323,7 +323,10 @@ pub fn preview(
         ],
         AppType::OpenCode => vec![("opencode_provider", "provider 中的目标供应商条目")],
         AppType::Agy => vec![
-            ("agy_gateway", "gateway（地址、协议、鉴权与请求头）和 caCertPath"),
+            (
+                "agy_gateway",
+                "gateway（地址、协议、鉴权与请求头）和 caCertPath",
+            ),
             ("agy_models", "models（模型列表、默认模型与思考档位）"),
         ],
     }

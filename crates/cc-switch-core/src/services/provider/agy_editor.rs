@@ -24,7 +24,6 @@ use crate::store::AppState;
 use super::agy_direct;
 use super::claude_editor::{ConflictPolicy, EditorView, JsonChange};
 
-
 /// 编辑器显示的 `config.json` 放在行的这个键下；存行前去掉。
 pub const LIVE_CONFIG_KEY: &str = "liveConfig";
 
@@ -52,7 +51,16 @@ pub fn view(
 ) -> Result<EditorView, AppError> {
     let row = strip_live_config(settings_config);
     let official = crate::provider::is_official_category(category);
-    let Ok(target) = agy_direct::projection(&{ let mut p = crate::provider::Provider::with_id("preview".into(), "preview".into(), row.clone(), None); p.category = official.then(|| "official".into()); p }) else {
+    let Ok(target) = agy_direct::projection(&{
+        let mut p = crate::provider::Provider::with_id(
+            "preview".into(),
+            "preview".into(),
+            row.clone(),
+            None,
+        );
+        p.category = official.then(|| "official".into());
+        p
+    }) else {
         return Ok(EditorView {
             settings: row,
             inactive: Vec::new(),

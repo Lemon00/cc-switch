@@ -244,10 +244,23 @@ pub async fn put_bytes(
     content_type: &str,
 ) -> Result<(), AppError> {
     let body = bytes::Bytes::from(bytes);
-    let put = || put_once(url, auth, body.clone(), content_type, &super::sync_protocol::PublishCondition::Overwrite);
+    let put = || {
+        put_once(
+            url,
+            auth,
+            body.clone(),
+            content_type,
+            &super::sync_protocol::PublishCondition::Overwrite,
+        )
+    };
     match put().await {
-        Err(AppError::RetryableSync(_)) => put().await.and_then(|response| put_result(url, response)).map(|_| ()),
-        result => result.and_then(|response| put_result(url, response)).map(|_| ()),
+        Err(AppError::RetryableSync(_)) => put()
+            .await
+            .and_then(|response| put_result(url, response))
+            .map(|_| ()),
+        result => result
+            .and_then(|response| put_result(url, response))
+            .map(|_| ()),
     }
 }
 
@@ -544,13 +557,18 @@ mod tests {
     use super::*;
     use reqwest::header::{HeaderMap, HeaderValue, CONTENT_LENGTH};
 
-    async fn scripted_server(steps: Vec<(&'static str, &'static str)>) -> (String, tokio::task::JoinHandle<()>) {
+    async fn scripted_server(
+        steps: Vec<(&'static str, &'static str)>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/file", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
             for (expected, response) in steps {
-                let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+                let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
                 let mut stream = BufReader::new(stream);
                 let mut headers = String::new();
                 while !headers.ends_with("\r\n\r\n") {
@@ -563,7 +581,10 @@ mod tests {
                     assert_eq!(&body, b"new");
                 }
                 if !response.is_empty() {
-                    stream.write_all(format!("HTTP/1.1 {response}").as_bytes()).await.unwrap();
+                    stream
+                        .write_all(format!("HTTP/1.1 {response}").as_bytes())
+                        .await
+                        .unwrap();
                 }
             }
         });
@@ -583,11 +604,29 @@ mod tests {
             (vec![(MATCH, ""), ("get /file", NEW)], false),
             (vec![(MATCH, ""), ("get /file", OTHER)], true),
             (vec![(MATCH, ""), ("get /file", OLD), (MATCH, OK)], false),
-            (vec![(MATCH, ""), ("get /file", OLD), (MATCH, CONFLICT)], true),
-            (vec![(MATCH, ""), ("get /file", OLD), (MATCH, ""), ("get /file", NEW)], false),
+            (
+                vec![(MATCH, ""), ("get /file", OLD), (MATCH, CONFLICT)],
+                true,
+            ),
+            (
+                vec![
+                    (MATCH, ""),
+                    ("get /file", OLD),
+                    (MATCH, ""),
+                    ("get /file", NEW),
+                ],
+                false,
+            ),
         ] {
             let (url, server) = scripted_server(steps).await;
-            let result = put_bytes_conditional(&url, &None, b"new".to_vec(), "application/json", &PublishCondition::Match("\"a\"".into())).await;
+            let result = put_bytes_conditional(
+                &url,
+                &None,
+                b"new".to_vec(),
+                "application/json",
+                &PublishCondition::Match("\"a\"".into()),
+            )
+            .await;
             server.await.unwrap();
             if conflict {
                 assert!(matches!(result, Err(AppError::Conflict(_))));
@@ -595,25 +634,63 @@ mod tests {
                 assert_eq!(result.unwrap().as_deref(), Some("\"b\""));
             }
         }
-        let (url, server) = scripted_server(vec![("if-none-match: *", ""), ("get /file", "404 Missing\r\nContent-Length: 0\r\n\r\n"), ("if-none-match: *", OK)]).await;
-        let result = put_bytes_conditional(&url, &None, b"new".to_vec(), "application/json", &PublishCondition::Create).await;
+        let (url, server) = scripted_server(vec![
+            ("if-none-match: *", ""),
+            ("get /file", "404 Missing\r\nContent-Length: 0\r\n\r\n"),
+            ("if-none-match: *", OK),
+        ])
+        .await;
+        let result = put_bytes_conditional(
+            &url,
+            &None,
+            b"new".to_vec(),
+            "application/json",
+            &PublishCondition::Create,
+        )
+        .await;
         server.await.unwrap();
         assert_eq!(result.unwrap().as_deref(), Some("\"b\""));
 
         // Overwrite: disconnect before landing retries once; disconnect after landing succeeds on readback; 401/412 do not retry.
-        let (url, server) = scripted_server(vec![("put /file", ""), ("get /file", OLD), ("put /file", OK)]).await;
-        let result = put_bytes_conditional(&url, &None, b"new".to_vec(), "application/json", &PublishCondition::Overwrite).await;
+        let (url, server) = scripted_server(vec![
+            ("put /file", ""),
+            ("get /file", OLD),
+            ("put /file", OK),
+        ])
+        .await;
+        let result = put_bytes_conditional(
+            &url,
+            &None,
+            b"new".to_vec(),
+            "application/json",
+            &PublishCondition::Overwrite,
+        )
+        .await;
         server.await.unwrap();
         assert_eq!(result.unwrap().as_deref(), Some("\"b\""));
 
         let (url, server) = scripted_server(vec![("put /file", ""), ("get /file", NEW)]).await;
-        let result = put_bytes_conditional(&url, &None, b"new".to_vec(), "application/json", &PublishCondition::Overwrite).await;
+        let result = put_bytes_conditional(
+            &url,
+            &None,
+            b"new".to_vec(),
+            "application/json",
+            &PublishCondition::Overwrite,
+        )
+        .await;
         server.await.unwrap();
         assert_eq!(result.unwrap().as_deref(), Some("\"b\""));
 
         for status in ["401 Unauthorized\r\nContent-Length: 0\r\n\r\n", CONFLICT] {
             let (url, server) = scripted_server(vec![("put /file", status)]).await;
-            let result = put_bytes_conditional(&url, &None, b"new".to_vec(), "application/json", &PublishCondition::Overwrite).await;
+            let result = put_bytes_conditional(
+                &url,
+                &None,
+                b"new".to_vec(),
+                "application/json",
+                &PublishCondition::Overwrite,
+            )
+            .await;
             server.await.unwrap();
             assert!(result.is_err());
         }
@@ -621,12 +698,21 @@ mod tests {
 
     #[tokio::test]
     async fn webdav_artifact_retries_disconnect_only() {
-        let (url, server) = scripted_server(vec![("put /file", ""), ("put /file", "204 OK\r\n\r\n")]).await;
-        put_bytes(&url, &None, b"new".to_vec(), "application/sql").await.unwrap();
+        let (url, server) =
+            scripted_server(vec![("put /file", ""), ("put /file", "204 OK\r\n\r\n")]).await;
+        put_bytes(&url, &None, b"new".to_vec(), "application/sql")
+            .await
+            .unwrap();
         server.await.unwrap();
-        for status in ["401 Unauthorized\r\n\r\n", "429 Limited\r\n\r\n", "503 Unavailable\r\n\r\n"] {
+        for status in [
+            "401 Unauthorized\r\n\r\n",
+            "429 Limited\r\n\r\n",
+            "503 Unavailable\r\n\r\n",
+        ] {
             let (url, server) = scripted_server(vec![("put /file", status)]).await;
-            let error = put_bytes(&url, &None, b"new".to_vec(), "application/sql").await.unwrap_err();
+            let error = put_bytes(&url, &None, b"new".to_vec(), "application/sql")
+                .await
+                .unwrap_err();
             server.await.unwrap();
             assert!(error.to_string().contains(&status[..3]));
         }

@@ -149,7 +149,9 @@ fn agy_deeplink_disabled_provider_does_not_write_native_files() {
     );
     assert!(db.get_current_provider(&AppType::Agy).unwrap().is_none());
     assert!(!home.join(".gemini/config/config.json").exists());
-    assert!(rows.values().any(|row| row.category.as_deref() == Some("official")));
+    assert!(rows
+        .values()
+        .any(|row| row.category.as_deref() == Some("official")));
     assert!(!home.join(".gemini/antigravity-cli/settings.json").exists());
     assert!(!home.join(".gemini/antigravity-cli/bin/agy").exists());
 }

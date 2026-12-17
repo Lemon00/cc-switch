@@ -1778,9 +1778,10 @@ mod tests {
         detect_provider, parse_afp_tiers, parse_coding_plan_tiers, parse_command_code_quota,
         parse_minimax_tiers, parse_opencode_go_tiers, parse_zhipu_token_tiers,
         query_command_code_at, query_zhipu_at, query_zhipu_team_at, volcengine_canonical_query,
-        volcengine_is_auth_error_code, volcengine_plan, VolcenginePlan, volcengine_region, volcengine_response_error,
-        volcengine_sign, zhipu_outcome_from_body, zhipu_quota_base, CodingPlanOutcome,
-        CodingPlanProvider, CredentialStatus, TIER_FIVE_HOUR, TIER_MONTHLY, TIER_WEEKLY_LIMIT,
+        volcengine_is_auth_error_code, volcengine_plan, volcengine_region,
+        volcengine_response_error, volcengine_sign, zhipu_outcome_from_body, zhipu_quota_base,
+        CodingPlanOutcome, CodingPlanProvider, CredentialStatus, VolcenginePlan, TIER_FIVE_HOUR,
+        TIER_MONTHLY, TIER_WEEKLY_LIMIT,
     };
     use super::{kimi_quota_base, query_kimi_at};
     use serde_json::json;

@@ -415,8 +415,15 @@ export function OpenCodeFormFields({
   };
   const hasModel = (key: string) =>
     Object.prototype.hasOwnProperty.call(modelsRef.current, key);
-  const pending = [...drafts.keys()].some((id) =>
-    Object.prototype.hasOwnProperty.call(models, id),
+  const invalidId = (key: string, text: string) =>
+    !text.trim() ||
+    (text.trim() !== key &&
+      Object.prototype.hasOwnProperty.call(models, text.trim()));
+  // Valid drafts can be committed by the input's blur handler when the user
+  // clicks Save. Only invalid drafts should block submission.
+  const pending = [...drafts].some(
+    ([id, text]) =>
+      Object.prototype.hasOwnProperty.call(models, id) && invalidId(id, text),
   );
   useEffect(() => {
     onModelIdPendingChange?.(pending);
@@ -425,10 +432,6 @@ export function OpenCodeFormFields({
     () => () => onModelIdPendingChange?.(false),
     [onModelIdPendingChange],
   );
-  const invalidId = (key: string, text: string) =>
-    !text.trim() ||
-    (text.trim() !== key &&
-      Object.prototype.hasOwnProperty.call(models, text.trim()));
   // Remove a model entry
   const handleRemoveModel = (key: string) => {
     const newModels = { ...modelsRef.current };

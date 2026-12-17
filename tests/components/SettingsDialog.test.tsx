@@ -251,8 +251,10 @@ describe("SettingsPage", () => {
     settingsMock.updateSettings.mockClear();
     reject(new Error("older save failed"));
     await waitFor(() =>
-      expect(toastErrorMock).toHaveBeenCalledWith("settings.saveFailedGeneric"),
+      expect(settingsMock.autoSaveSettings).toHaveBeenCalledTimes(2),
     );
+    // The hook owns autosave error reporting; the page must not show a duplicate toast.
+    expect(toastErrorMock).not.toHaveBeenCalled();
     expect(settingsMock.updateSettings).not.toHaveBeenCalledWith(
       expect.objectContaining({ minimizeToTrayOnClose: expect.any(Boolean) }),
     );
@@ -270,7 +272,8 @@ describe("SettingsPage", () => {
         minimizeToTrayOnClose: true,
       }),
     );
-    expect(toastErrorMock).toHaveBeenCalledWith("settings.saveFailedGeneric");
+    // The hook owns autosave error reporting; the page must not show a duplicate toast.
+    expect(toastErrorMock).not.toHaveBeenCalled();
   });
   it("wires import, export and sync into the data section", () => {
     renderSettingsPage({ section: "data" });
