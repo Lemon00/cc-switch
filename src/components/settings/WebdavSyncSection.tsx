@@ -43,7 +43,7 @@ import {
   UploadCloud,
 } from "lucide-react";
 import type { ReactNode } from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 // ─── WebDAV service presets ─────────────────────────────────
 interface WebDavPreset {
@@ -244,6 +244,9 @@ export function WebdavSyncSection({
   onAutoSave,
 }: WebdavSyncSectionProps) {
   const { t } = useTranslation();
+  const syncTypeLabelId = useId();
+  const webdavPresetLabelId = useId();
+  const s3PresetLabelId = useId();
   const queryClient = useQueryClient();
   const [actionState, setActionState] = useState<ActionState>("idle");
   const [dirty, setDirty] = useState(false);
@@ -1014,15 +1017,21 @@ export function WebdavSyncSection({
 
       {/* ─── Sync type selector ───────────────────────────── */}
       <div className="flex items-center gap-4">
-        <label className="w-40 text-xs font-medium text-fg-1 shrink-0">
+        <span
+          id={syncTypeLabelId}
+          className="w-40 text-xs font-medium text-fg-1 shrink-0"
+        >
           {t("settings.syncType.label")}
-        </label>
+        </span>
         <Select
           value={syncType}
           onValueChange={handleSyncTypeChange}
           disabled={isLoading || isS3Loading}
         >
-          <SelectTrigger className="text-xs flex-1">
+          <SelectTrigger
+            aria-labelledby={syncTypeLabelId}
+            className="text-xs flex-1"
+          >
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -1041,15 +1050,21 @@ export function WebdavSyncSection({
           <div className="space-y-3">
             {/* Service preset selector */}
             <div className="flex items-center gap-4">
-              <label className="w-40 text-xs font-medium text-fg-1 shrink-0">
+              <span
+                id={webdavPresetLabelId}
+                className="w-40 text-xs font-medium text-fg-1 shrink-0"
+              >
                 {t("settings.webdavSync.presets.label")}
-              </label>
+              </span>
               <Select
                 value={presetId}
                 onValueChange={handlePresetChange}
                 disabled={isLoading}
               >
-                <SelectTrigger className="text-xs flex-1">
+                <SelectTrigger
+                  aria-labelledby={webdavPresetLabelId}
+                  className="text-xs flex-1"
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -1282,15 +1297,21 @@ export function WebdavSyncSection({
           <div className="space-y-3">
             {/* S3 preset selector */}
             <div className="flex items-center gap-4">
-              <label className="w-40 text-xs font-medium text-fg-1 shrink-0">
+              <span
+                id={s3PresetLabelId}
+                className="w-40 text-xs font-medium text-fg-1 shrink-0"
+              >
                 {t("settings.s3Sync.presets.label")}
-              </label>
+              </span>
               <Select
                 value={s3Preset}
                 onValueChange={handleS3PresetChange}
                 disabled={isS3Loading}
               >
-                <SelectTrigger className="text-xs flex-1">
+                <SelectTrigger
+                  aria-labelledby={s3PresetLabelId}
+                  className="text-xs flex-1"
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>

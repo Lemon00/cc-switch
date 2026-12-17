@@ -222,6 +222,41 @@ describe("SettingsPage", () => {
     );
     expect(props.onOpenApps).toHaveBeenCalledTimes(1);
   });
+  it("does not roll a newer draft back when the previous save fails", async () => {
+    let reject!: (error: Error) => void;
+    settingsMock.autoSaveSettings.mockImplementationOnce(
+      () =>
+        new Promise((_, fail) => {
+          reject = fail;
+        }),
+    );
+    const view = renderSettingsPage();
+    const toggle = () =>
+      fireEvent.click(
+        screen.getByRole("switch", { name: "settings.minimizeToTray" }),
+      );
+    toggle();
+    settingsMock.settings = {
+      ...settingsMock.settings,
+      minimizeToTrayOnClose: false,
+    };
+    view.rerenderWith({});
+    toggle();
+    await waitFor(() =>
+      expect(settingsMock.autoSaveSettings).toHaveBeenCalledTimes(2),
+    );
+    expect(settingsMock.autoSaveSettings.mock.calls[1][0]).toEqual({
+      minimizeToTrayOnClose: true,
+    });
+    settingsMock.updateSettings.mockClear();
+    reject(new Error("older save failed"));
+    await waitFor(() =>
+      expect(toastErrorMock).toHaveBeenCalledWith("settings.saveFailedGeneric"),
+    );
+    expect(settingsMock.updateSettings).not.toHaveBeenCalledWith(
+      expect.objectContaining({ minimizeToTrayOnClose: expect.any(Boolean) }),
+    );
+  });
   it("rolls a failed autosave back and reports it", async () => {
     settingsMock = createSettingsMock({
       autoSaveSettings: vi.fn().mockRejectedValue(new Error("disk full")),

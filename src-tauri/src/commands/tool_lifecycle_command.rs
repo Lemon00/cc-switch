@@ -460,6 +460,46 @@ pub(super) fn is_brew_managed_path(real: &str) -> bool {
     brew_formula_from_path(real).is_some() || brew_cask_from_path(real).is_some()
 }
 
+/// 从 scoop `.shim` 的内容解析它所属的 scoop app 名。纯字符串、不碰 fs，全平台可单测。
+///
+/// scoop 只给 exe 目标写 `<shims>/<name>.shim`（`lib/core.ps1` 的 `shim` 函数），内容
+/// 是一行 `path = "<真身>"`（可能带 UTF-8 BOM / CRLF：旧版本 scoop 用 `Set-Content` 写会
+/// 带 BOM），真身形如 `<scoop_root>/apps/<app>/current/<exe>`。`current` 是指向版本目录
+/// 的 junction，所以 app 名只能取 `apps` 的下一段，**不能拿命令名猜**——实测
+/// claude→claude-code、omp→oh-my-pi、pi→pi-coding-agent、opencode→opencode2（#9789）。
+///
+/// 只认 `<app>` 后紧跟 `current` 的窗口，并从后往前找：scoop 根目录自己也可能叫 `apps`
+/// （`D:\apps\Scoop\apps\<app>\current\...`）。认不出（npm 全局包的 `<name>.cmd` 没有
+/// `.shim`、`scoop shim add` 的自建 shim、`NO_JUNCTION` 下指向版本目录）就返回 None，
+/// 调用方保持既有判定，不猜、不回 npm。
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn scoop_app_from_shim_text(text: &str) -> Option<String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let target = text.lines().find_map(|line| {
+        Some(
+            line.trim()
+                .strip_prefix("path")?
+                .trim_start()
+                .strip_prefix('=')?
+                .trim()
+                .trim_matches('"')
+                .to_owned(),
+        )
+    })?;
+    let segments: Vec<&str> = target
+        .split(['\\', '/'])
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    segments
+        .windows(3)
+        .rev()
+        .find(|window| {
+            window[0].eq_ignore_ascii_case("apps") && window[2].eq_ignore_ascii_case("current")
+        })
+        .map(|window| window[1].to_owned())
+        .filter(|app| !app.is_empty())
+}
+
 /// Quote shell metacharacters in paths and package names while keeping simple words readable.
 #[cfg(any(not(target_os = "windows"), test))]
 fn quote_shell_word(value: &str) -> String {
@@ -581,6 +621,29 @@ pub(super) fn sibling_bin_with_ext(
         }
     }
     None
+}
+
+/// `bin_path` 是不是一个 scoop shim：scoop 只给 exe 目标写 `<shims>/<name>.shim`，
+/// 读它解析出 app 名。`.shim` 缺失（npm 全局包的 `.cmd`、scoop 自带 node 里的
+/// `apps/nodejs24/current/bin/*`）或解析不出 `apps/<app>/current` 就返回 None，让上层
+/// 保持既有的 npm / unmanaged 判定（#7650 不倒退）。
+#[cfg(target_os = "windows")]
+pub(super) fn scoop_shim_app(bin_path: &str) -> Option<String> {
+    let stem = std::path::Path::new(bin_path)
+        .file_stem()?
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let shim = sibling_bin_with_ext(bin_path, &stem, &["shim"])?;
+    scoop_app_from_shim_text(&std::fs::read_to_string(shim).ok()?)
+}
+
+/// scoop 渠道的升级命令：`<shims>/scoop.cmd update <app>`。用绝对路径而非裸 `scoop`——
+/// GUI 进程的 PATH 由 SCM / explorer 给，不保证含 scoop shims。`scoop.cmd` 不在（自定义
+/// root 没装 scoop 本体等）时返回 None，由上层给出 unmanaged 提示，绝不回 npm。
+#[cfg(target_os = "windows")]
+pub(super) fn scoop_update_command(bin_path: &str, app: &str) -> Option<String> {
+    let scoop = sibling_bin_with_ext(bin_path, "scoop", &["cmd", "exe"])?;
+    Some(format!("{} update {app}", win_quote_path_for_batch(&scoop)))
 }
 
 /// 返回 `<bin_path 同目录>/<exe>` 的绝对路径。bin_path 是命令行命中的入口
@@ -834,6 +897,11 @@ pub(super) fn anchored_command_from_paths(
 
 #[cfg(target_os = "windows")]
 fn package_manager_anchored_command_from_paths(tool: &str, bin_path: &str) -> Option<String> {
+    // kimi 旧版本的 `kimi_legacy_update_command` 绕过 `anchored_command_from_paths` 直接
+    // 调本函数，所以 scoop 分支在这里也要认一次（上层已短路，重复调用只是两次 is_file）。
+    if let Some(app) = scoop_shim_app(bin_path) {
+        return scoop_update_command(bin_path, &app);
+    }
     let NpmPackage {
         name: pkg,
         install_args,
@@ -872,6 +940,13 @@ pub(super) fn anchored_command_from_paths(
     bin_path: &str,
     real_target: &str,
 ) -> Option<String> {
+    // ① Scoop 拥有该安装时优先级最高（#9789）：`<shims>/<name>.exe` + 同名 `.shim` 说明它
+    //    是 scoop app，只跑 `scoop update <app>`。既不让工具自更新（claude / omp 的
+    //    `update` 本质是 npm i -g），也不落到 sibling npm 另装一份（#7650）。
+    //    `.shim` 认出来但 `scoop.cmd` 不在 → None → 上层走 Unmanaged 提示，仍不回 npm。
+    if let Some(app) = scoop_shim_app(bin_path) {
+        return scoop_update_command(bin_path, &app);
+    }
     // Antigravity 原生二进制自升级（Homebrew cask 也标了 auto_updates，`brew upgrade` 默认跳过它）。
     if tool == "agy" {
         return anchored_official_update_command(tool, bin_path);

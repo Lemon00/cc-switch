@@ -26,7 +26,7 @@ import { useDarkMode } from "@/hooks/useDarkMode";
 import { providersApi, type AppId, type AuthCenterTarget } from "@/lib/api";
 import type { ProviderEditorInactiveField } from "@/lib/api/providers";
 import { resolveManagedAccountId } from "@/lib/authBinding";
-import { isMac } from "@/lib/platform";
+import { isLinux, isWindows } from "@/lib/platform";
 import { useAppMode } from "@/lib/query/proxy";
 import {
   buildLocalProxyRequestOverrides,
@@ -77,6 +77,13 @@ import {
 } from "react";
 import { useForm, useWatch, type Control } from "react-hook-form";
 import { useTranslation } from "react-i18next";
+import {
+  AgyGatewayFields,
+  agyGatewayFromSettings,
+  agyGatewayToSettings,
+  agyGatewayIssue,
+  AGY_MODEL_ISSUE_KEYS,
+} from "./AgyGatewayFields";
 import { AgyFormFields } from "./AgyFormFields";
 import { AgyAccountSelect } from "./AgyOAuthSection";
 import { BasicFormFields } from "./BasicFormFields";
@@ -880,26 +887,34 @@ function ProviderFormFull({
     initialData: usesAgyForm(appId) ? initialData : undefined,
     preferConfigModel: appId === "agy",
   });
-  const projectAgyDraft = useCallback(
-    (
-      env: Record<string, unknown>,
-      config: Record<string, unknown>,
-      category?: string,
-    ) =>
-      projectDraft({ env, config }, category, (shown) =>
-        resetAgyConfig(asRecord(shown.env), asRecord(shown.config)),
-      ),
-    [projectDraft, resetAgyConfig],
+  const [agyGateway, setAgyGateway] = useState(() =>
+    agyGatewayFromSettings(initialData?.settingsConfig),
   );
-  // resetAgyConfig 随编辑内容变，不能放进下面的依赖，否则每次编辑都会重新投影、冲掉
-  // 输入；只在打开和切回「自定义」时投影。
+  // 没有 live 底时后端不能计算全局改动，不展示一个改了也不会保存的空编辑框。
+  const [agyLiveConfig, setAgyLiveConfig] = useState<string | null>(() => {
+    const live = initialData?.settingsConfig?.liveConfig;
+    return live == null ? null : JSON.stringify(live, null, 2);
+  });
+  const projectAgyDraft = useCallback(
+    (settings: Record<string, unknown>, category?: string) => {
+      setAgyLiveConfig(null);
+      projectDraft(settings, category, (shown) => {
+        // 后端只投影 liveConfig。env 和 config 可能已被用户编辑，不能再重置。
+        if (shown.liveConfig != null) {
+          setAgyLiveConfig(JSON.stringify(shown.liveConfig, null, 2));
+        }
+      });
+    },
+    [projectDraft],
+  );
+  // 只在打开时读取初始草稿，后续由预设切换发起，避免切回自定义时读两次。
   const projectAgyDraftRef = useRef(projectAgyDraft);
   projectAgyDraftRef.current = projectAgyDraft;
   useEffect(() => {
-    if (usesAgyForm(appId) && !initialData && selectedPresetId === "custom") {
-      projectAgyDraftRef.current({}, {});
+    if (usesAgyForm(appId) && !initialData) {
+      projectAgyDraftRef.current({ env: {}, config: {} });
     }
-  }, [appId, initialData, selectedPresetId]);
+  }, [appId, initialData]);
   const updateAgyEnvField = useCallback(
     (
       key: "GEMINI_API_KEY" | "GOOGLE_GEMINI_BASE_URL" | "GEMINI_MODEL",
@@ -928,10 +943,7 @@ function ProviderFormFull({
   const handleAgyBaseUrlChange = useCallback(
     (url: string) => {
       originalHandleAgyBaseUrlChange(url);
-      updateAgyEnvField(
-        "GOOGLE_GEMINI_BASE_URL",
-        url.trim().replace(/\/+$/, ""),
-      );
+      updateAgyEnvField("GOOGLE_GEMINI_BASE_URL", url);
     },
     [originalHandleAgyBaseUrlChange, updateAgyEnvField],
   );
@@ -961,6 +973,7 @@ function ProviderFormFull({
     queryFn: () => providersApi.getOpenCodeLiveProviderIds(),
     enabled: appId === "opencode" && !isAnyOmoCategory,
   });
+  const [modelIdPending, setModelIdPending] = useState(false);
   const opencodeForm = useOpencodeFormState({
     initialData,
     appId,
@@ -1049,7 +1062,42 @@ function ProviderFormFull({
   ]);
   const shouldApplyLocalProxyRequestOverrides =
     (appId === "claude" || appId === "codex") && category !== "official";
+  const parseAgySettings = () => {
+    if (category !== "official") {
+      const issue = agyGatewayIssue(agyGateway);
+      if (issue) {
+        toast.error(`${issue.model}: ${t(AGY_MODEL_ISSUE_KEYS[issue.issue])}`);
+        return null;
+      }
+    }
+    const parseObject = (text: string) => {
+      const parsed: unknown = JSON.parse(text.trim() || "{}");
+      if (!parsed || Array.isArray(parsed) || typeof parsed !== "object")
+        throw new Error();
+      return parsed;
+    };
+    let config;
+    try {
+      config = parseObject(agyConfig);
+    } catch {
+      toast.error(t("provider.form.agy.invalidSettingsConfig"));
+      return null;
+    }
+    try {
+      return agyLiveConfig === null
+        ? { config }
+        : { config, liveConfig: parseObject(agyLiveConfig) };
+    } catch {
+      toast.error(t("provider.form.agy.invalidGlobalConfig"));
+      return null;
+    }
+  };
   const handleSubmit = async (values: ProviderFormData) => {
+    if (modelIdPending) {
+      toast.error(t("opencode.invalidModelId"));
+      return;
+    }
+    if (usesAgyForm(appId) && !parseAgySettings()) return;
     const overridesResult = shouldApplyLocalProxyRequestOverrides
       ? buildLocalProxyRequestOverrides(
           localProxyHeadersOverride,
@@ -1379,17 +1427,14 @@ function ProviderFormFull({
         settingsConfig = values.settingsConfig.trim();
       }
     } else if (usesAgyForm(appId)) {
-      try {
-        const envObj = envStringToObj(agyEnv);
-        const configObj = agyConfig.trim() ? JSON.parse(agyConfig) : {};
-        const combined = {
-          env: envObj,
-          config: configObj,
-        };
-        settingsConfig = JSON.stringify(combined);
-      } catch (err) {
-        settingsConfig = values.settingsConfig.trim();
-      }
+      const settings = parseAgySettings();
+      if (!settings) return;
+      settingsConfig = JSON.stringify({
+        ...asRecord(initialData?.settingsConfig),
+        env: envStringToObj(agyEnv),
+        gateway: agyGatewayToSettings(agyGateway),
+        ...settings,
+      });
     } else if (
       appId === "opencode" &&
       (category === "omo" || category === "omo-slim")
@@ -1722,8 +1767,9 @@ function ProviderFormFull({
         projectCodexDraft(template.auth, template.config);
       }
       if (usesAgyForm(appId)) {
+        setAgyGateway(agyGatewayFromSettings({}));
         resetAgyConfig({}, {});
-        projectAgyDraft({}, {});
+        projectAgyDraft({ env: {}, config: {} });
       }
       if (appId === "opencode") {
         opencodeForm.resetOpencodeState();
@@ -1767,6 +1813,7 @@ function ProviderFormFull({
     }
     if (usesAgyForm(appId)) {
       const preset = entry.preset as AgyProviderPreset;
+      setAgyGateway(agyGatewayFromSettings(preset.settingsConfig));
       const env = (preset.settingsConfig as any)?.env ?? {};
       const config = (preset.settingsConfig as any)?.config ?? {};
       resetAgyConfig(env, config);
@@ -1777,7 +1824,7 @@ function ProviderFormFull({
         icon: preset.icon ?? "",
         iconColor: preset.iconColor ?? "",
       });
-      projectAgyDraft(env, config, preset.category);
+      projectAgyDraft(asRecord(preset.settingsConfig), preset.category);
       return;
     }
     if (appId === "opencode") {
@@ -2119,23 +2166,34 @@ function ProviderFormFull({
               onCustomEndpointsChange={setDraftCustomEndpoints}
               autoSelect={endpointAutoSelect}
               onAutoSelectChange={setEndpointAutoSelect}
-              shouldShowModelField={true}
+              shouldShowModelField={category === "official"}
               model={agyModel}
               onModelChange={handleAgyModelChange}
               speedTestEndpoints={speedTestEndpoints}
             />
           )}
 
-          {/* 切号只实现了 macOS；别的平台上不显示，卡上已有的绑定原样保留 */}
-          {appId === "agy" && category === "official" && isMac() && (
-            <AgyAccountSelect
-              value={selectedAgyAccountId}
-              onChange={setSelectedAgyAccountId}
+          {appId === "agy" && category !== "official" && (
+            <AgyGatewayFields
+              value={agyGateway}
+              onChange={setAgyGateway}
+              apiKey={agyApiKey}
+              baseUrl={agyBaseUrl}
             />
           )}
+          {appId === "agy" &&
+            category === "official" &&
+            (isWindows() || isLinux()) && (
+              <AgyAccountSelect
+                value={selectedAgyAccountId}
+                onChange={setSelectedAgyAccountId}
+              />
+            )}
 
           {appId === "opencode" && !isAnyOmoCategory && !isNativeOpencode && (
             <OpenCodeFormFields
+              key={selectedPresetId}
+              onModelIdPendingChange={setModelIdPending}
               allowBuiltinDefaults={canKeepExistingOpencodeOverride}
               npm={opencodeForm.opencodeNpm}
               onNpmChange={opencodeForm.handleOpencodeNpmChange}
@@ -2209,6 +2267,20 @@ function ProviderFormFull({
                 configError={agyConfigError}
                 inactiveFields={inactiveFields}
               />
+              {agyLiveConfig !== null && (
+                <>
+                  <Label>
+                    {t("agyConfig.globalSettings", {
+                      defaultValue: "Global settings (config.json)",
+                    })}
+                  </Label>
+                  <JsonEditor
+                    ariaLabel="Antigravity config.json"
+                    value={agyLiveConfig}
+                    onChange={setAgyLiveConfig}
+                  />
+                </>
+              )}
               {settingsConfigErrorField}
             </>
           ) : appId === "opencode" &&
@@ -2306,7 +2378,7 @@ function ProviderFormFull({
         })}
         cancelText={t("common.cancel")}
         onConfirm={async () => {
-          if (isConfirmSubmitting) return;
+          if (isConfirmSubmitting || modelIdPending) return;
           const values = pendingFormValues;
           const overridesResult = pendingLocalProxyRequestOverridesResult;
           if (!values || !overridesResult) {

@@ -239,12 +239,7 @@ pub fn preview(
                 provider_id.as_deref()
             }
         }
-        ConfigurationAction::Provider { provider_id, .. } => {
-            if app == &AppType::Agy {
-                return Err("Antigravity 供应商仅用于独立终端启动，不支持全局应用".into());
-            }
-            Some(provider_id.as_str())
-        }
+        ConfigurationAction::Provider { provider_id, .. } => Some(provider_id.as_str()),
         ConfigurationAction::Recover { .. } => {
             if pending.is_none() {
                 return Err("没有待恢复的配置操作".into());
@@ -327,7 +322,10 @@ pub fn preview(
             ("dsh_models", "模型列表与默认模型"),
         ],
         AppType::OpenCode => vec![("opencode_provider", "provider 中的目标供应商条目")],
-        AppType::Agy => vec![],
+        AppType::Agy => vec![
+            ("agy_gateway", "gateway（地址、协议、鉴权与请求头）和 caCertPath"),
+            ("agy_models", "models（模型列表、默认模型与思考档位）"),
+        ],
     }
     .into_iter()
     .map(|(key, text)| ReportText::message(format!("field.{key}"), text))

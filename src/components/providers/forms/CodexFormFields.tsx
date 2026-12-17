@@ -48,6 +48,7 @@ import type {
   CodexApiFormat,
   CodexCatalogModel,
   CodexChatReasoning,
+  CodexChatThinkingParam,
   PromptCacheRoutingMode,
   ProviderCategory,
 } from "@/types";
@@ -96,7 +97,10 @@ import {
   FetchedModelPicker,
   type FetchedModelSelection,
 } from "./FetchedModelPicker";
-import { normalizeEnabledCodexChatEffortParam } from "./helpers/codexChatReasoning";
+import {
+  normalizeEnabledCodexChatEffortParam,
+  resolveCodexChatThinking,
+} from "./helpers/codexChatReasoning";
 import { LocalProxyRequestOverridesField } from "./LocalProxyRequestOverridesField";
 import {
   fillCodexCatalogModel,
@@ -159,8 +163,9 @@ interface CodexFormFieldsProps {
   onSubagentModelChange?: (model: string) => void;
   subagentReasoningEffort?: string;
   onSubagentReasoningEffortChange?: (effort: string) => void;
-  // Sub-agent concurrency limit (config.toml `[agents] max_threads`): a Codex-wide
-  // setting saved into live, shown wherever the config.toml editor is (classic layout).
+  // Sub-agent concurrency limit (config.toml `[agents] max_concurrent_threads_per_session`,
+  // legacy alias `max_threads`): a Codex-wide setting saved into live, shown wherever
+  // the config.toml editor is (classic layout).
   agentMaxThreads?: string;
   multiAgentV2Total?: number;
   onAgentMaxThreadsChange?: (value: string) => void;
@@ -227,11 +232,24 @@ function createCatalogRow(seed?: Partial<CodexCatalogModel>): CodexCatalogRow {
     ...(seed?.reasoningLevels && seed.reasoningLevels.length > 0
       ? { reasoningLevels: seed.reasoningLevels }
       : {}),
+    ...(seed?.toolMode ? { toolMode: seed.toolMode } : {}),
     ...(seed?.defaultReasoningLevel
       ? { defaultReasoningLevel: seed.defaultReasoningLevel }
       : {}),
   };
 }
+// 行换了模型 ID：上一个模型的图片输入声明（界面上看不到也改不了）不再算数。去掉后由后端
+// 按纯文本注册表判断，认不出的按支持图片处理；从拉取列表选的模型随后还会按查到的资料补。
+// 留着的话，glm-5.3 行改成 glm-5.3-flash 会沿用 ["text"]，Codex 就拦下图片（#7688）。
+function withCatalogRowModel<T extends CodexCatalogModel>(
+  row: T,
+  model: string,
+): T {
+  if (model.trim() === row.model.trim()) return { ...row, model };
+  const { inputModalities: _previousModel, ...rest } = row;
+  return { ...rest, model } as T;
+}
+
 // 有模型列表时第一行就是默认模型（`model`）。旧数据里默认模型可以是列表的任意一行，
 // 这样的行挪到最前面显示；不在列表里时不动。
 function withDefaultModelFirst<T extends CodexCatalogModel>(
@@ -346,6 +364,7 @@ function catalogRowsMatchModels(
         JSON.stringify(incoming.inputModalities ?? []) &&
       JSON.stringify(row.reasoningLevels ?? []) ===
         JSON.stringify(incoming.reasoningLevels ?? []) &&
+      row.toolMode === incoming.toolMode &&
       (row.defaultReasoningLevel ?? "") ===
         (incoming.defaultReasoningLevel ?? "")
     );
@@ -537,7 +556,12 @@ function ReasoningLevelsEditor({
                 )
               }
             >
-              <SelectTrigger className="mt-1 h-8 w-full">
+              <SelectTrigger
+                className="mt-1 h-8 w-full"
+                aria-label={t("codexConfig.defaultReasoningLevelLabel", {
+                  defaultValue: "Default level",
+                })}
+              >
                 <SelectValue
                   placeholder={t(
                     "codexConfig.defaultReasoningLevelPlaceholder",
@@ -668,8 +692,8 @@ export function CodexFormFields({
   const canEditCatalog = Boolean(onCatalogModelsChange);
   const firstRowIsDefault = canEditCatalog && category !== "official";
   const canEditReasoning = Boolean(onCodexChatReasoningChange);
-  // #8970: 思考模式开关只反映显式 supportsThinking，不再由 supportsEffort 派生。
-  const supportsThinking = codexChatReasoning.supportsThinking === true;
+  const { supportsThinking, thinkingParam } =
+    resolveCodexChatThinking(codexChatReasoning);
   const supportsEffort = codexChatReasoning.supportsEffort === true;
   // 高级区在有任何可见配置时自动展开（仅折叠→展开，不会自动折叠）：自定义 UA /
   // 请求覆盖 / 非默认的上游格式 / 已配置思考能力。模型列表在高级区外面，不算。
@@ -751,31 +775,36 @@ export function CodexFormFields({
       onCodexChatReasoningChange({
         ...codexChatReasoning,
         supportsThinking: checked,
-        thinkingParam: checked
-          ? codexChatReasoning.thinkingParam &&
-            codexChatReasoning.thinkingParam !== "none"
-            ? codexChatReasoning.thinkingParam
-            : "thinking"
-          : "none",
+        thinkingParam:
+          checked && thinkingParam === "none" ? "thinking" : thinkingParam,
       });
     },
-    [codexChatReasoning, onCodexChatReasoningChange],
+    [codexChatReasoning, thinkingParam, onCodexChatReasoningChange],
   );
   const handleReasoningEffortChange = useCallback(
     (checked: boolean) => {
       if (!onCodexChatReasoningChange) return;
       onCodexChatReasoningChange({
         ...codexChatReasoning,
+        // Materialize the current state before changing effort, so only legacy
+        // missing values inherit effort; newly enabled effort stays independent.
+        supportsThinking,
+        thinkingParam:
+          supportsThinking || codexChatReasoning.thinkingParam !== undefined
+            ? thinkingParam
+            : "none",
         supportsEffort: checked,
-        ...(checked && codexChatReasoning.supportsThinking !== true
-          ? { supportsThinking: false, thinkingParam: "none" as const }
-          : {}),
         effortParam: checked
           ? normalizeEnabledCodexChatEffortParam(codexChatReasoning.effortParam)
           : "none",
       });
     },
-    [codexChatReasoning, onCodexChatReasoningChange],
+    [
+      codexChatReasoning,
+      supportsThinking,
+      thinkingParam,
+      onCodexChatReasoningChange,
+    ],
   );
   const receiveFetchedModels = useCallback((models: FetchedModel[]) => {
     setFetchedModels(models);
@@ -942,7 +971,16 @@ export function CodexFormFields({
         onModelChange?.(patch.model);
       }
       setCatalogRows((current) =>
-        current.map((row, i) => (i === index ? { ...row, ...patch } : row)),
+        current.map((row, i) =>
+          i === index
+            ? {
+                ...(patch.model === undefined
+                  ? row
+                  : withCatalogRowModel(row, patch.model)),
+                ...patch,
+              }
+            : row,
+        ),
       );
     },
     [linkedDefaultIndex, onModelChange],
@@ -957,8 +995,7 @@ export function CodexFormFields({
         rows.map((row) =>
           row.rowId === rowId
             ? {
-                ...row,
-                model: modelId,
+                ...withCatalogRowModel(row, modelId),
                 displayName: row.displayName?.trim()
                   ? row.displayName
                   : modelId,
@@ -1075,10 +1112,18 @@ export function CodexFormFields({
     return suggestions;
   }, [catalogRows, fetchedModels, t]);
   // 填了映射时才提示"默认模型不在映射中"（无映射的供应商本来就直接请求任意模型名）
+  const firstCatalogModel = useMemo(
+    () => catalogRows.map((row) => row.model.trim()).find(Boolean) ?? "",
+    [catalogRows],
+  );
   const isDefaultModelOutsideCatalog =
     catalogRows.length > 0 &&
     !!trimmedDefaultModel &&
     !catalogRows.some((row) => row.model.trim() === trimmedDefaultModel);
+  const handleUseFirstCatalogModel = useCallback(() => {
+    if (!firstCatalogModel) return;
+    onModelChange?.(firstCatalogModel);
+  }, [firstCatalogModel, onModelChange]);
   const handleAddDefaultModelToCatalog = useCallback(() => {
     if (!onCatalogModelsChange || !trimmedDefaultModel) return;
     const row = createCatalogRow({
@@ -1365,7 +1410,11 @@ export function CodexFormFields({
             onPromptCacheRoutingChange(value as PromptCacheRoutingMode)
           }
         >
-          <SelectTrigger>
+          <SelectTrigger
+            aria-label={t("codexConfig.promptCacheRoutingLabel", {
+              defaultValue: "提示词缓存路由",
+            })}
+          >
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -1401,7 +1450,7 @@ export function CodexFormFields({
           }),
           t("codexConfig.reasoningModeHint", {
             defaultValue:
-              "上游 Chat 接口能开关 thinking 时打开，Kimi、GLM、Qwen 等通常属于这一类。",
+              "允许发送开关思考的请求字段。关闭时不发送该字段，并记住上次选择；不影响思考等级。",
           }),
         )}
         <Switch
@@ -1412,6 +1461,52 @@ export function CodexFormFields({
           })}
         />
       </div>
+
+      {supportsThinking || supportsEffort ? (
+        <div className="space-y-2">
+          {labelWithHelp(
+            t("codexConfig.thinkingParamLabel", {
+              defaultValue: "思考开关字段",
+            }),
+            t("codexConfig.thinkingParamHint", {
+              defaultValue:
+                "按上游接口选择字段。仅支持 reasoning_effort 时选「不发送」；选择具体字段会开启思考模式，不影响思考等级。",
+            }),
+          )}
+          <Select
+            value={supportsThinking ? thinkingParam : "none"}
+            onValueChange={(value) =>
+              onCodexChatReasoningChange?.({
+                ...codexChatReasoning,
+                supportsThinking: value !== "none",
+                // Selecting none disables sending without losing the last dialect.
+                thinkingParam:
+                  value === "none"
+                    ? thinkingParam
+                    : (value as CodexChatThinkingParam),
+              })
+            }
+          >
+            <SelectTrigger
+              aria-label={t("codexConfig.thinkingParamLabel", {
+                defaultValue: "思考开关字段",
+              })}
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="thinking">thinking</SelectItem>
+              <SelectItem value="enable_thinking">enable_thinking</SelectItem>
+              <SelectItem value="reasoning_split">reasoning_split</SelectItem>
+              <SelectItem value="none">
+                {t("codexConfig.thinkingParamNone", {
+                  defaultValue: "不发送",
+                })}
+              </SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+      ) : null}
 
       <div className="flex items-center justify-between gap-4 border-t border-border pt-3">
         {labelWithHelp(
@@ -1596,6 +1691,40 @@ export function CodexFormFields({
                       <Trash2 className="h-4 w-4" />
                     </Button>
                   </HoverTip>
+                  {apiFormat === "openai_responses" && (
+                    <label className="col-span-full flex items-center gap-2 text-xs text-fg-2">
+                      {t("codexConfig.toolMode", { defaultValue: "Tool mode" })}
+                      <select
+                        className="rounded border border-border bg-background p-1"
+                        aria-label={t("codexConfig.toolMode", {
+                          defaultValue: "Tool mode",
+                        })}
+                        value={row.toolMode ?? "default"}
+                        onChange={(e) =>
+                          handleUpdateCatalogRow(index, {
+                            toolMode:
+                              e.target.value === "default"
+                                ? undefined
+                                : (e.target.value as
+                                    | "direct"
+                                    | "code_mode_only"),
+                          })
+                        }
+                      >
+                        <option value="default">
+                          {t("common.default", { defaultValue: "Default" })}
+                        </option>
+                        <option value="direct">Direct</option>
+                        <option value="code_mode_only">Code Mode</option>
+                      </select>
+                      <span>
+                        {t("codexConfig.toolModeHint", {
+                          defaultValue:
+                            "Code Mode requires upstream support for custom tools.",
+                        })}
+                      </span>
+                    </label>
+                  )}
                   <GptContextWindowHint
                     modelId={row.model}
                     contextWindow={row.contextWindow}
@@ -1714,7 +1843,7 @@ export function CodexFormFields({
       )}
     </>
   );
-  // 默认模型（`model`）不在列表里：没有哪一行是默认，提示并给出加入列表（排第一行）。
+  // 默认模型（`model`）不在列表里：没有哪一行是默认，提示并给出加入列表（排第一行）或改用列表第一项。
   const defaultModelNotInListNotice = isDefaultModelOutsideCatalog && (
     <p className="flex flex-wrap items-center gap-x-2 text-xs leading-relaxed text-fg-2">
       {t("codexConfig.defaultModelNotInList", {
@@ -1733,6 +1862,19 @@ export function CodexFormFields({
           defaultValue: "加入列表",
         })}
       </Button>
+      {onModelChange && firstCatalogModel && (
+        <Button
+          type="button"
+          variant="link"
+          size="sm"
+          className="h-auto p-0 text-xs"
+          onClick={handleUseFirstCatalogModel}
+        >
+          {t("codexConfig.useFirstCatalogModel", {
+            defaultValue: "改用列表第一项",
+          })}
+        </Button>
+      )}
     </p>
   );
   // 子代理推理强度下拉：第一项是不写这个键；值不在已知档位里时原样列出，
@@ -2067,7 +2209,7 @@ export function CodexFormFields({
         </div>
       )}
 
-      {/* 子代理并发上限 —— config.toml 的 [agents] max_threads，Codex 的全局设置（官方供应商也显示），
+      {/* 子代理并发上限 —— config.toml 的 [agents] max_concurrent_threads_per_session（兼容旧名 max_threads），Codex 的全局设置（官方供应商也显示），
                           保存时写进 live。留空删键，回到 Codex 默认值。 */}
       {onAgentMaxThreadsChange && (
         <div className="space-y-1.5">

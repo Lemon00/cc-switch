@@ -168,7 +168,7 @@ export function useAgyConfigState({
   // 处理 Agy Base URL 变化
   const handleAgyBaseUrlChange = useCallback(
     (url: string) => {
-      const sanitized = url.trim().replace(/\/+$/, "");
+      const sanitized = url;
       setAgyBaseUrl(sanitized);
       const envObj = envStringToObj(agyEnv);
       envObj.GOOGLE_GEMINI_BASE_URL = sanitized;

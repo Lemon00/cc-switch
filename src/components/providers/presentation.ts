@@ -88,11 +88,18 @@ export interface ProviderSection {
     presentation: CardPresentation;
   }[];
 }
-/** 走路由时不能用的官方订阅（Codex 官方账号可以，靠客户端自己的登录）。 */
+function agyCustomCa(app: AppId, provider: Provider): boolean {
+  const settings = provider.settingsConfig as {
+    gateway?: { caCertPath?: unknown };
+  };
+  const path = settings?.gateway?.caCertPath;
+  return app === "agy" && typeof path === "string" && path.trim() !== "";
+}
 export function blockedFromRouting(app: AppId, provider: Provider): boolean {
   return (
-    isOfficialAccount(app, provider) &&
-    !supportsOfficialProxyTakeover(app, provider)
+    (app === "agy" && !supportsFailover(app, provider)) ||
+    (isOfficialAccount(app, provider) &&
+      !supportsOfficialProxyTakeover(app, provider))
   );
 }
 /**
@@ -234,6 +241,25 @@ function buildSwitchSectionsByView(input: SwitchModeInput): ProviderSection[] {
     return chips;
   };
   const officialOnly = (p: Provider) => (official(p) ? [chip.official()] : []);
+  const agyBlocked = (provider: Provider): CardChip | undefined => {
+    if (app !== "agy" || official(provider)) return;
+    if (agyCustomCa(app, provider)) {
+      return {
+        key: "customCa",
+        label: "CA",
+        tone: "outline",
+        title: t("providerCard.reason.agyCa"),
+      };
+    }
+    if (!supportsFailover(app, provider)) {
+      return {
+        key: "invalidGateway",
+        label: t("providerCard.chip.invalidGateway"),
+        tone: "outline",
+        title: t("providerCard.reason.invalidGateway"),
+      };
+    }
+  };
   const blocked = (p: Provider, label: string, reason: string) => ({
     provider: p,
     presentation: {
@@ -244,7 +270,7 @@ function buildSwitchSectionsByView(input: SwitchModeInput): ProviderSection[] {
           key: "blocked",
           label,
           onClick: () => undefined,
-          disabledReason: reason,
+          disabledReason: agyBlocked(p)?.title ?? reason,
         },
       ],
     } satisfies CardPresentation,
@@ -455,7 +481,9 @@ function buildSwitchSectionsByView(input: SwitchModeInput): ProviderSection[] {
             return {
               provider: p,
               presentation: {
-                chips: [{ ...chip.official(), title: noRoute }],
+                chips: [
+                  agyBlocked(p) ?? { ...chip.official(), title: noRoute },
+                ],
                 dim: true,
                 buttons: [],
               } satisfies CardPresentation,
@@ -632,10 +660,6 @@ export interface LaunchInput {
   providers: Provider[];
   openTerminal: (provider: Provider) => void;
 }
-/**
- * Antigravity：第三方 Key 只能经环境变量交给 CC Switch 打开的那个 agy，管不到用户自己敲的
- * `agy`，所以没有「启用 / 使用中」，每张卡的主操作就是「打开终端」，哪张都能删。
- */
 export function buildLaunchSections(input: LaunchInput): ProviderSection[] {
   const { app, t, providers, openTerminal } = input;
   return [

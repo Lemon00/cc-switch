@@ -1,6 +1,7 @@
 import { renderHook, act } from "@testing-library/react";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { useSettings } from "@/hooks/useSettings";
+import { settingsApi } from "@/lib/api";
 import type { Settings } from "@/types";
 const mutateAsyncMock = vi.fn();
 const useSettingsQueryMock = vi.fn();
@@ -122,7 +123,74 @@ const createMetadataMock = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 describe("useSettings hook", () => {
+  it("rolls back only auto-launch before a queued manual retry", async () => {
+    serverSettings.launchOnStartup = false;
+    const disk = { ...serverSettings };
+    mutateAsyncMock.mockImplementation(async (patch) =>
+      Object.assign(disk, patch),
+    );
+    vi.mocked(settingsApi.setAutoLaunch)
+      .mockRejectedValueOnce(Error("OS denied"))
+      .mockResolvedValueOnce(true);
+    const { result } = renderHook(() => useSettings());
+    const failed = result.current.autoSaveSettings({
+      launchOnStartup: true,
+      showInTray: false,
+    });
+    const retry = result.current.saveSettings({ launchOnStartup: true });
+    await expect(failed).rejects.toThrow("OS denied");
+    await retry;
+    expect(mutateAsyncMock.mock.calls[1][0]).toEqual({
+      launchOnStartup: false,
+    });
+    expect(settingsApi.setAutoLaunch).toHaveBeenCalledTimes(2);
+    expect(disk.launchOnStartup).toBe(true);
+    expect(disk.showInTray).toBe(false);
+  });
+  it.each([true, false])(
+    "serializes a reverse toggle when the first write succeeds: %s",
+    async (success) => {
+      serverSettings.launchOnStartup = false;
+      serverSettings.skipClaudeOnboarding = false;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const disk = { ...serverSettings };
+      const system: boolean[] = [];
+      vi.mocked(settingsApi.setAutoLaunch).mockImplementation(async (value) => {
+        system.push(value);
+        return true;
+      });
+      mutateAsyncMock
+        .mockImplementationOnce(async (patch) => {
+          await gate;
+          if (!success) throw Error("save failed");
+          Object.assign(disk, patch);
+        })
+        .mockImplementation(async (patch) => Object.assign(disk, patch));
+      const { result } = renderHook(() => useSettings());
+      const toggle = (enabled: boolean) =>
+        result.current.autoSaveSettings({
+          launchOnStartup: enabled,
+          skipClaudeOnboarding: enabled,
+        });
+      const one = toggle(true).catch(() => null);
+      const two = toggle(false);
+      await Promise.resolve();
+      expect(mutateAsyncMock).toHaveBeenCalledTimes(1);
+      release();
+      await Promise.all([one, two]);
+      expect(system).toEqual(success ? [true, false] : []);
+      expect(disk.launchOnStartup).toBe(false);
+      expect(disk.skipClaudeOnboarding).toBe(false);
+      expect(clearClaudeOnboardingSkipMock).toHaveBeenCalledTimes(
+        success ? 1 : 0,
+      );
+    },
+  );
   beforeEach(() => {
+    vi.mocked(settingsApi.setAutoLaunch).mockReset().mockResolvedValue(true);
     mutateAsyncMock.mockReset();
     useSettingsQueryMock.mockReset();
     setAppConfigDirOverrideMock.mockReset();

@@ -17,7 +17,25 @@ import type { QuotaTier, SubscriptionQuota } from "@/types/subscription";
 import type { TFunction } from "i18next";
 import React from "react";
 import { useTranslation } from "react-i18next";
+import { toast } from "@/lib/toast";
 export { countdownStr } from "@/components/quota/quotaRules";
+
+/** Notify the user when a manual AGY refresh returns a cached snapshot because a gateway is active. */
+export function notifyAgyGatewayQuotaHint(t: TFunction, result: unknown): void {
+  void Promise.resolve(result)
+    .then((settled) => {
+      const data = (settled as { data?: SubscriptionQuota } | undefined)?.data;
+      if (data?.tool === "agy" && data.credentialMessage && !data.error) {
+        const label = data.success
+          ? "authCenter.agy.snapshot"
+          : "authCenter.agy.gatewayEmpty";
+        toast.info(`${t(label)} · ${data.credentialMessage}`, {
+          duration: 5000,
+        });
+      }
+    })
+    .catch(() => {});
+}
 interface SubscriptionQuotaFooterProps {
   appId: AppId;
   inline?: boolean;
@@ -234,6 +252,37 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
 }) => {
   const { t, i18n } = useTranslation();
   // 无凭据 / 凭据解析错误 → 不显示（静默）
+  if (
+    quota?.tool === "agy" &&
+    quota.credentialMessage &&
+    !quota.error &&
+    (quota.success || quota.credentialStatus === "not_found")
+  ) {
+    return (
+      <div className="min-w-0">
+        {quota.success && (
+          <SubscriptionQuotaView
+            quota={{ ...quota, credentialMessage: null }}
+            loading={loading}
+            refetch={refetch}
+            appIdForExpiredHint={appIdForExpiredHint}
+            inline={inline}
+            display={display}
+            emptyText={emptyText}
+          />
+        )}
+        <span
+          className="block truncate text-caption text-fg-3"
+          title={quota.credentialMessage}
+        >
+          {quota.success
+            ? t("authCenter.agy.snapshot")
+            : t("authCenter.agy.gatewayEmpty")}{" "}
+          · {quota.credentialMessage}
+        </span>
+      </div>
+    );
+  }
   if (!quota || quota.credentialStatus === "not_found") return null;
   if (quota.credentialStatus === "parse_error") return null;
   if (!quota.success) {
@@ -357,6 +406,7 @@ const SubscriptionQuotaFooter: React.FC<SubscriptionQuotaFooterProps> = ({
   isCurrent = false,
   autoQueryInterval = 5,
 }) => {
+  const { t } = useTranslation();
   const display = useQuotaDisplay();
   const {
     data: quota,
@@ -369,11 +419,18 @@ const SubscriptionQuotaFooter: React.FC<SubscriptionQuotaFooterProps> = ({
     autoQueryInterval,
   );
   if (!isCurrent) return null;
+  const handleRefresh = () => {
+    const result = refetch();
+    if (appId === "agy") {
+      notifyAgyGatewayQuotaHint(t, result);
+    }
+    return result;
+  };
   return (
     <SubscriptionQuotaView
       quota={quota}
       loading={loading}
-      refetch={refetch}
+      refetch={handleRefresh}
       // expiredHint 里的 {tool} 是 CLI 命令名：Grok 的命令是 `grok` 而非 appId
       appIdForExpiredHint={appId}
       inline={inline}

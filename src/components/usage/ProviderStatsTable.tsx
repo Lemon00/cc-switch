@@ -2,8 +2,9 @@ import { useMoneyFormat } from "@/hooks/useMoneyFormat";
 import { useProviderStats } from "@/lib/query/usage";
 import { cn } from "@/lib/utils";
 import type { UsageRangeSelection } from "@/types/usage";
-import { ArrowDown } from "lucide-react";
-import { useMemo } from "react";
+import { useCallback } from "react";
+import type { ProviderStats } from "@/types/usage";
+import { useStatsSort } from "./statsSort";
 import { useTranslation } from "react-i18next";
 import {
   fmtInt,
@@ -12,7 +13,11 @@ import {
   getResolvedLang,
 } from "./format";
 import { getUsageProviderLabel, usageProviderTitle } from "./providerLabel";
-import { PerformanceCells, PerformanceHeaders } from "./statsColumns";
+import {
+  PerformanceCells,
+  PerformanceHeaders,
+  SortableHeader,
+} from "./statsColumns";
 import { TablePagination, useClientPagination } from "./TablePagination";
 import { usageTable } from "./usageTable";
 interface ProviderStatsTableProps {
@@ -39,14 +44,15 @@ export function ProviderStatsTable({
       refetchInterval: refreshIntervalMs > 0 ? refreshIntervalMs : false,
     },
   );
-  // 画板：按请求数排序（后端按成本排）
-  const rows = useMemo(
-    () => [...(stats ?? [])].sort((a, b) => b.requestCount - a.requestCount),
-    [stats],
+  // 画板：默认按请求数排序（后端按成本排）；点表头换列、再点反过来。名称按界面上显示的标签排
+  const getName = useCallback(
+    (stat: ProviderStats) => getUsageProviderLabel(stat.providerName, t).label,
+    [t],
   );
+  const { sort, rows, onSort } = useStatsSort(stats, getName);
   const pagination = useClientPagination(
     rows,
-    JSON.stringify([range, appType, providerName, model]),
+    JSON.stringify([range, appType, providerName, model, sort]),
   );
   if (isLoading) {
     return <div className={usageTable.skeleton} />;
@@ -61,25 +67,29 @@ export function ProviderStatsTable({
         >
           <thead>
             <tr className={usageTable.headRow}>
-              <th className={usageTable.th}>{t("usage.provider")}</th>
-              {/* 按请求数从多到少排：箭头就是排序说明，不另写文字 */}
-              <th className={usageTable.th} aria-sort="descending">
-                <span className="inline-flex items-center gap-1">
-                  {t("usage.requests")}
-                  <ArrowDown
-                    aria-hidden="true"
-                    className="h-3 w-3 text-fg-3"
-                    strokeWidth={2}
-                  />
-                </span>
-              </th>
-              <th className={cn(usageTable.th, usageTable.groupGap)}>
+              <SortableHeader sort={sort} onSort={onSort} sortKey="name">
+                {t("usage.provider")}
+              </SortableHeader>
+              <SortableHeader sort={sort} onSort={onSort} sortKey="requests">
+                {t("usage.requests")}
+              </SortableHeader>
+              <SortableHeader
+                sort={sort}
+                onSort={onSort}
+                sortKey="cost"
+                className={usageTable.groupGap}
+              >
                 {t("usage.cost")}
-              </th>
-              <th className={cn(usageTable.th, usageTable.groupGap)}>
+              </SortableHeader>
+              <SortableHeader
+                sort={sort}
+                onSort={onSort}
+                sortKey="tokens"
+                className={usageTable.groupGap}
+              >
                 {t("usage.tokens")}
-              </th>
-              <PerformanceHeaders />
+              </SortableHeader>
+              <PerformanceHeaders sort={sort} onSort={onSort} />
             </tr>
           </thead>
           <tbody>

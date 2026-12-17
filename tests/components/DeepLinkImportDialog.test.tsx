@@ -826,23 +826,32 @@ describe("DeepLinkImportDialog", () => {
       await waitFor(() => expect(sent).toHaveLength(1));
       expect(sent[0].enabled).toBe(true);
     });
-    it("only imports Antigravity providers, even when the link asks to enable", async () => {
-      const sent = captureImport();
-      const user = userEvent.setup();
-      render(<DeepLinkImportDialog />, { wrapper: Wrapper });
-      act(() => deliverDeepLink(providerLink({ app: "agy", enabled: true })));
-      const importButton = await screen.findByRole("button", {
-        name: "deeplink.import",
-      });
-      // Antigravity 的卡没有「启用」，不给开关也不提示改发请求
-      expect(screen.queryByRole("switch")).not.toBeInTheDocument();
-      expect(
-        screen.queryByText("deeplink.providerEnabledWarning"),
-      ).not.toBeInTheDocument();
-      await user.click(importButton);
-      await waitFor(() => expect(sent).toHaveLength(1));
-      expect(sent[0].enabled).toBe(false);
-    });
+    it.each([true, false])(
+      "requires an explicit AGY activation choice: %s",
+      async (activate) => {
+        const sent = captureImport();
+        const user = userEvent.setup();
+        render(<DeepLinkImportDialog />, { wrapper: Wrapper });
+        act(() => deliverDeepLink(providerLink({ app: "agy", enabled: true })));
+        const importButton = await screen.findByRole("button", {
+          name: "deeplink.import",
+        });
+        const toggle = screen.getByRole("switch");
+        expect(toggle).not.toBeChecked();
+        expect(
+          screen.queryByText("deeplink.providerEnabledWarning"),
+        ).not.toBeInTheDocument();
+        if (activate) {
+          await user.click(toggle);
+          expect(
+            screen.getByText("deeplink.providerEnabledWarning"),
+          ).toBeInTheDocument();
+        }
+        await user.click(importButton);
+        await waitFor(() => expect(sent).toHaveLength(1));
+        expect(sent[0].enabled).toBe(activate);
+      },
+    );
     it("adds additive-app providers to the app config unless the link opts out", async () => {
       render(<DeepLinkImportDialog />, { wrapper: Wrapper });
       act(() => deliverDeepLink(providerLink({ app: "opencode" })));

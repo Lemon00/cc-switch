@@ -487,6 +487,17 @@ pub fn get_app_config_dir() -> PathBuf {
     default_dir
 }
 
+pub fn ensure_app_config_dir(path: &Path) -> Result<(), AppError> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(target_os = "linux")]
+    if path == get_home_dir().join(".cc-switch") {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path).map_err(|error| AppError::io(path, error))
+}
+
 /// 获取应用配置文件路径
 pub fn get_app_config_path() -> PathBuf {
     get_app_config_dir().join("config.json")
@@ -895,6 +906,29 @@ pub fn commit_staged(tmp: &Path, path: &Path) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial]
+    fn linux_private_config_creation_preserves_existing_and_linked_directories() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let home = crate::test_support::TestHome::new();
+        let dir = home.path().join(".cc-switch");
+        let custom = home.path().join("custom");
+        fs::rename(&dir, &custom).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        ensure_app_config_dir(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
+        ensure_app_config_dir(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o750);
+        fs::rename(&dir, home.path().join("existing")).unwrap();
+        fs::set_permissions(&custom, fs::Permissions::from_mode(0o750)).unwrap();
+        symlink(&custom, &dir).unwrap();
+        ensure_app_config_dir(&dir).unwrap();
+        ensure_app_config_dir(&custom).unwrap();
+        assert_eq!(mode(&custom), 0o750);
+    }
 
     /// 共享的环境变量互斥锁：改 `HOME` / `CC_SWITCH_TEST_HOME` 这类进程级
     /// 状态的测试都必须经它（配合 `#[serial_test::serial]`）。锁必须放在

@@ -70,7 +70,6 @@ async function loadLinkIcon(url: string): Promise<string | undefined> {
   }
 }
 function initialActivation(request: DeepLinkImportRequest): boolean {
-  // Antigravity 的卡没有「启用」，只导入（后端同样忽略 enabled）
   if (request.resource === "provider" && request.app === "agy") return false;
   if (
     request.resource === "provider" &&
@@ -584,7 +583,7 @@ export function DeepLinkImportDialog() {
                   {/* Model Fields - 根据应用类型显示不同的模型字段 */}
                   {request.app === "claude" ? (
                     <>
-                      {/* Claude 四种模型字段 */}
+                      {/* Claude 五种模型字段 */}
                       {request.haikuModel && (
                         <div className="grid grid-cols-3 items-center gap-4">
                           <div className="font-medium text-sm text-fg-2">
@@ -612,6 +611,16 @@ export function DeepLinkImportDialog() {
                           </div>
                           <div className="col-span-2 text-sm font-mono">
                             {request.opusModel}
+                          </div>
+                        </div>
+                      )}
+                      {request.fableModel && (
+                        <div className="grid grid-cols-3 items-center gap-4">
+                          <div className="font-medium text-sm text-fg-2">
+                            {t("deeplink.fableModel")}
+                          </div>
+                          <div className="col-span-2 text-sm font-mono">
+                            {request.fableModel}
                           </div>
                         </div>
                       )}
@@ -761,6 +770,13 @@ export function DeepLinkImportDialog() {
                                   value={parsedConfig.model}
                                 />
                               )}
+                              {parsedConfig.models?.map(({ id, effort }) => (
+                                <EnvRow
+                                  key={id}
+                                  envKey="gateway.models"
+                                  value={effort ? `${id} · ${effort}` : id}
+                                />
+                              ))}
                               {Object.entries(parsedConfig.env).map(
                                 ([key, value]) => (
                                   <EnvRow
@@ -960,40 +976,30 @@ export function DeepLinkImportDialog() {
                     </div>
                   )}
 
-                  {/* Antigravity 的卡没有「启用」，只导入，不给这个开关 */}
-                  {request.app !== "agy" && (
-                    <>
-                      {/*
-          导入后是否立即生效由用户决定，链接里的 enabled 只是初始值。切换式应用打开后
-          会立即切到这家，客户端流量随之改走链接里的地址，所以打开时要给出提示。
-        */}
-                      <div className="flex items-center justify-between gap-4 pt-2 border-t border-border">
-                        <label
-                          htmlFor="deeplink-activate-after-import"
-                          className="text-sm font-medium"
-                        >
-                          {request.app && isAdditiveAppId(request.app)
-                            ? t("deeplink.addToAppAfterImport", {
-                                app: getAppLabel(request.app),
-                              })
-                            : t("deeplink.switchAfterImport")}
-                        </label>
-                        <Switch
-                          id="deeplink-activate-after-import"
-                          checked={activateAfterImport}
-                          onCheckedChange={setActivateAfterImport}
-                        />
+                  <div className="flex items-center justify-between gap-4 pt-2 border-t border-border">
+                    <label
+                      htmlFor="deeplink-activate-after-import"
+                      className="text-sm font-medium"
+                    >
+                      {request.app && isAdditiveAppId(request.app)
+                        ? t("deeplink.addToAppAfterImport", {
+                            app: getAppLabel(request.app),
+                          })
+                        : t("deeplink.switchAfterImport")}
+                    </label>
+                    <Switch
+                      id="deeplink-activate-after-import"
+                      checked={activateAfterImport}
+                      onCheckedChange={setActivateAfterImport}
+                    />
+                  </div>
+                  {activateAfterImport &&
+                    !(request.app && isAdditiveAppId(request.app)) && (
+                      <div className="text-warning-text text-sm flex items-start gap-2">
+                        <span aria-hidden="true">⚠️</span>
+                        <span>{t("deeplink.providerEnabledWarning")}</span>
                       </div>
-                      {activateAfterImport &&
-                        !(request.app && isAdditiveAppId(request.app)) && (
-                          <div className="text-warning-text text-sm flex items-start gap-2">
-                            <span aria-hidden="true">⚠️</span>
-                            <span>{t("deeplink.providerEnabledWarning")}</span>
-                          </div>
-                        )}
-                    </>
-                  )}
-
+                    )}
                   {/* Warning */}
                   <div className="rounded-lg bg-warning-soft p-3 text-sm text-warning-text">
                     {t("deeplink.warning")}

@@ -65,29 +65,30 @@ impl Database {
     /// 获取全局代理配置（统一字段）
     ///
     /// 从 claude 行读取（三行镜像一致）
-    pub async fn get_global_proxy_config(&self) -> Result<GlobalProxyConfig, AppError> {
-        // 使用 block 限制 conn 的作用域，避免跨 await 持有锁
-        let result = {
-            let conn = lock_conn!(self.conn);
-            conn.query_row(
-                "SELECT proxy_enabled, listen_address, listen_port, enable_logging
+    pub fn read_global_proxy_config(&self) -> Result<Option<GlobalProxyConfig>, AppError> {
+        use rusqlite::OptionalExtension;
+        let conn = lock_conn!(self.conn);
+        conn.query_row(
+            "SELECT proxy_enabled, listen_address, listen_port, enable_logging
                  FROM proxy_config WHERE app_type = 'claude'",
-                [],
-                |row| {
-                    Ok(GlobalProxyConfig {
-                        proxy_enabled: row.get::<_, i32>(0)? != 0,
-                        listen_address: row.get(1)?,
-                        listen_port: row.get::<_, i64>(2)?.clamp(0, i64::from(u16::MAX)) as u16,
-                        enable_logging: row.get::<_, i32>(3)? != 0,
-                    })
-                },
-            )
-        };
-        // conn 已在 block 结束时释放
+            [],
+            |row| {
+                Ok(GlobalProxyConfig {
+                    proxy_enabled: row.get::<_, i32>(0)? != 0,
+                    listen_address: row.get(1)?,
+                    listen_port: row.get::<_, i64>(2)?.clamp(0, i64::from(u16::MAX)) as u16,
+                    enable_logging: row.get::<_, i32>(3)? != 0,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| AppError::Database(e.to_string()))
+    }
 
-        match result {
-            Ok(config) => Ok(config),
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
+    pub async fn get_global_proxy_config(&self) -> Result<GlobalProxyConfig, AppError> {
+        match self.read_global_proxy_config()? {
+            Some(config) => Ok(config),
+            None => {
                 // 如果不存在，创建默认配置
                 self.init_proxy_config_rows().await?;
                 Ok(GlobalProxyConfig {
@@ -97,7 +98,6 @@ impl Database {
                     enable_logging: true,
                 })
             }
-            Err(e) => Err(AppError::Database(e.to_string())),
         }
     }
 
@@ -201,17 +201,16 @@ impl Database {
             return Ok(default_app_proxy_config(app_type));
         };
 
-        // 使用 block 限制 conn 的作用域，避免跨 await 持有锁
-        let result = {
-            let conn = lock_conn!(self.conn);
+        let conn = lock_conn!(self.conn);
+        let read = || {
             let mut stmt = conn.prepare_cached(
                 "SELECT app_type, enabled, auto_failover_enabled,
                         max_retries, streaming_first_byte_timeout, streaming_idle_timeout, non_streaming_timeout,
                         circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
                         circuit_error_rate_threshold, circuit_min_requests
                  FROM proxy_config WHERE app_type = ?1"
-            ).map_err(|e| AppError::Database(e.to_string()))?;
-            stmt.query_row([storage_app], |row| {
+            )?;
+            stmt.query_row([&storage_app], |row| {
                 Ok(AppProxyConfig {
                     app_type: row.get(0)?,
                     enabled: row.get::<_, i32>(1)? != 0,
@@ -237,12 +236,13 @@ impl Database {
                 })
             })
         };
-        // conn 已在 block 结束时释放
-
-        match result {
-            Ok(config) => Ok(config),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(default_app_proxy_config(app_type)),
-            Err(e) => Err(AppError::Database(e.to_string())),
+        match read() {
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                // 旧库可能缺少新增应用，按应用补行并读回实际默认值。
+                Self::seed_proxy_config_row(&conn, &storage_app)?;
+                Ok(read()?)
+            }
+            result => Ok(result?),
         }
     }
 
@@ -261,6 +261,7 @@ impl Database {
 
         let conn = lock_conn!(self.conn);
 
+        Self::seed_proxy_config_row(&conn, &config_app)?;
         let previous_failover = conn.query_row(
             "SELECT auto_failover_enabled != 0 FROM proxy_config WHERE app_type = ?1",
             [&config.app_type],
@@ -324,11 +325,18 @@ impl Database {
 
         let conn = lock_conn!(self.conn);
 
+        Self::seed_proxy_config_row(&conn, app_type)
+    }
+
+    fn seed_proxy_config_row(
+        conn: &rusqlite::Connection,
+        app_type: &AppType,
+    ) -> Result<(), AppError> {
         // 根据 app_type 使用不同的默认值（与 schema.rs seed 保持一致）
         let (retries, fb_timeout, idle_timeout, cb_fail, cb_succ, cb_timeout, cb_rate, cb_min) =
             match app_type {
                 AppType::Claude => (6, 90, 180, 8, 3, 90, 0.7, 15),
-                AppType::Codex | AppType::Dsh => (3, 60, 120, 4, 2, 60, 0.6, 10),
+                AppType::Codex | AppType::Dsh | AppType::Agy => (3, 60, 120, 4, 2, 60, 0.6, 10),
 
                 _ => unreachable!("validated above"),
             };
@@ -384,7 +392,8 @@ impl Database {
                 circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
                 circuit_error_rate_threshold, circuit_min_requests
             ) VALUES ('codex', 3, 60, 120, 600, 4, 2, 60, 0.6, 10),
-                     ('dsh', 3, 60, 120, 600, 4, 2, 60, 0.6, 10)",
+                     ('dsh', 3, 60, 120, 600, 4, 2, 60, 0.6, 10),
+                     ('agy', 3, 60, 120, 600, 4, 2, 60, 0.6, 10)",
             [],
         )
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -1034,19 +1043,43 @@ mod tests {
                 .unwrap();
             rows
         };
-        assert_eq!(apps(), ["claude", "codex", "dsh"]);
+        assert_eq!(apps(), ["agy", "claude", "codex", "dsh"]);
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM proxy_config WHERE app_type = 'agy'", [])
+            .unwrap();
+        let agy = db.get_proxy_config_for_app(&AppType::Agy).await.unwrap();
+        assert!(!agy.enabled && !agy.auto_failover_enabled);
+        assert_eq!(agy.max_retries, 3);
+        assert_eq!(apps(), ["agy", "claude", "codex", "dsh"]);
         {
             let conn = db.conn.lock().unwrap();
-            conn.execute("DELETE FROM proxy_config WHERE app_type = 'claude'", [])
-                .unwrap();
+            conn.execute(
+                "DELETE FROM proxy_config WHERE app_type IN ('claude', 'agy')",
+                [],
+            )
+            .unwrap();
             conn.execute(
                 "INSERT INTO proxy_config (app_type, max_retries) VALUES ('grokbuild', 42)",
                 [],
             )
             .unwrap();
         }
+        let claude = db.get_proxy_config_for_app(&AppType::Claude).await.unwrap();
+        assert_eq!(claude.max_retries, 6);
+        let mut updated = agy;
+        updated.max_retries = 7;
+        db.update_proxy_config_for_app(updated).await.unwrap();
         db.init_proxy_config_rows().await.unwrap();
-        assert_eq!(apps(), ["claude", "codex", "dsh", "grokbuild"]);
+        assert_eq!(
+            db.get_proxy_config_for_app(&AppType::Agy)
+                .await
+                .unwrap()
+                .max_retries,
+            7
+        );
+        assert_eq!(apps(), ["agy", "claude", "codex", "dsh", "grokbuild"]);
         let retries: i64 = db
             .conn
             .lock()

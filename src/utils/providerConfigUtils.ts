@@ -6,24 +6,6 @@ import type { TemplateValueConfig } from "../config/claudeProviderPresets";
 const isPlainObject = (value: unknown): value is Record<string, any> => {
   return Object.prototype.toString.call(value) === "[object Object]";
 };
-// 验证JSON配置格式
-export const validateJsonConfig = (
-  value: string,
-  fieldName: string = "配置",
-): string => {
-  if (!value.trim()) {
-    return "";
-  }
-  try {
-    const parsed = JSON.parse(value);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return `${fieldName}必须是 JSON 对象`;
-    }
-    return "";
-  } catch {
-    return `${fieldName}JSON格式错误，请检查语法`;
-  }
-};
 export const getApiKeyFromConfig = (
   jsonString: string,
   appType?: string,
@@ -229,6 +211,7 @@ const TOML_PROVIDER_NAME_REPLACE_PATTERN =
 const CODEX_RESERVED_MODEL_PROVIDER_IDS = new Set([
   "amazon-bedrock",
   "amazon-bedrock-runtime",
+  "gcp",
   "openai",
   "ollama",
   "lmstudio",
@@ -1001,25 +984,6 @@ export const updateCodexExperimentalBearerToken = (
   }
   return finalizeTomlText(lines);
 };
-// 从 Provider 对象中提取 Codex base_url（当 settingsConfig.config 为 TOML 字符串时）
-export const getCodexBaseUrl = (
-  provider:
-    | {
-        settingsConfig?: Record<string, any>;
-      }
-    | undefined
-    | null,
-): string | undefined => {
-  try {
-    const text =
-      typeof provider?.settingsConfig?.config === "string"
-        ? (provider as any).settingsConfig.config
-        : "";
-    return extractCodexBaseUrl(text);
-  } catch {
-    return undefined;
-  }
-};
 // 从任一应用的 settingsConfig 中取出请求地址：各应用存法不同（env 变量 / baseUrl /
 // base_url / options.baseURL / models[].baseUrl / Codex 风格 TOML），按已知形态依次找
 export const extractProviderBaseUrl = (
@@ -1456,9 +1420,9 @@ export const setCodexAgentsString = (
   );
 };
 // ========== Codex [agents] sub-agent concurrency limit ==========
-// 子代理并发上限（不含主线程）。Codex 的全局设置，不随供应商切换。codex-rs 0.150 起改名
-// max_concurrent_threads_per_session，旧名 max_threads 留作别名：新写入用旧名（各版本都认），
-// 已经写了新名就改新名。两种写法同时出现 Codex 报重复字段，所以只留一个。
+// 子代理并发上限（不含主线程）。Codex 的全局设置，不随供应商切换。codex-rs 0.150+（含 0.156+）
+// 推荐用 max_concurrent_threads_per_session，旧名 max_threads 仅保留作读取兼容别名：
+// 写入/更新时统一写推荐键 max_concurrent_threads_per_session 并清理旧名，避免两者同时出现导致 Codex 报重复字段。
 const CODEX_AGENTS_MAX_THREADS_KEY = "max_threads";
 const CODEX_AGENTS_MAX_THREADS_CANONICAL_KEY =
   "max_concurrent_threads_per_session";
@@ -1501,32 +1465,18 @@ export const extractCodexAgentsMaxThreads = (
   }
   return undefined;
 };
-// 写入上限；undefined 删掉两种写法，回到 Codex 默认值。
+// 写入上限（统一写 max_concurrent_threads_per_session 并清理旧名 max_threads）；
+// undefined 删掉两种写法，回到 Codex 默认值。
 export const setCodexAgentsMaxThreads = (
   configText: string,
   maxThreads: number | undefined,
-): string => {
-  const lines = normalizeTomlText(configText).split("\n");
-  const range = getTomlSectionRange(lines, CODEX_AGENTS_SECTION);
-  const hasCanonical =
-    !!range &&
-    findTomlLineInRange(
-      lines,
-      tomlStringAssignmentPatterns(CODEX_AGENTS_MAX_THREADS_CANONICAL_KEY)
-        .anyValue,
-      range.bodyStartIndex,
-      range.bodyEndIndex,
-    ) !== -1;
-  const [key, other] = hasCanonical
-    ? [CODEX_AGENTS_MAX_THREADS_CANONICAL_KEY, CODEX_AGENTS_MAX_THREADS_KEY]
-    : [CODEX_AGENTS_MAX_THREADS_KEY, CODEX_AGENTS_MAX_THREADS_CANONICAL_KEY];
-  return writeCodexAgentsLine(
+): string =>
+  writeCodexAgentsLine(
     configText,
-    key,
+    CODEX_AGENTS_MAX_THREADS_CANONICAL_KEY,
     positiveInteger(maxThreads)?.toString(),
-    [other],
+    [CODEX_AGENTS_MAX_THREADS_KEY],
   );
-};
 // `[features.multi_agent_v2]` 里含主线程的总数：写了就盖过新版子 agent 工具的上限。
 export const extractCodexMultiAgentV2Total = (
   configText: string | undefined | null,

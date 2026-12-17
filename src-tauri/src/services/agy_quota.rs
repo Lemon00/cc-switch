@@ -5,16 +5,49 @@ use super::{
 use crate::{app_config::AppType, store::AppState};
 use std::time::{Duration, Instant};
 
+pub(crate) async fn snapshot(
+    manager: &AgyAccountManager,
+    requested: Option<&str>,
+    reason: Option<String>,
+) -> Option<SubscriptionQuota> {
+    let current;
+    let id = match requested {
+        Some(id) => Some(id),
+        None if native_login_uses_keychain() => {
+            current = manager.current_account_id().await;
+            current.as_deref()
+        }
+        None => None,
+    };
+    let saved = match id {
+        Some(id) => manager.last_quota(id).await,
+        None => None,
+    };
+    let Some(reason) = reason else { return saved; };
+    let mut result = saved.unwrap_or_else(|| SubscriptionQuota::not_found("agy"));
+    result.credential_message = Some(reason);
+    Some(result)
+}
+
 pub(crate) async fn query(
     state: &AppState,
     manager: &AgyAccountManager,
     requested: Option<&str>,
     force: bool,
 ) -> Result<SubscriptionQuota, String> {
+    let _gateway = state.operations.lock_for_app(AppType::Agy.as_str()).await;
+    let _operation = manager.quota_operation().await.map_err(|e| e.to_string())?;
     let ticket = state
         .usage_cache
         .begin_subscription(&AppType::Agy)
         .ok_or_else(|| "Antigravity identity is changing; retry the query".to_string())?;
+    if let Err(error) = crate::agy_config::validate_gateway_launch(true) {
+        let result = snapshot(manager, requested, Some(error.to_string())).await;
+        if !state.usage_cache.accepts_subscription(&AppType::Agy, ticket) {
+            return Err("Antigravity identity changed; retry the query".into());
+        }
+        return Ok(result.unwrap_or_else(|| SubscriptionQuota::not_found("agy")));
+    }
     if !native_login_uses_keychain() {
         // ADC/file login may belong to a different account than the keychain.
         // Never attribute that result to a managed account or reuse its cache.

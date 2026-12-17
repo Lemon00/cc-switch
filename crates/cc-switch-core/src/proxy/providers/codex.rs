@@ -2036,7 +2036,14 @@ wire_api = "chat"
 
     #[test]
     fn issue_8970_effort_only_survives_metadata_roundtrip_and_deepseek_inference() {
-        for thinking_param in [None, Some("none"), Some(" NONE ")] {
+        for thinking_param in [
+            None,
+            Some("none"),
+            Some(" NONE "),
+            Some("thinking"),
+            Some("enable_thinking"),
+            Some("reasoning_split"),
+        ] {
             for effort in ["medium", "high"] {
                 let mut provider = create_provider(json!({
                     "config": "model_provider = \"amd\"\nmodel = \"DeepSeek-V4.1-Flash\"\n[model_providers.amd]\nname = \"AMD\"\nbase_url = \"https://api.example.com/v1\"\nwire_api = \"chat\"\n"
@@ -2062,6 +2069,54 @@ wire_api = "chat"
                 for key in ["thinking", "enable_thinking", "reasoning_split"] {
                     assert!(chat.get(key).is_none(), "unexpected {key}: {chat}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn issue_8970_form_saved_metadata_preserves_wire_behavior() {
+        let cases: Vec<JsonValue> = serde_json::from_str(include_str!(
+            "../../../../../tests/fixtures/codex-chat-reasoning.json"
+        ))
+        .unwrap();
+        for case in cases {
+            for effort in ["high", "none"] {
+                let mut bodies = Vec::new();
+                for stage in ["input", "saved"] {
+                    let mut provider = create_provider(json!({"config": ""}));
+                    provider.meta = Some(crate::provider::ProviderMeta {
+                        codex_chat_reasoning: Some(
+                            serde_json::from_value(case[stage].clone()).unwrap(),
+                        ),
+                        ..Default::default()
+                    });
+                    let request = json!({
+                        "model": "DeepSeek-V4.1-Flash",
+                        "input": "hello",
+                        "reasoning": {"effort": effort}
+                    });
+                    let config = resolve_codex_chat_reasoning_config(&provider, &request).unwrap();
+                    let chat = crate::proxy::providers::transform_codex_chat::responses_to_chat_completions_with_reasoning(
+                        request, Some(&config), true,
+                    ).unwrap();
+                    if effort == "high" {
+                        for key in [
+                            "thinking",
+                            "enable_thinking",
+                            "reasoning_split",
+                            "reasoning_effort",
+                        ] {
+                            assert_eq!(
+                                chat.get(key),
+                                case["wire"].get(key),
+                                "{} {stage}: {key}",
+                                case["name"]
+                            );
+                        }
+                    }
+                    bodies.push(chat);
+                }
+                assert_eq!(bodies[0], bodies[1], "{} effort={effort}", case["name"]);
             }
         }
     }

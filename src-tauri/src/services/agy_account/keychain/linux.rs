@@ -104,18 +104,11 @@ pub(super) fn write(service: &str, account: &str, value: &str) -> Result<(), App
         let secrets = SecretService::connect(EncryptionType::Dh)?;
         let collections = candidate_collections(&secrets)?;
         let attrs = attributes(service, account);
-        let mut updated = false;
+        let label = format!("Password for '{account}' on '{service}'");
         for collection in &collections {
             unlock_collection(collection, true)?;
-            if let Some(item) = collection.search_items(attrs.clone())?.first() {
-                ensure_unlocked(item, true)?;
-                item.set_secret(value.as_bytes(), CONTENT_TYPE)?;
-                updated = true;
-            }
-        }
-        if !updated {
-            let label = format!("Password for '{account}' on '{service}'");
-            for collection in &collections {
+            let items = collection.search_items(attrs.clone())?;
+            if items.is_empty() {
                 collection.create_item(
                     &label,
                     attrs.clone(),
@@ -123,6 +116,11 @@ pub(super) fn write(service: &str, account: &str, value: &str) -> Result<(), App
                     true,
                     CONTENT_TYPE,
                 )?;
+            } else {
+                for item in &items {
+                    ensure_unlocked(item, true)?;
+                    item.set_secret(value.as_bytes(), CONTENT_TYPE)?;
+                }
             }
         }
         Ok(())

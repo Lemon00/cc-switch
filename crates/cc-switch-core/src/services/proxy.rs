@@ -67,6 +67,13 @@ impl ProxyService {
             .get_global_proxy_config()
             .await
             .map_err(|error| error.to_string())?;
+        self.listener_ready_for(&config).await
+    }
+
+    pub async fn listener_ready_for(
+        &self,
+        config: &crate::proxy_config::GlobalProxyConfig,
+    ) -> Result<bool, String> {
         if config.listen_port == 0 {
             return Ok(false);
         }
@@ -295,12 +302,13 @@ impl ProxyService {
     /// 各应用是否处于代理模式（读设备本地的模式状态，不读会随云同步的
     /// `proxy_config.enabled`）。
     pub async fn get_takeover_status(&self) -> Result<ProxyTakeoverStatus, String> {
-        let [claude, codex, dsh] =
+        let [claude, codex, dsh, agy] =
             crate::mode::current::proxy_flags(crate::mode::controller::PROXY_APPS);
         Ok(ProxyTakeoverStatus {
             claude,
             codex,
             dsh,
+            agy,
             // OpenCode does not support proxy features
             opencode: false,
         })
@@ -396,6 +404,14 @@ impl ProxyService {
                 }
             }
 
+            AppType::Agy => {
+                let path = crate::agy_config::gateway_config_path();
+                std::fs::read(path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+                    .is_some_and(|doc| Self::is_agy_live_taken_over(&doc))
+            }
+
             _ => false,
         }
     }
@@ -406,15 +422,31 @@ impl ProxyService {
         match app_type {
             AppType::Claude => Self::is_claude_live_taken_over(config),
             AppType::Codex => Self::is_codex_live_taken_over(config),
+            AppType::Agy => Self::is_agy_config_taken_over(config),
 
             _ => false,
         }
     }
 
+    fn is_agy_live_taken_over(doc: &Value) -> bool {
+        doc.pointer("/gateway/enabled").and_then(Value::as_bool) == Some(true)
+            && doc.pointer("/gateway/apiKey").and_then(Value::as_str)
+                == Some(PROXY_TOKEN_PLACEHOLDER)
+    }
+
+    fn is_agy_config_taken_over(config: &Value) -> bool {
+        config
+            .pointer("/env/GEMINI_API_KEY")
+            .and_then(Value::as_str)
+            == Some(PROXY_TOKEN_PLACEHOLDER)
+            || config.pointer("/gateway/apiKey").and_then(Value::as_str)
+                == Some(PROXY_TOKEN_PLACEHOLDER)
+    }
+
     /// 是否有应用处于代理模式
     pub async fn is_takeover_active(&self) -> Result<bool, String> {
         let status = self.get_takeover_status().await?;
-        Ok(status.claude || status.codex || status.dsh)
+        Ok(status.claude || status.codex || status.dsh || status.agy)
     }
 
     fn is_claude_live_taken_over(config: &Value) -> bool {

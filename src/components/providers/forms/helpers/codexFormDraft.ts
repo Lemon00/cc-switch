@@ -40,7 +40,11 @@ export const mapCodexCatalogModelForForm = (item: any): CodexCatalogModel => {
       : typeof item?.default_reasoning_level === "string"
         ? item.default_reasoning_level
         : undefined;
+  const toolMode = item?.toolMode ?? item?.tool_mode;
   return {
+    ...(toolMode === "direct" || toolMode === "code_mode_only"
+      ? { toolMode }
+      : {}),
     model: typeof item?.model === "string" ? item.model : "",
     displayName:
       typeof item?.displayName === "string"

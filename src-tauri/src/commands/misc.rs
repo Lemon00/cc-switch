@@ -902,12 +902,35 @@ fn build_provider_command_line(shell: &str, launch_command: &str, cwd: Option<&P
 }
 
 #[cfg_attr(windows, allow(dead_code))]
-fn provider_command_flag_for_shell(shell: &str) -> &'static str {
+fn bash_provider_flag(home: Option<&Path>) -> &'static str {
+    let Some(home) = home else {
+        return "-ic";
+    };
+    if home.join(".bashrc").is_file() {
+        "-ic"
+    } else if [".bash_profile", ".bash_login", ".profile"]
+        .iter()
+        .any(|name| home.join(name).is_file())
+    {
+        "-lic"
+    } else {
+        "-ic"
+    }
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn provider_command_flag_for_shell_with_home(shell: &str, home: Option<&Path>) -> &'static str {
     match shell.rsplit('/').next().unwrap_or(shell) {
         "dash" | "sh" => "-c",
         "zsh" => "-lic",
+        "bash" => bash_provider_flag(home),
         _ => "-ic",
     }
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn provider_command_flag_for_shell(shell: &str) -> &'static str {
+    provider_command_flag_for_shell_with_home(shell, dirs::home_dir().as_deref())
 }
 
 #[cfg_attr(windows, allow(dead_code))]
@@ -1151,6 +1174,8 @@ pub async fn open_provider_terminal(
     cwd: Option<String>,
     #[allow(non_snake_case)] skipPermissions: Option<bool>,
     #[allow(non_snake_case)] extraArgs: Option<String>,
+    agyAccountId: Option<String>,
+    confirmAgySwitch: Option<bool>,
 ) -> Result<bool, String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
     if !matches!(app_type, AppType::Claude | AppType::Codex | AppType::Agy) {
@@ -1161,16 +1186,20 @@ pub async fn open_provider_terminal(
     let extra_args = split_launch_args(extraArgs.as_deref().unwrap_or_default())?;
 
     // 获取提供商配置
-    let providers = ProviderService::refresh(state.inner(), app_type.clone())
-        .map_err(|e| format!("获取提供商列表失败: {e}"))?;
-
-    let provider = providers
-        .get(&providerId)
-        .ok_or_else(|| format!("提供商 {providerId} 不存在"))?;
+    // Serialize AGY card edits and gateway transitions with the final preflight and dispatch.
+    let _agy_guard = if app_type == AppType::Agy {
+        Some(crate::mode::controller::lock_settled(state.inner(), &app_type).await.map_err(|e| e.to_string())?)
+    } else { None };
+    let row = if app_type == AppType::Agy {
+        state.db.get_provider_by_id(&providerId, &app_type).map_err(|e| e.to_string())?
+    } else {
+        ProviderService::refresh(state.inner(), app_type.clone())
+            .map_err(|e| format!("获取提供商列表失败: {e}"))?.shift_remove(&providerId)
+    };
+    let provider = row.as_ref().ok_or_else(|| format!("提供商 {providerId} 不存在"))?;
 
     let mut launch = match app_type {
         AppType::Agy => {
-            switch_agy_to_bound_account(&agy_accounts.0, provider).await?;
             agy_terminal_launch(provider)?
         }
         AppType::Codex => codex_terminal_launch(state.db.as_ref(), provider)?,
@@ -1221,6 +1250,13 @@ pub async fn open_provider_terminal(
         return Err(e);
     }
 
+    let _login = if app_type == AppType::Agy {
+        let bound = checked_agy_binding(provider, agyAccountId.as_deref())?;
+        if crate::services::provider::agy_direct::is_official(provider) {
+            let _identity = bound.as_ref().map(|_| state.usage_cache.subscription_identity_change(&AppType::Agy));
+            Some(agy_accounts.0.prepare_terminal(bound.as_deref(), confirmAgySwitch.unwrap_or(false)).await.map_err(|error| error.to_string())?)
+        } else { None }
+    } else { None };
     launch_provider_terminal(&launch, launch_cwd.as_deref())
         .map_err(|e| format!("启动终端失败: {e}"))?;
 
@@ -1599,50 +1635,23 @@ fn claude_account_terminal_launch(config_dir: Option<PathBuf>) -> ProviderLaunch
     }
 }
 
-/// 官方卡绑了授权中心的账号时，先把 agy 的全局登录切到它（已经是它就不写）。没绑的卡跟着
-/// agy 当前的登录走。不能切号的平台（目前除 macOS 外）忽略绑定，照常打开。
-async fn switch_agy_to_bound_account(
-    accounts: &crate::services::agy_account::AgyAccountManager,
-    provider: &crate::provider::Provider,
-) -> Result<(), String> {
-    if !crate::services::provider::agy_direct::is_official(provider) {
-        return Ok(());
+/// Compare the current binding with what was shown in the confirmation dialog.
+fn checked_agy_binding(provider: &crate::provider::Provider, expected: Option<&str>) -> Result<Option<String>, String> {
+    let bound = provider.meta.as_ref().and_then(|meta| meta.managed_account_id_for("agy_oauth"))
+        .filter(|id| !id.trim().is_empty() && crate::services::provider::agy_direct::is_official(provider));
+    if bound.as_deref() != expected {
+        return Err(crate::error::AppError::localized("agy.account.binding_changed",
+            "Antigravity 绑定账号已变化，请重新打开终端确认框。",
+            "The Antigravity account binding changed. Reopen the terminal dialog to confirm it.").to_string());
     }
-    let Some(account_id) = provider
-        .meta
-        .as_ref()
-        .and_then(|meta| meta.managed_account_id_for("agy_oauth"))
-        .filter(|id| !id.trim().is_empty())
-    else {
-        return Ok(());
-    };
-    if !crate::services::agy_account::keychain::supported() {
-        log::info!("[AgyAccount] 这个平台不能切号，忽略卡片绑定的账号");
-        return Ok(());
-    }
-    if !accounts
-        .list()
-        .await
-        .iter()
-        .any(|account| account.id == account_id)
-    {
+    if bound.is_some() && !crate::services::agy_quota::native_login_uses_keychain() {
         return Err(crate::error::AppError::localized(
-            "agy.account.bound_missing",
-            format!(
-                "「{}」绑定的 Antigravity 账号不在这台电脑的授权中心里：请先在授权中心添加它，或编辑这张卡改选账号",
-                provider.name
-            ),
-            format!(
-                "The Antigravity account bound to \"{}\" is not in this computer's Auth Center. Add it there, or edit the card to choose another account.",
-                provider.name
-            ),
-        )
-        .to_string());
+            "agy.account.binding_unavailable",
+            "当前登录方式不能切换到绑定账号，已取消启动。",
+            "The current login method cannot switch to the bound account. Launch cancelled.",
+        ).to_string());
     }
-    accounts
-        .switch_to(&account_id)
-        .await
-        .map_err(|error| error.to_string())
+    Ok(bound)
 }
 
 /// Antigravity CLI：官方登录卡跑 `agy`，卡上设了模型就加 `--model`（只对这次会话生效）；
@@ -1855,20 +1864,70 @@ fn unix_launch_command(launch: &ProviderLaunch) -> String {
 /// `build_provider_command_line`），附加参数又是用户随手填的文本。
 #[cfg_attr(windows, allow(dead_code))]
 fn unix_launch_command_in(launch: &ProviderLaunch, shell: &str) -> String {
-    let mut words = Vec::new();
-    if !launch.env.is_empty() {
-        words.push("env".to_string());
-        for (index, (name, value)) in launch.env.iter().enumerate() {
-            // 中转用的变量也不留给程序。
-            words.push(format!("-u {LAUNCH_ENV_PREFIX}{index}"));
-            if value.is_none() {
-                words.push(format!("-u {name}"));
+    if launch.env.is_empty() {
+        return plain_launch_command(launch, shell);
+    }
+    if is_fish_shell(shell) {
+        return fish_launch_command(launch, shell);
+    }
+
+    let mut prelude: Vec<String> = Vec::new();
+    let mut unset_names: Vec<String> = Vec::new();
+    let mut assignments: Vec<String> = Vec::new();
+    for (index, (name, value)) in launch.env.iter().enumerate() {
+        match value {
+            Some(_) => {
+                let transfer = format!("{LAUNCH_ENV_PREFIX}{index}");
+                prelude.push(format!("_cc_switch_launch_{index}=\"${transfer}\""));
+                unset_names.push(transfer);
+                assignments.push(format!("{name}=\"$_cc_switch_launch_{index}\""));
             }
+            None => unset_names.push((*name).to_string()),
         }
-        for (index, (name, value)) in launch.env.iter().enumerate() {
-            if value.is_some() {
-                words.push(format!("{name}=\"${LAUNCH_ENV_PREFIX}{index}\""));
-            }
+    }
+    if !unset_names.is_empty() {
+        prelude.push(format!("unset {}", unset_names.join(" ")));
+    }
+
+    let mut command = String::from("{ set +a; ");
+    for statement in &prelude {
+        command.push_str(statement);
+        command.push_str("; ");
+    }
+    for assignment in &assignments {
+        command.push_str(assignment);
+        command.push(' ');
+    }
+    command.push_str(launch.program);
+    for arg in &launch.args {
+        command.push(' ');
+        command.push_str(&user_shell_word(shell, arg));
+    }
+    command.push_str("; }");
+    command
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn plain_launch_command(launch: &ProviderLaunch, shell: &str) -> String {
+    let mut words = vec![launch.program.to_string()];
+    words.extend(launch.args.iter().map(|arg| user_shell_word(shell, arg)));
+    words.join(" ")
+}
+
+/// fish 没有赋值前缀。保留 `env`，程序名不在命令位，fish 的函数不会展开。
+#[cfg_attr(windows, allow(dead_code))]
+fn fish_launch_command(launch: &ProviderLaunch, shell: &str) -> String {
+    let mut words = vec!["env".to_string()];
+    for (index, (name, value)) in launch.env.iter().enumerate() {
+        // 中转用的变量也不留给程序。
+        words.push(format!("-u {LAUNCH_ENV_PREFIX}{index}"));
+        if value.is_none() {
+            words.push(format!("-u {name}"));
+        }
+    }
+    for (index, (name, value)) in launch.env.iter().enumerate() {
+        if value.is_some() {
+            words.push(format!("{name}=\"${LAUNCH_ENV_PREFIX}{index}\""));
         }
     }
     words.push(launch.program.to_string());
@@ -3700,7 +3759,7 @@ mod tests {
         let mut launch = agy_key_launch();
         launch.skip_permissions();
         assert!(unix_launch_command(&launch).ends_with(
-            "agy --gemini_dir=/home/me/.cc-switch/agy/relay --dangerously-skip-permissions"
+            "agy --gemini_dir=/home/me/.cc-switch/agy/relay --dangerously-skip-permissions; }"
         ));
         assert_eq!(
             launch.batch_command,
@@ -3829,6 +3888,27 @@ mod tests {
             "env file is removed right after reading"
         );
         assert!(!script.exists());
+    }
+
+    #[test]
+    fn linux_bash_flag_prefers_bashrc_and_falls_back_to_login_rc_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+
+        assert_eq!(provider_command_flag_for_shell_with_home("/bin/bash", Some(home)), "-ic");
+        assert_eq!(provider_command_flag_for_shell_with_home("/bin/zsh", Some(home)), "-lic");
+        assert_eq!(provider_command_flag_for_shell_with_home("/bin/sh", Some(home)), "-c");
+
+        for login_rc in [".bash_profile", ".bash_login", ".profile"] {
+            let sub = home.join(login_rc.trim_start_matches('.'));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join(login_rc), "alias claude='claude --fast'\n").unwrap();
+            assert_eq!(provider_command_flag_for_shell_with_home("/bin/bash", Some(&sub)), "-lic");
+
+            // Adding .bashrc makes Linux non-login interactive shell prefer -ic.
+            std::fs::write(sub.join(".bashrc"), "alias claude='claude --rc'\n").unwrap();
+            assert_eq!(provider_command_flag_for_shell_with_home("/bin/bash", Some(&sub)), "-ic");
+        }
     }
 
     #[test]

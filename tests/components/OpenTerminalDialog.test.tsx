@@ -24,7 +24,8 @@ vi.mock("@/lib/api", () => ({
 }));
 vi.mock("@/lib/platform", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/platform")>()),
-  isMac: () => true,
+  isWindows: () => true,
+  isLinux: () => false,
 }));
 vi.mock("@/lib/toast", () => ({
   toast: { success: vi.fn(), error: vi.fn() },
@@ -44,10 +45,8 @@ function renderDialog(
   onClose = vi.fn(),
   target: Provider = provider,
   appId: "claude" | "codex" | "agy" = "claude",
+  client = new QueryClient({defaultOptions: { queries: { retry: false } }}),
 ) {
-  const client = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  });
   render(
     <QueryClientProvider client={client}>
       <OpenTerminalDialog provider={target} appId={appId} onClose={onClose} />
@@ -94,6 +93,50 @@ describe("OpenTerminalDialog", () => {
       await screen.findByText(/打开前把 agy 的登录切换到 b@example.com/),
     ).toBeInTheDocument();
     expect(await screen.findByText(/检测到 agy 正在运行/)).toBeInTheDocument();
+  });
+  it("requires confirmation even for the current account when cleanup is incomplete", async () => {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(["/work/alpha"]));
+    agyStatusMock.mockResolvedValue({
+      default_account_id: "b",
+      switch_incomplete: true,
+      accounts: [{ id: "b", login: "b@example.com" }],
+    });
+    renderDialog(vi.fn(), agyOfficial("b"), "agy");
+    await screen.findByText(/打开前把 agy 的登录切换到 b@example.com/);
+    const confirm = screen.getByRole("button", { name: "provider.openTerminalDialog.confirm" });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    expect(openTerminalMock).not.toHaveBeenCalled();
+    fireEvent.click(confirm);
+    await waitFor(() => expect(openTerminalMock).toHaveBeenCalledWith("agy-official", "agy", expect.objectContaining({ agyAccountId: "b", confirmAgySwitch: true })));
+  });
+  it("waits for a fresh identity before opening a bound AGY terminal", async () => {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(["/work/alpha"]));
+    const client = new QueryClient();
+    client.setQueryData(["managed-auth-status", "agy_oauth"], {default_account_id: "b", accounts:[{id:"b", login:"b@example.com"}]});
+    let finish!: (status: unknown) => void;
+    agyStatusMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    renderDialog(vi.fn(), agyOfficial("b"), "agy", client);
+    const confirm = screen.getByRole("button", { name: "provider.openTerminalDialog.confirm" });
+    expect(confirm).toBeDisabled();
+    fireEvent.click(confirm);
+    expect(openTerminalMock).not.toHaveBeenCalled();
+    finish({default_account_id:"a", accounts:[{id:"b", login:"b@example.com"}]});
+    expect(await screen.findByText(/打开前把 agy 的登录切换到 b@example.com/)).toBeInTheDocument();
+    await waitFor(() => expect(confirm).toBeEnabled());
+  });
+  it("clears the old quota even if the terminal fails after switching AGY", async () => {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(["/work/alpha"]));
+    const client = new QueryClient();
+    const quota = ["subscription", "quota", "agy"];
+    client.setQueryData(quota, {account: "a"});
+    openTerminalMock.mockRejectedValueOnce(new Error("terminal unavailable"));
+    renderDialog(vi.fn(), agyOfficial("b"), "agy", client);
+    await screen.findByText(/打开前把 agy 的登录切换到 b@example.com/);
+    const confirm = screen.getByRole("button", { name: "provider.openTerminalDialog.confirm" });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    fireEvent.click(confirm);
+    await waitFor(() => expect(client.getQueryData(quota)).toBeUndefined());
+    expect(agyStatusMock).toHaveBeenCalledTimes(2);
   });
   it("stays quiet when the bound account is already signed in, or nothing is bound", async () => {
     renderDialog(vi.fn(), agyOfficial("a"), "agy");

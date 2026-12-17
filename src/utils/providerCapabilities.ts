@@ -81,6 +81,8 @@ export function isOfficialAccount(
 ): boolean {
   return (
     provider.category === "official" ||
+    (appId === "agy" &&
+      provider.meta?.partnerPromotionKey === "google-official") ||
     resolveCodexOfficialIdentity(appId, provider) !== null
   );
 }
@@ -92,6 +94,28 @@ export function supportsFailover(
   appId: AppId,
   provider: Pick<Provider, "id" | "category" | "meta" | "settingsConfig">,
 ): boolean {
+  if (appId === "agy") {
+    const settings = provider.settingsConfig as {
+      env?: { GEMINI_API_KEY?: string; GOOGLE_GEMINI_BASE_URL?: string };
+      gateway?: { caCertPath?: string; wireProtocol?: string };
+    };
+    const configured = settings?.gateway?.wireProtocol;
+    const key = settings?.env?.GEMINI_API_KEY;
+    const endpoint = settings?.env?.GOOGLE_GEMINI_BASE_URL;
+    const ca = settings?.gateway?.caCertPath;
+    if (configured != null && typeof configured !== "string") return false;
+    const protocol = configured?.trim() || "genai";
+    return (
+      !isOfficialAccount(appId, provider) &&
+      typeof key === "string" &&
+      key.trim() !== "" &&
+      (ca == null || (typeof ca === "string" && !ca.trim())) &&
+      (protocol === "genai" ||
+        (protocol === "openai" &&
+          typeof endpoint === "string" &&
+          endpoint.trim() !== ""))
+    );
+  }
   return !supportsOfficialProxyTakeover(appId, provider);
 }
 /**

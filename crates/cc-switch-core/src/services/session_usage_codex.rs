@@ -24,6 +24,7 @@ use crate::database::usage::{
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use crate::proxy::usage::calculator::ModelPricing;
+use crate::proxy::usage::codex_pricing;
 use crate::proxy::usage::parser::TokenUsage;
 use crate::services::session_common::cost_columns;
 use crate::services::session_common::{
@@ -50,6 +51,8 @@ use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTE
 use windows_sys::Win32::Storage::FileSystem::{
     FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
 };
+
+mod reprice;
 
 const CODEX_THREAD_REQUEST_ID_PREFIX: &str = "codex_session:thread-v1";
 
@@ -222,6 +225,7 @@ struct ParsedTokenEvent {
     /// 避免把后面每次请求的 `event_index` 都往后挤。
     request_suffix: Option<String>,
     model: String,
+    fast: bool,
     timestamp: Option<String>,
     /// 按事件时间戳估出来的请求耗时（含首字等待）和首字时间；估不出来为 None。
     timing: Option<EstimatedTiming>,
@@ -692,7 +696,7 @@ fn token_snapshot_source(payload: &serde_json::Value) -> Option<String> {
 /// - `pricing`：模型定价 pass 级缓存。定价表在 pass 进行中被修改时本 pass
 ///   仍用旧价，下一个同步 pass 生效。
 struct CodexSyncPass {
-    cursors: HashMap<String, (i64, i64, Option<i64>)>,
+    cursors: HashMap<String, super::session_usage::SyncCursor>,
     /// rollout 逻辑文件名（去掉 `.zst`）→ 记过游标的路径，供游标继承按名查找
     rollout_cursor_paths: HashMap<String, Vec<String>>,
     pricing: HashMap<String, Option<ModelPricing>>,
@@ -718,7 +722,7 @@ impl CodexSyncPass {
         // Keep archived/compressed aliases for current rollouts, including aliases
         // outside today's root. Both offsets come from the same row and snapshot.
         let mut stmt = conn.prepare(
-            "SELECT file_path, last_modified, last_line_offset, last_byte_offset FROM session_log_sync",
+            "SELECT file_path, last_modified, last_line_offset, last_byte_offset, parser_state FROM session_log_sync",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -734,8 +738,13 @@ impl CodexSyncPass {
                     .or_default()
                     .push(path.clone());
             }
-            pass.cursors
-                .insert(path, (row.get(1)?, row.get(2)?, row.get(3)?));
+            pass.cursors.insert(path, super::session_usage::SyncCursor {
+                last_modified: row.get(1)?,
+                last_line_offset: row.get(2)?,
+                last_byte_offset: row.get(3)?,
+                parser_state: row.get(4)?,
+                ..Default::default()
+            });
         }
         Ok(pass)
     }
@@ -756,7 +765,7 @@ fn get_codex_sync_state(
     let state = pass
         .cursors
         .get(&file_path_str)
-        .map(|&(modified, offset, _)| (modified, offset))
+        .map(|cursor| (cursor.last_modified, cursor.last_line_offset))
         .unwrap_or((0, 0));
     let logical_name = codex_rollout_file::logical_file_name(&file_path_str);
     let Some(paths) = pass.rollout_cursor_paths.get(logical_name) else {
@@ -768,7 +777,7 @@ fn get_codex_sync_state(
         .iter()
         .filter(|path| path.as_str() != file_path_str)
         .filter_map(|path| pass.cursors.get(path))
-        .map(|&(modified, offset, _)| (offset, modified))
+        .map(|cursor| (cursor.last_line_offset, cursor.last_modified))
         .max();
 
     match inherited {
@@ -890,6 +899,7 @@ struct PendingUsageRecord {
     usage: CumulativeTokens,
     timestamp: Option<String>,
     model: String,
+    fast: bool,
 }
 
 fn push_unmatched_usage(
@@ -915,6 +925,7 @@ fn push_unmatched_usage(
         event_index: None,
         request_suffix: Some(format!("usage:{}", pending.key)),
         model: pending.model,
+        fast: pending.fast,
         timestamp: pending.timestamp,
         timing: None,
     });
@@ -1157,6 +1168,78 @@ fn resolve_continuation_baseline(
     Ok(None)
 }
 
+/// Gives a continuation page the tier its predecessor ended with, if the page
+/// records usage before any tier signal of its own. Runs at most once per parse.
+#[allow(clippy::too_many_arguments)]
+fn inherit_continuation_tier(
+    tier_known: &mut bool,
+    current_fast: &mut bool,
+    is_continuation: bool,
+    file_path: &Path,
+    meta_thread_id: Option<&str>,
+    history_base_id: Option<&str>,
+    rollout_index: Option<&RolloutIndex>,
+) {
+    if *tier_known || !is_continuation {
+        return;
+    }
+    *tier_known = true;
+    if let Some(fast) = continuation_tier(file_path, meta_thread_id, history_base_id, rollout_index)
+    {
+        *current_fast = fast;
+    }
+}
+
+/// Same predecessor search as `resolve_continuation_baseline`. Unlike the token
+/// baseline, an unreadable predecessor only costs the Fast estimate, so it is
+/// skipped instead of deferring the import.
+fn continuation_tier(
+    file_path: &Path,
+    meta_thread_id: Option<&str>,
+    history_base_id: Option<&str>,
+    rollout_index: Option<&RolloutIndex>,
+) -> Option<bool> {
+    let rollout_index = rollout_index?;
+    let current_file_name = file_path.file_name();
+    let ids = meta_thread_id
+        .into_iter()
+        .chain(history_base_id.filter(|id| Some(*id) != meta_thread_id));
+    ids.filter_map(|id| rollout_index.get(id))
+        .flat_map(|candidates| candidates.iter().rev())
+        .filter(|prev| prev.file_name() < current_file_name)
+        .find_map(|prev| last_tier_in_file(prev))
+}
+
+fn last_tier_in_file(path: &Path) -> Option<bool> {
+    let file = fs::File::open(path).ok()?;
+    let mut reader = codex_rollout_file::reader_from_file(path, file).ok()?;
+    let mut bytes = Vec::new();
+    let mut tier = None;
+    while reader.read_until(b'\n', &mut bytes).ok()? > 0 {
+        let line = std::str::from_utf8(&bytes).unwrap_or_default();
+        if line.contains("\"thread_settings_applied\"") || line.contains("\"turn_context\"") {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+                let payload = value.get("payload");
+                if value.get("type").and_then(serde_json::Value::as_str) == Some("turn_context") {
+                    if let Some(fast) = payload.and_then(codex_pricing::fast_tier) {
+                        tier = Some(fast);
+                    }
+                } else if let Some(settings) = payload
+                    .filter(|p| {
+                        p.get("type").and_then(serde_json::Value::as_str)
+                            == Some("thread_settings_applied")
+                    })
+                    .and_then(|p| p.get("thread_settings"))
+                {
+                    tier = Some(codex_pricing::snapshot_fast(settings));
+                }
+            }
+        }
+        bytes.clear();
+    }
+    tier
+}
+
 #[cfg(test)]
 fn parse_codex_file(
     file_path: &Path,
@@ -1194,6 +1277,10 @@ fn parse_codex_file_with_index(
     let mut meta_thread_id = None;
     let mut parent = ParentResolution::None;
     let mut current_model = "unknown".to_string();
+    let mut current_fast = false;
+    // A continuation page may record usage before its own tier signal; it then
+    // inherits the tier the previous page ended with (looked up at most once).
+    let mut tier_known = false;
     // `total_token_usage` is session-cumulative, including across model and
     // rate-limit bucket changes. Divergent snapshots are handled by preferring
     // exact `last_token_usage`, not by splitting the cumulative baseline.
@@ -1363,6 +1450,10 @@ fn parse_codex_file_with_index(
             }
             "turn_context" => {
                 if let Some(payload) = value.get("payload") {
+                    if let Some(fast) = codex_pricing::fast_tier(payload) {
+                        current_fast = fast;
+                        tier_known = true;
+                    }
                     if let Some(model) = payload
                         .get("model")
                         .or_else(|| payload.get("info").and_then(|info| info.get("model")))
@@ -1416,6 +1507,10 @@ fn parse_codex_file_with_index(
                     // Resumed/Desktop threads may change models without another
                     // turn_context. Only update attribution: the cumulative token
                     // baseline and duplicate snapshots still belong to the session.
+                    if let Some(settings) = payload.get("thread_settings") {
+                        current_fast = codex_pricing::snapshot_fast(settings);
+                        tier_known = true;
+                    }
                     if let Some(model) = payload
                         .get("thread_settings")
                         .and_then(|settings| settings.get("model"))
@@ -1437,12 +1532,12 @@ fn parse_codex_file_with_index(
                     continue;
                 };
 
-                if let Some(model) = info
+                let reported_model = info
                     .get("model")
                     .or_else(|| info.get("model_name"))
                     .or_else(|| payload.get("model"))
-                    .and_then(serde_json::Value::as_str)
-                {
+                    .and_then(serde_json::Value::as_str);
+                if let Some(model) = reported_model {
                     current_model = normalize_codex_model(model);
                 }
 
@@ -1453,6 +1548,17 @@ fn parse_codex_file_with_index(
                 let last = info
                     .get("last_token_usage")
                     .and_then(parse_cumulative_tokens);
+                inherit_continuation_tier(
+                    &mut tier_known,
+                    &mut current_fast,
+                    is_continuation,
+                    file_path,
+                    meta_thread_id.as_deref(),
+                    history_base_thread_id.as_deref(),
+                    rollout_index,
+                );
+                let mut request_model = None;
+                let mut request_fast = current_fast;
                 if let Some(pending) = pending_usage.take() {
                     // 对得上的 last 已经由这条 token_count 入账。last 为 0 是远程压缩
                     // 把本次用量只写在 token_usage_record 里之后的空快照。其它对不上的
@@ -1460,7 +1566,14 @@ fn parse_codex_file_with_index(
                     let covered = last
                         .as_ref()
                         .is_some_and(|last| usage_matches(last, &pending.usage));
-                    if !covered && last.as_ref().is_some_and(usage_is_zero) {
+                    if covered {
+                        // 档位和模型可能在请求结束和补写 token_count 之间变更。
+                        // 优先使用 token_count 明确回报的模型，否则沿用请求当时的设置。
+                        request_fast = pending.fast;
+                        if reported_model.is_none() && pending.model != "unknown" {
+                            request_model = Some(pending.model);
+                        }
+                    } else if last.as_ref().is_some_and(usage_is_zero) {
                         push_unmatched_usage(
                             &mut usage_record_events,
                             pending,
@@ -1569,7 +1682,8 @@ fn parse_codex_file_with_index(
                     delta,
                     event_index: nonzero_index,
                     request_suffix: None,
-                    model: current_model.clone(),
+                    model: request_model.unwrap_or_else(|| current_model.clone()),
+                    fast: request_fast,
                     timestamp,
                     timing,
                 });
@@ -1594,6 +1708,15 @@ fn parse_codex_file_with_index(
                 } else {
                     response_id.to_string()
                 };
+                inherit_continuation_tier(
+                    &mut tier_known,
+                    &mut current_fast,
+                    is_continuation,
+                    file_path,
+                    meta_thread_id.as_deref(),
+                    history_base_thread_id.as_deref(),
+                    rollout_index,
+                );
                 pending_usage = Some(PendingUsageRecord {
                     key,
                     usage,
@@ -1602,6 +1725,7 @@ fn parse_codex_file_with_index(
                         .and_then(serde_json::Value::as_str)
                         .map(str::to_owned),
                     model: current_model.clone(),
+                    fast: current_fast,
                 });
             }
             _ => {}
@@ -2101,8 +2225,8 @@ fn update_codex_sync_state_on_conn(
 ) -> Result<(), AppError> {
     update_sync_state_on_conn(conn, file_path, modified, parsed.line_offset)?;
     conn.execute(
-        "UPDATE session_log_sync SET last_byte_offset = ?1 WHERE file_path = ?2",
-        rusqlite::params![parsed.observed_bytes, file_path],
+        "UPDATE session_log_sync SET last_byte_offset = ?1, parser_state = ?3 WHERE file_path = ?2",
+        rusqlite::params![parsed.observed_bytes, file_path, reprice::VERSION],
     )?;
     Ok(())
 }
@@ -2278,8 +2402,15 @@ fn sync_single_codex_file(
 
     // Windows may keep mtime unchanged while Codex holds its write handle open.
     // Legacy cursors have no byte offset: rescan once to catch up and persist it.
-    let last_byte_offset = pass.cursors.get(&file_path_str).and_then(|cursor| cursor.2);
-    if file_modified == last_modified && last_byte_offset == i64::try_from(file_size).ok() {
+    let last_byte_offset = pass.cursors.get(&file_path_str).and_then(|cursor| cursor.last_byte_offset);
+    let legacy = last_offset > 0
+        && pass
+            .cursors
+            .get(&file_path_str)
+            .is_none_or(|cursor| cursor.parser_state.is_none());
+    let unchanged =
+        file_modified == last_modified && last_byte_offset == i64::try_from(file_size).ok();
+    if unchanged && (!legacy || !reprice::has_retained_usage(db, file_path)?) {
         return Ok(CodexFileSyncResult::default());
     }
 
@@ -2456,6 +2587,20 @@ fn sync_single_codex_file(
     }
 
     let mut result = CodexFileSyncResult::default();
+    if legacy {
+        reprice::repair(
+            db,
+            &parsed,
+            root_thread_id,
+            replay_prefix,
+            last_offset,
+            &mut pass.pricing,
+        )?;
+        if unchanged {
+            reprice::mark_checked(db, &file_path_str)?;
+            return Ok(result);
+        }
+    }
     let mut to_insert: Vec<(&ParsedTokenEvent, String)> = Vec::new();
     for (token_offset, event) in parsed.token_events.iter().enumerate() {
         let Some(event_index) = event.event_index else {
@@ -2508,6 +2653,7 @@ fn sync_single_codex_file(
                 &request_id,
                 &event.delta,
                 &event.model,
+                codex_pricing::multiplier(&event.model, event.fast),
                 Some(session_thread_id),
                 event.timestamp.as_deref(),
                 event.timing,
@@ -2567,6 +2713,7 @@ fn insert_codex_session_entry(
         request_id,
         delta,
         model,
+        Decimal::ONE,
         session_id,
         timestamp,
         None,
@@ -2587,6 +2734,7 @@ fn insert_codex_session_entry_on_conn(
     request_id: &str,
     delta: &DeltaTokens,
     model: &str,
+    multiplier: Decimal,
     session_id: Option<&str>,
     timestamp: Option<&str>,
     timing: Option<EstimatedTiming>,
@@ -2629,22 +2777,11 @@ fn insert_codex_session_entry_on_conn(
         );
     }
 
-    // 计算费用
-    let usage = TokenUsage {
-        input_tokens: delta.input,
-        output_tokens: delta.output,
-        cache_read_tokens: delta.cached_input,
-        cache_creation_tokens: delta.cache_write_input,
-        cache_creation_1h_tokens: 0,
-        model: Some(model.to_string()),
-        message_id: None,
-    };
-
     let pricing = pricing_cache
         .entry(model.to_string())
         .or_insert_with(|| find_codex_pricing(conn, model));
     let [input_cost, output_cost, cache_read_cost, cache_creation_cost, total_cost] =
-        cost_columns("codex", &usage, pricing.as_ref(), Decimal::ONE);
+        codex_costs(&codex_usage(delta, model), model, pricing, multiplier);
 
     let inserted_rows = conn
         .prepare_cached(
@@ -2679,7 +2816,7 @@ fn insert_codex_session_entry_on_conn(
                 session_id.map(|s| s.to_string()),
                 Some("codex_session"), // provider_type
                 1i64,                // is_streaming
-                "1.0",               // cost_multiplier
+                multiplier.to_string(), // cost_multiplier，缺价回填时沿用
                 created_at,
                 "codex_session",     // data_source
                 INPUT_TOKEN_SEMANTICS_TOTAL, // input_tokens 含缓存读写
@@ -2687,6 +2824,31 @@ fn insert_codex_session_entry_on_conn(
         .map_err(|e| AppError::Database(format!("插入 Codex 会话日志失败: {e}")))?;
 
     Ok(inserted_rows > 0)
+}
+
+fn codex_usage(delta: &DeltaTokens, model: &str) -> TokenUsage {
+    TokenUsage {
+        input_tokens: delta.input,
+        output_tokens: delta.output,
+        cache_read_tokens: delta.cached_input,
+        cache_creation_tokens: delta.cache_write_input,
+        cache_creation_1h_tokens: 0,
+        model: Some(model.to_string()),
+        message_id: None,
+    }
+}
+
+fn codex_costs(
+    usage: &TokenUsage,
+    model: &str,
+    pricing: &Option<ModelPricing>,
+    multiplier: Decimal,
+) -> [String; 5] {
+    let mut pricing = pricing.clone();
+    if let Some(price) = pricing.as_mut() {
+        codex_pricing::adjust_context(price, "codex", model, usage.input_tokens);
+    }
+    cost_columns("codex", usage, pricing.as_ref(), multiplier)
 }
 
 /// 查找 Codex 模型定价（带归一化）
@@ -2779,8 +2941,8 @@ mod tests {
         ];
         let pass = CodexSyncPass::load(&db, &files)?;
         assert_eq!(pass.cursors.len(), 3);
-        assert_eq!(pass.cursors[&current].2, Some(20));
-        assert_eq!(pass.cursors["/current/plain.jsonl"].2, Some(50));
+        assert_eq!(pass.cursors[&current].last_byte_offset, Some(20));
+        assert_eq!(pass.cursors["/current/plain.jsonl"].last_byte_offset, Some(50));
         assert_eq!(
             get_codex_sync_state(&db, Path::new(&current), &pass)?,
             (11, 9)
@@ -4661,6 +4823,273 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    fn assert_codex_costs(db: &Database, expected: &[(&str, i64, &str)]) -> Result<(), AppError> {
+        let conn = lock_conn!(db.conn);
+        let mut stmt = conn.prepare(
+            "SELECT model, cost_multiplier, total_cost_usd FROM proxy_request_logs ORDER BY created_at",
+        )?;
+        let mut rows = stmt.query([])?;
+        for &(model, multiplier, cost) in expected {
+            let row = rows.next()?.unwrap();
+            assert_eq!(row.get::<_, String>(0)?, model);
+            assert_eq!(
+                row.get::<_, String>(1)?.parse::<Decimal>().unwrap(),
+                Decimal::from(multiplier)
+            );
+            assert_eq!(
+                row.get::<_, String>(2)?.parse::<Decimal>().unwrap(),
+                cost.parse::<Decimal>().unwrap()
+            );
+        }
+        assert!(rows.next()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn codex_fast_pricing_follows_each_request_and_survives_backfill() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let dir = tempdir().unwrap();
+        let file = rollout_path(dir.path(), PARENT_ID);
+        let model = "gpt-6.3-astra";
+        let mut fast = thread_settings_at(serde_json::json!(model), "2026-07-10T03:00:03Z");
+        fast["payload"]["thread_settings"]["service_tier"] = serde_json::json!("priority");
+        let mut reset = turn_context_for_model_at(model, "2026-07-10T03:00:06Z");
+        reset["payload"]["service_tier"] = serde_json::Value::Null;
+        write_jsonl(
+            &file,
+            &[
+                session_meta(PARENT_ID),
+                turn_context_for_model_at(model, "2026-07-10T03:00:01Z"),
+                token_count(100, 50, 10),
+                fast,
+                // Desktop emits turn_context without repeating the thread's service tier.
+                turn_context_for_model_at(model, "2026-07-10T03:00:04Z"),
+                token_count_at(200, 100, 20, "2026-07-10T03:00:05Z"),
+                reset,
+                token_count_at(300, 150, 30, "2026-07-10T03:00:07Z"),
+            ],
+        );
+        assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 3);
+        assert_unchanged_codex_file_is_skipped(&db, &file)?;
+
+        // 50 fresh input, 50 cached input and 10 output tokens cost $0.00082.
+        let expected = [
+            (model, 1, "0.00082"),
+            (model, 2, "0.00164"),
+            (model, 1, "0.00082"),
+        ];
+        assert_codex_costs(&db, &expected)?;
+        lock_conn!(db.conn).execute("UPDATE proxy_request_logs SET total_cost_usd = '0'", [])?;
+        assert_eq!(db.backfill_missing_usage_costs()?, 3);
+        assert_codex_costs(&db, &expected)
+    }
+
+    #[test]
+    fn codex_long_context_uses_total_input_and_does_not_mutate_cached_prices() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let dir = tempdir().unwrap();
+        let file = rollout_path(dir.path(), PARENT_ID);
+        let model = "gpt-6.3-astra";
+        let mut fast = turn_context_for_model_at(model, "2026-07-10T03:00:01Z");
+        fast["payload"]["service_tier"] = serde_json::json!("priority");
+        write_jsonl(
+            &file,
+            &[
+                session_meta(PARENT_ID),
+                fast,
+                token_count(272_000, 272_000, 10),
+                token_count_at(544_001, 544_000, 20, "2026-07-10T03:00:03Z"),
+                token_count_at(544_101, 544_050, 30, "2026-07-10T03:00:04Z"),
+            ],
+        );
+        assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 3);
+        let expected = [
+            (model, 2, "0.2184"),
+            (model, 2, "0.436432"),
+            (model, 2, "0.00164"),
+        ];
+        assert_codex_costs(&db, &expected)?;
+        lock_conn!(db.conn).execute("UPDATE proxy_request_logs SET total_cost_usd='0'", [])?;
+        assert_eq!(db.backfill_missing_usage_costs()?, 3);
+        assert_codex_costs(&db, &expected)
+    }
+
+    #[test]
+    fn legacy_codex_cursor_repairs_only_matching_retained_requests_once() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let dir = tempdir().unwrap();
+        let file = rollout_path(dir.path(), PARENT_ID);
+        let model = "gpt-6.3-astra";
+        let mut fast = turn_context_for_model_at(model, "2026-07-10T03:00:01Z");
+        fast["payload"]["service_tier"] = serde_json::json!("priority");
+        write_jsonl(
+            &file,
+            &[
+                session_meta(PARENT_ID),
+                fast,
+                token_count(100, 50, 10),
+                token_count_at(200, 100, 20, "2026-07-10T03:00:03Z"),
+                token_count_at(300, 150, 30, "2026-07-10T03:00:04Z"),
+                token_count_at(400, 200, 40, "2026-07-10T03:00:05Z"),
+                token_count_at(272_401, 272_200, 50, "2026-07-10T03:00:06Z"),
+            ],
+        );
+        assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 5);
+        lock_conn!(db.conn).execute_batch(
+            "UPDATE session_log_sync SET parser_state=NULL;
+             UPDATE proxy_request_logs SET cost_multiplier='1.0', total_cost_usd='0.00082';
+             UPDATE proxy_request_logs SET total_cost_usd='0.109208' WHERE input_tokens=272001;
+             UPDATE proxy_request_logs SET output_tokens=11 WHERE created_at=strftime('%s','2026-07-10T03:00:03Z');
+             UPDATE proxy_request_logs SET total_cost_usd='77' WHERE created_at=strftime('%s','2026-07-10T03:00:04Z');
+             DELETE FROM proxy_request_logs WHERE created_at=strftime('%s','2026-07-10T03:00:05Z');"
+        )?;
+        assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 0);
+        assert_codex_costs(
+            &db,
+            &[
+                (model, 2, "0.00164"),
+                (model, 1, "0.00082"),
+                (model, 1, "77"),
+                (model, 2, "0.436432"),
+            ],
+        )?;
+        assert_unchanged_codex_file_is_skipped(&db, &file)
+    }
+
+    #[test]
+    fn codex_fast_pricing_keeps_the_tier_of_pending_compaction() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let dir = tempdir().unwrap();
+        let file = rollout_path(dir.path(), PARENT_ID);
+        let model = "gpt-6.2-astra";
+        let mut fast = turn_context_for_model_at(model, "2026-07-10T03:00:01Z");
+        fast["payload"]["service_tier"] = serde_json::json!("fast");
+        let mut reset = thread_settings_at(serde_json::json!(model), "2026-07-10T03:00:03Z");
+        reset["payload"]["thread_settings"]["service_tier"] = serde_json::json!("default");
+        write_jsonl(
+            &file,
+            &[
+                session_meta(PARENT_ID),
+                fast,
+                token_usage_record_at("resp_compact", 100, 50, 10, "2026-07-10T03:00:02Z"),
+                reset,
+                token_count_with_last_at(0, 0, 0, 0, 0, 0, "default", "2026-07-10T03:00:04Z"),
+                token_count_at(100, 50, 10, "2026-07-10T03:00:05Z"),
+            ],
+        );
+        assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 2);
+        assert_codex_costs(&db, &[(model, 2, "0.00164"), (model, 1, "0.00082")])
+    }
+
+    #[test]
+    fn codex_fast_pricing_matches_request_before_tier_change_and_skips_other_models(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let dir = tempdir().unwrap();
+        let file = rollout_path(dir.path(), PARENT_ID);
+        let model = "gpt-6.3-astra";
+        let mut fast = turn_context_for_model_at(model, "2026-07-10T03:00:01Z");
+        fast["payload"]["service_tier"] = serde_json::json!("priority");
+        let mut usage = token_usage_record_at("resp_turn", 100, 50, 10, "2026-07-10T03:00:02Z");
+        usage["payload"]["usage"]["cache_write_input_tokens"] = serde_json::json!(20);
+        let mut count =
+            token_count_with_last_at(100, 50, 10, 100, 50, 10, "default", "2026-07-10T03:00:04Z");
+        count["payload"]["info"]["last_token_usage"] = usage["payload"]["usage"].clone();
+        let next_model = "gpt-6.2-sol";
+        let mut reset = thread_settings_at(serde_json::json!(next_model), "2026-07-10T03:00:03Z");
+        reset["payload"]["thread_settings"]["service_tier"] = serde_json::json!("auto");
+        let mut custom = turn_context_for_model_at("gpt-6-custom", "2026-07-10T03:00:06Z");
+        custom["payload"]["service_tier"] = serde_json::json!("priority");
+        write_jsonl(
+            &file,
+            &[
+                session_meta(PARENT_ID),
+                fast,
+                usage,
+                reset,
+                count,
+                token_count_at(200, 100, 20, "2026-07-10T03:00:05Z"),
+                custom,
+                token_count_at(300, 150, 30, "2026-07-10T03:00:07Z"),
+            ],
+        );
+        assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 3);
+        assert_codex_costs(
+            &db,
+            &[
+                (model, 2, "0.00172"),
+                (next_model, 1, "0.000205"),
+                ("gpt-6-custom", 1, "0"),
+            ],
+        )
+    }
+
+    #[test]
+    fn codex_fast_pricing_ends_when_a_snapshot_omits_the_tier() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let dir = tempdir().unwrap();
+        let file = rollout_path(dir.path(), PARENT_ID);
+        let model = "gpt-6.3-astra";
+        let mut fast = thread_settings_at(serde_json::json!(model), "2026-07-10T03:00:01Z");
+        fast["payload"]["thread_settings"]["service_tier"] = serde_json::json!("priority");
+        // ThreadSettingsSnapshot is complete and skips `service_tier` once cleared.
+        let cleared = thread_settings_at(serde_json::json!(model), "2026-07-10T03:00:03Z");
+        write_jsonl(
+            &file,
+            &[
+                session_meta(PARENT_ID),
+                fast,
+                token_count_at(100, 50, 10, "2026-07-10T03:00:02Z"),
+                cleared,
+                token_count_at(200, 100, 20, "2026-07-10T03:00:04Z"),
+            ],
+        );
+        assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 2);
+        assert_codex_costs(&db, &[(model, 2, "0.00164"), (model, 1, "0.00082")])
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn codex_continuation_page_inherits_the_previous_page_tier() -> Result<(), AppError> {
+        clear_codex_replay_caches();
+        let db = Database::memory()?;
+        let dir = tempdir().unwrap();
+        let model = "gpt-6.3-astra";
+        let first = rollout_path(dir.path(), PARENT_ID);
+        let page = dir.path().join(format!(
+            "rollout-2026-07-10T03-00-20-{PARENT_ID}_{PARENT_PAGE_ID}.jsonl"
+        ));
+        let mut fast = thread_settings_at(serde_json::json!(model), "2026-07-10T03:00:01Z");
+        fast["payload"]["thread_settings"]["service_tier"] = serde_json::json!("priority");
+        write_jsonl(
+            &first,
+            &[
+                session_meta(PARENT_ID),
+                fast,
+                token_count_at(100, 50, 10, "2026-07-10T03:00:02Z"),
+            ],
+        );
+        write_jsonl(
+            &page,
+            &[
+                paginated_session_meta_at(
+                    PARENT_ID,
+                    None,
+                    None,
+                    Some(PARENT_ID),
+                    "2026-07-10T03:00:20Z",
+                ),
+                // turn_context does not carry the tier, so the page has no tier signal of its own.
+                turn_context_for_model_at(model, "2026-07-10T03:00:21Z"),
+                token_count_at(200, 100, 20, "2026-07-10T03:00:22Z"),
+            ],
+        );
+        let files = [first.as_path(), page.as_path()];
+        assert_eq!(sync_test_file(&db, &first, &files)?.imported, 1);
+        assert_eq!(sync_test_file(&db, &page, &files)?.imported, 1);
+        assert_codex_costs(&db, &[(model, 2, "0.00164"), (model, 2, "0.00164")])
     }
 
     #[test]
@@ -6817,7 +7246,7 @@ mod tests {
 
     /// 真实语料回放验收 harness（仅手动运行，勿在 CI 跑）。
     ///
-    /// 把真实 `~/.codex/sessions` 和 `archived_sessions` 在内存库上全量重导，输出计时与
+    /// 把指定语料下的 `sessions` 和 `archived_sessions` 在内存库上全量重导，输出计时与
     /// 结果快照。用于性能改动的行为等价验证：改动前后各跑一次，两侧
     /// `CODEX_REPLAY_OUT` 文件必须逐字节相同。
     /// `CODEX_REPLAY_ROOT` 可指定包含这两个目录的固定语料快照。
@@ -6828,39 +7257,58 @@ mod tests {
     /// ```
     #[test]
     #[ignore]
+    #[serial_test::serial]
     fn replay_real_codex_corpus() -> Result<(), AppError> {
-        let Some(real_home) = dirs::home_dir() else {
-            eprintln!("[REPLAY] no home dir, skipping");
-            return Ok(());
-        };
         let real_codex = std::env::var_os("CODEX_REPLAY_ROOT")
             .map(PathBuf::from)
-            .unwrap_or_else(|| real_home.join(".codex"));
-        let real_sessions = real_codex.join("sessions");
-        if !real_sessions.is_dir() {
-            eprintln!("[REPLAY] {} not found, skipping", real_sessions.display());
-            return Ok(());
-        }
+            .unwrap_or_else(|| dirs::home_dir().expect("home directory").join(".codex"));
+        replay_codex_corpus(
+            &real_codex,
+            std::env::var_os("CODEX_REPLAY_DISK").is_some(),
+            std::env::var_os("CODEX_REPLAY_OUT")
+                .map(PathBuf::from)
+                .as_deref(),
+        )?;
+        Ok(())
+    }
 
-        // 临时 HOME 里只放一个指向真实语料的只读 symlink，避免测试
-        // 触碰真实 ~/.cc-switch / ~/.codex 下的任何其他内容。
-        let temp = tempfile::tempdir().expect("create temp home");
-        fs::create_dir_all(temp.path().join(".codex")).expect("mkdir .codex");
-        #[cfg(unix)]
-        for directory in ["sessions", "archived_sessions"] {
-            let source = real_codex.join(directory);
-            if source.is_dir() {
-                std::os::unix::fs::symlink(&source, temp.path().join(".codex").join(directory))
-                    .expect("symlink rollout directory");
-            }
+    #[test]
+    #[serial_test::serial]
+    fn replay_reads_active_and_archived_sessions_from_fixture() -> Result<(), AppError> {
+        let corpus = tempdir().unwrap();
+        for (dir, id, input) in [
+            ("sessions/2026/07/10", PARENT_ID, 100),
+            ("archived_sessions", CHILD_A_ID, 200),
+        ] {
+            let dir = corpus.path().join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            write_jsonl(
+                &rollout_path(&dir, id),
+                &[session_meta(id), turn_context(), token_count(input, 0, 20)],
+            );
         }
-        let previous_home = std::env::var_os("CC_SWITCH_TEST_HOME");
-        std::env::set_var("CC_SWITCH_TEST_HOME", temp.path());
+        let (full, steady) = replay_codex_corpus(corpus.path(), false, None)?;
+        assert_eq!((full.files_scanned, full.imported), (2, 2));
+        assert_eq!((steady.files_scanned, steady.imported), (2, 0));
+        Ok(())
+    }
+
+    fn replay_codex_corpus(
+        root: &Path,
+        disk: bool,
+        out_path: Option<&Path>,
+    ) -> Result<(SessionSyncResult, SessionSyncResult), AppError> {
+        // 仅语料指向指定目录，设置和磁盘库都留在临时 HOME；Windows 不依赖符号链接权限。
+        let _home = crate::test_support::TestHome::new();
+        crate::settings::update_settings(crate::settings::AppSettings {
+            codex_config_dir: Some(root.to_str().expect("UTF-8 corpus path").to_owned()),
+            ..Default::default()
+        })?;
 
         clear_codex_replay_caches();
         // CODEX_REPLAY_DISK=1 时用临时 HOME 下的磁盘库：逐行 autocommit 的
         // 主要成本是磁盘 journal fsync，内存库测不出真实写库开销。
-        let db = if std::env::var("CODEX_REPLAY_DISK").is_ok() {
+        let db = if disk {
             Database::init()?
         } else {
             Database::memory()?
@@ -6878,6 +7326,16 @@ mod tests {
             result.errors.len(),
             full_elapsed
         );
+        assert!(
+            result.files_scanned > 0,
+            "no rollouts in {}",
+            root.display()
+        );
+        assert!(
+            result.errors.is_empty(),
+            "replay errors: {:?}",
+            result.errors
+        );
 
         let start = std::time::Instant::now();
         let steady = sync_codex_usage(&db)?;
@@ -6888,7 +7346,12 @@ mod tests {
             start.elapsed()
         );
 
-        if let Ok(out_path) = std::env::var("CODEX_REPLAY_OUT") {
+        assert!(
+            steady.errors.is_empty(),
+            "steady errors: {:?}",
+            steady.errors
+        );
+        if let Some(out_path) = out_path {
             use std::io::Write;
             let conn = lock_conn!(db.conn);
             let mut stmt = conn
@@ -6923,18 +7386,18 @@ mod tests {
                 .map_err(|e| AppError::Database(e.to_string()))?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| AppError::Database(e.to_string()))?;
-            let mut out = fs::File::create(&out_path).expect("create replay out file");
+            let mut out = fs::File::create(out_path).expect("create replay out file");
             for line in &rows {
                 writeln!(out, "{line}").expect("write replay row");
             }
-            eprintln!("[REPLAY] wrote {} rows to {out_path}", rows.len());
+            eprintln!(
+                "[REPLAY] wrote {} rows to {}",
+                rows.len(),
+                out_path.display()
+            );
         }
 
-        match previous_home {
-            Some(value) => std::env::set_var("CC_SWITCH_TEST_HOME", value),
-            None => std::env::remove_var("CC_SWITCH_TEST_HOME"),
-        }
-        Ok(())
+        Ok((result, steady))
     }
 
     /// 按 Codex 实际写出的键顺序（timestamp、type、payload）拼一行；`json!` 会把键

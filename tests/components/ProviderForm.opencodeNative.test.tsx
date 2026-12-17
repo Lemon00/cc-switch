@@ -51,6 +51,92 @@ function renderNativeForm(
   return { ...view, client, onSubmit };
 }
 describe("native OpenCode provider form", () => {
+  it("commits the blocked rename when the conflicting row is removed", async () => {
+    const view = renderNativeForm(
+      {
+        npm: "@ai-sdk/anthropic",
+        models: { a: { name: "Alpha" }, b: { name: "Beta" } },
+      },
+      false,
+      "demo",
+      [],
+    );
+    const input = screen.getByDisplayValue("a");
+    fireEvent.change(input, { target: { value: " b " } });
+    fireEvent.blur(input);
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    const row = screen.getByDisplayValue("Beta").parentElement!;
+    fireEvent.click(row.querySelector('button[aria-label="common.delete"]')!);
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    fireEvent.click(screen.getByRole("button", { name: "save-provider" }));
+    await waitFor(() => expect(view.onSubmit).toHaveBeenCalledOnce());
+    expect(
+      JSON.parse(view.onSubmit.mock.calls[0][0].settingsConfig).models,
+    ).toEqual({ b: { name: "Alpha" } });
+  });
+  it.each(["opencode", "dsh"] as const)(
+    "blocks either rename collision and reopens both %s rows",
+    async (appId) => {
+      const first = { name: "Alpha", limit: { context: 123 } };
+      const second = { name: "Beta", limit: { context: 456 } };
+      const config = {
+        ...(appId === "opencode"
+          ? { npm: "@ai-sdk/anthropic" }
+          : { kind: "custom", api: "anthropic-messages" }),
+        options: { baseURL: "https://example.com", apiKey: "test" },
+        models: { a: first, b: second },
+      };
+      for (const [from, to] of [
+        ["a", "b"],
+        ["b", "a"],
+      ]) {
+        const onSubmit = vi.fn();
+        const open = (settingsConfig: Record<string, unknown>) =>
+          render(
+            <QueryClientProvider client={createTestQueryClient()}>
+              <ProviderForm
+                appId={appId}
+                providerId="demo"
+                initialData={{ name: "Demo", settingsConfig }}
+                submitLabel="save-provider"
+                onSubmit={onSubmit}
+                onCancel={vi.fn()}
+              />
+            </QueryClientProvider>,
+          );
+        const view = open(config);
+        const input = screen.getByDisplayValue(from);
+        const save = screen.getByRole("button", { name: "save-provider" });
+        fireEvent.change(input, { target: { value: to } });
+        fireEvent.blur(input);
+        expect(input).toHaveAttribute("aria-invalid", "true");
+        fireEvent.click(save);
+        if (appId === "opencode")
+          await waitFor(() =>
+            expect(toastError).toHaveBeenCalledWith("opencode.invalidModelId"),
+          );
+        else expect(save).toBeDisabled();
+        expect(onSubmit).not.toHaveBeenCalled();
+        fireEvent.change(input, { target: { value: "unique" } });
+        fireEvent.keyDown(input, { key: "Enter" });
+        await waitFor(() => expect(save).toBeEnabled());
+        fireEvent.click(save);
+        await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
+        const saved = JSON.parse(onSubmit.mock.calls[0][0].settingsConfig);
+        expect(saved.models).toEqual(
+          from === "a"
+            ? { unique: first, b: second }
+            : { a: first, unique: second },
+        );
+        view.unmount();
+        const reopened = open(saved);
+        for (const text of ["Alpha", "Beta", to, "unique"])
+          expect(screen.getByDisplayValue(text)).toBeInTheDocument();
+        reopened.unmount();
+        toastError.mockClear();
+      }
+    },
+  );
   it.each([true, false])(
     "saves a legacy Unicode V1 ID unchanged (live: %s)",
     async (live) => {

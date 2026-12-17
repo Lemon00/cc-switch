@@ -21,11 +21,11 @@
 use serde_json::{json, Value};
 
 use crate::app_config::AppType;
-use crate::services::provider::claude_direct;
+use crate::services::provider::{claude_direct, agy_direct};
+use crate::live::project::agy::{self as agy_project, AgyProjection};
 
 use crate::error::AppError;
 use crate::live::engine::DeviceStore;
-#[cfg(test)]
 use crate::live::project::claude::PROXY_TOKEN_PLACEHOLDER;
 use crate::live::project::claude::{
     direct_patch, proxy_projection, ClaudeProjection, ProxyAuth, StackRoleModel,
@@ -44,7 +44,7 @@ use super::operation;
 use super::stack::{self, StackModel, StackView};
 use super::state::{op, Contract, EnableFailover, Mode, ModeState, PendingTarget, StackState};
 
-pub const PROXY_APPS: [AppType; 3] = [AppType::Claude, AppType::Codex, AppType::Dsh];
+pub const PROXY_APPS: [AppType; 4] = [AppType::Claude, AppType::Codex, AppType::Dsh, AppType::Agy];
 
 fn err(error: impl std::fmt::Display) -> String {
     error.to_string()
@@ -95,6 +95,14 @@ enum LiveNow {
 }
 
 impl LiveNow {
+    fn agy_exclusive_owner(&self) -> Option<AgyProjection> {
+        match self {
+            Self::Direct(provider) => provider
+                .as_ref()
+                .and_then(|provider| agy_direct::projection(provider).ok()),
+            Self::Proxy { .. } => None,
+        }
+    }
     fn of(state: &AppState, app: &AppType, mode: &ModeState) -> Result<Self, String> {
         if mode.attached {
             // 旧版接管留下的状态没有路由记录，那时路由就是直连指针。
@@ -329,6 +337,36 @@ fn with_member_switches(
 }
 
 /// 这个应用已落定的 Stack 名单。
+fn agy_contract(
+    route: &Provider,
+    proxy_url: &str,
+    stack_models: &[Value],
+) -> Result<AgyProjection, String> {
+    if agy_direct::is_official(route) {
+        return Err(
+            "Antigravity 的官方登录不能走路由 (An Antigravity official login cannot be routed)"
+                .to_string(),
+        );
+    }
+    let projection = agy_direct::projection(route).map_err(err)?;
+    if projection.is_login() {
+        return Err(format!(
+            "「{}」没有 API Key，不能走路由 (\"{}\" has no API key and cannot be routed)",
+            route.name, route.name
+        ));
+    }
+    if projection.exclusive.contains_key("caCertPath") {
+        return Err(format!(
+            "「{}」用了自定义 CA 证书，只能直连 (\"{}\" uses a custom CA certificate and can only connect directly)",
+            route.name, route.name
+        ));
+    }
+    let mut contract =
+        AgyProjection::proxy_contract(&projection, proxy_url, PROXY_TOKEN_PLACEHOLDER);
+    contract.append_stack_models(stack_models);
+    Ok(contract)
+}
+
 fn settled_stack(app: &AppType) -> Result<StackState, String> {
     super::state::stack(&DeviceStore::for_device(), app.as_str()).map_err(err)
 }
@@ -521,6 +559,25 @@ async fn write_proxy_with_effects(
             unchanged
         }
 
+        AppType::Agy => {
+            let members = published_members(state, app, &stack, route)?;
+            let route_protocol = agy_project::row_wire_protocol(&route.settings_config);
+            let stack_models = stack::agy_published(&members, Some(route_protocol));
+            let projection = agy_contract(route, &proxy_url, &stack_models)?;
+            let contract = contract::agy(&projection);
+            let unchanged = !force && live_now.has_contract(&contract.key);
+            target.contract = Some(contract);
+            let patch =
+                agy_project::direct_patch(live_now.agy_exclusive_owner().as_ref(), &projection);
+            agy_direct::run(
+                &state.db,
+                op_name,
+                (!unchanged).then_some(&patch as &dyn crate::live::patch::LivePatch),
+                pending(target),
+            )
+            .map_err(err)?;
+            unchanged
+        }
         _ => return Err(format!("{} 不支持本地路由", app.as_str())),
     };
     Ok(!unchanged)
@@ -538,6 +595,11 @@ fn write_direct(
     let pending_target = PendingTarget::mode(target);
     let attached = matches!(live_now, LiveNow::Proxy { .. });
     match app {
+        AppType::Agy => {
+            let target_projection = direct.as_ref().map(agy_direct::projection).transpose().map_err(err)?.unwrap_or_default();
+            let patch = agy_project::direct_patch(live_now.agy_exclusive_owner().as_ref(), &target_projection);
+            agy_direct::run(&state.db, op_name, Some(&patch), pending_target).map_err(err)?;
+        }
         AppType::Dsh if attached => {
             crate::dsh_config::write_router(&state.db, op_name, None, pending_target)
                 .map_err(err)?;
@@ -1414,6 +1476,9 @@ pub async fn set_route(
 
 /// 代理模式下不能切到不支持代理的官方供应商（Codex 官方账号走客户端自己的登录，除外）。
 pub fn reject_unsupported_official(app: &AppType, provider: &Provider) -> Result<(), String> {
+    if *app == AppType::Agy && !agy_direct::can_route(provider) {
+        return Err("Antigravity routing requires an API key provider without a custom CA; Google sign-in stays in native Antigravity".into());
+    }
     if provider.has_official_category()
         && !crate::services::provider::official_provider_supports_proxy_takeover(app, provider)
     {
@@ -1450,6 +1515,7 @@ impl StackWriteError {
 fn check_stack_member(app: &AppType, provider: &Provider) -> Result<(), String> {
     let official = match app {
         AppType::Codex => codex_direct::is_official(provider),
+        AppType::Agy => agy_direct::is_official(provider),
         _ => provider.has_official_category(),
     };
     if official {
@@ -1459,6 +1525,7 @@ fn check_stack_member(app: &AppType, provider: &Provider) -> Result<(), String> 
     }
     match app {
         AppType::Codex => codex_direct::check_stack_member(provider).map_err(err)?,
+        AppType::Agy => reject_unsupported_official(app, provider)?,
         // 映射表不完整的卡发布不出模型，做默认时写入也会失败
         _ => {}
     }
@@ -1622,7 +1689,15 @@ pub fn stack_views(state: &AppState, app: &AppType) -> Result<StackView, String>
     };
     // 公共模型去重，默认账号的独有模型也可以作为子代理或审批模型。
     let subagent_models = match app {
-        AppType::Codex => codex_direct::stack_subagent_choices(&members),
+        AppType::Codex => {
+            let mut choices = codex_direct::stack_subagent_choices(&members);
+            if let Some(route) = route.filter(|_| stack.enabled) {
+                if let Some(provider) = state.db.get_provider_by_id(route, app).map_err(err)? {
+                    choices.extend(codex_direct::published_official_subagent_choices(&provider));
+                }
+            }
+            choices
+        }
         _ => Vec::new(),
     };
     Ok(StackView {
@@ -2615,6 +2690,64 @@ mod mode_tests {
             }
             let _ = crate::settings::reload_settings();
         }
+    }
+
+    #[test]
+    #[serial]
+    fn agy_card_lifecycle_finishes_and_restores_native_login() {
+        let _home = Home::new();
+        let (send, recv) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            let state = runtime.block_on(state_without_providers());
+            let app = AppType::Agy;
+            let path = crate::agy_config::gateway_config_path();
+            let read = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+            for (id, protocol) in [("first", "genai"), ("second", "openai"), ("third", "genai")] {
+                let provider = Provider::with_id(id.into(), id.into(), json!({
+                    "env":{"GEMINI_API_KEY":"fixture", "GOOGLE_GEMINI_BASE_URL":"https://example.test"},
+                    "gateway":{"wireProtocol":protocol,"models":["example"],"modelOptions":{"example":{"effortVariants":["low","high"]}}}
+                }), None);
+                ProviderService::add(&state, app.clone(), provider, true).unwrap();
+                send.send(id).unwrap();
+            }
+            assert_eq!(read()["gateway"]["wireProtocol"], "genai");
+            ProviderService::switch(&state, app.clone(), "second").unwrap();
+            assert_eq!(read()["gateway"]["wireProtocol"], "openai");
+            assert_eq!(state.db.get_current_provider(&app).unwrap().as_deref(), Some("second"));
+            send.send("switch").unwrap();
+            runtime.block_on(enter_with_route(&state, &app, true, Some("first"))).unwrap();
+            for id in ["second", "third"] {
+                runtime.block_on(set_stack_member(&state, &app, id, true)).unwrap();
+            }
+            let check = |expected: usize| {
+                let view = stack_views(&state, &app).unwrap();
+                let published = stack::agy_published_now(&state.db).unwrap();
+                assert_eq!(published.len(), expected);
+                let ids: Vec<_> = view.members.iter().flat_map(|member| &member.model_ids).cloned().collect();
+                assert_eq!(ids, published.iter().map(|entry| entry["modelId"].as_str().unwrap()).collect::<Vec<_>>());
+                assert_eq!(view.members.iter().find(|member| member.route).unwrap().member_models, 2);
+            };
+            check(2);
+            ProviderService::switch(&state, app.clone(), "second").unwrap();
+            check(0);
+            ProviderService::delete(&state, app.clone(), "third").unwrap();
+            assert!(!state.db.provider_exists("third", &app).unwrap());
+            assert!(!stack::is_member(&app, "third").unwrap());
+            send.send("delete member").unwrap();
+            runtime.block_on(detach_all_checked(&state)).unwrap();
+            send.send("detach").unwrap();
+            runtime.block_on(exit(&state, &app)).unwrap();
+            ProviderService::switch(&state, app.clone(), "agy-official").unwrap();
+            assert!(read().get("gateway").is_none());
+            ProviderService::delete(&state, app.clone(), "second").unwrap();
+            assert!(!state.db.provider_exists("second", &app).unwrap());
+            send.send("delete").unwrap();
+        });
+        for expected in ["first", "second", "third", "switch", "delete member", "detach", "delete"] {
+            assert_eq!(recv.recv_timeout(std::time::Duration::from_secs(10)), Ok(expected));
+        }
+        worker.join().unwrap();
     }
 
     fn renamed(mut provider: Provider, name: &str) -> Provider {
@@ -4454,6 +4587,7 @@ mod mode_tests {
 
     // ---------- Codex：只替换关键字段 ----------
 
+    /// CC Switch 建的第三方卡（预设、表单、深链接都写成 custom）。
     fn codex_row(id: &str, url: &str, extra: &str) -> Provider {
         Provider::with_id(
             id.to_string(),
@@ -4461,7 +4595,7 @@ mod mode_tests {
             json!({
                 "auth": { "OPENAI_API_KEY": format!("sk-{id}") },
                 "config": format!(
-                    "model_provider = \"{id}\"\nmodel = \"gpt-{id}\"\n{extra}\n[model_providers.{id}]\nname = \"{id}\"\nbase_url = \"{url}\"\nwire_api = \"responses\"\n"
+                    "model_provider = \"custom\"\nmodel = \"gpt-{id}\"\n{extra}\n[model_providers.custom]\nname = \"{id}\"\nbase_url = \"{url}\"\nwire_api = \"responses\"\n"
                 ),
             }),
             None,
@@ -4814,8 +4948,6 @@ command = "fs-server"
     async fn codex_migration_retires_only_tables_cc_switch_wrote() {
         let _home = Home::new();
         set_preservation(true);
-        // 旧版按行的 id 整份写进来的表：a（id 和地址都对得上 a 的行）、b 的地址被用户改过、
-        // 被 profile 引用的 c、代理占位残留、用户自己的 ollama_local。
         let live = r#"model_provider = "a"
 model = "gpt-a"
 
@@ -4868,6 +5000,7 @@ model_provider = "c"
         );
         assert!(!text.contains("sk-a"), "{text}");
     }
+
 
     #[tokio::test]
     #[serial]
@@ -6846,7 +6979,7 @@ model_provider = "c"
                 .unwrap()
                 .parse::<toml_edit::DocumentMut>()
                 .unwrap();
-            let provider = &mut config["model_providers"]["relay"];
+            let provider = &mut config["model_providers"]["custom"];
             provider["name"] = toml_edit::value(name);
             provider["http_headers"]["X-Upstream-Only"] = toml_edit::value("private");
             provider["capabilities"]["external_web_access"] = toml_edit::value(false);
@@ -8472,7 +8605,8 @@ model_provider = "c"
         set_codex_member(&state, "deepseek", false).await;
         drop(fake);
 
-        // 登录超过 8 天没刷新：不拉取，提示里说清是登录过期，而不是笼统的「读取不到」。
+        // 登录超过 8 天没刷新：不拉取。alice 上面取过列表，照用她的缓存，自带列表取不到时
+        // 聚合的模型也照常发布（#10522）。
         let mut stale = chatgpt("ws", "alice");
         stale["last_refresh"] = serde_json::json!("2026-01-01T00:00:00Z");
         seed_codex("", Some(&stale));
@@ -8480,6 +8614,21 @@ model_provider = "c"
         enter(&state, &AppType::Codex, true).await.expect("enter");
         set_codex_member(&state, "deepseek", true).await;
         assert!(fake.calls.lock().unwrap().is_empty());
+        assert!(codex_doc().get("model_catalog_json").is_some());
+        assert_eq!(stack_views(&state, &AppType::Codex).unwrap().notice, None);
+        exit(&state, &AppType::Codex).await.expect("exit");
+        set_codex_member(&state, "deepseek", false).await;
+        drop(fake);
+
+        // 没取过列表的账号：不拉取，提示里说清是登录过期，而不是笼统的「读取不到」。
+        let mut stale = chatgpt("ws", "carol");
+        stale["last_refresh"] = serde_json::json!("2026-01-01T00:00:00Z");
+        seed_codex("", Some(&stale));
+        let fake = fake_models(vec![official_list(&[])], CodexKeychainLogin::Missing, None);
+        enter(&state, &AppType::Codex, true).await.expect("enter");
+        set_codex_member(&state, "deepseek", true).await;
+        assert!(fake.calls.lock().unwrap().is_empty());
+        assert!(codex_doc().get("model_catalog_json").is_none());
         let view = stack_views(&state, &AppType::Codex).unwrap();
         assert_eq!(view.notice, Some("officialModelsUnavailable"));
         assert_eq!(view.notice_reasons, vec!["loginStale", "noCli"]);

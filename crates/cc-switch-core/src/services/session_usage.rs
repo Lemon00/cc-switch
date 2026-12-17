@@ -129,38 +129,67 @@ fn merge_sync_step(
     }
 }
 
-/// 调用方必须持有 [`session_sync_mutex`]。此函数是同步内核，供后台任务、
-/// 手动同步和 Codex 重建共享，避免 tokio Mutex 重入。
+/// Keep the OS lock across cursor reads, imports and updates, including GUI rebuilds.
+/// The file stays in place; the OS releases ownership on process exit.
+pub fn lock_session_files() -> Result<fs::File, AppError> {
+    let path = crate::config::get_app_config_dir().join("session-usage.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|err| AppError::io(&path, err))?;
+    file.lock().map_err(|err| AppError::io(&path, err))?;
+    Ok(file)
+}
+
+/// Synchronous CLI/TUI worker. No other application is scanned implicitly.
+pub fn sync_selected(db: &Database, apps: &[crate::AppType]) -> SessionSyncResult {
+    let _guard = session_sync_mutex().blocking_lock();
+    sync_unlocked(db, apps)
+}
+
+/// Desktop callers already hold [`session_sync_mutex`].
 pub fn sync_all_unlocked(db: &Database) -> SessionSyncResult {
+    sync_unlocked(db, &crate::AppType::all().collect::<Vec<_>>())
+}
+
+fn sync_unlocked(db: &Database, apps: &[crate::AppType]) -> SessionSyncResult {
+    use crate::AppType;
     let mut result = SessionSyncResult::default();
-    if let Err(error) = super::session_usage_failure::prepare_error_backfill(db) {
-        result.errors.push(error.to_string());
+    if apps.is_empty() {
         return result;
     }
-    merge_sync_step(&mut result, "Claude", sync_claude_session_logs(db));
-    merge_sync_step(
-        &mut result,
-        "Codex",
-        crate::services::session_usage_codex::sync_codex_usage(db),
-    );
-    merge_sync_step(
-        &mut result,
-        "OpenCode",
-        crate::services::session_usage_opencode::sync_opencode_usage(db),
-    );
-    merge_sync_step(
-        &mut result,
-        "Antigravity",
-        crate::services::session_usage_agy::sync_agy_usage(db),
-    );
-    // Web 与 Desktop 共用 `$DSH_HOME/sessions`，一次扫描覆盖两端
-    merge_sync_step(
-        &mut result,
-        "DeepSeek Harness",
-        crate::services::session_usage_dsh::sync_dsh_usage(db),
-    );
+    let _guard = match lock_session_files() {
+        Ok(guard) => guard,
+        Err(error) => {
+            result.errors.push(error.to_string());
+            return result;
+        }
+    };
+    let full_scan = AppType::all().all(|app| apps.contains(&app));
+    // The one-time migration resets cursors for every client; only a full scan owns them all.
+    if full_scan {
+        if let Err(error) = super::session_usage_failure::prepare_error_backfill(db) {
+            result.errors.push(error.to_string());
+            return result;
+        }
+    }
+    for app in AppType::all().filter(|app| apps.contains(app)) {
+        let step = match app {
+            AppType::Claude => sync_claude_session_logs(db),
+            AppType::Codex => super::session_usage_codex::sync_codex_usage(db),
+            AppType::OpenCode => super::session_usage_opencode::sync_opencode_usage(db),
+            AppType::Agy => super::session_usage_agy::sync_agy_usage(db),
+            AppType::Dsh => super::session_usage_dsh::sync_dsh_usage(db),
+        };
+        merge_sync_step(&mut result, app.as_str(), step);
+    }
     notify_sync_result(&result);
-    record_sync_completed(chrono::Utc::now().timestamp_millis());
+    if full_scan {
+        record_sync_completed(chrono::Utc::now().timestamp_millis());
+    }
     result
 }
 
@@ -1143,45 +1172,6 @@ pub fn get_sync_state(db: &Database, file_path: &str) -> Result<(i64, i64), AppE
 ///
 /// `session_log_sync.last_modified` 旧数据是秒级时间戳；新写入纳秒值不需要
 /// schema 迁移，旧值会自然触发一次增量重扫，并继续依赖行 offset 避免重复导入。
-
-/// 更新 session_log_sync 表中某条目的同步进度。
-///
-/// Shared by all session_usage_* parsers.
-
-/// [`update_sync_state`] 的免锁版本，供调用方在已持锁的事务内把游标推进
-/// 与数据插入绑成原子提交。
-
-/// 写入字节游标（Grok 等按行流式扫描）。`last_line_offset` 置 0，表示
-/// 行号/事件计数游标已退役；存量 Grok 行的事件计数只在 `last_byte_offset`
-/// 仍为 NULL 时用一次，转换成字节位置后不再读取。
-pub fn update_byte_sync_state(
-    db: &Database,
-    file_path: &str,
-    last_modified: i64,
-    byte_offset: i64,
-) -> Result<(), AppError> {
-    let conn = lock_conn!(db.conn);
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-
-    conn.prepare_cached(
-        "INSERT OR REPLACE INTO session_log_sync
-         (file_path, last_modified, last_line_offset, last_synced_at, last_byte_offset)
-         VALUES (?1, ?2, 0, ?3, ?4)",
-    )
-    .and_then(|mut stmt| {
-        stmt.execute(rusqlite::params![
-            file_path,
-            last_modified,
-            now,
-            byte_offset
-        ])
-    })
-    .map_err(|e| AppError::Database(format!("更新同步状态失败: {e}")))?;
-    Ok(())
-}
 
 /// 一条回复写库的结果。
 #[derive(Debug, PartialEq, Eq)]

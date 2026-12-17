@@ -40,11 +40,11 @@
     "nativeCatalog": true
   },
   "agy": {
-    "proxy": false,
-    "mode": false,
-    "stack": false,
+    "proxy": true,
+    "mode": true,
+    "stack": true,
     "additive": false,
-    "editorView": false,
+    "editorView": true,
     "mcp": true,
     "skills": true,
     "nativeCatalog": false

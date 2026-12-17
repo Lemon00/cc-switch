@@ -115,6 +115,8 @@ pub struct ProxyTakeoverStatus {
     pub codex: bool,
     #[serde(default)]
     pub dsh: bool,
+    #[serde(default)]
+    pub agy: bool,
 
     pub opencode: bool,
 }

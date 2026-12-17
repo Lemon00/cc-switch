@@ -67,9 +67,7 @@ fn home(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         .find(|p| p.id == app.current)
         .map(|p| p.name.as_str())
         .unwrap_or("未选择");
-    let name = if app.app() == cc_switch_core::AppType::Agy {
-        "独立启动配置"
-    } else if app.app().is_additive_mode() && app.current.is_empty() {
+    let name = if app.app().is_additive_mode() && app.current.is_empty() {
         "多供应商配置并存"
     } else {
         name
@@ -216,12 +214,14 @@ fn listing(frame: &mut Frame, mut area: Rect, app: &App, theme: &Theme) {
         if let Some(summary) = &app.data.usage {
             frame.render_widget(
                 Paragraph::new(format!(
-                    "请求 {}   Tokens {}   费用 ${}\n成功率 {:.1}%   缓存命中 {:.1}%",
+                    "{}   请求 {}   Tokens {}   费用 ${}\n成功率 {:.1}%   缓存命中 {:.1}%\n最近同步：{}",
+                    app.usage_range.label(),
                     summary.total_requests,
                     summary.real_total_tokens,
                     summary.total_cost,
                     summary.success_rate,
-                    summary.cache_hit_rate * 100.0
+                    summary.cache_hit_rate * 100.0,
+                    app.last_sync.get(app.app().as_str()).map_or("本次未同步", String::as_str)
                 ))
                 .style(Style::default().fg(theme.accent)),
                 chunks[0],

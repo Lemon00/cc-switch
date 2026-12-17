@@ -50,6 +50,7 @@ pub struct ManagedAuthStatus {
     pub migration_error: Option<String>,
     pub accounts: Vec<ManagedAuthAccount>,
     pub uncollected_login: Option<String>,
+    pub switch_incomplete: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -197,16 +198,26 @@ pub async fn auth_start_login(
 
         // 浏览器登录没有用户码：device_code 放这次登录的 id，verification_uri 放授权页地址
         AUTH_PROVIDER_AGY_OAUTH => {
+            crate::agy_config::validate_gateway_launch(true).map_err(|error| error.to_string())?;
             let _identity = app_state
                 .usage_cache
                 .subscription_identity_change(&AppType::Agy);
             if target_account_id.is_some() {
                 return Err("Targeted re-authentication is only supported for Codex OAuth".into());
             }
-            match crate::commands::agy_account::resolve_login_surface().await {
+            let surface = crate::commands::agy_account::resolve_login_surface().await;
+            let login_mode = match &surface {
+                LoginSurface::Terminal(bin) => crate::services::agy_account::acp_login::resolve_in_app_login_mode(bin).await,
+                _ => None,
+            };
+            let _gateway = crate::commands::agy_account::lock_native_login(
+                &app_state,
+                matches!(&surface, LoginSurface::Terminal(_)),
+            ).await?;
+            match surface {
                 LoginSurface::Terminal(bin) => {
-                    if crate::services::agy_account::acp_login::supports_acp_login(&bin).await {
-                        let start = agy_state.0.start_login_acp(&bin).await.map_err(|e| e.to_string())?;
+                    if let Some(mode) = login_mode {
+                        let start = agy_state.0.start_login_in_app(&bin, mode).await.map_err(|e| e.to_string())?;
                         Ok(ManagedAuthDeviceCodeResponse {
                             provider: auth_provider.to_string(),
                             device_code: start.flow_id,
@@ -473,6 +484,7 @@ pub async fn auth_get_status(
                 authenticated: status.authenticated,
                 default_account_id: default_account_id.clone(),
                 uncollected_login: None,
+                switch_incomplete: false,
                 migration_error: None,
                 accounts: status
                     .accounts
@@ -493,6 +505,7 @@ pub async fn auth_get_status(
                 authenticated: !status.accounts.is_empty(),
                 default_account_id: current.clone(),
                 uncollected_login: status.uncollected_login,
+                switch_incomplete: status.switch_incomplete,
                 migration_error: None,
                 accounts: status
                     .accounts
@@ -508,6 +521,7 @@ pub async fn auth_get_status(
                 authenticated: !accounts.is_empty(),
                 default_account_id: None,
                 uncollected_login: None,
+                switch_incomplete: false,
                 migration_error: None,
                 accounts: accounts.into_iter().map(map_claude_account).collect(),
             })
@@ -593,11 +607,14 @@ pub async fn auth_set_default_account(
         }
 
         // 切 agy 的全局登录（写钥匙串）
-        AUTH_PROVIDER_AGY_OAUTH => agy_state
-            .0
-            .switch_to(&account_id)
-            .await
-            .map_err(|e| e.to_string()),
+        AUTH_PROVIDER_AGY_OAUTH => {
+            let _gateway = crate::commands::agy_account::lock_native_login(&app_state, true).await?;
+            agy_state
+                .0
+                .switch_to(&account_id)
+                .await
+                .map_err(|e| e.to_string())
+        }
         AUTH_PROVIDER_CLAUDE_OFFICIAL => {
             let _ = account_id;
             Err("Claude accounts are used through the official provider card bound to them".into())

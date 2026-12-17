@@ -935,6 +935,30 @@ enum TrayUsageSource {
 
 /// Keep the tray's refresh and display paths on the same credentials and toggle.
 fn tray_usage_source(app_type: &AppType, provider: &Provider) -> Option<TrayUsageSource> {
+    tray_usage_source_with_default(app_type, provider, || {
+        crate::proxy::providers::codex_oauth_auth::CodexOAuthManager::default_id_on_disk(
+            &crate::config::get_app_config_dir(),
+        )
+    })
+}
+
+fn tray_usage_source_with_default(
+    app_type: &AppType,
+    provider: &Provider,
+    default_codex: impl FnOnce() -> Option<String>,
+) -> Option<TrayUsageSource> {
+    if *app_type != AppType::Codex && provider.is_codex_oauth() {
+        let meta = provider.meta.as_ref()?;
+        if meta.usage_script.as_ref().is_some_and(|script| !script.enabled) {
+            return None;
+        }
+        return meta
+            .managed_account_id_for("codex_oauth")
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty())
+            .or_else(default_codex)
+            .map(TrayUsageSource::ManagedCodex);
+    }
     if *app_type == AppType::Codex {
         if let Some(account_id) = managed_codex_account_id(provider) {
             // Match ProviderCard: managed accounts query by default until the
@@ -3776,6 +3800,42 @@ mod tests {
             "account-1"
         ))));
         assert!(provider_uses_official_subscription(&provider(None)));
+    }
+
+    #[test]
+    fn claude_codex_oauth_tray_resolves_unbound_cards_without_falling_back_to_claude() {
+        let mut card = codex_provider(None, None);
+        card.meta.as_mut().unwrap().provider_type = Some("codex_oauth".into());
+        assert_eq!(tray_usage_source_with_default(&AppType::Claude, &card, || None), None);
+        assert_eq!(
+            tray_usage_source_with_default(&AppType::Claude, &card, || Some("account".into())),
+            Some(TrayUsageSource::ManagedCodex("account".into()))
+        );
+        let mut disabled = codex_provider(None, Some(false));
+        disabled.meta.as_mut().unwrap().provider_type = Some("codex_oauth".into());
+        assert_eq!(
+            tray_usage_source_with_default(&AppType::Claude, &disabled, || panic!("disabled")),
+            None
+        );
+    }
+
+    #[test]
+    fn claude_codex_oauth_tray_uses_only_the_selected_codex_account() {
+        let cache = UsageCache::new();
+        let card = |id: &str, enabled| {
+            let mut provider = codex_provider(Some(id), enabled);
+            provider.meta.as_mut().unwrap().provider_type = Some("codex_oauth".into());
+            provider
+        };
+        let label = |provider: &Provider| title(usage_view(&cache, &en(), &AppType::Claude, provider, &provider.id)).map(|(text,_)| text);
+        cache.put_subscription(AppType::Claude, make_quota("claude", true, vec![tier(TIER_FIVE_HOUR,99.0)]));
+        let current = card("new", None);
+        assert_eq!(label(&current), None);
+        for (id, used) in [("new", 25.0), ("old", 80.0)] {
+            cache.put_codex_oauth(id.into(), make_quota("codex_oauth",true,vec![tier(TIER_FIVE_HOUR,used)]));
+        }
+        assert_eq!(label(&current).as_deref(), Some("5-hour 75% left"));
+        assert_eq!(label(&card("new", Some(false))), None);
     }
 
     #[test]

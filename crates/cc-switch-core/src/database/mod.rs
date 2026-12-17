@@ -258,14 +258,8 @@ impl Database {
         let db_path = get_app_config_dir().join("cc-switch.db");
         let db_exists = db_path.exists();
 
-        // 确保父目录存在；Unix 下配置目录 0700、主库 0600（含凭据）。
         if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
+            crate::config::ensure_app_config_dir(parent)?;
         }
         ensure_private_db_file(&db_path, db_exists)?;
 

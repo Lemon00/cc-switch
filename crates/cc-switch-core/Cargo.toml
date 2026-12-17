@@ -11,7 +11,7 @@ path = "src/lib.rs"
 
 [features]
 default = ["session-monitor"]
-# 会话聚合与监控：只有 GUI 仪表盘用。CLI 关掉它（default-features = false），
+# 会话聚合与监控：GUI 仪表盘以及 CLI / TUI 的显式同步共用。
 # 代理自身的请求日志不受影响（那是 proxy/usage，不在这个 feature 里）。
 # Codex 的迁移 reset 已归入 database，关闭监控仍保留完整迁移语义。
 session-monitor = []

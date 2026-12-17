@@ -4,6 +4,26 @@ use crate::commands::auth::map_agy_account;
 use crate::error::AppError;
 use std::path::{Path, PathBuf};
 const TOOL: &str = "agy";
+
+pub(crate) async fn lock_native_login(
+    state: &crate::store::AppState,
+    require_keychain: bool,
+) -> Result<cc_switch_core::coordination::AppOperationGuard, String> {
+    let guard = crate::mode::controller::lock_settled(state, &crate::app_config::AppType::Agy)
+        .await
+        .map_err(|error| error.to_string())?;
+    crate::agy_config::validate_gateway_launch(true).map_err(|error| error.to_string())?;
+    if require_keychain && !crate::services::agy_quota::native_login_uses_keychain() {
+        return Err(AppError::localized(
+            "agy.account.keychain_bypassed",
+            "当前环境通过 ADC、SSH 或文件令牌存储登录，切换系统钥匙串账号不会生效。",
+            "This environment uses ADC, SSH, or file token storage, so switching keychain accounts has no effect.",
+        )
+        .to_string());
+    }
+    Ok(guard)
+}
+
 /// `login_surface` 的取值：ACP 应用内登录 / 终端里跑 agy / Antigravity 桌面端登录。
 pub(crate) const LOGIN_SURFACE_ACP: &str = "acp";
 pub(crate) const LOGIN_SURFACE_TERMINAL: &str = "terminal";
@@ -56,6 +76,7 @@ pub async fn agy_account_quota(
 pub async fn agy_account_is_running() -> Result<bool, String> {
     tokio::task::spawn_blocking(crate::services::agy_account::agy_running)
         .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
 }
 /// 只读本地保存的上次额度快照，不启动 `agy`。
@@ -65,17 +86,9 @@ pub async fn agy_account_last_quota(
     account_id: Option<String>,
     state: tauri::State<'_, AgyAccountState>,
 ) -> Result<Option<crate::services::subscription::SubscriptionQuota>, String> {
-    let id = match account_id {
-        Some(id) => Some(id),
-        None if crate::services::agy_quota::native_login_uses_keychain() => {
-            state.0.current_account_id().await
-        }
-        None => None,
-    };
-    match id {
-        Some(id) => Ok(state.0.last_quota(&id).await),
-        None => Ok(None),
-    }
+    let _operation = state.0.quota_operation().await.map_err(|error| error.to_string())?;
+    let reason = crate::agy_config::validate_gateway_launch(true).err().map(|error| error.to_string());
+    Ok(crate::services::agy_quota::snapshot(&state.0, account_id.as_deref(), reason).await)
 }
 
 /// 收录 Antigravity 当前登录的账号（已收录的号就更新副本）。状态读取不自动收录没见过
@@ -97,14 +110,19 @@ pub async fn agy_account_import_current(
 #[tauri::command]
 pub async fn agy_account_open_login_terminal(
     state: tauri::State<'_, AgyAccountState>,
+    app_state: tauri::State<'_, crate::store::AppState>,
 ) -> Result<(), String> {
-    let exit_file = state.0.renew_login_exit_file().await;
-    open_agy_login_terminal(exit_file).await
+    let _gateway = lock_native_login(&app_state, true).await?;
+    let (_transition, exit_file) = state.0.renew_login_exit_file().await.map_err(|error| error.to_string())?;
+    open_agy_login_terminal(Some(exit_file)).await
 }
 
 /// 「添加账号」等待中「打开 Antigravity」：启动桌面端，不重置这次登录。
 #[tauri::command]
-pub async fn agy_account_open_desktop() -> Result<(), String> {
+pub async fn agy_account_open_desktop(
+    app_state: tauri::State<'_, crate::store::AppState>,
+) -> Result<(), String> {
+    let _gateway = lock_native_login(&app_state, false).await?;
     open_agy_desktop().await
 }
 
@@ -114,7 +132,9 @@ pub async fn agy_account_submit_paste(
     flow_id: String,
     value: String,
     state: tauri::State<'_, AgyAccountState>,
+    app_state: tauri::State<'_, crate::store::AppState>,
 ) -> Result<(), String> {
+    let _gateway = lock_native_login(&app_state, true).await?;
     state
         .0
         .submit_paste(&flow_id, &value)

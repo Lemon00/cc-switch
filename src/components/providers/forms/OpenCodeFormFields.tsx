@@ -55,41 +55,6 @@ import { RequestHeadersEditor } from "./RequestHeadersEditor";
 import { ApiKeySection, GptContextWindowHint, ModelDropdown } from "./shared";
 import { StructuredOptionsEditor } from "./StructuredOptionsEditor";
 /**
- * Model ID input with local state to prevent focus loss.
- * The key prop issue: when Model ID changes, React sees it as a new element
- * and unmounts/remounts the input, losing focus. Using local state + onBlur
- * keeps the key stable during editing.
- */
-function ModelIdInput({
-  modelId,
-  onChange,
-  placeholder,
-}: {
-  modelId: string;
-  onChange: (newId: string) => void;
-  placeholder?: string;
-}) {
-  const [localValue, setLocalValue] = useState(modelId);
-  // Sync when external modelId changes (e.g., undo operation)
-  useEffect(() => {
-    setLocalValue(modelId);
-  }, [modelId]);
-  return (
-    <ImeSafeInput
-      value={localValue}
-      onValueChange={setLocalValue}
-      onBlur={(event) => {
-        const nextValue = event.currentTarget.value;
-        if (nextValue !== modelId && nextValue.trim()) {
-          onChange(nextValue);
-        }
-      }}
-      placeholder={placeholder}
-      className="flex-1"
-    />
-  );
-}
-/**
  * Extra option key input with local state to prevent focus loss.
  * Same pattern as ModelIdInput - use local state during editing,
  * only commit changes on blur.
@@ -254,6 +219,7 @@ function ReasoningEffortsField({
   );
 }
 interface OpenCodeFormFieldsProps {
+  onModelIdPendingChange?: (pending: boolean) => void;
   allowBuiltinDefaults?: boolean;
   /** 模型字段方言：DeepSeek Harness 多出思考档位和接口兼容性。 */
   modelDialect?: OpenCodeModelDialect;
@@ -287,6 +253,7 @@ interface OpenCodeFormFieldsProps {
   onExtraOptionsChange: (options: Record<string, string>) => void;
 }
 export function OpenCodeFormFields({
+  onModelIdPendingChange,
   allowBuiltinDefaults = false,
   modelDialect = "opencode",
   presetModelSources = opencodePresetModelSources,
@@ -421,6 +388,11 @@ export function OpenCodeFormFields({
     );
     commitModels({ ...next, ...additions });
     if (remove.length > 0) {
+      setDrafts((prev) => {
+        const remaining = new Map(prev);
+        for (const id of remove) remaining.delete(id);
+        return remaining;
+      });
       setExpandedModels((prev) => {
         const kept = new Set(prev);
         for (const id of remove) kept.delete(id);
@@ -430,11 +402,48 @@ export function OpenCodeFormFields({
     // 弹窗里已经显示过这些参数，补完不再提示。
     for (const id of Object.keys(additions)) fillModelMetadataFor(id, true);
   };
+  // Keep React keys stable while typing. Uncommitted text must never be
+  // confused with the keys of the last valid JSON declaration at submit.
+  const [drafts, setDrafts] = useState(new Map<string, string>());
+  const setDraft = (key: string, value: string) => {
+    setDrafts((prev) => {
+      const next = new Map(prev);
+      if (key === value) next.delete(key);
+      else next.set(key, value);
+      return next;
+    });
+  };
+  const hasModel = (key: string) =>
+    Object.prototype.hasOwnProperty.call(modelsRef.current, key);
+  const pending = [...drafts.keys()].some((id) =>
+    Object.prototype.hasOwnProperty.call(models, id),
+  );
+  useEffect(() => {
+    onModelIdPendingChange?.(pending);
+  }, [pending, onModelIdPendingChange]);
+  useEffect(
+    () => () => onModelIdPendingChange?.(false),
+    [onModelIdPendingChange],
+  );
+  const invalidId = (key: string, text: string) =>
+    !text.trim() ||
+    (text.trim() !== key &&
+      Object.prototype.hasOwnProperty.call(models, text.trim()));
   // Remove a model entry
   const handleRemoveModel = (key: string) => {
-    const newModels = { ...models };
+    const newModels = { ...modelsRef.current };
     delete newModels[key];
-    onModelsChange(newModels);
+    setDraft(key, key);
+    // A single blocked rename may now be valid. Never choose between two drafts.
+    const waiting = [...drafts].filter(
+      ([id, text]) => id !== key && hasModel(id) && text.trim() === key,
+    );
+    if (waiting.length === 1) {
+      modelsRef.current = newModels;
+      handleModelIdChange(waiting[0][0], key);
+    } else {
+      commitModels(newModels);
+    }
     // Also remove from expanded set
     setExpandedModels((prev) => {
       const next = new Set(prev);
@@ -443,17 +452,24 @@ export function OpenCodeFormFields({
     });
   };
   // Update model ID (key)
-  const handleModelIdChange = (oldKey: string, newKey: string) => {
-    if (oldKey === newKey || !newKey.trim()) return;
-    const newModels: Record<string, OpenCodeModel> = {};
-    for (const [k, v] of Object.entries(models)) {
-      if (k === oldKey) {
-        newModels[newKey] = v;
-      } else {
-        newModels[k] = v;
-      }
+  const handleModelIdChange = (oldKey: string, text: string) => {
+    const newKey = text.trim();
+    const current = modelsRef.current;
+    if (!hasModel(oldKey)) return false;
+    if (!newKey || (newKey !== oldKey && hasModel(newKey))) {
+      setDraft(oldKey, text);
+      return false;
     }
-    commitModels(newModels);
+    setDraft(oldKey, oldKey);
+    if (newKey === oldKey) return true;
+    commitModels(
+      Object.fromEntries(
+        Object.entries(current).map(([key, model]) => [
+          key === oldKey ? newKey : key,
+          model,
+        ]),
+      ),
+    );
     // Update expanded set if this model was expanded
     if (expandedModels.has(oldKey)) {
       setExpandedModels((prev) => {
@@ -463,6 +479,7 @@ export function OpenCodeFormFields({
         return next;
       });
     }
+    return true;
   };
   // Update model name
   const handleModelNameChange = (key: string, name: string) => {
@@ -872,9 +889,20 @@ export function OpenCodeFormFields({
                     />
                   </Button>
                   <div className="flex gap-1 flex-1">
-                    <ModelIdInput
-                      modelId={key}
-                      onChange={(newId) => handleModelIdChange(key, newId)}
+                    <ImeSafeInput
+                      className="flex-1"
+                      value={drafts.get(key) ?? key}
+                      aria-invalid={invalidId(key, drafts.get(key) ?? key)}
+                      onValueChange={(value) => setDraft(key, value)}
+                      onBlur={(e) =>
+                        handleModelIdChange(key, e.currentTarget.value)
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key !== "Enter" || e.nativeEvent.isComposing)
+                          return;
+                        e.preventDefault();
+                        handleModelIdChange(key, e.currentTarget.value);
+                      }}
                       placeholder={t("opencode.modelId", {
                         defaultValue: "Model ID",
                       })}
@@ -883,14 +911,14 @@ export function OpenCodeFormFields({
                       <ModelDropdown
                         models={fetchedModels}
                         onSelect={(id) => {
-                          handleModelIdChange(key, id);
-                          fillModelMetadataFor(id);
+                          if (handleModelIdChange(key, id))
+                            fillModelMetadataFor(id.trim());
                         }}
                       />
                     )}
                   </div>
                   <ImeSafeInput
-                    value={model.name}
+                    value={model.name ?? ""}
                     onValueChange={(value) => handleModelNameChange(key, value)}
                     placeholder={t("opencode.modelName", {
                       defaultValue: "Display Name",
@@ -912,6 +940,11 @@ export function OpenCodeFormFields({
                 </div>
 
                 {/* Expanded model details */}
+                {invalidId(key, drafts.get(key) ?? key) && (
+                  <p role="alert" className="text-sm text-destructive">
+                    {t("opencode.invalidModelId")}
+                  </p>
+                )}
                 {expandedModels.has(key) && (
                   <div className="ml-9 grid gap-3 border-l-2 border-muted pl-4 sm:grid-cols-2">
                     <div className="flex min-h-9 flex-wrap items-center gap-x-8 gap-y-2 sm:col-span-2">

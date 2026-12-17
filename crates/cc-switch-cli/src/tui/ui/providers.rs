@@ -1,6 +1,6 @@
 use super::*;
 use crate::provider_display::Summary;
-use cc_switch_core::{provider::Provider, AppType};
+use cc_switch_core::provider::Provider;
 
 pub(super) fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let area = if app.app().has_route_mode() && area.height >= 6 {
@@ -86,9 +86,6 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 }
 
 fn status(provider: &Provider, app: &App) -> &'static str {
-    if app.app() == AppType::Agy {
-        return "";
-    }
     if let Some(stack) = app.data.stack.as_ref().filter(|stack| stack.active) {
         return match stack
             .members
@@ -268,9 +265,7 @@ fn detail(frame: &mut Frame, area: Rect, provider: &Provider, app: &App, theme: 
             ),
         ]
     } else {
-        let status = if app.app() == AppType::Agy {
-            "独立启动配置"
-        } else if app.app().is_additive_mode() && status(provider, app).is_empty() {
+        let status = if app.app().is_additive_mode() && status(provider, app).is_empty() {
             "○ 待同步"
         } else if status(provider, app).is_empty() {
             "○ 待切换"

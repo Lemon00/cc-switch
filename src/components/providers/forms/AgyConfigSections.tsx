@@ -42,6 +42,7 @@ export const AgyEnvSection: React.FC<AgyEnvSectionProps> = ({
       </label>
 
       <JsonEditor
+        ariaLabel="Antigravity .env"
         value={value}
         onChange={handleChange}
         placeholder={`GOOGLE_GEMINI_BASE_URL=https://your-api-endpoint.com/
@@ -99,6 +100,7 @@ export const AgyConfigSection: React.FC<AgyConfigSectionProps> = ({
       </label>
 
       <JsonEditor
+        ariaLabel="Antigravity settings.json"
         value={value}
         onChange={onChange}
         placeholder={'{"model":{"name":"gemini-3.8-flash"}}'}

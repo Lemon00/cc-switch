@@ -353,7 +353,16 @@ impl Database {
         app_type: &AppType,
         providers: &[Provider],
     ) -> Result<(), AppError> {
-        if providers.is_empty() {
+        self.save_providers_with_current(app_type, providers, None)
+    }
+
+    pub(crate) fn save_providers_with_current(
+        &self,
+        app_type: &AppType,
+        providers: &[Provider],
+        current: Option<&str>,
+    ) -> Result<(), AppError> {
+        if providers.is_empty() && current.is_none() {
             return Ok(());
         }
         for provider in providers {
@@ -365,6 +374,9 @@ impl Database {
             .map_err(|e| AppError::Database(e.to_string()))?;
         for provider in providers {
             Self::save_provider_in_transaction(&tx, app_type, provider)?;
+        }
+        if let Some(id) = current {
+            Self::set_current_in_transaction(&tx, app_type, id)?;
         }
         tx.commit().map_err(|e| AppError::Database(e.to_string()))
     }
@@ -609,11 +621,14 @@ impl Database {
     }
 
     pub fn set_current_provider(&self, app_type: &AppType, id: &str) -> Result<(), AppError> {
-        let mut conn = lock_conn!(self.conn);
-        let tx = conn
-            .transaction()
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        self.save_providers_with_current(app_type, &[], Some(id))
+    }
 
+    fn set_current_in_transaction(
+        tx: &rusqlite::Transaction<'_>,
+        app_type: &AppType,
+        id: &str,
+    ) -> Result<(), AppError> {
         tx.execute(
             "UPDATE providers SET is_current = 0 WHERE app_type = ?1",
             params![app_type],
@@ -633,7 +648,6 @@ impl Database {
             )));
         }
 
-        tx.commit().map_err(|e| AppError::Database(e.to_string()))?;
         Ok(())
     }
 

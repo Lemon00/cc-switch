@@ -90,14 +90,41 @@ describe("AgyOAuthSection", () => {
     const current = screen.getByText("a@example.com").parentElement!;
     expect(within(current).getByText("Antigravity 在用")).toBeInTheDocument();
     // 当前那个号的菜单里没有「切换」，另一个号有
-    await userEvent.click(
-      screen.getByRole("button", { name: "b@example.com 的更多操作" }),
-    );
-    await userEvent.click(
-      await screen.findByRole("menuitem", {
-        name: "切换 Antigravity 到这个账号",
-      }),
-    );
+    const chooseTarget = async () => {
+      await userEvent.click(
+        screen.getByRole("button", { name: "b@example.com 的更多操作" }),
+      );
+      await userEvent.click(
+        await screen.findByRole("menuitem", {
+          name: "切换 Antigravity 到这个账号",
+        }),
+      );
+      const dialog = await screen.findByRole("dialog");
+      expect(dialog).toHaveTextContent("b@example.com");
+      expect(auth.setDefaultAccount).not.toHaveBeenCalled();
+      return within(dialog);
+    };
+    const first = await chooseTarget();
+    await userEvent.click(first.getByRole("button", { name: "common.cancel" }));
+    const second = await chooseTarget();
+    await userEvent.click(second.getByRole("button", { name: "确认切换" }));
+    expect(auth.setDefaultAccount).toHaveBeenCalledTimes(1);
+    expect(auth.setDefaultAccount).toHaveBeenCalledWith("b");
+  });
+  it("offers a same-account retry only when the previous switch is incomplete", async () => {
+    const auth = {
+      ...baseAuth(),
+      defaultAccountId: "b",
+      accounts: [account("b", "b@example.com")],
+      authStatus: { switch_incomplete: true },
+    };
+    mocks.useManagedAuth.mockReturnValue(auth);
+    render(<AgyOAuthSection />);
+    const resume = screen.getByRole("button", {
+      name: "authCenter.agy.finishSwitch",
+    });
+    expect(auth.setDefaultAccount).not.toHaveBeenCalled();
+    await userEvent.click(resume);
     expect(auth.setDefaultAccount).toHaveBeenCalledWith("b");
   });
   it("shows the browser sign-in hint instead of a device code", async () => {

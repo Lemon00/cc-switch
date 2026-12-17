@@ -44,39 +44,6 @@ const STASH_FILENAME: &str = "agy-login-stash.json";
 /// 在 agy 里登录最多等这么久，过了就当放弃。
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-/// 最近一次读到的账号表和 agy 当前登录，见 [`last_known_status`]。
-static LAST_KNOWN: std::sync::Mutex<Option<AgyAccountStatus>> = std::sync::Mutex::new(None);
-
-/// 最近一次读到的账号表和 agy 当前登录。托盘建菜单是同步的，也不该每次都起子进程读钥匙串，
-/// 就读这份：账号表每次存盘后更新，当前登录在查看状态、切号、查额度读过钥匙串后更新。
-/// 还没读过钥匙串时 `current_account_id` 为 `None`。
-pub fn last_known_status() -> Option<AgyAccountStatus> {
-    LAST_KNOWN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-}
-
-/// 记下账号表；`current` 为 `Some` 时连同刚从钥匙串读到的当前登录一起记，`None` 沿用上次的。
-fn remember(store: &StoreFile, current: Option<Option<String>>) {
-    let mut last = LAST_KNOWN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let current = match current {
-        Some(current) => current,
-        None => last
-            .as_ref()
-            .and_then(|status| status.current_account_id.clone()),
-    }
-    .filter(|id| store.accounts.contains_key(id));
-    *last = Some(AgyAccountStatus {
-        accounts: sorted_accounts(store),
-        current_account_id: current,
-        supported: keychain::supported(),
-        uncollected_login: None,
-    });
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AccountData {
     sub: String,
@@ -156,9 +123,10 @@ impl From<&AccountData> for AgyAccount {
 #[derive(Debug, Clone, Serialize)]
 pub struct AgyAccountStatus {
     pub accounts: Vec<AgyAccount>,
+    pub switch_incomplete: bool,
     /// agy 当前登录的是哪个已收录的号；没登录、读不到钥匙串、或钥匙串里的登录没收录时为 `None`
     pub current_account_id: Option<String>,
-    /// 这个平台能不能切号（macOS、Windows 和 Linux）。
+    /// 这个平台能不能切号（Windows 和 Linux）。
     pub supported: bool,
     /// 钥匙串里现在的登录没收录进账号表时给出它的显示名。状态读取不自动收录（不认识的
     /// 号不会自己冒出来），界面凭它提示用户点「收录当前账号」。
@@ -201,7 +169,6 @@ impl Drop for ExitStatusFile {
 /// 取消或超时且钥匙串仍为空时要写回的原登录。
 struct RestoreLogin {
     raw: String,
-    account_id: Option<String>,
 }
 
 enum PendingLoginKind {
@@ -262,6 +229,7 @@ pub struct AgyAccountManager {
     pending: Mutex<HashMap<String, PendingLogin>>,
     /// 串行化登录启动、收尾与切号，覆盖 ACP 等待链接但尚未登记 pending 的阶段。
     login_transition: Mutex<()>,
+    running: fn() -> Result<bool, AppError>,
     load_failed: bool,
 }
 
@@ -274,11 +242,12 @@ impl AgyAccountManager {
             data_dir,
             Arc::new(keychain::AgyLogin::new(standalone_token)),
             keychain::default_desktop_user_data_dir(),
+            agy_running,
         )
     }
 
     pub fn with_login_store(data_dir: PathBuf, login: Arc<dyn AgyLoginStore>) -> Self {
-        Self::with_parts(data_dir, login, None)
+        Self::with_parts(data_dir, login, None, || Ok(false))
     }
 
     #[cfg(test)]
@@ -287,13 +256,14 @@ impl AgyAccountManager {
         login: Arc<dyn AgyLoginStore>,
         desktop_user_data_dir: Option<PathBuf>,
     ) -> Self {
-        Self::with_parts(data_dir, login, desktop_user_data_dir)
+        Self::with_parts(data_dir, login, desktop_user_data_dir, || Ok(false))
     }
 
     fn with_parts(
         data_dir: PathBuf,
         login: Arc<dyn AgyLoginStore>,
         desktop_user_data_dir: Option<PathBuf>,
+        running: fn() -> Result<bool, AppError>,
     ) -> Self {
         let path = data_dir.join(STORE_FILENAME);
         let (store, load_failed) = match std::fs::read(&path) {
@@ -312,7 +282,6 @@ impl AgyAccountManager {
                 (StoreFile::default(), true)
             }
         };
-        remember(&store, None);
         Self {
             data_dir,
             login,
@@ -320,16 +289,39 @@ impl AgyAccountManager {
             store: Mutex::new(store),
             pending: Mutex::new(HashMap::new()),
             login_transition: Mutex::new(()),
+            running,
             load_failed,
         }
     }
 
     #[cfg(test)]
     pub async fn has_pending_login(&self) -> bool {
-        let now = Instant::now();
+        let _transition = self.login_transition.lock().await;
+        self.expire_pending_login().await;
+        !self.pending.lock().await.is_empty()
+    }
+
+    async fn expire_pending_login(&self) {
         let mut pending = self.pending.lock().await;
-        pending.retain(|_, entry| now < entry.deadline);
-        !pending.is_empty()
+        let expired = pending.iter().find(|(_, entry)| Instant::now() >= entry.deadline)
+            .map(|(id, _)| id.clone());
+        let entry = expired.and_then(|id| pending.remove(&id));
+        drop(pending);
+        if let Some(entry) = entry {
+            entry.cancel_and_wait().await;
+            self.restore_if_empty(entry.restore).await;
+        }
+    }
+
+    async fn require_stopped(&self) -> Result<(), AppError> {
+        if run_blocking(self.running).await? {
+            return Err(AppError::localized(
+                "agy.account.running",
+                "检测到 agy 或 Antigravity 桌面端正在运行。请先退出所有 agy 与 Antigravity 进程再更改登录，避免旧会话写回登录。",
+                "Quit all running agy and Antigravity processes before changing accounts to prevent an old session from restoring its sign-in.",
+            ));
+        }
+        Ok(())
     }
 
     // ---------- 在 agy 里登录 ----------
@@ -373,6 +365,9 @@ impl AgyAccountManager {
         if !keychain::supported() {
             return Err(keychain::unsupported_error());
         }
+        if clear_keychain {
+            self.require_stopped().await?;
+        }
         let carried_restore = self.drain_pending().await;
         let (baseline, restore, saw_logged_out, already_signed_in) = {
             let mut store = self.store.lock().await;
@@ -389,7 +384,7 @@ impl AgyAccountManager {
                     }
                     _ => false,
                 };
-                let (current, changed) = if clear_keychain {
+                let (_, changed) = if clear_keychain {
                     // 钥匙串里的登录马上要删掉：没收录的号暂存起来免得弄丢，但不收进账号表
                     self.refresh_or_stash(&mut store, live, &raw_value)?
                 } else {
@@ -402,18 +397,8 @@ impl AgyAccountManager {
                 if clear_keychain {
                     let login = Arc::clone(&self.login);
                     run_blocking(move || login.delete()).await?;
-                    remember(&store, Some(None));
-                    (
-                        baseline,
-                        Some(RestoreLogin {
-                            raw: raw_value,
-                            account_id: current,
-                        }),
-                        true,
-                        false,
-                    )
+                    (baseline, Some(RestoreLogin { raw: raw_value }), true, false)
                 } else {
-                    remember(&store, Some(current.clone()));
                     (
                         if fresh_desktop_login { None } else { baseline },
                         carried_restore,
@@ -460,30 +445,47 @@ impl AgyAccountManager {
         if let Some(raw_value) = raw {
             // 钥匙串里的登录不要因为开始 ACP 登录而自动收录进账号表：未收录或已删的号先暂存，
             // 避免用户没点「收录」就自己冒出来，后续被新登录覆盖也不会丢。
-            let (current, changed) = self.refresh_or_stash(store, live, &raw_value)?;
+            let (_, changed) = self.refresh_or_stash(store, live, &raw_value)?;
             if changed {
                 self.persist(store)?;
             }
-            remember(store, Some(current));
         }
         Ok(())
     }
 
-    /// 开始「添加账号」（ACP 应用内模式）：启动 `agy acp --login` 返回 Google 授权链接，
-    /// 不清空钥匙串（仅先把当前未删除/不认识的登录收好，避免后续写入钥匙串丢登录）；
-    /// 失败或取消若导致钥匙串为空且携带了此前未恢复的原登录，仍按约定写回。
+    /// 开始「添加账号」（ACP 应用内模式）：启动 `agy acp --login` 返回 Google 授权链接（只给测试用）。
+    #[cfg(test)]
     pub async fn start_login_acp(&self, bin: &Path) -> Result<LoginStart, AppError> {
+        self.start_login_in_app(bin, acp_login::InAppLoginMode::AcpLogin)
+            .await
+    }
+
+    /// 开始「添加账号」（应用内模式）：按 `mode` 启动 `agy login --no-browser` 或 `agy acp --login`
+    /// 返回 Google 授权链接，不清空钥匙串（仅先把当前未删除/不认识的登录收好，避免后续写入钥匙串丢登录）；
+    /// 失败或取消若导致钥匙串为空且携带了此前未恢复的原登录，仍按约定写回。
+    pub async fn start_login_in_app(
+        &self,
+        bin: &Path,
+        mode: acp_login::InAppLoginMode,
+    ) -> Result<LoginStart, AppError> {
         let _transition = self.login_transition.lock().await;
         if !keychain::supported() {
             return Err(keychain::unsupported_error());
         }
+        self.require_stopped().await?;
         let carried_restore = self.drain_pending().await;
         {
             let mut store = self.store.lock().await;
             let (raw, live) = self.read_live_with_raw(&store, true).await?;
             self.stash_live_before_acp_login(&mut store, raw, live)?;
         }
-        let acp = match acp_login::RunningAcpLogin::start(bin, &self.data_dir, LOGIN_TIMEOUT).await
+        let acp = match acp_login::RunningAcpLogin::start_with_mode(
+            bin,
+            &self.data_dir,
+            LOGIN_TIMEOUT,
+            mode,
+        )
+        .await
         {
             Ok(acp) => acp,
             Err(error) => {
@@ -536,11 +538,16 @@ impl AgyAccountManager {
     }
 
     /// 「重新打开终端」：给进行中的终端登录换一个新的退出码文件并返回它。旧终端里的 agy 之后退出
-    /// 只会写旧文件，不会把这次登录判成失败。没有进行中的终端登录时返回 `None`。
-    pub async fn renew_login_exit_file(&self) -> Option<PathBuf> {
+    /// 只会写旧文件，不会把这次登录判成失败。启动完成前保持登录操作互斥。
+    pub async fn renew_login_exit_file(
+        &self,
+    ) -> Result<(tokio::sync::MutexGuard<'_, ()>, PathBuf), AppError> {
+        let guard = self.login_transition.lock().await;
+        self.expire_pending_login().await;
+        self.require_stopped().await?;
         let mut pending = self.pending.lock().await;
         let now = Instant::now();
-        pending.values_mut().find_map(|entry| {
+        let path = pending.values_mut().find_map(|entry| {
             if now >= entry.deadline {
                 return None;
             }
@@ -556,7 +563,8 @@ impl AgyAccountManager {
                 }
                 _ => None,
             }
-        })
+        }).ok_or_else(login_ended)?;
+        Ok((guard, path))
     }
 
     /// 将认得出的实时登录收录、同步回退凭据与 Desktop scope 并完成收尾。
@@ -581,7 +589,7 @@ impl AgyAccountManager {
         let login = Arc::clone(&self.login);
         let credential = data.credential.clone();
         run_blocking(move || login.sync_fallback(&credential)).await?;
-        self.finish_switch(store, &id)?;
+        self.finish_switch(store)?;
         Ok(Some(AgyAccount::from(&data)))
     }
 
@@ -777,7 +785,7 @@ impl AgyAccountManager {
         let Some(restore) = restore else {
             return;
         };
-        let store = self.store.lock().await;
+        let _store_guard = self.store.lock().await;
         let login = Arc::clone(&self.login);
         match run_blocking(move || login.read()).await {
             Ok(None) => {
@@ -785,9 +793,7 @@ impl AgyAccountManager {
                 let raw = restore.raw;
                 if let Err(error) = run_blocking(move || login.write(&raw)).await {
                     log::warn!("[AgyAccount] 恢复取消前的 Antigravity 登录失败: {error}");
-                    return;
                 }
-                remember(&store, Some(restore.account_id));
             }
             Ok(Some(_)) => {}
             Err(error) => {
@@ -802,6 +808,9 @@ impl AgyAccountManager {
     /// 查看账号。只刷新已收录的号：钥匙串里没收录过的登录不自动收进账号表（与其他应用
     /// 默认不读取一致），只报出它的名字，由用户点「收录当前账号」显式收进来。
     pub async fn status(&self) -> Result<AgyAccountStatus, AppError> {
+        if let Ok(_transition) = self.login_transition.try_lock() {
+            self.expire_pending_login().await;
+        }
         let mut store = self.store.lock().await;
         let mut current = None;
         let mut uncollected = None;
@@ -817,10 +826,10 @@ impl AgyAccountManager {
                 }
                 Err(error) => log::warn!("[AgyAccount] 读取 agy 当前登录失败: {error}"),
             }
-            remember(&store, Some(current.clone()));
         }
         Ok(AgyAccountStatus {
             accounts: sorted_accounts(&store),
+            switch_incomplete: store.switch_incomplete,
             current_account_id: current,
             supported: keychain::supported(),
             uncollected_login: uncollected,
@@ -833,6 +842,7 @@ impl AgyAccountManager {
         if !keychain::supported() {
             return Err(keychain::unsupported_error());
         }
+        let _guard = self.idle_login_operation().await?;
         let mut store = self.store.lock().await;
         let live = self.read_live(&store, false).await?;
         match &live {
@@ -849,7 +859,6 @@ impl AgyAccountManager {
         }
         let id = id.ok_or_else(not_logged_in)?;
         self.forget_stashed(&id);
-        remember(&store, Some(Some(id.clone())));
         let data = store
             .accounts
             .get(&id)
@@ -866,37 +875,77 @@ impl AgyAccountManager {
     /// 取消或超时仍能写回原登录。
     pub async fn switch_to(&self, account_id: &str) -> Result<(), AppError> {
         let _transition = self.login_transition.lock().await;
-        self.switch_to_inner(account_id).await?;
-        self.pending.lock().await.clear();
+        if self.switch_to_inner(account_id, true).await? {
+            self.pending.lock().await.clear();
+        }
         Ok(())
     }
 
-    async fn switch_to_inner(&self, account_id: &str) -> Result<(), AppError> {
+    /// Keep native login stable through dispatch. A terminal must never cancel a pending login.
+    pub(crate) async fn prepare_terminal(&self, account_id: Option<&str>, confirmed: bool) -> Result<tokio::sync::MutexGuard<'_, ()>, AppError> {
+        let guard = self.idle_login_operation().await?;
+        if let Some(id) = account_id {
+            self.switch_to_inner(id, confirmed).await?;
+        }
+        Ok(guard)
+    }
+
+    async fn switch_to_inner(&self, account_id: &str, confirmed: bool) -> Result<bool, AppError> {
         if !keychain::supported() {
             return Err(keychain::unsupported_error());
         }
+        {
+            let mut store = self.store.lock().await;
+            let target = store
+                .accounts
+                .get(account_id)
+                .cloned()
+                .ok_or_else(|| account_not_found(account_id))?;
+            if target.requires_reauth {
+                return Err(AppError::localized(
+                    "agy.account.requires_reauth",
+                    "这个账号的登录已失效，请重新添加",
+                    "This account's sign-in has expired. Add it again.",
+                ));
+            }
+
+            // 切走前先收回钥匙串里那份：已收录的号更新副本，没收录的（含用户删过的）只暂存，
+            // 不收进账号表，也不会弄丢
+            let (current, changed) = match self.read_live_with_raw(&store, true).await? {
+                (Some(raw), live) => self.refresh_or_stash(&mut store, live, &raw)?,
+                (None, _) => (None, false),
+            };
+            if changed {
+                self.persist(&store)?;
+            }
+            let already_current = current.as_deref() == Some(account_id);
+            if already_current && !store.switch_incomplete {
+                return Ok(false);
+            }
+
+            if !confirmed {
+                return Err(AppError::localized(
+                    "agy.account.confirm_switch",
+                    "Antigravity 当前登录已变化或上次切换未完成，请在授权中心确认账号后重试。",
+                    "The Antigravity sign-in changed or a previous switch did not complete. Check the account in Auth Center and retry.",
+                ));
+            }
+        }
+
+        self.require_stopped().await?;
+
+        // 所有校验都通过后，再等旧 ACP 完全退出，避免被拒绝或无需切换的操作打断进行中的登录，
+        // 也不在持 store 锁时等待外部子进程。
+        for entry in self.pending.lock().await.values() {
+            entry.cancel_and_wait().await;
+        }
+
         let mut store = self.store.lock().await;
         let target = store
             .accounts
             .get(account_id)
             .cloned()
             .ok_or_else(|| account_not_found(account_id))?;
-        if target.requires_reauth {
-            return Err(AppError::localized(
-                "agy.account.requires_reauth",
-                "这个账号的登录已失效，请重新添加",
-                "This account's sign-in has expired. Add it again.",
-            ));
-        }
-
-        // 先校验目标，再等旧 ACP 完全退出，避免它在写入/核验/同步期间覆盖目标凭据。
-        // 失败时仍保留终端登录的 restore；不能提前 drain 丢掉恢复原登录的机会。
-        for entry in self.pending.lock().await.values() {
-            entry.cancel_and_wait().await;
-        }
-
-        // 切走前先收回钥匙串里那份：已收录的号更新副本，没收录的（含用户删过的）只暂存，
-        // 不收进账号表，也不会弄丢
         let (current, changed) = match self.read_live_with_raw(&store, true).await? {
             (Some(raw), live) => self.refresh_or_stash(&mut store, live, &raw)?,
             (None, _) => (None, false),
@@ -906,8 +955,7 @@ impl AgyAccountManager {
         }
         let already_current = current.as_deref() == Some(account_id);
         if already_current && !store.switch_incomplete {
-            remember(&store, Some(current));
-            return Ok(());
+            return Ok(true);
         }
 
         if already_current {
@@ -915,7 +963,8 @@ impl AgyAccountManager {
             let credential = store.accounts[account_id].credential.clone();
             let login = Arc::clone(&self.login);
             run_blocking(move || login.sync_fallback(&credential)).await?;
-            return self.finish_switch(&mut store, account_id);
+            self.finish_switch(&mut store)?;
+            return Ok(true);
         }
 
         store.switch_incomplete = true;
@@ -933,9 +982,9 @@ impl AgyAccountManager {
                 if written.is_some() && written == expected.as_deref() {
                     let login = Arc::clone(&self.login);
                     run_blocking(move || login.sync_fallback(&credential)).await?;
-                    self.finish_switch(&mut store, account_id)?;
+                    self.finish_switch(&mut store)?;
                     log::info!("[AgyAccount] 已切换 Antigravity 登录");
-                    return Ok(());
+                    return Ok(true);
                 }
             }
         }
@@ -948,6 +997,7 @@ impl AgyAccountManager {
 
     /// 只删 CC Switch 里的副本。删的是 agy 正登着的号时记下来，免得查看状态时又被收回来。
     pub async fn remove(&self, account_id: &str) -> Result<(), AppError> {
+        let _transition = self.login_transition.lock().await;
         let mut current = self.store.lock().await;
         let mut store = current.clone();
         let Some(removed) = store.accounts.remove(account_id) else {
@@ -966,7 +1016,14 @@ impl AgyAccountManager {
 
     pub async fn remove_all(&self) -> Result<Vec<String>, AppError> {
         let _transition = self.login_transition.lock().await;
-        for entry in self.pending.lock().await.drain().map(|(_, entry)| entry) {
+        let pending_entries: Vec<PendingLogin> = self
+            .pending
+            .lock()
+            .await
+            .drain()
+            .map(|(_, entry)| entry)
+            .collect();
+        for entry in pending_entries {
             entry.cancel_and_wait().await;
             self.restore_if_empty(entry.restore).await;
         }
@@ -991,6 +1048,25 @@ impl AgyAccountManager {
     }
 
     // ---------- 额度 ----------
+
+    /// Native quota commands may refresh and persist credentials. Keep them in
+    /// the same transition boundary as login/switch, including process exit.
+    pub(crate) async fn quota_operation(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, AppError> {
+        self.idle_login_operation().await
+    }
+
+    async fn idle_login_operation(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, AppError> {
+        let guard = self.login_transition.lock().await;
+        self.expire_pending_login().await;
+        if !self.pending.lock().await.is_empty() {
+            return Err(AppError::localized(
+                "agy.account.login_pending",
+                "Antigravity 正在登录，请完成或取消登录后再试。",
+                "Antigravity sign-in is in progress. Complete or cancel it before retrying.",
+            ));
+        }
+        Ok(guard)
+    }
 
     /// agy 现在登着哪个已收录的号。只刷新已收录的号，不自动收录没见过的登录（不认识的
     /// 号不会自己冒出来）。没登录、读不到、格式不认识、没收录、或用户在 CC Switch 里
@@ -1031,7 +1107,6 @@ impl AgyAccountManager {
                 log::warn!("[AgyAccount] 保存账号文件失败: {error}");
             }
         }
-        remember(&store, Some(id.clone()));
         id
     }
 
@@ -1042,7 +1117,6 @@ impl AgyAccountManager {
         identity: &str,
         quota: &SubscriptionQuota,
     ) {
-        let _transition = self.login_transition.lock().await;
         if self.quota_identity().await.ok().as_deref() == Some(identity)
             && self.current_account_id().await.as_deref() == Some(account_id)
         {
@@ -1055,6 +1129,9 @@ impl AgyAccountManager {
         let Some(account) = store.accounts.get_mut(account_id) else {
             return;
         };
+        if account.last_quota.as_ref().and_then(|saved| saved.queried_at) > quota.queried_at {
+            return;
+        }
         account.last_quota = Some(quota.clone());
         if let Err(error) = self.persist(&store) {
             log::warn!("[AgyAccount] 保存账号文件失败: {error}");
@@ -1175,18 +1252,16 @@ impl AgyAccountManager {
         let content = serde_json::to_vec_pretty(&snapshot)
             .map_err(|source| AppError::JsonSerialize { source })?;
         crate::config::atomic_write_private(&self.data_dir.join(STORE_FILENAME), &content)?;
-        remember(store, None);
         Ok(())
     }
 
-    fn finish_switch(&self, store: &mut StoreFile, account_id: &str) -> Result<(), AppError> {
+    fn finish_switch(&self, store: &mut StoreFile) -> Result<(), AppError> {
         self.clear_desktop_credential_scope()?;
         store.switch_incomplete = false;
         if let Err(error) = self.persist(store) {
             store.switch_incomplete = true;
             return Err(error);
         }
-        remember(store, Some(Some(account_id.to_string())));
         Ok(())
     }
 
@@ -1513,26 +1588,41 @@ fn account_not_found(account_id: &str) -> AppError {
     AppError::Message(format!("找不到这个 Antigravity 账号: {account_id}"))
 }
 
-pub fn agy_running() -> bool {
-    #[cfg(unix)]
-    {
-        let Ok(output) = std::process::Command::new("ps")
-            .args(["-axo", "comm="])
-            .stdin(std::process::Stdio::null())
+fn is_agy_process(line: &str) -> bool {
+    #[cfg(windows)]
+    return line.trim().split(',').next().is_some_and(|image| {
+        let name = image.trim_matches('"');
+        name.eq_ignore_ascii_case("agy.exe") || name.eq_ignore_ascii_case("antigravity.exe")
+    });
+    #[cfg(not(windows))]
+    return std::path::Path::new(line.trim())
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("agy") || name.eq_ignore_ascii_case("antigravity"));
+}
+
+pub fn agy_running() -> Result<bool, AppError> {
+    let unavailable = || AppError::localized(
+        "agy.account.process_check_failed",
+        "无法确认 agy 或 Antigravity 是否已退出，已暂停切换账号。请检查系统进程查询权限后重试。",
+        "Could not check whether agy and Antigravity have exited. Check process query permissions before switching accounts.",
+    );
+    #[cfg(windows)]
+    let output = {
+        use std::os::windows::process::CommandExt;
+        let root = std::env::var_os("SystemRoot").ok_or_else(unavailable)?;
+        std::process::Command::new(PathBuf::from(root).join("System32/tasklist.exe"))
+            .args(["/FO", "CSV", "/NH"])
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
             .output()
-        else {
-            return false;
-        };
-        String::from_utf8_lossy(&output.stdout).lines().any(|line| {
-            std::path::Path::new(line.trim())
-                .file_name()
-                .is_some_and(|name| name == "agy")
-        })
+    };
+    #[cfg(not(windows))]
+    let output = std::process::Command::new("ps").args(["-e", "-o", "comm="]).output();
+    let output = output.map_err(|_| unavailable())?;
+    if !output.status.success() {
+        return Err(unavailable());
     }
-    #[cfg(not(unix))]
-    {
-        false
-    }
+    Ok(String::from_utf8_lossy(&output.stdout).lines().any(is_agy_process))
 }
 
 #[cfg(test)]

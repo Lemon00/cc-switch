@@ -347,13 +347,7 @@ pub fn transform_claude_request_for_api_format(
         .meta
         .as_ref()
         .and_then(|m| m.prompt_cache_key.as_deref());
-    let (cache_key, cache_key_source) = if let Some(key) = explicit_cache_key {
-        (Some(key), "explicit")
-    } else if let Some(key) = session_cache_key.as_deref() {
-        (Some(key), "session")
-    } else {
-        (None, "none")
-    };
+    let cache_key = explicit_cache_key.or(session_cache_key.as_deref());
     // 转换层只给认得的模型写思考档位，其余模型由 claude_reasoning 补判（#9062）。
     let effort_plan = if matches!(api_format, "openai_chat" | "openai_responses") {
         let base_url = ClaudeAdapter::new()
@@ -365,11 +359,8 @@ pub fn transform_claude_request_for_api_format(
     };
     match api_format {
         "openai_responses" => {
-            log::debug!(
-                "[Cache] OpenAI Responses prompt_cache_key source={cache_key_source}, provider={}, codex_oauth={is_codex_oauth}, has_key={}",
-                provider.id,
-                cache_key.is_some()
-            );
+            let body_has_previous_response_id =
+                super::transform_responses::has_non_empty_previous_response_id(&body);
             // Codex OAuth (ChatGPT Plus/Pro 反代) 需要在请求体里强制 store: false
             // + include: ["reasoning.encrypted_content"]，由 transform 层统一处理。
             let codex_fast_mode = provider.codex_fast_mode_enabled();
@@ -379,6 +370,11 @@ pub fn transform_claude_request_for_api_format(
                 is_codex_oauth,
                 codex_fast_mode,
             )?;
+            if explicit_cache_key.is_none() && !is_codex_oauth && !body_has_previous_response_id {
+                if let Some(stable_key) = super::transform_responses::derive_stable_responses_prompt_cache_key(&result) {
+                    result["prompt_cache_key"] = Value::String(stable_key);
+                }
+            }
 
             if result
                 .get("model")
@@ -643,6 +639,34 @@ impl Default for ClaudeAdapter {
     }
 }
 
+/// 完整 API 端点路径后缀。`base_url` 以其中之一结尾时，说明用户粘贴的是完整
+/// 端点地址（即使 `isFullUrl` 开关未开启也可能发生）。`build_url` 必须先剥离
+/// 再拼接，否则会产出 `.../chat/completions/v1/messages` 一类的双重路径（404）。
+/// 必须小写；匹配时忽略大小写、尾部斜杠与 query/fragment。
+const FULL_ENDPOINT_SUFFIXES: [&str; 4] = [
+    "/v1/chat/completions",
+    "/chat/completions",
+    "/claude/v1/messages",
+    "/v1/messages",
+];
+
+/// 剥离 `base_url` 尾部的完整端点路径，返回可用于拼接的根地址。
+/// 未命中任何已知后缀时原样返回。
+fn strip_full_endpoint_suffix(base_url: &str) -> &str {
+    let path = base_url
+        .split_once(['?', '#'])
+        .map(|(head, _)| head)
+        .unwrap_or(base_url);
+    let trimmed = path.trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    for suffix in FULL_ENDPOINT_SUFFIXES {
+        if lower.ends_with(suffix) {
+            return &trimmed[..trimmed.len() - suffix.len()];
+        }
+    }
+    base_url
+}
+
 impl ProviderAdapter for ClaudeAdapter {
     fn name(&self) -> &'static str {
         "Claude"
@@ -784,9 +808,11 @@ impl ProviderAdapter for ClaudeAdapter {
         // 现在 OpenRouter 已推出 Claude Code 兼容接口，因此默认直接透传 endpoint。
         // 如需回退旧逻辑，可在 forwarder 中根据 needs_transform 改写 endpoint。
         //
+        // base_url 若已以完整端点路径结尾（如粘贴了 `.../v1/chat/completions`），
+        // 先剥离再拼接，避免双重路径（`.../chat/completions/v1/messages` → 404）。
         let mut base = format!(
             "{}/{}",
-            base_url.trim_end_matches('/'),
+            strip_full_endpoint_suffix(base_url).trim_end_matches('/'),
             endpoint.trim_start_matches('/')
         );
 
@@ -817,6 +843,10 @@ impl ProviderAdapter for ClaudeAdapter {
                 HeaderName::from_static("x-goog-api-key"),
                 hv(&auth.api_key)?,
             )],
+            AuthStrategy::GoogleWithBearer => vec![
+                (HeaderName::from_static("authorization"), hv(&bearer)?),
+                (HeaderName::from_static("x-goog-api-key"), hv(&auth.api_key)?),
+            ],
             AuthStrategy::GoogleOAuth => {
                 let token = auth.access_token.as_ref().unwrap_or(&auth.api_key);
                 vec![
@@ -1456,6 +1486,27 @@ mod tests {
     }
 
     #[test]
+    fn test_build_url_strips_full_endpoint_suffixes_longest_first() {
+        let adapter = ClaudeAdapter::new();
+        assert_eq!(
+            adapter.build_url("https://relay.example.com/claude/v1/messages", "/v1/messages"),
+            "https://relay.example.com/v1/messages"
+        );
+        assert_eq!(
+            adapter.build_url("https://relay.example.com/V1/Messages/?foo=bar", "/v1/messages"),
+            "https://relay.example.com/v1/messages"
+        );
+        assert_eq!(
+            adapter.build_url("https://relay.example.com/v1/chat/completions", "/v1/messages"),
+            "https://relay.example.com/v1/messages"
+        );
+        assert_eq!(
+            adapter.build_url("https://relay.example.com/api/chat/completions/", "/v1/messages"),
+            "https://relay.example.com/api/v1/messages"
+        );
+    }
+
+    #[test]
     fn test_needs_transform() {
         let adapter = ClaudeAdapter::new();
 
@@ -1848,6 +1899,309 @@ mod tests {
 
         assert!(transformed.get("prompt_cache_key").is_none());
     }
+
+    #[test]
+    fn test_standard_responses_gpt62_shares_stable_cache_key_across_sessions_and_subagents() {
+        let provider = create_provider_with_meta(
+            json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://api.openai.com/v1"
+                }
+            }),
+            ProviderMeta {
+                api_format: Some("openai_responses".to_string()),
+                ..ProviderMeta::default()
+            },
+        );
+        let tools = json!([{
+            "name": "Read",
+            "description": "Read a file",
+            "input_schema": {
+                "type": "object",
+                "properties": { "file_path": { "type": "string" } },
+                "required": ["file_path"]
+            }
+        }]);
+
+        let session_a = transform_claude_request_for_api_format(
+            json!({
+                "model": "gpt-6.2-sol",
+                "max_tokens": 1024,
+                "system": "x-anthropic-billing-header: cc_version=2.1; cch=aaaa1;\n\nYou are Claude Code.",
+                "tools": tools,
+                "messages": [{ "role": "user", "content": "Main session turn 1" }]
+            }),
+            &provider,
+            "openai_responses",
+            Some("random-session-main"),
+            None,
+        )
+        .unwrap();
+
+        let subagent = transform_claude_request_for_api_format(
+            json!({
+                "model": "gpt-6.2-sol",
+                "max_tokens": 1024,
+                "system": "x-anthropic-billing-header: cc_version=2.1; cch=bbbb2;\n\nYou are Claude Code.",
+                "tools": tools,
+                "messages": [{ "role": "user", "content": "Subagent fresh prompt" }]
+            }),
+            &provider,
+            "openai_responses",
+            Some("random-session-subagent"),
+            None,
+        )
+        .unwrap();
+
+        let no_session = transform_claude_request_for_api_format(
+            json!({
+                "model": "gpt-6.2-sol",
+                "max_tokens": 1024,
+                "system": "You are Claude Code.",
+                "tools": tools,
+                "messages": [{ "role": "user", "content": "Stateless claude -p call" }]
+            }),
+            &provider,
+            "openai_responses",
+            None,
+            None,
+        )
+        .unwrap();
+
+        // 顶层 instructions 已移除，静态系统提示进入 input[0] developer 消息
+        assert!(session_a.get("instructions").is_none());
+        assert_eq!(
+            session_a["input"][0],
+            json!({
+                "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "You are Claude Code." }]
+            })
+        );
+
+        // 主会话、Subagent 与无 session 的新会话共享同一稳定前缀 key
+        let key_a = session_a["prompt_cache_key"].as_str().unwrap();
+        assert!(key_a.starts_with("ccs-pck-"));
+        assert_ne!(key_a, "random-session-main");
+        assert_eq!(subagent["prompt_cache_key"], json!(key_a));
+        assert_eq!(no_session["prompt_cache_key"], json!(key_a));
+
+        // 不同模型（gpt-6.2-astra / gpt-6.3-astra）隔离到不同的稳定前缀 key，
+        // 且同样将系统提示词移入 input[0] developer 消息
+        let astra = transform_claude_request_for_api_format(
+            json!({
+                "model": "gpt-6.2-astra",
+                "max_tokens": 1024,
+                "system": "You are Claude Code.",
+                "tools": tools,
+                "messages": [{ "role": "user", "content": "Astra call" }]
+            }),
+            &provider,
+            "openai_responses",
+            Some("random-session-astra"),
+            None,
+        )
+        .unwrap();
+        let astra63 = transform_claude_request_for_api_format(
+            json!({
+                "model": "gpt-6.3-astra",
+                "max_tokens": 1024,
+                "system": "You are Claude Code.",
+                "tools": tools,
+                "messages": [{ "role": "user", "content": "Astra 6.3 call" }]
+            }),
+            &provider,
+            "openai_responses",
+            Some("random-session-astra63"),
+            None,
+        )
+        .unwrap();
+        assert!(astra63.get("instructions").is_none());
+        assert_eq!(
+            astra63["input"][0],
+            json!({
+                "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "You are Claude Code." }]
+            })
+        );
+        let key_astra63 = astra63["prompt_cache_key"].as_str().unwrap();
+        assert!(key_astra63.starts_with("ccs-pck-"));
+        assert_ne!(key_astra63, key_a);
+        assert_ne!(json!(key_astra63), astra["prompt_cache_key"]);
+        let key_astra = astra["prompt_cache_key"].as_str().unwrap();
+        assert!(key_astra.starts_with("ccs-pck-"));
+        assert_ne!(key_astra, key_a);
+    }
+
+    #[test]
+    fn test_standard_responses_gpt62_respects_explicit_prompt_cache_key() {
+        let provider = create_provider_with_meta(
+            json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://api.openai.com/v1"
+                }
+            }),
+            ProviderMeta {
+                api_format: Some("openai_responses".to_string()),
+                prompt_cache_key: Some("explicit-openai-key".to_string()),
+                ..ProviderMeta::default()
+            },
+        );
+        let body = json!({
+            "model": "gpt-6.2-sol",
+            "max_tokens": 1024,
+            "system": "You are Claude Code.",
+            "messages": [{ "role": "user", "content": "hello" }]
+        });
+
+        let transformed = transform_claude_request_for_api_format(
+            body,
+            &provider,
+            "openai_responses",
+            Some("session-123"),
+            None,
+        )
+        .unwrap();
+
+        assert!(transformed.get("instructions").is_none());
+        assert_eq!(transformed["input"][0]["role"], json!("developer"));
+        assert_eq!(
+            transformed["prompt_cache_key"],
+            json!("explicit-openai-key")
+        );
+    }
+
+    #[test]
+    fn test_standard_responses_gpt62_previous_response_id_keeps_instructions_and_session_key() {
+        let provider = create_provider_with_meta(
+            json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://api.openai.com/v1"
+                }
+            }),
+            ProviderMeta {
+                api_format: Some("openai_responses".to_string()),
+                ..ProviderMeta::default()
+            },
+        );
+        let body = json!({
+            "model": "gpt-6.2-sol",
+            "max_tokens": 1024,
+            "previous_response_id": "resp_chain_123",
+            "system": "You are Claude Code.",
+            "messages": [{ "role": "user", "content": "continue" }]
+        });
+
+        let transformed = transform_claude_request_for_api_format(
+            body,
+            &provider,
+            "openai_responses",
+            Some("session-chain"),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(transformed["instructions"], json!("You are Claude Code."));
+        assert_eq!(transformed["input"][0]["role"], json!("user"));
+        assert_eq!(transformed["prompt_cache_key"], json!("session-chain"));
+    }
+
+    #[test]
+    fn test_standard_responses_gpt61_terra_and_gpt6_luna_keep_instructions_and_session_key() {
+        let provider = create_provider_with_meta(
+            json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://api.openai.com/v1"
+                }
+            }),
+            ProviderMeta {
+                api_format: Some("openai_responses".to_string()),
+                ..ProviderMeta::default()
+            },
+        );
+        for model in ["gpt-6.1-terra", "gpt-6-luna"] {
+            let body = json!({
+                "model": model,
+                "max_tokens": 1024,
+                "system": "You are Claude Code.",
+                "messages": [{ "role": "user", "content": "hello" }]
+            });
+
+            let transformed = transform_claude_request_for_api_format(
+                body,
+                &provider,
+                "openai_responses",
+                Some("session-compat-123"),
+                None,
+            )
+            .unwrap();
+
+            assert_eq!(
+                transformed["instructions"],
+                json!("You are Claude Code."),
+                "model={model}"
+            );
+            assert_eq!(
+                transformed["input"].as_array().unwrap().len(),
+                1,
+                "model={model}"
+            );
+            assert_eq!(
+                transformed["input"][0]["role"],
+                json!("user"),
+                "model={model}"
+            );
+            assert_eq!(
+                transformed["prompt_cache_key"],
+                json!("session-compat-123"),
+                "model={model}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_standard_responses_gpt62_without_prefix_falls_back_to_session_key() {
+        let provider = create_provider_with_meta(
+            json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://api.openai.com/v1"
+                }
+            }),
+            ProviderMeta {
+                api_format: Some("openai_responses".to_string()),
+                ..ProviderMeta::default()
+            },
+        );
+        let with_session = transform_claude_request_for_api_format(
+            json!({
+                "model": "gpt-6.2-sol",
+                "max_tokens": 128,
+                "messages": [{ "role": "user", "content": "hello" }]
+            }),
+            &provider,
+            "openai_responses",
+            Some("session-bare"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(with_session["prompt_cache_key"], json!("session-bare"));
+
+        let without_session = transform_claude_request_for_api_format(
+            json!({
+                "model": "gpt-6.2-sol",
+                "max_tokens": 128,
+                "messages": [{ "role": "user", "content": "hello" }]
+            }),
+            &provider,
+            "openai_responses",
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(without_session.get("prompt_cache_key").is_none());
+    }
+
 
     #[test]
     fn test_transform_claude_request_for_codex_oauth_keeps_explicit_cache_key() {

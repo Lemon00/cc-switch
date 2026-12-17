@@ -93,6 +93,9 @@ fn protocol(app: &AppType, provider: &Provider) -> String {
 }
 
 fn can_verify_text(app: &AppType, provider: &Provider) -> bool {
+    if *app == AppType::Agy {
+        return crate::services::provider::agy_direct::can_route(provider);
+    }
     app.supports_local_proxy()
         && !provider.has_official_category()
         && crate::proxy::provider_router::provider_supports_failover(app, provider)

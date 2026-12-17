@@ -10,13 +10,18 @@ use cc_switch_core::services::{
 };
 use cc_switch_core::{AppState, AppType, ProviderService};
 
-use super::data::{Data, Page};
+use super::data::{Data, Page, UsageRange};
 use super::form::{Form, Kind};
 use super::provider::ProviderDraft;
 
 #[derive(Clone)]
 pub(super) enum Action {
     Refresh,
+    UsageGroups {
+        range: UsageRange,
+        models: bool,
+    },
+    SyncUsage,
     SaveProvider(ProviderDraft),
     SaveForm(Form),
     DeleteProvider(Provider),
@@ -66,6 +71,8 @@ impl Action {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Refresh => "刷新数据",
+            Self::UsageGroups { .. } => "汇总用量",
+            Self::SyncUsage => "同步会话用量",
             Self::SaveProvider(_) | Self::SaveForm(_) => "保存配置",
             Self::DeleteProvider(_)
             | Self::DeleteMcp(_)
@@ -115,6 +122,7 @@ impl Effect {
 }
 
 pub(super) struct Completed {
+    pub synced: bool,
     pub refresh: bool,
     pub effect: Result<Effect, String>,
     pub data: Data,
@@ -146,15 +154,21 @@ pub(super) fn run(
     app: AppType,
     page: Page,
     log_page: u32,
+    range: UsageRange,
 ) -> Completed {
     let saved = action.saves_form();
-    let refresh = !matches!(&action, Action::Diagnose | Action::PreviewRestore(_));
+    let synced = matches!(action, Action::SyncUsage);
+    let refresh = !matches!(
+        &action,
+        Action::Diagnose | Action::PreviewRestore(_) | Action::UsageGroups { .. }
+    );
     let effect = execute(action, &state, &app);
     Completed {
+        synced,
         refresh,
         effect,
         data: if refresh {
-            Data::load(&state, &app, page, log_page)
+            Data::load_range(&state, &app, page, log_page, range)
         } else {
             Data::default()
         },
@@ -242,6 +256,66 @@ pub(super) fn execute(action: Action, state: &AppState, app: &AppType) -> Result
                 }
             })?;
             "故障转移队列已更新".into()
+        }
+        Action::UsageGroups { range, models } => {
+            let start = range.start()?;
+            let filter = Some(app.as_str());
+            let rows = if models {
+                call!(state.db.get_model_stats(start, None, filter, None, None))
+                    .into_iter()
+                    .map(|r| (r.model, r.request_count, r.total_tokens, r.total_cost))
+                    .collect::<Vec<_>>()
+            } else {
+                call!(state.db.get_provider_stats(start, None, filter, None, None))
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r.provider_name,
+                            r.request_count,
+                            r.total_tokens,
+                            r.total_cost,
+                        )
+                    })
+                    .collect()
+            };
+            let title = format!(
+                "{} · {}",
+                range.label(),
+                if models { "模型" } else { "供应商" }
+            );
+            let text = if rows.is_empty() {
+                "暂无记录".into()
+            } else {
+                rows.into_iter()
+                    .map(|(name, requests, tokens, cost)| {
+                        format!("{name}   {requests} 次   {tokens} Tokens   ${cost}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let mut effect = Effect::message(&title);
+            effect.view = Some((title, text));
+            return Ok(effect);
+        }
+        Action::SyncUsage => {
+            let result = cc_switch_core::services::session_usage::sync_selected(
+                &state.db,
+                std::slice::from_ref(app),
+            );
+            let message = format!(
+                "导入 {}，跳过 {}，延后 {}，错误 {}",
+                result.imported,
+                result.skipped,
+                result.deferred_files,
+                result.errors.len()
+            );
+            if let Some(error) = result.errors.first() {
+                return Err(format!(
+                    "{message}：{}",
+                    cc_switch_core::diagnostic_text(error)
+                ));
+            }
+            message
         }
         Action::Refresh => {
             reload_settings()?;

@@ -18,10 +18,6 @@
 //! - codex：供应商切换走官方 ProviderService（live 写入引擎、字节保留），
 //!   代理走官方 ProxyService（`proxy enable` 拉起后台进程、`proxy disable` 停止），
 //!   推理参数走 #8970 解耦逻辑。
-//! - agy：上游明确不支持 switch（`agy.switch.unsupported`），卡片只作用于
-//!   它打开的终端。所以本 CLI 不提供 agy switch，只提供 agy launch：
-//!   官方登录卡 → `agy --model=<显示名>`；第三方 Key 卡 →
-//!   `agy --gemini_dir=<私有目录>`，Key/地址只经子进程环境传入，不进命令文本。
 //! - 用量记录：仅对 CLI 自己的代理进程生效，默认关。开关存在
 //!   `<配置目录>/cli.json`（`{"usage_recording": false}`），
 //!   `proxy enable` 拉起的后台进程启动前按它调用 `set_cli_usage_recording`，
@@ -95,14 +91,20 @@ fn help() -> String {
         "  cc-switch-cli --app codex proxy usage [on|off]  # 默认 off，仅对本 CLI 代理生效",
         "  cc-switch-cli --app codex proxy log [on|off]    # 默认 off，关闭时不写 cli-proxy.log",
         "",
-        "agy（Antigravity CLI，不支持 switch，见上文）:",
+        "agy（Antigravity CLI）:",
+        "  cc-switch-cli --app agy provider switch <id>   # 更新全局网关，不切换原生登录",
         "  cc-switch-cli --app agy provider list",
         "  cc-switch-cli --app agy provider current",
         "  cc-switch-cli --app agy launch <id>            # 只打印启动命令，不执行",
-        "  cc-switch-cli --app agy launch <id> --exec     # 真正启动 agy（Key 经环境传入）",
+        "  cc-switch-cli --app agy launch <id> --exec     # 启动 agy（Key 卡使用私有网关文件）",
         "  cc-switch-cli --app agy launch <id> --exec -- --model foo  # 透传额外 agy 参数",
         "",
         "通用:",
+        "  cc-switch-cli [--app codex | --all] sessions list | search <关键词> [--limit 20] [--offset 0] [--json]",
+        "  cc-switch-cli [--app codex] sessions show <ID> [--source <来源>] [--limit 20] [--offset 0] [--json]",
+        "  cc-switch-cli [--app codex] sessions resume <ID> [--source <来源>] --print",
+        "  cc-switch-cli [--app codex | --all] sessions sync-usage --json  # 显式导入会话用量",
+        "  cc-switch-cli [--app codex] usage summary --range today|7d|30d --json",
         "  cc-switch-cli [--app claude|codex|opencode|dsh|agy] tui  # TUI 独立白名单，默认开放五种应用",
         "  cc-switch-cli version / --version / -V",
         "  cc-switch-cli config path",
@@ -916,6 +918,17 @@ fn main() {
         tui::run(app).unwrap_or_else(|message| err(&message));
         return;
     }
+    if args == ["proxy", "show"] {
+        cc_switch_core::settings::refresh_settings_read_only()
+            .unwrap_or_else(|e| err(&e.to_string()));
+        let db = cc_switch_core::Database::open_read_only().unwrap_or_else(|e| err(&e.to_string()));
+        let state = AppState::new(Arc::new(db));
+        println!(
+            "{}",
+            proxy_snapshot(&state, &app).unwrap_or_else(|e| err(&e))
+        );
+        return;
+    }
 
     // Serialize PID/config transitions across separate CLI processes. The daemon
     // does not acquire this lock: its parent holds it through readiness and attach.
@@ -943,9 +956,6 @@ fn main() {
     match args[0].as_str() {
         "provider" => cmd_provider(&state, app, &args[1..]),
         "use" => {
-            if app == AppType::Agy {
-                err("agy 不支持 switch：卡片只作用于它打开的终端，请用 `agy launch <id>`");
-            }
             let id = args
                 .get(1)
                 .unwrap_or_else(|| err("用法: use <id> [--no-attach]"));
@@ -1081,18 +1091,12 @@ fn cmd_provider(state: &AppState, app: AppType, args: &[String]) {
                 Err(e) => err(&format!("取当前供应商失败: {e}")),
             };
             if cur.is_empty() {
-                println!(
-                    "（{} 暂无当前供应商；agy 本来就没有全局当前概念，见 launch）",
-                    app.as_str()
-                );
+                println!("（{} 暂无当前供应商）", app.as_str());
             } else {
                 println!("{cur}");
             }
         }
         Some("switch") => {
-            if app == AppType::Agy {
-                err("agy 不支持 switch：卡片只作用于它打开的终端，请用 `agy launch <id>`");
-            }
             let id = args
                 .get(1)
                 .unwrap_or_else(|| err("用法: provider switch <id> [--no-attach]"));
@@ -1128,6 +1132,15 @@ fn parse_switch_flags(flags: &[String]) -> bool {
 }
 
 fn cmd_switch(state: &AppState, app: AppType, id: &str, attach: bool) {
+    if app == AppType::Agy {
+        if let Some(provider) = state
+            .db
+            .get_provider_by_id(id, &app)
+            .unwrap_or_else(|error| err(&error.to_string()))
+        {
+            check_agy_binding(&provider).unwrap_or_else(|message| err(&message));
+        }
+    }
     match ProviderService::switch(state, app.clone(), id) {
         Ok(result) => {
             println!("已切到 {id}");
@@ -1148,15 +1161,19 @@ fn proxy_port_in_use(rt: &tokio::runtime::Runtime, state: &AppState) -> bool {
     let Ok(cfg) = rt.block_on(state.proxy_service.get_config()) else {
         return false;
     };
-    if cfg.listen_port == 0 {
+    port_in_use(&cfg.listen_address, cfg.listen_port)
+}
+
+fn port_in_use(address: &str, port: u16) -> bool {
+    if port == 0 {
         return false;
     }
-    let host = match cfg.listen_address.trim() {
+    let host = match address.trim() {
         "" | "0.0.0.0" => "127.0.0.1",
         "::" | "[::]" => "::1",
         other => other.trim_start_matches('[').trim_end_matches(']'),
     };
-    let Ok(addrs) = (host, cfg.listen_port).to_socket_addrs() else {
+    let Ok(addrs) = (host, port).to_socket_addrs() else {
         return false;
     };
     addrs
@@ -1277,210 +1294,76 @@ fn cmd_reasoning(state: &AppState, id: &str, opts: &[String]) {
     }
 }
 
-fn safe_profile_dir_name(provider_id: &str) -> String {
-    // 与上游 agy_config::profile_dir_name 同规则，保持跨版本稳定。
-    let safe = !provider_id.is_empty()
-        && provider_id != "."
-        && provider_id != ".."
-        && provider_id.len() <= 64
-        && provider_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    if safe {
-        return provider_id.to_string();
+fn check_agy_binding(provider: &cc_switch_core::provider::Provider) -> Result<(), String> {
+    use cc_switch_core::services::provider::agy_direct;
+    if agy_direct::is_official(provider)
+        && provider
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.managed_account_id_for("agy_oauth"))
+            .is_some()
+    {
+        return Err("这张卡绑定了账号。请在桌面端确认当前登录和是否切换。".into());
     }
-    let prefix: String = provider_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        .take(32)
-        .collect();
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in provider_id.as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("{prefix}-{h:016x}")
+    Ok(())
 }
 
-/// 把 `<私有目录>/config` 指到共享的 `~/.gemini/config`（上游规则）。
-///
-/// 已是真实目录时不动它；建链接失败只警告，不拦 launch —— 原来的实现里 Windows
-/// 分支被 `#[cfg(unix)]` 整段吃掉，失败一声不吭，agy 静默读不到共享配置。
-fn link_shared_dir(link: &Path, shared: &Path) {
-    match fs::symlink_metadata(link) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            // Windows junction targets may use a verbatim/Global prefix.
-            // Compare resolved paths too, so an existing correct link is left intact.
-            let same_target = fs::canonicalize(link)
-                .ok()
-                .zip(fs::canonicalize(shared).ok())
-                .is_some_and(|(current, expected)| current == expected);
-            if fs::read_link(link).ok().as_deref() == Some(shared) || same_target {
-                return;
-            }
-            // 指向别处：摘掉旧的再建（junction 要用 remove_dir）。
-            if let Err(e) = fs::remove_file(link).or_else(|_| fs::remove_dir(link)) {
-                println!("警告: 无法移除旧的链接 {}: {e}", link.display());
-                return;
-            }
+fn agy_launch_command(
+    provider: &cc_switch_core::provider::Provider,
+    execute: bool,
+    extra: &[String],
+) -> Result<Command, String> {
+    use cc_switch_core::services::provider::agy_direct;
+    check_agy_binding(provider)?;
+    let mut command = Command::new("agy");
+    let projection = agy_direct::projection(provider).map_err(|error| error.to_string())?;
+    if !execute && !projection.is_login() {
+        let dir = cc_switch_core::agy_config::key_profile_dir(&provider.id);
+        command.arg(format!("--gemini_dir={}", dir.display()));
+    } else {
+        let launch = agy_direct::terminal_launch(provider).map_err(|error| error.to_string())?;
+        if let Some(dir) = launch.gemini_dir {
+            command.arg(format!("--gemini_dir={}", dir.display()));
         }
-        Ok(_) => {
-            println!("注意：{} 已是真实目录，按上游规则不动它", link.display());
-            return;
+        if let Some(model) = launch.model {
+            command.arg(format!("--model={model}"));
         }
-        Err(_) => {}
-    }
-    if let Err(e) = create_dir_link(shared, link) {
-        println!(
-            "警告: 建目录链接 {} -> {} 失败（{e}）；agy 可能读不到共享配置",
-            link.display(),
-            shared.display()
-        );
-    }
-}
-
-#[cfg(unix)]
-fn create_dir_link(shared: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(shared, link)
-}
-
-/// Windows 上先试符号链接（要管理员或开发者模式），失败退回 junction：
-/// `mklink /J` 普通权限就能建，agy 只是当目录读，够用。
-#[cfg(windows)]
-fn create_dir_link(shared: &Path, link: &Path) -> std::io::Result<()> {
-    match std::os::windows::fs::symlink_dir(shared, link) {
-        Ok(()) => Ok(()),
-        Err(symlink_err) => {
-            let status = output_with_timeout(
-                Command::new("cmd")
-                    .args(["/D", "/V:OFF", "/C", "mklink", "/J"])
-                    .arg(link)
-                    .arg(shared),
-                Duration::from_secs(10),
-            )
-            .map(|output| output.status);
-            match status {
-                Ok(s) if s.success() => Ok(()),
-                _ => Err(symlink_err),
+        for (key, value) in launch.env {
+            if let Some(value) = value {
+                command.env(key, value);
+            } else {
+                command.env_remove(key);
             }
         }
     }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn create_dir_link(_shared: &Path, _link: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "当前平台不支持目录链接",
-    ))
+    command.args(extra);
+    Ok(command)
 }
 
 fn cmd_agy_launch(state: &AppState, id: &str, args: &[String]) {
     let (exec, extra) = parse_launch_flags(args).unwrap_or_else(|message| err(&message));
-    let provider = match state.db.get_provider_by_id(id, &AppType::Agy) {
-        Ok(Some(p)) => p,
-        Ok(None) => err(&format!("agy 供应商 {id} 不存在")),
-        Err(e) => err(&format!("读供应商失败: {e}")),
-    };
-    let settings = &provider.settings_config;
-    let env_obj = settings.get("env");
-    let key = env_obj
-        .and_then(|e| e.get("GEMINI_API_KEY"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let base_url = env_obj
-        .and_then(|e| e.get("GOOGLE_GEMINI_BASE_URL"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let model = settings
-        .pointer("/config/model/name")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .or_else(|| {
-            env_obj
-                .and_then(|e| e.get("GEMINI_MODEL"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-        });
-    if !key.is_empty() {
-        if base_url.is_empty() {
-            err("该 agy 供应商有 Key 但没有 GOOGLE_GEMINI_BASE_URL，拒绝启动（上游同规则）");
-        }
-        // Key 模式：建私有目录，写 modelProvider/model，不写真实 settings.json。
-        let dir = app_dir().join("agy").join(safe_profile_dir_name(id));
-        let settings_path = dir.join("antigravity-cli").join("settings.json");
-        if exec {
-            let mut existing =
-                read_json_object_or_default(&settings_path).unwrap_or_else(|message| err(&message));
-            existing["modelProvider"] = serde_json::Value::String("gemini".to_string());
-            match &model {
-                Some(m) => existing["model"] = serde_json::Value::String(m.clone()),
-                None => {
-                    if let Some(obj) = existing.as_object_mut() {
-                        obj.remove("model");
-                    }
-                }
-            }
-            if let Some(parent) = settings_path.parent() {
-                if let Err(e) = fs::create_dir_all(parent) {
-                    err(&format!("建私有目录失败: {e}"));
-                }
-            }
-            if let Err(e) = config::write_json_file_private(&settings_path, &existing) {
-                err(&format!("写私有 settings.json 失败: {e}"));
-            }
-            // <私有目录>/config 指回共享的 ~/.gemini/config；已是真实目录时不动它。
-            // 用核心的 get_home_dir：Windows 上没有 HOME，原来会退化成 "." 并在当前目录
-            // 建出一份假的共享目录。
-            let shared = cc_switch_core::config::get_home_dir()
-                .join(".gemini")
-                .join("config");
-            if let Err(e) = fs::create_dir_all(&shared) {
-                println!("警告: 建共享配置目录 {} 失败: {e}", shared.display());
-            }
-            link_shared_dir(&dir.join("config"), &shared);
-        }
-        let mut cmd = vec!["agy".to_string(), format!("--gemini_dir={}", dir.display())];
-        cmd.extend(extra.iter().cloned());
-        println!("启动命令（Key 不进命令文本，只经子进程环境传入）:");
-        println!("  {}", cmd.join(" "));
-        println!("  环境: GEMINI_API_KEY=<已设置，不打印> GOOGLE_GEMINI_BASE_URL={base_url}");
-        if exec {
-            let status = Command::new("agy")
-                .arg(format!("--gemini_dir={}", dir.display()))
-                .args(extra)
-                .env("GEMINI_API_KEY", &key)
-                .env("GOOGLE_GEMINI_BASE_URL", &base_url)
-                .status();
-            match status {
-                Ok(s) => exit(s.code().unwrap_or(1)),
-                Err(e) => err(&format!("启动 agy 失败（是否已装 agy？）: {e}")),
-            }
-        }
-    } else {
-        let mut cmd = vec!["agy".to_string()];
-        if let Some(m) = &model {
-            cmd.push(format!("--model={m}"));
-        }
-        cmd.extend(extra.iter().cloned());
-        println!("启动命令（官方登录卡，直接跑原生 agy，模型只对这次会话生效）:");
-        println!("  {}", cmd.join(" "));
-        if exec {
-            let mut c = Command::new("agy");
-            if let Some(m) = &model {
-                c.arg(format!("--model={m}"));
-            }
-            c.args(extra);
-            match c.status() {
-                Ok(s) => exit(s.code().unwrap_or(1)),
-                Err(e) => err(&format!("启动 agy 失败（是否已装 agy？）: {e}")),
-            }
-        }
+    let provider = state
+        .db
+        .get_provider_by_id(id, &AppType::Agy)
+        .unwrap_or_else(|error| err(&format!("读供应商失败: {error}")))
+        .unwrap_or_else(|| err(&format!("agy 供应商 {id} 不存在")));
+    let mut command =
+        agy_launch_command(&provider, exec, extra).unwrap_or_else(|message| err(&message));
+    if exec {
+        let status = command
+            .status()
+            .unwrap_or_else(|error| err(&format!("启动 agy 失败: {error}")));
+        exit(status.code().unwrap_or(1));
     }
+    println!("启动预览（--exec 时才会写入私有网关配置并启动）：");
+    println!(
+        "  agy {}",
+        command
+            .get_args()
+            .map(|arg| arg.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
 }
 
 fn set_proxy_mode(
@@ -1531,6 +1414,37 @@ fn set_proxy_mode(
     ))
 }
 
+fn proxy_snapshot(state: &AppState, app: &AppType) -> Result<String, String> {
+    let cfg = state
+        .db
+        .read_global_proxy_config()
+        .map_err(|e| e.to_string())?
+        .ok_or("数据库缺少代理配置")?;
+    let attached = cc_switch_core::mode::controller::app_mode_view(state, app)?.attached;
+    let pid = running_proxy_pid()
+        .map_or_else(|| "未运行".to_owned(), |pid| format!("运行中（pid {pid}）"));
+    let ready = cc_switch_core::block_on(state.proxy_service.listener_ready_for(&cfg))?;
+    let listener = if ready {
+        "已就绪"
+    } else if port_in_use(&cfg.listen_address, cfg.listen_port) {
+        "端口被占用，但未通过 CC Switch 代理状态检查"
+    } else {
+        "未就绪"
+    };
+    let recording = if usage_recording_enabled() {
+        "开"
+    } else {
+        "关（默认）"
+    };
+    let logging = if proxy_log_enabled() {
+        format!("开（{}）", proxy_log_path().display())
+    } else {
+        "关（默认，不写 cli-proxy.log）".into()
+    };
+    Ok(format!("代理配置（数据库当前值）:\n  监听: {}:{}\n  应用: {}（{}）\n  CLI 后台状态: {pid}\n  代理监听: {listener}\n  用量记录（CLI 专属）: {recording}\n  后台代理日志: {logging}",
+        cfg.listen_address, cfg.listen_port, app.as_str(), if attached { "已接入" } else { "未接入" }))
+}
+
 fn cmd_proxy(state: &AppState, app: AppType, args: &[String]) {
     match args.first().map(|s| s.as_str()) {
         Some("mode") => {
@@ -1549,58 +1463,10 @@ fn cmd_proxy(state: &AppState, app: AppType, args: &[String]) {
                 println!("后台代理已就绪，客户端配置已更新；请重启已运行的客户端以加载新配置");
             }
         }
-        Some("show") => {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build();
-            match rt {
-                Ok(rt) => match rt.block_on(state.proxy_service.get_config()) {
-                    Ok(cfg) => {
-                        println!("代理配置（数据库当前值）:");
-                        println!("  监听: {}:{}", cfg.listen_address, cfg.listen_port);
-                        println!(
-                            "  应用: {}（监听端口由接入应用共享，供应商与路由按应用独立）",
-                            app.as_str()
-                        );
-                        // GUI 内嵌的代理也占同一个端口，只看 pid 文件会误报“未运行”。
-                        println!(
-                            "  后台状态: {}",
-                            match running_proxy_pid() {
-                                Some(pid) => format!("运行中（pid {pid}）"),
-                                None if rt
-                                    .block_on(state.proxy_service.listener_ready())
-                                    .unwrap_or(false) =>
-                                    format!(
-                                        "{}:{} 已在服务（通常是 GUI 在跑，本 CLI 没拉起守护进程）",
-                                        cfg.listen_address, cfg.listen_port
-                                    ),
-                                None if proxy_port_in_use(&rt, state) =>
-                                    "端口被占用，但未通过 CC Switch 代理状态检查".to_string(),
-                                None => "未运行".to_string(),
-                            }
-                        );
-                        println!(
-                            "  用量记录（CLI 专属）: {}",
-                            if usage_recording_enabled() {
-                                "开"
-                            } else {
-                                "关（默认）"
-                            }
-                        );
-                        println!(
-                            "  后台代理日志: {}",
-                            if proxy_log_enabled() {
-                                format!("开（{}）", proxy_log_path().display())
-                            } else {
-                                "关（默认，不写 cli-proxy.log）".to_string()
-                            }
-                        );
-                    }
-                    Err(e) => err(&format!("读代理配置失败: {e}")),
-                },
-                Err(e) => err(&format!("建运行时失败: {e}")),
-            }
-        }
+        Some("show") => println!(
+            "{}",
+            proxy_snapshot(state, &app).unwrap_or_else(|e| err(&e))
+        ),
         Some("usage") => match args.get(1).map(|s| s.as_str()) {
             Some("on") => set_usage_recording(true),
             Some("off") => set_usage_recording(false),
@@ -1926,54 +1792,30 @@ mod tests {
         assert_eq!(r["thinkingParam"], "none");
     }
 
-    /// 私有目录的 config 要指到共享目录；已是真实目录时不动；指向别处时改指。
     #[test]
-    fn link_shared_dir_points_to_the_shared_dir_and_leaves_a_real_dir_alone() {
-        let root = env::temp_dir().join(format!("ccsw-link-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let shared = root.join("shared");
-        let other = root.join("other");
-        let link = root.join("private").join("config");
-        fs::create_dir_all(&shared).unwrap();
-        fs::create_dir_all(&other).unwrap();
-        fs::create_dir_all(link.parent().unwrap()).unwrap();
-
-        // 建链接：能读到共享目录里的东西。
-        link_shared_dir(&link, &shared);
-        assert!(
-            fs::symlink_metadata(&link)
-                .map(|meta| meta.file_type().is_symlink())
-                .unwrap_or(false),
-            "{} 应该是链接",
-            link.display()
+    fn agy_launch_preview_keeps_the_profile_untouched_and_bound_accounts_require_confirmation() {
+        let mut provider = cc_switch_core::provider::Provider::with_id(
+            format!("preview-{}", std::process::id()),
+            "Gateway".into(),
+            serde_json::json!({"env":{"GEMINI_API_KEY":"fixture"},"gateway":{"models":["m"],"defaultModel":"m"}}),
+            None,
         );
-        fs::write(shared.join("probe.json"), "{}").unwrap();
-        assert!(link.join("probe.json").exists());
-
-        // 已是真实目录：按上游规则不动它。
-        fs::remove_file(&link)
-            .or_else(|_| fs::remove_dir(&link))
-            .unwrap();
-        fs::create_dir_all(&link).unwrap();
-        link_shared_dir(&link, &shared);
-        assert!(!fs::symlink_metadata(&link)
-            .unwrap()
-            .file_type()
-            .is_symlink());
-
-        // 指向别处：改指回共享目录。
-        fs::remove_dir(&link).unwrap();
-        link_shared_dir(&link, &other);
+        let dir = cc_switch_core::agy_config::key_profile_dir(&provider.id);
+        let preview = agy_launch_command(&provider, false, &[]).unwrap();
+        assert!(!dir.exists());
         assert_eq!(
-            fs::canonicalize(&link).unwrap(),
-            fs::canonicalize(&other).unwrap()
+            preview.get_args().next().unwrap().to_string_lossy(),
+            format!("--gemini_dir={}", dir.display())
         );
-        link_shared_dir(&link, &shared);
-        assert_eq!(
-            fs::canonicalize(&link).unwrap(),
-            fs::canonicalize(&shared).unwrap()
+        provider.category = Some("official".into());
+        provider.meta = Some(
+            serde_json::from_value(serde_json::json!({"authBinding":{
+                "source":"managed_account", "authProvider":"agy_oauth", "accountId":"test"
+            }}))
+            .unwrap(),
         );
-
-        let _ = fs::remove_dir_all(&root);
+        assert!(agy_launch_command(&provider, true, &[])
+            .unwrap_err()
+            .contains("确认"));
     }
 }

@@ -32,7 +32,7 @@ import type { ProviderHealthBadge } from "@/types/proxy";
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import type { Provider } from "@/types";
-import { isTextEditableTarget } from "@/utils/domUtils";
+import { hasOpenFullScreenPanel, isTextEditableTarget } from "@/utils/domUtils";
 import { extractErrorMessage } from "@/utils/errorUtils";
 import { extractProviderBaseUrl } from "@/utils/providerConfigUtils";
 import { DndContext, closestCenter, type Modifier } from "@dnd-kit/core";
@@ -193,7 +193,9 @@ export function ProviderList({
   }, []);
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return;
+      // 编辑/添加供应商等全屏面板会覆盖列表，但仍与列表共存于 DOM。
+      // 此时不能在隐藏的列表上打开搜索，否则后续输入会写入不可见的搜索框。
+      if (event.defaultPrevented || hasOpenFullScreenPanel()) return;
       const key = event.key.toLowerCase();
       if ((event.metaKey || event.ctrlKey) && key === "f") {
         // 正在输入框/可编辑区域中时不抢占 Ctrl+F（例如添加供应商表单里
@@ -416,7 +418,7 @@ export function ProviderList({
     );
   }
   const isCurrentFor = (provider: Provider) => {
-    if (appId === "agy") return true;
+    if (appId === "agy" && !switchMode) return true;
     if (provider.category === "omo") return provider.id === currentOmoId;
     if (provider.category === "omo-slim")
       return provider.id === currentOmoSlimId;
@@ -437,8 +439,9 @@ export function ProviderList({
         onConfigureUsage ? (item) => onConfigureUsage(item) : () => undefined
       }
       onOpenWebsite={onOpenWebsite}
-      // Antigravity 的「打开终端」已经是主按钮，「更多」菜单里不再重复
-      onOpenTerminal={appId === "agy" ? undefined : onOpenTerminal}
+      onOpenTerminal={
+        appId === "agy" && !switchMode ? undefined : onOpenTerminal
+      }
       onTest={handleTest}
       isTesting={isChecking(provider.id)}
     />

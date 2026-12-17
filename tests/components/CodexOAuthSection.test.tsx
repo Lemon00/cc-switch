@@ -25,6 +25,9 @@ vi.mock("@/components/CodexOauthAccountQuota", () => ({
 vi.mock("@/components/providers/forms/ClaudeOfficialSection", () => ({
   ClaudeOfficialSection: () => <div />,
 }));
+vi.mock("@/components/providers/forms/AgyOAuthSection", () => ({
+  AgyOAuthSection: () => <div />,
+}));
 
 vi.mock("@/components/providers/KimiAccountLogin", () => ({
   KimiAccountLogin: () => <div />,

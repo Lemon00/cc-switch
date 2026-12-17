@@ -43,11 +43,12 @@ pub fn claude_stream_usage_event_filter(data: &str) -> bool {
 }
 
 fn openai_stream_usage_event_filter(data: &str) -> bool {
-    data.contains("\"usage\"")
+    data.contains("\"usage\"") || data.contains("\"service_tier\"")
 }
 
 pub fn codex_stream_usage_event_filter(data: &str) -> bool {
     data.contains("\"response.completed\"")
+        || (data.contains("\"response.created\"") && data.contains("\"service_tier\""))
         || data.contains("\"response.incomplete\"")
         || data.contains("\"response.failed\"")
         || data.contains("\"usage\"")
@@ -147,4 +148,12 @@ pub const CODEX_PARSER_CONFIG: UsageParserConfig = UsageParserConfig {
     model_extractor: codex_auto_model_extractor,
     stream_event_filter: Some(codex_stream_usage_event_filter),
     app_type_str: "codex",
+};
+
+pub const GEMINI_PARSER_CONFIG: UsageParserConfig = UsageParserConfig {
+    stream_parser: TokenUsage::from_gemini_stream_chunks,
+    response_parser: TokenUsage::from_gemini_response,
+    model_extractor: |events, fallback| TokenUsage::from_gemini_stream_chunks(events).and_then(|u| u.model).filter(|m| !m.is_empty()).unwrap_or_else(|| fallback.to_owned()),
+    stream_event_filter: Some(|data| data.contains("usageMetadata")),
+    app_type_str: "agy",
 };

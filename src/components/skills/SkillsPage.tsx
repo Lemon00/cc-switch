@@ -320,6 +320,23 @@ export function SkillsPage({
       })),
     [discoverable],
   );
+  // 同一仓库里同名（SKILL.md 的 name 相同）但路径不同的行：只看名字、仓库和描述分不出来，
+  // 这些行在仓库名后面加上仓库内的路径。按全部行算，搜索过滤时标注不会忽隐忽现。
+  const ambiguousRowKeys = useMemo(() => {
+    const firstByName = new Map<string, string>();
+    const result = new Set<string>();
+    for (const row of repoRows) {
+      const id = `${row.repoOwner}/${row.repoName}:${row.name}`.toLowerCase();
+      const first = firstByName.get(id);
+      if (first === undefined) firstByName.set(id, row.key);
+      else {
+        result.add(first);
+        result.add(row.key);
+      }
+    }
+    return result;
+  }, [repoRows]);
+
   const skillsShRows: DiscoverRow[] = useMemo(
     () =>
       accumulated.map((item) => ({
@@ -728,6 +745,14 @@ export function SkillsPage({
                               className="min-w-0 shrink truncate font-mono text-caption text-fg-3"
                             >
                               {repo}
+                            </span>
+                          )}
+                          {!isSkillsSh && ambiguousRowKeys.has(row.key) && (
+                            <span
+                              title={row.directory}
+                              className="min-w-0 shrink truncate font-mono text-caption text-fg-3"
+                            >
+                              {row.directory}
                             </span>
                           )}
                           {typeof row.installs === "number" && (

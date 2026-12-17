@@ -1,6 +1,9 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import i18n from "i18next";
+import { authApi } from "@/lib/api";
+import zh from "@/i18n/locales/zh.json";
 import { ProviderCard } from "@/components/providers/ProviderCard";
 import type { Provider } from "@/types";
 import { createTestQueryClient } from "../utils/testQueryClient";
@@ -22,10 +25,11 @@ vi.mock("@/components/AgyAccountQuotaFooter", () => ({
     <span data-testid="agy-account-quota">{accountId}</span>
   ),
 }));
-const platform = vi.hoisted(() => ({ mac: true }));
+const platform = vi.hoisted(() => ({ os: "windows" }));
 vi.mock("@/lib/platform", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/platform")>()),
-  isMac: () => platform.mac,
+  isWindows: () => platform.os === "windows",
+  isLinux: () => platform.os === "linux",
 }));
 vi.mock("@/lib/query/failover", () => ({
   useProviderHealth: () => ({ data: undefined }),
@@ -62,6 +66,17 @@ const relay: Provider = {
   },
 };
 describe("ProviderCard Antigravity model", () => {
+  it("prefers the gateway default over the legacy display name", () => {
+    renderCard({
+      ...relay,
+      settingsConfig: {
+        ...relay.settingsConfig,
+        gateway: { models: ["first", "second"], defaultModel: "second" },
+      },
+    });
+    expect(screen.getByText("second")).toBeInTheDocument();
+    expect(screen.queryByText("Gemini 3.1 Pro (High)")).not.toBeInTheDocument();
+  });
   it("shows the configured model instead of the endpoint", () => {
     renderCard(relay);
     expect(screen.getByText("Gemini 3.1 Pro (High)")).toBeInTheDocument();
@@ -116,17 +131,59 @@ describe("ProviderCard Antigravity official quota", () => {
       },
     },
   };
-  it("shows the bound account's quota, not agy's current sign-in", () => {
-    platform.mac = true;
-    renderCard(bound);
-    expect(screen.getByTestId("agy-account-quota")).toHaveTextContent("sub-b");
-    expect(screen.queryByTestId("subscription-quota")).not.toBeInTheDocument();
+  it("distinguishes the bound quota account from the native sign-in", async () => {
+    i18n.addResource(
+      "zh",
+      "translation",
+      "authCenter.agy.bindingStatus",
+      zh.authCenter.agy.bindingStatus,
+    );
+    const status = vi.spyOn(authApi, "authGetStatus").mockResolvedValue({
+      provider: "agy_oauth",
+      authenticated: true,
+      default_account_id: "sub-a",
+      accounts: ["a", "b"].map((name) => ({
+        id: `sub-${name}`,
+        provider: "agy_oauth" as const,
+        login: `${name}@example.test`,
+        avatar_url: null,
+        authenticated_at: 1,
+        is_default: name === "a",
+        requires_reauth: false,
+      })),
+    });
+    try {
+      renderCard(bound);
+      expect(
+        await screen.findByText(
+          "绑定与额度：b@example.test · 原生登录：a@example.test",
+        ),
+      ).toBeInTheDocument();
+      expect(screen.getByTestId("agy-account-quota")).toHaveTextContent(
+        "sub-b",
+      );
+    } finally {
+      status.mockRestore();
+    }
   });
+  it.each(["windows", "linux"])(
+    "shows the bound account's quota on %s, not agy's current sign-in",
+    (os) => {
+      platform.os = os;
+      renderCard(bound);
+      expect(screen.getByTestId("agy-account-quota")).toHaveTextContent(
+        "sub-b",
+      );
+      expect(
+        screen.queryByTestId("subscription-quota"),
+      ).not.toBeInTheDocument();
+    },
+  );
   it("ignores the binding where accounts cannot be switched", () => {
-    platform.mac = false;
+    platform.os = "unsupported";
     renderCard(bound);
     expect(screen.getByTestId("subscription-quota")).toHaveTextContent("agy");
     expect(screen.queryByTestId("agy-account-quota")).not.toBeInTheDocument();
-    platform.mac = true;
+    platform.os = "windows";
   });
 });

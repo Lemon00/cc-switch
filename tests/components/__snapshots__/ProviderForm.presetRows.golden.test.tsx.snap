@@ -240,7 +240,7 @@ exports[`ProviderForm 预设新增行金标 > codex > OpenCode Go 1`] = `
         "effortValueMode": "zen",
         "outputFormat": "reasoning_content",
         "supportsEffort": true,
-        "supportsThinking": true,
+        "supportsThinking": false,
         "thinkingParam": "none",
       },
       "endpointAutoSelect": true,

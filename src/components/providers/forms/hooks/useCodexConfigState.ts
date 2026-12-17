@@ -165,7 +165,7 @@ export function useCodexConfigState({ initialData }: UseCodexConfigStateProps) {
     },
     [setCodexConfig],
   );
-  // 子代理并发上限（`[agents] max_threads`）：Codex 的全局设置，保存时写进 live，不随供应商切换。
+  // 子代理并发上限（`[agents] max_concurrent_threads_per_session`，兼容旧名 `max_threads`）：Codex 的全局设置，保存时写进 live，不随供应商切换。
   // 只收数字，清空或 0 删键，回到 Codex 默认值
   const codexAgentMaxThreads = useMemo(
     () => extractCodexAgentsMaxThreads(codexConfig)?.toString() ?? "",

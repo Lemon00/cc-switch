@@ -2,7 +2,7 @@
 //!
 //! 负责数据库表结构的创建和版本迁移。
 
-use super::{lock_conn, Database, SCHEMA_VERSION};
+use super::{lock_conn, usage::DEDUP_SESSION_SOURCES_SQL, Database, SCHEMA_VERSION};
 use crate::error::AppError;
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
@@ -224,10 +224,6 @@ impl Database {
             created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now'))
         )", []).map_err(|e| AppError::Database(e.to_string()))?;
 
-        // 初始化三行数据（每应用不同默认值）
-        //
-        // 兼容旧数据库：
-        // - 老版本 proxy_config 是单例表（没有 app_type 列），此时不能执行三行 seed insert；
         if Self::has_column(conn, "proxy_config", "app_type")? {
             conn.execute(
                 "INSERT OR IGNORE INTO proxy_config (app_type, max_retries,
@@ -244,7 +240,8 @@ impl Database {
                 circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
                 circuit_error_rate_threshold, circuit_min_requests)
                 VALUES ('codex', 3, 60, 120, 600, 4, 2, 60, 0.6, 10),
-                       ('dsh', 3, 60, 120, 600, 4, 2, 60, 0.6, 10)",
+                       ('dsh', 3, 60, 120, 600, 4, 2, 60, 0.6, 10),
+                       ('agy', 3, 60, 120, 600, 4, 2, 60, 0.6, 10)",
                 [],
             )
             .map_err(|e| AppError::Database(e.to_string()))?;
@@ -951,6 +948,7 @@ impl Database {
             // DSH now supports the local proxy too. A singleton database skips
             // the normal seed above, so seed its new row during conversion.
             ("dsh", false, false, 3, 60, 120, 4, 2, 60, 0.6, 10),
+            ("agy", false, false, 3, 60, 120, 4, 2, 60, 0.6, 10),
         ];
 
         // 创建新表
@@ -971,7 +969,6 @@ impl Database {
             created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now'))
         )", [])?;
 
-        // 插入三行配置
         for (app, takeover, failover, retries, fb, idle, cb_f, cb_s, cb_t, cb_r, cb_m) in apps {
             conn.execute(
                 "INSERT INTO proxy_config_new (app_type, proxy_enabled, listen_address, listen_port, enable_logging,
@@ -1485,6 +1482,16 @@ impl Database {
     /// 注意: model_id 使用短横线格式（如 claude-haiku-4-5），与 API 返回的模型名称标准化后一致
     fn seed_model_pricing(conn: &Connection) -> Result<(), AppError> {
         let pricing_data = [
+            // Claude Mythos 5.2（2026-11-09 发布，仅限验证机构；与 Fable 5.2 同规格同价）
+            // 来源：https://platform.claude.com/docs/en/about-claude/pricing
+            (
+                "claude-mythos-5-2",
+                "Claude Mythos 5.2",
+                "8",
+                "40",
+                "0.20",
+                "10",
+            ),
             // Claude Fable 5.1 / Mythos 5.1（2026-09-01 发布；同 Fable 5 价，
             // 但缓存读为 0.025x = $0.25，非 Fable 5 的 $1）
             (
@@ -1675,11 +1682,15 @@ impl Database {
             ),
             // GPT-6 系列（Astra 2026-09-04 发布，1.05M 窗口；Sol / Luna 2026-09-22 发布）
             // 2026-09-23 核对官方价页 + 模型页 + models.dev：录入 Standard 短上下文价，
-            // cache read 0.1×、cache write 1.25× 输入价。>272K 长上下文档（输入与缓存 2×、输出 1.5×）、
-            // Batch/Flex、Fast mode、区域加价本表无法表达，与 gpt-5.5 同样忽略。
+            // Codex 的长上下文和 Fast 档位在单次计费时计算。
             // effort 档 low/medium/high/xhigh 由查价剥后缀回落到本行；max 不在剥离列表
             //（会与 *-max 真 id 撞名），不另加后缀行。
             ("gpt-6-astra", "GPT-6 Astra", "10", "50", "1", "12.5"),
+            // Standard 短上下文价，缓存写入按 30 分钟计。
+            // https://developers.openai.com/api/docs/models/gpt-6.3-astra
+            ("gpt-6.3-astra", "GPT-6.3 Astra", "8", "40", "0.40", "10"),
+            ("gpt-6.2-astra", "GPT-6.2 Astra", "8", "40", "0.40", "10"),
+            ("gpt-6.2-sol", "GPT-6.2 Sol", "2", "10", "0.10", "2.50"),
             // GPT-6.1 Sol: Standard short-context pricing; cached input is 0.05× input.
             // https://developers.openai.com/api/docs/models/gpt-6.1-sol
             ("gpt-6.1-sol", "GPT-6.1 Sol", "2", "10", "0.10", "2.50"),
@@ -3626,11 +3637,12 @@ impl Database {
 
         // Prune duplicate-sensitive session rows before deleting their proxy counterparts.
         conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_request_logs_prunable_sessions
+            &format!("CREATE INDEX IF NOT EXISTS idx_request_logs_prunable_sessions_v2
                       ON proxy_request_logs(created_at)
-                      WHERE data_source IN ('session_log','codex_session','opencode_session')",
+                      WHERE data_source IN ({DEDUP_SESSION_SOURCES_SQL})"),
             [],
         )?;
+        conn.execute("DROP INDEX IF EXISTS idx_request_logs_prunable_sessions", [])?;
 
         conn.execute("DROP INDEX IF EXISTS idx_request_logs_dedup_lookup", [])
             .map_err(|e| AppError::Database(format!("删除旧使用量去重索引失败: {e}")))?;
@@ -3731,6 +3743,33 @@ impl Database {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dsh_prune_index_upgrades_atomically() -> Result<(), AppError> {
+        let conn = Connection::open_in_memory()?;
+        Database::create_tables_on_conn(&conn)?;
+        let index_sql = || -> rusqlite::Result<String> {
+            conn.query_row(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name LIKE 'idx_request_logs_prunable_sessions%'",
+                [], |row| row.get(0),
+            )
+        };
+        assert!(index_sql()?.contains("dsh_session"));
+        conn.execute_batch(
+            "DROP INDEX idx_request_logs_prunable_sessions_v2;
+             CREATE INDEX idx_request_logs_prunable_sessions ON proxy_request_logs(created_at)
+             WHERE data_source IN ('session_log','codex_session','opencode_session');",
+        )?;
+        let failed: Result<(), AppError> = Database::in_savepoint(&conn, "test_upgrade", || {
+            Database::create_tables_on_conn(&conn)?;
+            Err(AppError::Database("injected rollback".into()))
+        });
+        assert!(failed.is_err());
+        assert!(!index_sql()?.contains("dsh_session"));
+        Database::create_tables_on_conn(&conn)?;
+        assert!(index_sql()?.contains("dsh_session"));
+        Ok(())
+    }
+
     #[test]
     fn migrate_v25_preserves_logs_and_defaults_cache_ttl_to_zero() -> Result<(), AppError> {
         let conn = Connection::open_in_memory()?;

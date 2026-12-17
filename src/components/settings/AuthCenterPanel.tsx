@@ -6,7 +6,7 @@ import { CodexOAuthSection } from "@/components/providers/forms/CodexOAuthSectio
 import { Switch } from "@/components/ui/switch";
 import type { AuthCenterTarget } from "@/lib/api";
 import { useAuthOpenBrowser, writeAuthOpenBrowser } from "@/lib/authLoginLink";
-import { isMac } from "@/lib/platform";
+import { isLinux, isWindows } from "@/lib/platform";
 import { useEffect, useId, useRef } from "react";
 import { useTranslation } from "react-i18next";
 interface AuthCenterPanelProps {
@@ -77,7 +77,7 @@ export function AuthCenterPanel({
 
   const agyOauthSectionRef = useRef<HTMLDivElement | null>(null);
   const dshAccountSectionRef = useRef<HTMLDivElement | null>(null);
-  const showAgy = isMac();
+  const showAgy = isWindows() || isLinux();
   useEffect(() => {
     if (!authScrollTarget) return;
     const root = rootRef.current;

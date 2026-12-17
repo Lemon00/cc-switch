@@ -16,12 +16,13 @@ use super::{
     forwarder::{ActiveConnectionGuard, CodexUpstreamFormat},
     handler_config::{
         claude_stream_usage_event_filter, codex_stream_usage_event_filter, CLAUDE_PARSER_CONFIG,
-        CODEX_PARSER_CONFIG, OPENAI_PARSER_CONFIG,
+        CODEX_PARSER_CONFIG, OPENAI_PARSER_CONFIG, GEMINI_PARSER_CONFIG,
     },
     handler_context::RequestContext,
     providers::{
         codex_chat_common::extract_reasoning_field_text,
         codex_chat_history::record_responses_sse_stream,
+        codex_responses_sse::stamp_sequence_numbers,
         get_adapter, get_claude_api_format,
         streaming::create_anthropic_sse_stream,
         streaming_codex_anthropic::{
@@ -49,7 +50,6 @@ use super::{
     ProxyError,
 };
 use crate::app_config::AppType;
-use crate::database::PRICING_SOURCE_REQUEST;
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use bytes::Bytes;
 use futures::StreamExt;
@@ -471,6 +471,7 @@ async fn write_claude_usage_log(state: &ProxyState, log: ClaudeUsageLog) {
         Some(trace.clone()),
         state,
         &log.provider_id,
+        false,
         log.app_type,
         &log.model,
         &log.request_model,
@@ -612,6 +613,7 @@ async fn handle_claude_transform(
                                 Some(trace.clone()),
                                 &state,
                                 &provider_id,
+                                false,
                                 app_type_str,
                                 &model,
                                 &request_model,
@@ -1469,6 +1471,7 @@ async fn handle_codex_chat_to_responses_transform(
     if is_stream {
         let stream = response.bytes_stream();
         let sse_stream = create_responses_sse_stream_from_chat_with_context(stream, tool_context);
+        let sse_stream = stamp_sequence_numbers(sse_stream);
         let sse_stream = record_responses_sse_stream(
             sse_stream,
             state.codex_chat_history.clone(),
@@ -1477,6 +1480,7 @@ async fn handle_codex_chat_to_responses_transform(
 
         let usage_collector = if usage_logging_enabled(state) {
             let state = state.clone();
+            let requested_fast = ctx.requested_fast;
             let provider_id = ctx.provider.id.clone();
             let request_model = ctx.request_model.clone();
             // 接管/模型覆写场景的归因兜底：出站真值优先于客户端请求别名
@@ -1493,6 +1497,7 @@ async fn handle_codex_chat_to_responses_transform(
                 start_time,
                 Some(codex_stream_usage_event_filter),
                 move |events, first_token_ms| {
+                    let fast = super::usage::codex_pricing::stream_fast(&events, requested_fast);
                     let usage =
                         TokenUsage::from_codex_stream_events_auto(&events).unwrap_or_default();
                     // 上游遵守 OpenAI 语义省略 usage 时，Chat→Responses 转换器会合成一个
@@ -1523,6 +1528,7 @@ async fn handle_codex_chat_to_responses_transform(
                             Some(trace.clone()),
                             &state,
                             &provider_id,
+                            fast,
                             app_type_str,
                             &model,
                             &request_model,
@@ -1612,6 +1618,8 @@ async fn handle_codex_chat_to_responses_transform(
             "usage": transform_codex_chat::chat_usage_to_responses_usage(Some(usage)),
         }))
     });
+    let fast =
+        super::usage::codex_pricing::response_tier(&chat_response).unwrap_or(ctx.requested_fast);
     let converted = transform_codex_chat::chat_completion_to_response_with_context(
         chat_response,
         &tool_context,
@@ -1647,6 +1655,7 @@ async fn handle_codex_chat_to_responses_transform(
                     Some(trace.clone()),
                     &state,
                     &provider_id,
+                    fast,
                     app_type_str,
                     &model,
                     &request_model,
@@ -1808,6 +1817,7 @@ async fn handle_codex_anthropic_to_responses_transform(
         let stream = response.bytes_stream();
         let sse_stream =
             create_responses_sse_stream_from_anthropic_with_context(stream, codex_tool_context);
+        let sse_stream = stamp_sequence_numbers(sse_stream);
         return build_codex_anthropic_sse_response(
             sse_stream,
             ctx,
@@ -1856,6 +1866,7 @@ async fn handle_codex_anthropic_to_responses_transform(
         let events =
             responses_sse_events_from_anthropic_message(&anthropic_response, codex_tool_context);
         let sse_stream = futures::stream::iter(events.into_iter().map(Ok::<Bytes, std::io::Error>));
+        let sse_stream = stamp_sequence_numbers(sse_stream);
         return build_codex_anthropic_sse_response(
             sse_stream,
             ctx,
@@ -1905,6 +1916,7 @@ async fn handle_codex_anthropic_to_responses_transform(
                     Some(trace.clone()),
                     &state,
                     &provider_id,
+                    false,
                     app_type_str,
                     &model,
                     &request_model,
@@ -2001,6 +2013,7 @@ fn build_codex_anthropic_sse_response(
                         Some(trace.clone()),
                         &state,
                         &provider_id,
+                        false,
                         app_type_str,
                         &model,
                         &request_model,
@@ -3071,6 +3084,7 @@ async fn log_usage(
     trace: Option<Arc<super::request_trace::RequestTrace>>,
     state: &ProxyState,
     provider_id: &str,
+    fast: bool,
     app_type: &str,
     model: &str,
     request_model: &str,
@@ -3082,65 +3096,14 @@ async fn log_usage(
     status_code: u16,
     session_id: Option<String>,
 ) {
-    use super::usage::logger::UsageLogger;
-
     if !usage_logging_enabled(state) {
         return;
     }
-
-    let dedup_scope = super::usage::parser::dedup_scope_for_app(app_type, provider_id);
-    let request_id = usage.dedup_request_id(dedup_scope);
-
-    // #7818：使用量写入要拿 Database 的单把 std::sync::Mutex<Connection> 并做
-    // 磁盘 IO，同步执行会卡住 tokio worker，移到阻塞线程池执行。计费模式
-    // 读取走同一把锁，一并移入。
-    let db = state.db.clone();
-    let provider_id = provider_id.to_string();
-    let app_type = app_type.to_string();
-    let model = model.to_string();
-    let request_model = request_model.to_string();
-    let outbound_model = outbound_model.to_string();
-    let trace_request_id = request_id.clone();
-    let http_status = status_code;
-    let status_code = trace
-        .as_ref()
-        .map_or(status_code, |trace| trace.status(status_code));
-    let write = tokio::task::spawn_blocking(move || {
-        let logger = UsageLogger::new(&db);
-        let pricing_model_source = logger.resolve_pricing_model_source_sync(&app_type);
-        let pricing_model = if pricing_model_source == PRICING_SOURCE_REQUEST {
-            outbound_model
-        } else {
-            model.clone()
-        };
-        logger.log_with_calculation(
-            request_id,
-            provider_id,
-            app_type,
-            model,
-            request_model,
-            pricing_model,
-            usage,
-            latency_ms,
-            first_token_ms,
-            status_code,
-            session_id,
-            None, // provider_type
-            is_streaming,
-        )
-    });
-    if let Err(e) = write.await.unwrap_or_else(|e| {
-        Err(crate::error::AppError::Database(format!(
-            "usage 记录任务失败: {e}"
-        )))
-    }) {
-        log::warn!("[USG-001] 记录使用量失败: {e}");
-    }
-    if let Some(trace) = trace {
-        trace
-            .bind(trace_request_id, status_code, Some(http_status))
-            .await;
-    }
+    super::response_processor::log_usage_internal(
+        trace, state, provider_id, fast, app_type, model, request_model, outbound_model,
+        usage, latency_ms, first_token_ms, is_streaming, status_code, session_id,
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -4644,4 +4607,308 @@ mod stack_tests {
         assert!(matches!(err, ProxyError::RequestBodyTooLarge(65536)));
         assert_eq!(err.into_response().status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
+}
+
+/// Antigravity 路由模式的入口（`/agy/v1beta/*`、`/agy/v1/*`）：去掉 `/agy` 前缀后原样转给
+/// 路由那家，genai 和 openai 两种协议都不转格式。
+///
+/// 路由那家限定了模型时，genai 的 `GET /v1beta/models` 由代理按那家的模型表现场回答：
+/// 契约里不写 `models`（写了 agy 不再问上游，换一家就得改客户端文件），换路由时 agy
+/// 下次刷新模型就看到新的一份。openai 协议的模型表写在契约里，不走这里。
+pub async fn handle_agy(
+    State(state): State<ProxyState>,
+    uri: axum::http::Uri,
+    request: axum::extract::Request,
+) -> Result<axum::response::Response, ProxyError> {
+    use crate::live::project::agy as agy_project;
+
+    let (parts, req_body) = request.into_parts();
+    let method = parts.method.clone();
+    let headers = parts.headers;
+    let extensions = parts.extensions;
+    let mut body_bytes = read_request_body_limited(req_body, MAX_REQUEST_BODY_BYTES).await?;
+    if let Some(encoding) = get_content_encoding(&headers) {
+        if let Some(decoded) = decompress_body_with_limit(&encoding, &body_bytes, MAX_REQUEST_BODY_BYTES)
+            .map_err(|e| ProxyError::Internal(format!("Invalid encoded Antigravity request: {e}")))? {
+            body_bytes = decoded.into();
+        }
+    }
+    let body: Value = if body_bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&body_bytes)
+            .map_err(|e| ProxyError::Internal(format!("Failed to parse request body: {e}")))?
+    };
+
+    let mut body = body;
+    let mut path = uri
+        .path()
+        .strip_prefix(agy_project::PROXY_PREFIX)
+        .unwrap_or(uri.path())
+        .to_string();
+    // 聚合模型：先换成成员的上游模型名（可能还带着变体的 `@effort-<档位>`），下面再处理变体。
+    let stack = match resolve_agy_stack_target(&state, &mut path, &mut body) {
+        Ok(stack) => stack,
+        Err(rejected) => return Ok(*rejected),
+    };
+    // 客户端选的模型（变体还带着 `@effort-<档位>`），用量的 `request_model` 记它，看得出选了哪档
+    // （和会话导入一致）。genai 在路径里，openai 在请求体里。
+    let client_model = if path.starts_with("/v1beta/") {
+        crate::proxy::handler_context::extract_gemini_model_from_path(&path)
+    } else {
+        body.get("model")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    if let Some((rewritten, level)) =
+        crate::proxy::providers::agy::rewrite_effort_variant(&path, &mut body)
+    {
+        log::debug!("[agy] effort variant {level}: {path} -> {rewritten}");
+        path = rewritten;
+    }
+    let path = path.as_str();
+    let genai = path.starts_with("/v1beta/");
+    let endpoint = endpoint_with_query(&uri, path);
+
+    let mut ctx = RequestContext::new(
+        &state,
+        &body,
+        &headers,
+        AppType::Agy,
+        "Antigravity",
+        "agy",
+        stack,
+    )
+    .await?;
+    // genai 发往上游的模型（改写后的路径里，变体已去掉标记）。请求体里没有 `model`，转发器
+    // 取不到出站模型，用量按它记；`request_model` 是客户端选的（聚合请求留着 `ccs-` id）。
+    let genai_upstream_model =
+        genai.then(|| crate::proxy::handler_context::extract_gemini_model_from_path(path));
+    if !ctx.is_stack {
+        if let Some(model) = client_model {
+            ctx.request_model = model;
+        } else if genai {
+            ctx.request_model = genai_upstream_model
+                .clone()
+                .flatten()
+                .unwrap_or_else(|| "unknown".to_string());
+        }
+    }
+    if genai {
+        // 用量记成会话日志里的那一步，会话导入见到同 ID 就跳过（openai 请求没有会话标识，
+        // 成功的不记，见 `log_usage_internal`）
+        ctx.trace.set_usage_identity(crate::proxy::providers::agy::session_usage_id(path, &body));
+    }
+
+    if genai && method == http::Method::GET && path == "/v1beta/models" {
+        // 聚合模式下其余成员的模型接在后面。路由那家没限定模型时，先照常取上游的列表再接。
+        let stack_models = agy_stack_model_list(&state);
+        if let Some(mut list) = agy_project::genai_model_list(&ctx.provider.settings_config) {
+            append_genai_models(&mut list, stack_models);
+            return Ok(Json(list).into_response());
+        }
+        if !stack_models.is_empty() {
+            return agy_upstream_model_list_with(
+                &state,
+                ctx,
+                &endpoint,
+                headers,
+                extensions,
+                stack_models,
+            )
+            .await;
+        }
+    }
+
+    let is_stream = path.ends_with(":streamGenerateContent") || body
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let forwarder = ctx.create_forwarder(&state);
+    let mut result = match forwarder
+        .forward_with_retry(
+            &AppType::Agy,
+            method,
+            &endpoint,
+            &body,
+            headers,
+            extensions,
+            ctx.get_providers(),
+        )
+        .await
+    {
+        Ok(result) => result,
+        Err(mut err) => {
+            if let Some(provider) = err.provider.take() {
+                ctx.provider = provider;
+            }
+            // genai 请求体没有 `model`，失败行也要记上游名，不然会落回带 `@effort-<档位>` 的
+            // `request_model`，按模型统计多出一行
+            ctx.outbound_model = err
+                .outbound_model
+                .take()
+                .or_else(|| genai_upstream_model.clone().flatten());
+            log_forward_error(&state, &ctx, is_stream, &err.error).await;
+            return Err(err.error);
+        }
+    };
+
+    let connection_guard = result.connection_guard.take();
+    ctx.outbound_model = result
+        .outbound_model
+        .take()
+        .or_else(|| genai_upstream_model.flatten());
+    ctx.provider = result.provider;
+    let response = result.response;
+
+    let parser = if genai {
+        &GEMINI_PARSER_CONFIG
+    } else {
+        &OPENAI_PARSER_CONFIG
+    };
+    process_response(response, &ctx, &state, parser, is_stream, connection_guard).await
+}
+
+/// Antigravity 的聚合模型（`mode::stack`）：请求带 `ccs-<key>--<模型>` 时查出成员，把路径
+/// （genai）或请求体的 `model`（openai）换成上游名。解不出来按客户端的协议直接返回错误，
+/// 不回落到默认路由。普通模型名不读任何状态。
+fn resolve_agy_stack_target(
+    state: &ProxyState,
+    path: &mut String,
+    body: &mut Value,
+) -> Result<Option<crate::mode::stack::StackTarget>, Box<axum::response::Response>> {
+    use crate::mode::stack::{self, Decoded, Resolved};
+    use crate::proxy::providers::agy;
+
+    let Some(model) = agy::request_model_id(path, body) else {
+        return Ok(None);
+    };
+    if matches!(stack::decode(&AppType::Agy, &model), Decoded::Plain) {
+        return Ok(None);
+    }
+    let resolved = stack::resolve(
+        &state.db,
+        &crate::live::engine::DeviceStore::for_device(),
+        &AppType::Agy,
+        &model,
+    )
+    .map_err(|error| Box::new(ProxyError::DatabaseError(error.to_string()).into_response()))?;
+    match resolved {
+        Resolved::Plain => Ok(None),
+        Resolved::Hit(target) => {
+            *path = agy::replace_request_model(path, body, &target.upstream_model);
+            Ok(Some(*target))
+        }
+        Resolved::Miss(miss) => {
+            let message = miss.message(&model);
+            log::warn!("[agy] {message}");
+            // genai 用 Google API 的错误信封，openai 用 OpenAI 的
+            let body = if path.starts_with("/v1beta/") {
+                json!({"error": {"code": 400, "message": message, "status": "INVALID_ARGUMENT"}})
+            } else {
+                stack_miss_body(&AppType::Agy, &message)
+            };
+            Err(Box::new(
+                (StatusCode::BAD_REQUEST, Json(body)).into_response(),
+            ))
+        }
+    }
+}
+
+/// 聚合模式下其余成员的模型，已换成 genai `models.list` 的形状。不在聚合模式时为空。
+fn agy_stack_model_list(state: &ProxyState) -> Vec<Value> {
+    let entries = crate::mode::stack::agy_published_now(&state.db).unwrap_or_else(|error| {
+        log::warn!("[agy] 读取聚合模型失败，只返回默认供应商的: {error}");
+        Vec::new()
+    });
+    crate::live::project::agy::genai_models_of(entries.iter())
+}
+
+fn append_genai_models(list: &mut Value, models: Vec<Value>) {
+    if models.is_empty() {
+        return;
+    }
+    if let Some(list) = list.get_mut("models").and_then(Value::as_array_mut) {
+        list.extend(models);
+    }
+}
+
+/// 聚合模式下向默认那家取模型列表的总时限。agy 1.5.25 总共只等 15 秒，留出余量把成员的模型
+/// 返回给它。
+const AGY_MODEL_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// 路由那家没限定模型、聚合模式又有成员时：向上游取模型列表，把成员的模型接在后面。
+///
+/// 取法和 agy 直连时一样：先问 `/v1beta/models`，失败、为空或读不懂再问 `/v1/models`，两种
+/// 返回形状都认。都取不到时只返回成员的模型：成员和这家的上游无关，不该跟着一起消失（agy
+/// 拿不到列表会退回自带的 Gemini 3，#10238）。
+async fn agy_upstream_model_list_with(
+    state: &ProxyState,
+    ctx: RequestContext,
+    endpoint: &str,
+    headers: axum::http::HeaderMap,
+    extensions: http::Extensions,
+    stack_models: Vec<Value>,
+) -> Result<axum::response::Response, ProxyError> {
+    let fetch = async {
+        for endpoint in [endpoint, "/v1/models"] {
+            let result = ctx
+                .create_forwarder(state)
+                .forward_with_retry(
+                    &AppType::Agy,
+                    http::Method::GET,
+                    endpoint,
+                    &Value::Null,
+                    headers.clone(),
+                    extensions.clone(),
+                    ctx.get_providers(),
+                )
+                .await;
+            let decoded = match result {
+                Ok(result) => {
+                    read_decoded_body(result.response, ctx.tag, std::time::Duration::ZERO).await
+                }
+                Err(err) => {
+                    log_forward_error(state, &ctx, false, &err.error).await;
+                    Err(err.error)
+                }
+            };
+            match decoded {
+                Ok((_, _, bytes)) => {
+                    if let Some(list) = genai_list_from_upstream(&bytes) {
+                        return Some(list);
+                    }
+                    log::warn!("[agy] {endpoint} 返回的不是模型列表");
+                }
+                Err(error) => log::warn!("[agy] 取默认供应商的模型列表失败: {error}"),
+            }
+        }
+        None
+    };
+    let mut list = tokio::time::timeout(AGY_MODEL_LIST_TIMEOUT, fetch)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| {
+            log::warn!("[agy] 默认供应商的模型列表取不到，只返回聚合成员的模型");
+            json!({ "models": [] })
+        });
+    append_genai_models(&mut list, stack_models);
+    Ok(Json(list).into_response())
+}
+
+/// 上游的模型列表：Gemini 的 `models` 原样用，OpenAI 的 `data[].id` 换成 Gemini 的形状。
+/// 空列表和别的形状返回 `None`。
+fn genai_list_from_upstream(bytes: &[u8]) -> Option<Value> {
+    let list: Value = serde_json::from_slice(bytes).ok()?;
+    let non_empty = |key| list.get(key)?.as_array().filter(|items| !items.is_empty());
+    if non_empty("models").is_some() {
+        return Some(list);
+    }
+    let models: Vec<Value> = non_empty("data")?
+        .iter()
+        .filter_map(|entry| Some(json!({"name": format!("models/{}", entry.get("id")?.as_str()?)})))
+        .collect();
+    (!models.is_empty()).then(|| json!({ "models": models }))
 }

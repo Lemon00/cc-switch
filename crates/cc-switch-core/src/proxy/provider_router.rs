@@ -32,7 +32,11 @@ pub(crate) struct ProviderOutcome {
 /// header. Reusing that request against another account card would cross the
 /// account boundary, so these cards must never participate in provider retry.
 pub fn provider_supports_failover(app_type: &AppType, provider: &Provider) -> bool {
-    *app_type != AppType::Codex || !crate::proxy::providers::is_codex_official_provider(provider)
+    match app_type {
+        AppType::Codex => !crate::proxy::providers::is_codex_official_provider(provider),
+        AppType::Agy => crate::services::provider::agy_direct::can_route(provider),
+        _ => true,
+    }
 }
 
 /// 供应商路由器
@@ -172,6 +176,15 @@ impl ProviderRouter {
         let mut result = Vec::new();
         let mut total_providers = 0usize;
         let mut circuit_open_count = 0usize;
+        let agy_route = if auto_failover_enabled && *app_type == AppType::Agy {
+            let current = current_provider.as_ref().ok_or(AppError::NoProvidersConfigured)?;
+            if !provider_supports_failover(app_type, current) {
+                return Err(AppError::NoProvidersConfigured);
+            }
+            Some(crate::services::provider::agy_direct::projection(current)?)
+        } else {
+            None
+        };
 
         if auto_failover_enabled
             && current_provider
@@ -189,6 +202,12 @@ impl ProviderRouter {
             for provider in self.db.get_failover_providers(app_type)? {
                 if !provider_supports_failover(app_type, &provider) {
                     continue;
+                }
+                if let Some(route) = &agy_route {
+                    let candidate = crate::services::provider::agy_direct::projection(&provider)?;
+                    if candidate.wire_protocol() != route.wire_protocol() {
+                        continue;
+                    }
                 }
                 total_providers += 1;
 
@@ -712,6 +731,37 @@ mod tests {
         // 故障转移开启时：仅按队列顺序选择（忽略当前供应商）
         assert_eq!(providers[0].id, "b");
         assert_eq!(providers[1].id, "a");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn agy_failover_obeys_the_current_gateway_protocol() {
+        let db = Arc::new(Database::memory().unwrap());
+        let router = ProviderRouter::new(db.clone());
+        let gateway = |id: &str, protocol: &str| {
+            Provider::with_id(id.into(), id.into(), json!({
+                "env": {"GEMINI_API_KEY": "test", "GOOGLE_GEMINI_BASE_URL": "https://example.org"},
+                "gateway": {"wireProtocol": protocol}
+            }), None)
+        };
+        for protocol in ["genai", "openai"] {
+            db.save_provider(&AppType::Agy, &gateway(protocol, protocol)).unwrap();
+            db.add_to_failover_queue(&AppType::Agy, protocol).unwrap();
+            let current = Some(gateway("route", "openai"));
+            let selected = router.select_providers_with_current(&AppType::Agy, current, true).await;
+            if protocol == "genai" {
+                assert!(matches!(selected, Err(AppError::NoProvidersConfigured)));
+            } else {
+                let providers = selected.unwrap();
+                assert_eq!(providers.len(), 1);
+                assert_eq!(providers[0].id, "openai");
+            }
+        }
+        let providers = router.select_providers_with_current(
+            &AppType::Agy, Some(gateway("route", "genai")), true,
+        ).await.unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].id, "genai");
     }
 
     #[tokio::test]

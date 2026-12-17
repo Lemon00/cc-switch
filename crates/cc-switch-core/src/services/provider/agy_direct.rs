@@ -1,5 +1,4 @@
-//! Antigravity CLI 的卡片只用来打开终端，没有「启用」：官方卡按会话传 `--model`，第三方
-//! Key 不进任何文件，只在 CC Switch 打开的终端里经环境变量传给 agy（见 `agy_config` 模块说明）。
+//! Antigravity CLI 原生登录、直连网关与终端配置。
 
 use serde_json::{json, Value};
 
@@ -8,6 +7,11 @@ use crate::app_config::AppType;
 use crate::database::Database;
 use crate::error::AppError;
 use crate::provider::Provider;
+use crate::live::project::agy::{AgyProjection, direct_patch, EFFORT_LEVELS, WIRE_GENAI, WIRE_OPENAI};
+use crate::live::engine::LiveFile;
+use crate::live::patch::LivePatch;
+use crate::mode::operation::{AppWrite, FileChange, OperationReport};
+use crate::mode::state::{op, PendingTarget};
 
 pub fn is_official(provider: &Provider) -> bool {
     // Provider names are user editable and must never silently select OAuth.
@@ -19,10 +23,11 @@ pub fn is_official(provider: &Provider) -> bool {
             == Some("google-official")
 }
 
-fn live_settings(provider: &Provider) -> Result<Value, AppError> {
+fn live_settings(provider: &Provider) -> Result<std::borrow::Cow<'_, Value>, AppError> {
     crate::agy_config::validate_settings(&provider.settings_config)?;
-    let mut settings = provider.settings_config.clone();
+    let mut settings = std::borrow::Cow::Borrowed(&provider.settings_config);
     if is_official(provider) {
+        let settings = settings.to_mut();
         if let Some(env) = settings.get_mut("env").and_then(Value::as_object_mut) {
             env.remove("GEMINI_API_KEY");
             env.remove("GOOGLE_GEMINI_BASE_URL");
@@ -68,12 +73,14 @@ fn live_settings(provider: &Provider) -> Result<Value, AppError> {
             "Gemini config missing required field: GEMINI_API_KEY",
         ));
     }
+    validate_gateway_options(settings.get("gateway"), has_endpoint)?;
     Ok(settings)
 }
 
 /// 在终端里启动这张卡要用的参数；Key 卡会先建好它的私有目录。
 pub fn terminal_launch(provider: &Provider) -> Result<agy_config::AgyLaunch, AppError> {
     let settings = live_settings(provider)?;
+    agy_config::validate_gateway_launch(is_official(provider))?;
     agy_config::prepare_launch(&provider.id, &settings)
 }
 
@@ -103,7 +110,272 @@ pub fn migrate_legacy_launcher(db: &Database) -> Result<(), AppError> {
     if agy_config::remove_legacy_launcher()? {
         agy_config::release_model_provider(db)?;
     }
+    ensure_login_card(db)
+}
+
+fn native_login_card(provider: &Provider) -> bool {
+    is_official(provider) && provider.meta.as_ref().and_then(|meta| meta.managed_account_id_for("agy_oauth")).is_none() && projection(provider).is_ok()
+}
+
+pub(super) fn last_login_card(db: &Database, id: &str) -> Result<bool, AppError> {
+    let rows = db.get_provider_rows(&AppType::Agy)?.readable;
+    Ok(rows.get(id).is_some_and(native_login_card)
+        && rows.values().any(|row| !is_official(row))
+        && !rows.values().any(|row| row.id != id && native_login_card(row)))
+}
+
+pub(super) fn ensure_login_card(db: &Database) -> Result<(), AppError> {
+    if let Some(card) = missing_login_card(db, None)? {
+        db.save_provider(&AppType::Agy, &card)?;
+    }
     Ok(())
+}
+
+pub(super) fn missing_login_card(
+    db: &Database,
+    pending: Option<&Provider>,
+) -> Result<Option<Provider>, AppError> {
+    let app = AppType::Agy;
+    let rows = db.get_provider_rows(&app)?.readable;
+    let mut providers = rows.values().filter(|row| pending.is_none_or(|next| next.id != row.id)).chain(pending);
+    if !providers.clone().any(|row| !is_official(row)) || providers.any(native_login_card) {
+        return Ok(None);
+    }
+    let mut id = "agy-official".to_string();
+    let mut suffix = 1;
+    while pending.is_some_and(|next| next.id == id) || db.provider_exists(&id, &app)? {
+        suffix += 1;
+        id = format!("agy-official-{suffix}");
+    }
+    let mut card = Provider::with_id(id, "Google Official".into(), json!({"env":{}}), None);
+    card.category = Some("official".into());
+    card.icon = Some("gemini".into());
+    Ok(Some(card))
+}
+
+pub fn validate_gateway_options(
+    options: Option<&Value>,
+    has_endpoint: bool,
+) -> Result<(), AppError> {
+    let invalid = |what: &str| {
+        AppError::localized(
+            "agy.gateway.invalid",
+            format!("Antigravity 网关设置无效：{what}"),
+            format!("Invalid Antigravity gateway settings: {what}"),
+        )
+    };
+    let Some(options) = options.filter(|value| !value.is_null()) else {
+        return Ok(());
+    };
+    let options = options
+        .as_object()
+        .ok_or_else(|| invalid("gateway must be an object"))?;
+    let single_line = |value: &Value, what: &str| match value {
+        Value::Null => Ok(()),
+        Value::String(text) if !text.chars().any(char::is_control) => Ok(()),
+        _ => Err(invalid(what)),
+    };
+    for key in ["wireProtocol", "defaultModel", "caCertPath"] {
+        if let Some(value) = options.get(key) {
+            single_line(value, key)?;
+        }
+    }
+    match options
+        .get("wireProtocol")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        None | Some("") | Some(WIRE_GENAI) => {}
+        Some(WIRE_OPENAI) if has_endpoint => {}
+        Some(WIRE_OPENAI) => return Err(invalid("the OpenAI protocol needs an endpoint URL")),
+        Some(_) => return Err(invalid("wireProtocol must be genai or openai")),
+    }
+    match options.get("models") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(models)) => {
+            for model in models {
+                if !model.is_string() {
+                    return Err(invalid("models must be strings"));
+                }
+                single_line(model, "models")?;
+            }
+        }
+        Some(_) => return Err(invalid("models must be a list")),
+    }
+    validate_model_options(options.get("modelOptions"))?;
+    match options.get("customHeaders") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(headers)) => {
+            for (name, value) in headers {
+                if name.chars().any(|c| c.is_control() || c == ':') || !value.is_string() {
+                    return Err(invalid("customHeaders"));
+                }
+                single_line(value, "customHeaders")?;
+            }
+        }
+        Some(_) => return Err(invalid("customHeaders must be an object")),
+    }
+    Ok(())
+}
+
+/// agy 收到的输出上限超过上下文的一半时，每次对话都报 `maxMessageTokens must be positive`
+/// （实测 agy 1.5.20：64000 / 32000 能用，48000 / 32000 不行）；只给输出上限也一样报错。
+const AGY_MIN_CONTEXT_TO_OUTPUT_RATIO: u64 = 2;
+
+/// 行里 `gateway.modelOptions`：模型 ID → agy `models.list[]` 条目上的选项。
+fn validate_model_options(value: Option<&Value>) -> Result<(), AppError> {
+    let invalid = |model: &str, zh: &str, en: &str| {
+        AppError::localized(
+            "agy.gateway.model_options",
+            format!("Antigravity 模型 {model}：{zh}"),
+            format!("Antigravity model {model}: {en}"),
+        )
+    };
+    let Some(all) = value.filter(|value| !value.is_null()) else {
+        return Ok(());
+    };
+    let Some(all) = all.as_object() else {
+        return Err(invalid(
+            "",
+            "模型选项格式不对",
+            "model options must be an object",
+        ));
+    };
+    for (model, options) in all {
+        let Some(options) = options.as_object() else {
+            return Err(invalid(
+                model,
+                "模型选项格式不对",
+                "options must be an object",
+            ));
+        };
+        match options.get("displayName") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(name)) if !name.chars().any(char::is_control) => {}
+            Some(_) => return Err(invalid(model, "显示名无效", "invalid display name")),
+        }
+        let limit = |key: &str, zh: &str, en: &str| match options.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            // IPC 和表单用 JavaScript Number；更大的整数不能无损往返。
+            Some(value) => match value.as_u64().filter(|n| (1..=9_007_199_254_740_991).contains(n)) {
+                Some(value) => Ok(Some(value)),
+                None => Err(invalid(model, zh, en)),
+            },
+        };
+        let context = limit(
+            "maxTokens",
+            "上下文窗口要填不超过 9007199254740991 的正整数",
+            "the context window must be a positive integer up to 9007199254740991",
+        )?;
+        let output = limit(
+            "maxOutputTokens",
+            "输出上限要填不超过 9007199254740991 的正整数",
+            "the output limit must be a positive integer up to 9007199254740991",
+        )?;
+        if let Some(output) = output {
+            match context {
+                None => {
+                    return Err(invalid(
+                        model,
+                        "填了输出上限也要填上下文窗口，agy 只收输出上限会报错",
+                        "set the context window too; agy fails with an output limit alone",
+                    ))
+                }
+                Some(context) if context < output.saturating_mul(AGY_MIN_CONTEXT_TO_OUTPUT_RATIO) => {
+                    return Err(invalid(
+                        model,
+                        "上下文窗口至少要是输出上限的 2 倍，否则 agy 每次对话都会报错",
+                        "the context window must be at least twice the output limit, or every agy turn fails",
+                    ))
+                }
+                Some(_) => {}
+            }
+        }
+        match options.get("supportsThinking") {
+            None | Some(Value::Null) | Some(Value::Bool(_)) => {}
+            Some(_) => {
+                return Err(invalid(
+                    model,
+                    "思考强度开关格式不对",
+                    "supportsThinking must be a boolean",
+                ))
+            }
+        }
+        match options.get("supportsImages") {
+            None | Some(Value::Null) | Some(Value::Bool(_)) => {}
+            Some(_) => {
+                return Err(invalid(
+                    model,
+                    "图片输入开关格式不对",
+                    "supportsImages must be a boolean",
+                ))
+            }
+        }
+        // 推理强度变体在路由模式下发布，直连只有 Gemini 4 用得上；当前协议或模型用不到的档位
+        // （如 genai 的 max）发布时跳过，
+        // 不在这里拦，换协议不会让已存的卡存不进去。
+        let levels_ok = match options.get("effortVariants") {
+            None | Some(Value::Null) => true,
+            Some(Value::Array(levels)) => levels.iter().all(|level| {
+                level
+                    .as_str()
+                    .is_some_and(|level| EFFORT_LEVELS.contains(&level))
+            }),
+            Some(_) => false,
+        };
+        let default_ok = match options.get("defaultEffort") {
+            None | Some(Value::Null) => true,
+            Some(level) => level
+                .as_str()
+                .is_some_and(|level| EFFORT_LEVELS.contains(&level)),
+        };
+        if !levels_ok || !default_ok {
+            return Err(invalid(
+                model,
+                "推理强度档位只能是 low、medium、high、xhigh、max",
+                "effort variants must be low, medium, high, xhigh or max",
+            ));
+        }
+    }
+    Ok(())
+}
+
+
+pub fn projection(provider: &Provider) -> Result<AgyProjection, AppError> {
+    Ok(AgyProjection::of(live_settings(provider)?.as_ref(), is_official(provider)))
+}
+
+pub fn can_route(provider: &Provider) -> bool {
+    // 路由选择和转发都会检查；保留完整校验，但无需构造直连和聚合两份模型表。
+    !is_official(provider) && live_settings(provider).is_ok_and(|settings| {
+        let present = |path: &str| settings.pointer(path).and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty());
+        present("/env/GEMINI_API_KEY") && !present("/gateway/caCertPath")
+    })
+}
+
+pub fn config_file() -> LiveFile { LiveFile::private(agy_config::gateway_config_path()) }
+
+pub fn run(db: &Database, op: &str, patch: Option<&dyn LivePatch>, target: PendingTarget) -> Result<OperationReport, AppError> {
+    let write = AppWrite::begin(db, "agy")?;
+    let changes: Vec<_> = patch.into_iter().map(|patch| FileChange { file: config_file(), patch }).collect();
+    write.run(op, &changes, target)
+}
+
+pub fn switch_to(db: &Database, prev: Option<&Provider>, target: &Provider) -> Result<OperationReport, AppError> {
+    write(db, prev, target, Some(&target.id))
+}
+
+pub fn reapply(db: &Database, prev: Option<&Provider>, target: &Provider) -> Result<OperationReport, AppError> {
+    write(db, prev, target, None)
+}
+
+fn write(db: &Database, prev: Option<&Provider>, target: &Provider, pointer: Option<&str>) -> Result<OperationReport, AppError> {
+    let target = projection(target)?;
+    let prev = prev.map(projection).transpose()?;
+    let patch = direct_patch(prev.as_ref(), &target);
+    let untouched = target.is_login() && !config_file().path.exists();
+    run(db, if pointer.is_some() { op::SWITCH } else { op::APPLY }, (!untouched).then_some(&patch as &dyn LivePatch), PendingTarget::pointer(pointer.map(str::to_string)))
 }
 
 #[cfg(test)]
@@ -117,6 +389,39 @@ mod tests {
             None,
         )
     }
+    #[test]
+    fn agy_gateway_limits_survive_a_javascript_round_trip() {
+        let valid = |context: u64, output: u64| {
+            validate_gateway_options(Some(&json!({"modelOptions": {"x": {
+                "maxTokens":context, "maxOutputTokens":output
+            }}})), true).is_ok()
+        };
+        assert!(valid(9_007_199_254_740_991, 1));
+        assert!(!valid(9_007_199_254_740_992, 1));
+        assert!(!valid(u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn agy_route_check_matches_the_validated_projection() {
+        let mut row = provider("Relay");
+        for gateway in [
+            json!({}), json!({"caCertPath":" "}), json!({"caCertPath":"custom.pem"}),
+            json!({"wireProtocol":" openai "}), json!({"wireProtocol":"invalid"}),
+            json!({"models":[1]}), json!({"modelOptions":{"a":{"maxTokens":0}}}),
+        ] {
+            row.settings_config["gateway"] = gateway;
+            assert_eq!(can_route(&row), projection(&row).is_ok_and(|p| {
+                !p.is_login() && !p.exclusive.contains_key("caCertPath")
+            }));
+        }
+        row.settings_config = json!({"env":{}});
+        assert!(!can_route(&row));
+        row.settings_config = json!({"env":{"GEMINI_API_KEY":"k"}});
+        assert!(can_route(&row));
+        row.category = Some("official".into());
+        assert!(!can_route(&row));
+    }
+
     #[test]
     fn agy_provider_names_do_not_override_credentials() {
         let row = provider("Google API key");

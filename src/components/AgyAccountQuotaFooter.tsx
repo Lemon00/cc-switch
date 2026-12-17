@@ -1,7 +1,11 @@
-import { SubscriptionQuotaView } from "@/components/SubscriptionQuotaFooter";
+import {
+  notifyAgyGatewayQuotaHint,
+  SubscriptionQuotaView,
+} from "@/components/SubscriptionQuotaFooter";
 import { useQuotaDisplay } from "@/components/quota/useQuotaDisplay";
 import { useAgyAccountQuota } from "@/lib/query/subscription";
 import React from "react";
+import { useTranslation } from "react-i18next";
 interface AgyAccountQuotaFooterProps {
   accountId: string;
   inline?: boolean;
@@ -19,6 +23,7 @@ const AgyAccountQuotaFooter: React.FC<AgyAccountQuotaFooterProps> = ({
   isCurrent = false,
   autoQueryInterval = 5,
 }) => {
+  const { t } = useTranslation();
   const display = useQuotaDisplay();
   const {
     data: quota,
@@ -29,11 +34,16 @@ const AgyAccountQuotaFooter: React.FC<AgyAccountQuotaFooterProps> = ({
     autoQuery: isCurrent && autoQueryInterval > 0,
     autoQueryIntervalMinutes: autoQueryInterval,
   });
+  const handleRefresh = () => {
+    const result = refetch();
+    notifyAgyGatewayQuotaHint(t, result);
+    return result;
+  };
   return (
     <SubscriptionQuotaView
       quota={quota}
       loading={loading}
-      refetch={refetch}
+      refetch={handleRefresh}
       appIdForExpiredHint="agy"
       inline={inline}
       display={display}

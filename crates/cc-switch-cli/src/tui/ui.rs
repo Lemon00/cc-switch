@@ -293,9 +293,7 @@ fn header(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
             .find(|p| p.id == app.current)
             .map(|p| p.name.as_str())
             .unwrap_or("未选择");
-        let label = if app.app() == cc_switch_core::AppType::Agy {
-            "独立启动配置".into()
-        } else if app.app().is_additive_mode() {
+        let label = if app.app().is_additive_mode() {
             "供应商配置可并存".into()
         } else {
             format!("当前 · {}", fit(name, 18))

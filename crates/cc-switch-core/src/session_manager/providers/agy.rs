@@ -23,7 +23,8 @@ use std::{
 /// (`~/.cc-switch/agy/<provider>/`), so their sessions live under that directory's
 /// `antigravity-cli/brain`. T3 Code runs `antigravity-acp` with an isolated `GEMINI_HOME` per
 /// instance (`~/.t3/userdata/providers/antigravity/<instance>/antigravity-acp/brain`, or under
-/// `$T3CODE_HOME`). All of them are scanned.
+/// `$T3CODE_HOME`). Orca gives every chat its own app data directory
+/// (`<Orca user data>/agy-sessions/<hash>/brain`). All of them are scanned.
 pub fn session_roots() -> Vec<PathBuf> {
     session_sources()
         .into_iter()
@@ -103,6 +104,32 @@ fn collect_t3_code_homes(home_dir: &Path, env_home: Option<PathBuf>) -> Vec<Path
     homes
 }
 
+/// Where Orca keeps its per-chat slots: `agy-sessions` in its Electron user data directory, or
+/// `~/.gemini/sessions` when that is on another Windows drive than `~/.gemini`.
+fn orca_slot_roots() -> Vec<PathBuf> {
+    let home = crate::config::get_home_dir();
+    // `dirs` ignores CC_SWITCH_TEST_HOME, so tests use the platform default under their own home.
+    let app_data = match non_empty_env_path("CC_SWITCH_TEST_HOME") {
+        Some(_) => None,
+        None => dirs::config_dir(),
+    }
+    .unwrap_or_else(|| match std::env::consts::OS {
+        "windows" => home.join("AppData").join("Roaming"),
+        _ => home.join(".config"),
+    });
+    vec![
+        app_data.join("orca").join("agy-sessions"),
+        home.join(".gemini").join("sessions"),
+    ]
+}
+
+/// Orca names a slot after the first 32 hex digits of the chat id's SHA-256.
+fn is_orca_slot(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn sorted_subdirs(dir: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = fs::read_dir(dir)
         .into_iter()
@@ -121,6 +148,7 @@ fn session_sources() -> Vec<SessionSource> {
         crate::agy_config::agy_dir(),
         &crate::agy_config::key_profiles_root(),
         &t3_code_homes(),
+        &orca_slot_roots(),
     )
 }
 
@@ -128,10 +156,22 @@ fn session_sources_for(
     cli: PathBuf,
     key_profiles_root: &Path,
     t3_homes: &[PathBuf],
+    orca_slot_roots: &[PathBuf],
 ) -> Vec<SessionSource> {
     let ide = cli.with_file_name("antigravity");
     let acp = cli.with_file_name("antigravity-acp");
-    let mut sources = vec![
+    // Orca moves an older conversation into its chat's slot when it is resumed and continues it
+    // there. The original can stay behind if it was in use, so the slot has to win.
+    let mut sources: Vec<SessionSource> = orca_slot_roots
+        .iter()
+        .flat_map(|root| sorted_subdirs(root))
+        .filter(|slot| is_orca_slot(slot))
+        .map(|slot| SessionSource {
+            root: slot.join("brain"),
+            resume: ResumeMode::Unsupported,
+        })
+        .collect();
+    sources.extend([
         SessionSource {
             root: cli.join("brain"),
             resume: ResumeMode::Default,
@@ -144,7 +184,7 @@ fn session_sources_for(
             root: acp.join("brain"),
             resume: ResumeMode::Unsupported,
         },
-    ];
+    ]);
     for dir in sorted_subdirs(key_profiles_root) {
         sources.push(SessionSource {
             root: dir.join("antigravity-cli").join("brain"),
@@ -196,7 +236,7 @@ pub fn scan_sessions() -> Vec<SessionMeta> {
     scan_roots(&session_sources())
 }
 
-/// Every readable `transcript_full.jsonl` across CLI, IDE, ACP, T3 Code, and API-key roots,
+/// Every readable `transcript_full.jsonl` across CLI, IDE, ACP, T3 Code, Orca, and API-key roots,
 /// including `/btw` side questions and `/boost` subagent runs that [`scan_sessions`] hides from
 /// the session list.
 pub(crate) fn transcript_files() -> Vec<(String, PathBuf)> {
@@ -3596,7 +3636,7 @@ mod tests {
         assert_eq!(t3_homes, vec![custom_t3.clone(), default_t3.clone()]);
 
         let cli = home.path().join(".gemini/antigravity-cli");
-        let sources = session_sources_for(cli.clone(), &key_profiles, &t3_homes);
+        let sources = session_sources_for(cli.clone(), &key_profiles, &t3_homes, &[]);
         assert_eq!(
             sources,
             vec![
@@ -3630,6 +3670,60 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn agy_lists_orca_slots_once_and_prefers_them_over_a_left_behind_original() {
+        let home = crate::test_support::TestHome::new();
+        let [slots, fallback] = <[PathBuf; 2]>::try_from(orca_slot_roots()).unwrap();
+        assert!(slots.starts_with(home.path()) && slots.ends_with("orca/agy-sessions"));
+        let log = ".system_generated/logs/transcript_full.jsonl";
+        let prompt = |text: &str| json!({"step_index": 0, "type": "USER_INPUT", "content": text});
+        let slot = slots.join("0123456789abcdef0123456789abcdef");
+        let moved = slot.join("brain/moved").join(log);
+        write_jsonl(&moved, &[prompt("continued in Orca")]);
+        let cli = home.path().join(".gemini/antigravity-cli/brain");
+        write_jsonl(&cli.join("moved").join(log), &[prompt("original")]);
+        write_jsonl(&cli.join("cli-only").join(log), &[prompt("cli")]);
+        write_jsonl(
+            &fallback
+                .join("fedcba9876543210fedcba9876543210/brain/other-drive")
+                .join(log),
+            &[prompt("other drive")],
+        );
+        // Not an Orca slot name.
+        write_jsonl(
+            &fallback.join("notes/brain/unrelated").join(log),
+            &[prompt("unrelated")],
+        );
+
+        let mut sessions = scan_sessions();
+        sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        let listed: Vec<_> = sessions
+            .iter()
+            .map(|s| {
+                (
+                    s.session_id.as_str(),
+                    s.title.as_deref().unwrap(),
+                    s.resume_command.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("cli-only", "cli", true),
+                ("moved", "continued in Orca", false),
+                ("other-drive", "other drive", false),
+            ]
+        );
+
+        let source = sessions[1].source_path.as_deref().unwrap();
+        assert_eq!(Path::new(source), moved);
+        assert!(crate::session_manager::content::validate_source("agy", source).is_ok());
+        assert!(crate::session_manager::delete_session("agy", "moved", source).is_err());
+        assert!(moved.is_file());
     }
 
     #[test]

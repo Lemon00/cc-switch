@@ -561,8 +561,12 @@ wire_api = "responses"
         let text = std::fs::read_to_string(cc_switch_lib::get_codex_config_path())
             .expect("read config.toml");
         let doc: toml::Value = toml::from_str(&text).expect("parse live config");
+        assert_eq!(
+            doc.get("model_provider").and_then(|v| v.as_str()),
+            Some("tp")
+        );
         doc.get("model_providers")
-            .and_then(|v| v.get("custom"))
+            .and_then(|v| v.get("tp"))
             .and_then(|v| v.get("requires_openai_auth"))
             .and_then(|v| v.as_bool())
     };

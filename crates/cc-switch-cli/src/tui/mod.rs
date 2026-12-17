@@ -66,6 +66,8 @@ struct App {
     filter: String,
     filtering: bool,
     log_page: u32,
+    usage_range: data::UsageRange,
+    last_sync: std::collections::HashMap<String, String>,
     settings: Option<SettingsDraft>,
     draft: Option<ProviderDraft>,
     form: Option<Form>,
@@ -105,6 +107,8 @@ impl App {
             filter: String::new(),
             filtering: false,
             log_page: 0,
+            usage_range: data::UsageRange::All,
+            last_sync: Default::default(),
             settings: None,
             draft: None,
             form: None,
@@ -738,6 +742,27 @@ impl App {
                 );
                 return Ok(());
             }
+            CycleRange => {
+                self.usage_range = self.usage_range.next();
+                self.log_page = 0;
+                self.selected = 0;
+                self.queue(Action::Refresh);
+                return Ok(());
+            }
+            UsageModels | UsageProviders => {
+                self.queue(Action::UsageGroups {
+                    range: self.usage_range,
+                    models: intent == UsageModels,
+                });
+                return Ok(());
+            }
+            SyncUsage => {
+                self.confirm_action(
+                    format!("读取 {} 的本机会话并将用量导入账本？", self.app().as_str()),
+                    Action::SyncUsage,
+                );
+                return Ok(());
+            }
             PreviousPage | NextPage => {
                 let total = self.data.logs.as_ref().map_or(0, |l| l.total);
                 self.log_page = if intent == PreviousPage {
@@ -847,7 +872,7 @@ impl App {
                             Activate if self.app() == AppType::Agy => {
                                 self.launch = Some(provider.id)
                             }
-                            Activate => self.confirm_action(
+                            Activate | SwitchProvider => self.confirm_action(
                                 format!(
                                     "{}「{}」并更新 {} 配置？",
                                     if self.app().is_additive_mode() {
@@ -978,6 +1003,14 @@ impl App {
 
     fn complete(&mut self, completed: actions::Completed) {
         self.busy = None;
+        if completed.synced {
+            let message = match &completed.effect {
+                Ok(effect) => &effect.message,
+                Err(error) => error,
+            };
+            self.last_sync
+                .insert(self.app().as_str().into(), message.clone());
+        }
         if completed.refresh {
             self.data = completed.data;
             match completed.providers {
@@ -1103,9 +1136,10 @@ pub(super) fn run(app: AppType) -> Result<(), String> {
             let app_type = app.app();
             let page = app.page;
             let log_page = app.log_page;
+            let range = app.usage_range;
             app.busy = Some(action.label().into());
             std::thread::spawn(move || {
-                let _ = send.send(actions::run(action, state, app_type, page, log_page));
+                let _ = send.send(actions::run(action, state, app_type, page, log_page, range));
             });
             worker = Some(recv);
             redraw = true;

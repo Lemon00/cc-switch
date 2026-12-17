@@ -16,7 +16,9 @@ use crate::proxy::{
     },
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 use super::reasoning_bridge::{
     anthropic_block_from_openai_reasoning_item, openai_reasoning_item_from_anthropic_block,
@@ -1990,6 +1992,17 @@ pub fn anthropic_to_responses(
         result["prompt_cache_key"] = json!(key);
     }
 
+    // GPT-6.2 Sol / Astra 与 GPT-6.3 Astra 在 OpenAI Responses API（含 ChatGPT 反代与标准
+    // `/v1/responses` API）只缓存 `input` 前缀，不缓存顶层 `instructions`：
+    // 顶层 `instructions` 会拼在 `input` 之后，既不写缓存也不读缓存；放进
+    // `input[0]` 的 `developer` 消息后才能命中前缀缓存。
+    // `previous_response_id` 续接请求不可前置 `developer` 消息，以免破坏链式历史。
+    // 按转换后请求的精确模型 ID 判断：本地路由在格式转换前已完成模型映射与
+    // `[1m]` 后缀剥离，无需按 Claude 侧别名或 `gpt-6.2*` 前缀猜测。
+    if !has_non_empty_previous_response_id(&body) {
+        promote_instructions_to_developer(&mut result, is_codex_oauth);
+    }
+
     // Codex OAuth (ChatGPT Plus/Pro 反代) 特殊协议约束：
     // 整体依据：OpenAI 官方 codex-rs 的 `ResponsesApiRequest` 结构体
     // (codex-rs/codex-api/src/common.rs) 是 ChatGPT 反代后端的协议契约。
@@ -2058,6 +2071,175 @@ pub fn anthropic_to_responses(
     }
 
     Ok(result)
+}
+
+/// 参与 `prompt_cache_key` 前缀哈希的 `developer` 消息最大字节数（~1,000 tokens）。
+///
+/// 远超 OpenAI 256-token 路由前缀以区分不同客户端/提示词，同时对长系统提示词
+/// 末尾偶发的动态附注（如子代理角色补充或日期）保持容忍。
+const PROMPT_CACHE_KEY_DEVELOPER_PREFIX_MAX_BYTES: usize = 4096;
+
+/// 精确匹配在 OpenAI Responses API 上不缓存顶层 `instructions` 的模型。
+///
+/// GPT-6.2 Sol / Astra 与 GPT-6.3 Astra 需要将系统提示移入 `input[0]`。
+/// `gpt-6.1-sol` / `gpt-6.1-terra` / `gpt-6-luna` 等模型保持顶层 `instructions` 不变。
+pub(crate) fn uses_leading_developer_instructions(model: Option<&str>) -> bool {
+    matches!(
+        model,
+        Some("gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6.3-astra")
+    )
+}
+
+pub(crate) fn has_non_empty_previous_response_id(body: &Value) -> bool {
+    body.get("previous_response_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty())
+}
+
+/// 将请求中的非空顶层 `instructions` 移入 `input[0]` 的 `developer` 消息。
+///
+/// - 检测到非空 `previous_response_id` 时跳过，避免向续接增量 `input` 注入重复指令。
+/// - `is_codex_oauth = true`：保持字符串 `content`（随后由 OAuth 默认值补回
+///   `instructions: ""`）。
+/// - `is_codex_oauth = false`：使用标准 Responses 内容块
+///   `[{"type": "input_text", "text": ...}]`，并移除顶层 `instructions`。
+pub(crate) fn promote_instructions_to_developer(result: &mut Value, is_codex_oauth: bool) -> bool {
+    if !uses_leading_developer_instructions(result.get("model").and_then(Value::as_str)) {
+        return false;
+    }
+    if has_non_empty_previous_response_id(result) {
+        return false;
+    }
+
+    let Some(instructions) = result
+        .get("instructions")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+    else {
+        return false;
+    };
+
+    let developer_message = if is_codex_oauth {
+        json!({
+            "type": "message",
+            "role": "developer",
+            "content": instructions,
+        })
+    } else {
+        json!({
+            "type": "message",
+            "role": "developer",
+            "content": [{ "type": "input_text", "text": instructions }],
+        })
+    };
+
+    if let Some(input) = result.get_mut("input").and_then(Value::as_array_mut) {
+        input.insert(0, developer_message);
+    } else {
+        result["input"] = json!([developer_message]);
+    }
+
+    if let Some(obj) = result.as_object_mut() {
+        obj.remove("instructions");
+    }
+
+    true
+}
+
+fn extract_leading_developer_text(request: &Value) -> Option<String> {
+    let first = request.get("input")?.as_array()?.first()?;
+    if first.get("role").and_then(Value::as_str) != Some("developer") {
+        return None;
+    }
+    match first.get("content") {
+        Some(Value::String(text)) => (!text.is_empty()).then(|| text.clone()),
+        Some(Value::Array(parts)) => {
+            let mut joined = String::new();
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    if !text.is_empty() {
+                        if !joined.is_empty() {
+                            joined.push('\n');
+                        }
+                        joined.push_str(text);
+                    }
+                }
+            }
+            (!joined.is_empty()).then_some(joined)
+        }
+        _ => None,
+    }
+}
+
+fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// 按 `model + canonical(tools) + leading developer 前缀` 生成稳定的
+/// `prompt_cache_key`（格式 `ccs-pck-<32 hex>`，总长 40 字符 ≤ OpenAI 64 字符上限）。
+///
+/// 仅对非 `previous_response_id` 且存在静态前缀（`tools` 或首条 `developer`）的
+/// GPT-6.2 / GPT-6.3 Astra 请求生效，让同模型/同客户端的新会话与 Subagent 复用已预热前缀缓存。
+pub(crate) fn derive_stable_responses_prompt_cache_key(request: &Value) -> Option<String> {
+    let model = request.get("model").and_then(Value::as_str)?;
+    if !uses_leading_developer_instructions(Some(model)) {
+        return None;
+    }
+    if has_non_empty_previous_response_id(request) {
+        return None;
+    }
+
+    let tools_value = request
+        .get("tools")
+        .filter(|value| value.as_array().is_some_and(|items| !items.is_empty()));
+    let developer_text = extract_leading_developer_text(request);
+
+    if tools_value.is_none() && developer_text.is_none() {
+        return None;
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"cc-switch:responses-pck:v1\0");
+
+    hasher.update(b"model:");
+    hasher.update((model.len() as u64).to_be_bytes());
+    hasher.update(model.as_bytes());
+    hasher.update(b"\0");
+
+    hasher.update(b"tools:");
+    if let Some(tools) = tools_value {
+        let canonical = canonical_json_string(tools);
+        hasher.update((canonical.len() as u64).to_be_bytes());
+        hasher.update(canonical.as_bytes());
+    } else {
+        hasher.update(0u64.to_be_bytes());
+    }
+    hasher.update(b"\0");
+
+    hasher.update(b"developer:");
+    if let Some(dev) = developer_text.as_deref() {
+        let prefix = truncate_utf8_prefix(dev, PROMPT_CACHE_KEY_DEVELOPER_PREFIX_MAX_BYTES);
+        hasher.update((prefix.len() as u64).to_be_bytes());
+        hasher.update(prefix.as_bytes());
+    } else {
+        hasher.update(0u64.to_be_bytes());
+    }
+
+    let digest = hasher.finalize();
+    let mut key = String::with_capacity(40);
+    key.push_str("ccs-pck-");
+    for byte in &digest[..16] {
+        let _ = write!(&mut key, "{byte:02x}");
+    }
+    Some(key)
 }
 
 fn map_tool_choice_to_responses(
@@ -4853,6 +5035,70 @@ mod tests {
     }
 
     #[test]
+    fn test_deepseek_plaintext_reasoning_round_trips_through_anthropic_history() {
+        let original = json!({
+            "id": "fixture_reasoning",
+            "type": "reasoning",
+            "summary": [],
+            "content": [
+                {"type": "reasoning_text", "text": "Need to call lookup."}
+            ]
+        });
+        let response = json!({
+            "id": "resp_deepseek",
+            "status": "completed",
+            "model": "deepseek-flash",
+            "output": [
+                original.clone(),
+                {
+                    "type": "function_call",
+                    "id": "call_lookup",
+                    "name": "lookup",
+                    "arguments": "{}"
+                }
+            ],
+            "usage": {"input_tokens": 10, "output_tokens": 2}
+        });
+
+        let anthropic = responses_to_anthropic_with_web_search_options(response, None, None).unwrap();
+        assert_eq!(anthropic["content"].as_array().unwrap().len(), 2);
+        let thinking = anthropic["content"][0].clone();
+        assert_eq!(thinking["type"], "thinking");
+        assert_eq!(thinking["thinking"], "Need to call lookup.");
+        assert!(thinking["signature"]
+            .as_str()
+            .is_some_and(|value| value.starts_with("ccswitch-openai-reasoning-v1:")));
+
+        let replay = anthropic_to_responses(
+            json!({
+                "model": "deepseek-flash",
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": [
+                            thinking,
+                            {"type": "tool_use", "id": "call_lookup", "name": "lookup", "input": {}}
+                        ]
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "call_lookup", "content": "lookup result"}
+                        ]
+                    }
+                ]
+            }),
+            None,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(replay["input"][0], original);
+        assert_eq!(replay["input"][1]["type"], "function_call");
+        assert_eq!(replay["input"][2]["type"], "function_call_output");
+    }
+
+    #[test]
     fn test_replayed_legacy_envelope_omits_output_only_fields() {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
@@ -5415,6 +5661,529 @@ mod tests {
         let result = anthropic_to_responses(input, None, false, false).unwrap();
 
         assert_eq!(result["max_output_tokens"], json!(1024));
+    }
+
+    // ==================== GPT-6.2 Codex OAuth developer-instructions 缓存形态 ====================
+
+    #[test]
+    fn test_codex_oauth_gpt62_moves_instructions_to_leading_developer_message() {
+        // GPT-6.2 Sol / Astra 及 GPT-6.3 Astra 的 ChatGPT 反代后端不缓存顶层 instructions，
+        // 系统提示必须作为 input 首条 developer 消息才能命中前缀缓存。
+        for model in ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"] {
+            let input = json!({
+                "model": model,
+                "max_tokens": 1024,
+                "system": "You are Claude Code.",
+                "messages": [{"role": "user", "content": "Hello"}]
+            });
+
+            let result = anthropic_to_responses(input, None, true, false).unwrap();
+
+            // 必填字段兜底把 instructions 重新填为 ""，请求形态不变
+            assert_eq!(result["instructions"], json!(""), "model={model}");
+            let input_items = result["input"].as_array().unwrap();
+            assert_eq!(input_items.len(), 2, "model={model}");
+            assert_eq!(
+                input_items[0],
+                json!({
+                    "type": "message",
+                    "role": "developer",
+                    "content": "You are Claude Code."
+                }),
+                "model={model}"
+            );
+            // 原有用户消息仍按原顺序跟在后面
+            assert_eq!(input_items[1]["role"], json!("user"), "model={model}");
+            // OAuth 协议约束不受影响
+            assert_eq!(result["store"], json!(false), "model={model}");
+            assert_eq!(
+                result["include"],
+                json!(["reasoning.encrypted_content"]),
+                "model={model}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_codex_oauth_gpt61_keeps_top_level_instructions() {
+        // 对照组：GPT-6.1 两种形态都能命中缓存，维持 instructions 不动
+        let input = json!({
+            "model": "gpt-6.1-sol",
+            "max_tokens": 1024,
+            "system": "You are Claude Code.",
+            "messages": [{"role": "user", "content": "Hello"}]
+        });
+
+        let result = anthropic_to_responses(input, None, true, false).unwrap();
+
+        assert_eq!(result["instructions"], json!("You are Claude Code."));
+        let input_items = result["input"].as_array().unwrap();
+        assert_eq!(input_items.len(), 1);
+        assert_eq!(input_items[0]["role"], json!("user"));
+    }
+
+    #[test]
+    fn test_standard_responses_gpt62_moves_instructions_to_leading_developer_message() {
+        // 标准 openai_responses API 路由上 GPT-6.2 Sol / Astra 及 GPT-6.3 Astra 同样不缓存顶层
+        // instructions，必须移入 input[0] 结构化 developer 消息并移除顶层 instructions。
+        for model in ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"] {
+            let input = json!({
+                "model": model,
+                "max_tokens": 1024,
+                "system": "You are Claude Code.",
+                "messages": [{"role": "user", "content": "Hello"}]
+            });
+
+            let result = anthropic_to_responses(input, None, false, false).unwrap();
+
+            assert!(
+                result.get("instructions").is_none(),
+                "top-level instructions must be removed for model={model}"
+            );
+            let input_items = result["input"].as_array().unwrap();
+            assert_eq!(input_items.len(), 2, "model={model}");
+            assert_eq!(
+                input_items[0],
+                json!({
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{ "type": "input_text", "text": "You are Claude Code." }]
+                }),
+                "model={model}"
+            );
+            assert_eq!(input_items[1]["role"], json!("user"), "model={model}");
+            // 标准 Responses 字段不受 Codex OAuth 约束影响
+            assert_eq!(result["max_output_tokens"], json!(1024), "model={model}");
+            assert!(result.get("store").is_none(), "model={model}");
+        }
+    }
+
+    #[test]
+    fn test_standard_responses_gpt62_moves_array_system_with_billing_header() {
+        let input = json!({
+            "model": "gpt-6.2-sol",
+            "max_tokens": 1024,
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.119.47e; cc_entrypoint=sdk-cli; cch=a7754;\n\nYou are Claude Code."},
+                {"type": "text", "text": ""},
+                {"type": "text", "text": "Follow the tool contract."}
+            ],
+            "messages": [{"role": "user", "content": "Hello"}]
+        });
+
+        let result = anthropic_to_responses(input, None, false, false).unwrap();
+
+        assert!(result.get("instructions").is_none());
+        assert_eq!(
+            result["input"][0],
+            json!({
+                "type": "message",
+                "role": "developer",
+                "content": [{
+                    "type": "input_text",
+                    "text": "You are Claude Code.\n\nFollow the tool contract."
+                }]
+            })
+        );
+        let serialized = result.to_string();
+        assert!(!serialized.contains("x-anthropic-billing-header"));
+        assert_eq!(serialized.matches("You are Claude Code.").count(), 1);
+    }
+
+    #[test]
+    fn test_standard_responses_gpt62_without_system_omits_developer_and_instructions() {
+        for system in [
+            None,
+            Some(json!("")),
+            Some(json!(
+                "x-anthropic-billing-header: cc_version=2.1.119.47e; cch=abc;\n"
+            )),
+        ] {
+            let mut input = json!({
+                "model": "gpt-6.2-sol",
+                "max_tokens": 1024,
+                "messages": [{"role": "user", "content": "Hello"}]
+            });
+            if let Some(sys) = system {
+                input["system"] = sys;
+            }
+
+            let result = anthropic_to_responses(input, None, false, false).unwrap();
+
+            assert!(result.get("instructions").is_none());
+            let input_items = result["input"].as_array().unwrap();
+            assert_eq!(input_items.len(), 1);
+            assert_eq!(input_items[0]["role"], json!("user"));
+        }
+    }
+
+    #[test]
+    fn test_standard_responses_gpt62_skips_developer_promotion_with_previous_response_id() {
+        // 1) anthropic_to_responses 检测到 previous_response_id 时，保留顶层 instructions，
+        //    避免向续接增量 input 注入重复的 developer 消息。
+        let input = json!({
+            "model": "gpt-6.2-sol",
+            "max_tokens": 1024,
+            "previous_response_id": "resp_prev_123",
+            "system": "You are Claude Code.",
+            "messages": [{"role": "user", "content": "Continue"}]
+        });
+
+        let result = anthropic_to_responses(input, None, false, false).unwrap();
+
+        assert_eq!(result["instructions"], json!("You are Claude Code."));
+        let input_items = result["input"].as_array().unwrap();
+        assert_eq!(input_items.len(), 1);
+        assert_eq!(input_items[0]["role"], json!("user"));
+
+        // 2) 直接对含 previous_response_id 的 Responses 请求体调用 helper 同样受保护。
+        let mut responses_body = json!({
+            "model": "gpt-6.2-astra",
+            "previous_response_id": "resp_prev_456",
+            "instructions": "You are Claude Code.",
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "Continue"}]}]
+        });
+
+        assert!(!promote_instructions_to_developer(
+            &mut responses_body,
+            false
+        ));
+        assert_eq!(
+            responses_body["instructions"],
+            json!("You are Claude Code.")
+        );
+        assert_eq!(responses_body["input"].as_array().unwrap().len(), 1);
+        assert_eq!(responses_body["input"][0]["role"], json!("user"));
+    }
+
+    #[test]
+    fn test_responses_non_gpt62_models_keep_top_level_instructions() {
+        // 对照组与兼容性：gpt-6.1-terra / gpt-6.1-sol / gpt-6-luna / gpt-5.4
+        // 均保持顶层 instructions 不动。
+        for model in ["gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-luna", "gpt-5.4"] {
+            for is_codex_oauth in [false, true] {
+                let input = json!({
+                    "model": model,
+                    "max_tokens": 1024,
+                    "system": "You are Claude Code.",
+                    "messages": [{"role": "user", "content": "Hello"}]
+                });
+
+                let result = anthropic_to_responses(input, None, is_codex_oauth, false).unwrap();
+
+                assert_eq!(
+                    result["instructions"],
+                    json!("You are Claude Code."),
+                    "model={model}, is_codex_oauth={is_codex_oauth}"
+                );
+                let input_items = result["input"].as_array().unwrap();
+                assert_eq!(
+                    input_items.len(),
+                    1,
+                    "model={model}, is_codex_oauth={is_codex_oauth}"
+                );
+                assert_eq!(
+                    input_items[0]["role"],
+                    json!("user"),
+                    "model={model}, is_codex_oauth={is_codex_oauth}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_derive_stable_responses_prompt_cache_key_reuses_and_isolates_prefixes() {
+        let tools_a = json!([{
+            "name": "read_file",
+            "description": "Read a file",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "limit": {"type": "integer"}
+                },
+                "required": ["path"]
+            }
+        }]);
+        // 相同工具定义但对象键顺序不同，应产出完全一致的稳定 key
+        let tools_a_reordered = json!([{
+            "name": "read_file",
+            "description": "Read a file",
+            "input_schema": {
+                "required": ["path"],
+                "properties": {
+                    "limit": {"type": "integer"},
+                    "path": {"type": "string"}
+                },
+                "type": "object"
+            }
+        }]);
+        let tools_b = json!([{
+            "name": "bash",
+            "description": "Run shell command",
+            "input_schema": {"type": "object"}
+        }]);
+
+        let turn_1 = anthropic_to_responses(
+            json!({
+                "model": "gpt-6.2-sol",
+                "system": "x-anthropic-billing-header: cc_version=2.1; cch=11111;\n\nYou are Claude Code.",
+                "tools": tools_a,
+                "messages": [{"role": "user", "content": "First session question"}]
+            }),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        let new_session = anthropic_to_responses(
+            json!({
+                "model": "gpt-6.2-sol",
+                "system": "x-anthropic-billing-header: cc_version=2.1; cch=99999;\n\nYou are Claude Code.",
+                "tools": tools_a_reordered,
+                "messages": [{"role": "user", "content": "Subagent unrelated prompt"}]
+            }),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+
+        let key_1 = derive_stable_responses_prompt_cache_key(&turn_1).unwrap();
+        let key_2 = derive_stable_responses_prompt_cache_key(&new_session).unwrap();
+        assert_eq!(key_1, key_2);
+        assert!(key_1.starts_with("ccs-pck-"));
+        assert_eq!(key_1.len(), 40);
+        assert!(key_1.len() <= 64);
+
+        // 不同模型、不同工具集、不同 developer 提示词必须隔离到不同 key
+        let diff_model = anthropic_to_responses(
+            json!({
+                "model": "gpt-6.2-astra",
+                "system": "You are Claude Code.",
+                "tools": tools_a,
+                "messages": [{"role": "user", "content": "Hello"}]
+            }),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        let diff_tools = anthropic_to_responses(
+            json!({
+                "model": "gpt-6.2-sol",
+                "system": "You are Claude Code.",
+                "tools": tools_b,
+                "messages": [{"role": "user", "content": "Hello"}]
+            }),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        let diff_system = anthropic_to_responses(
+            json!({
+                "model": "gpt-6.2-sol",
+                "system": "You are Claude Desktop.",
+                "tools": tools_a,
+                "messages": [{"role": "user", "content": "Hello"}]
+            }),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+
+        assert_ne!(
+            key_1,
+            derive_stable_responses_prompt_cache_key(&diff_model).unwrap()
+        );
+        assert_ne!(
+            key_1,
+            derive_stable_responses_prompt_cache_key(&diff_tools).unwrap()
+        );
+        assert_ne!(
+            key_1,
+            derive_stable_responses_prompt_cache_key(&diff_system).unwrap()
+        );
+
+        // 超长多字节 UTF-8 developer 提示词：仅取 4096 字节安全前缀，
+        // 末尾动态附注变化不影响稳定 key 且不会在多字节字符边界 panic。
+        let shared_cjk_prefix = "缓存前缀".repeat(400); // 4800 bytes (> 4096)
+        let long_a = anthropic_to_responses(
+            json!({
+                "model": "gpt-6.2-sol",
+                "system": format!("{shared_cjk_prefix}\nDynamic tail A"),
+                "messages": [{"role": "user", "content": "Hi"}]
+            }),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        let long_b = anthropic_to_responses(
+            json!({
+                "model": "gpt-6.2-sol",
+                "system": format!("{shared_cjk_prefix}\nDynamic tail B"),
+                "messages": [{"role": "user", "content": "Bye"}]
+            }),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            derive_stable_responses_prompt_cache_key(&long_a),
+            derive_stable_responses_prompt_cache_key(&long_b)
+        );
+
+        // 对照模型、previous_response_id 以及无静态前缀请求均返回 None
+        for model in ["gpt-6.1-terra", "gpt-6-luna"] {
+            let non_gpt62 = anthropic_to_responses(
+                json!({
+                    "model": model,
+                    "system": "You are Claude Code.",
+                    "messages": [{"role": "user", "content": "Hello"}]
+                }),
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+            assert!(
+                derive_stable_responses_prompt_cache_key(&non_gpt62).is_none(),
+                "model={model}"
+            );
+        }
+
+        let mut with_prev = turn_1.clone();
+        with_prev["previous_response_id"] = json!("resp_prev_999");
+        assert!(derive_stable_responses_prompt_cache_key(&with_prev).is_none());
+
+        let bare_gpt62 = anthropic_to_responses(
+            json!({
+                "model": "gpt-6.2-sol",
+                "messages": [{"role": "user", "content": "Hello"}]
+            }),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(derive_stable_responses_prompt_cache_key(&bare_gpt62).is_none());
+    }
+
+    #[test]
+    fn test_codex_oauth_gpt62_without_system_keeps_empty_instructions_fallback() {
+        // 空提示：无可移动文本时不注入 developer 消息，instructions 兜底为 ""
+        let input = json!({
+            "model": "gpt-6.2-sol",
+            "max_tokens": 1024,
+            "messages": [{"role": "user", "content": "Hello"}]
+        });
+
+        let result = anthropic_to_responses(input, None, true, false).unwrap();
+
+        assert_eq!(result["instructions"], json!(""));
+        let input_items = result["input"].as_array().unwrap();
+        assert_eq!(input_items.len(), 1);
+        assert_eq!(input_items[0]["role"], json!("user"));
+    }
+
+    #[test]
+    fn test_codex_oauth_gpt62_moves_array_system_with_billing_header() {
+        // 数组系统提示继续走现有清理流程（计费头剥离 + 非空过滤 + 拼接），
+        // 结果整体移入 developer 消息且全文只出现一次
+        let input = json!({
+            "model": "gpt-6.2-sol",
+            "max_tokens": 1024,
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.119.47e; cc_entrypoint=sdk-cli; cch=a7754;\n\nYou are Claude Code."},
+                {"type": "text", "text": ""},
+                {"type": "text", "text": "Follow the tool contract."}
+            ],
+            "messages": [{"role": "user", "content": "Hello"}]
+        });
+
+        let result = anthropic_to_responses(input, None, true, false).unwrap();
+
+        assert_eq!(result["instructions"], json!(""));
+        let developer_content = result["input"][0]["content"].as_str().unwrap();
+        assert_eq!(
+            developer_content,
+            "You are Claude Code.\n\nFollow the tool contract."
+        );
+        assert!(!developer_content.contains("x-anthropic-billing-header"));
+        // 系统正文只出现一次（不在 instructions 里残留第二份）
+        let serialized = result.to_string();
+        assert_eq!(
+            serialized.matches("You are Claude Code.").count(),
+            1,
+            "system body must appear exactly once"
+        );
+    }
+
+    #[test]
+    fn test_codex_oauth_gpt62_moves_search_cap_into_developer_message() {
+        // OAuth 的搜索次数上限在移动前已拼接进 instructions，必须随系统正文
+        // 一起进入 developer 消息（上限稳定时前缀缓存仍可命中）
+        let input = json!({
+            "model": "gpt-6.2-astra",
+            "max_tokens": 1024,
+            "system": "You are Claude Code.",
+            "messages": [{"role": "user", "content": "Search"}],
+            "tools": [{
+                "type": "web_search_20250305",
+                "name": "web_search",
+                "max_uses": 5
+            }]
+        });
+
+        let result = anthropic_to_responses(input, None, true, false).unwrap();
+
+        assert_eq!(result["instructions"], json!(""));
+        assert!(result.get("max_tool_calls").is_none());
+        let developer_content = result["input"][0]["content"].as_str().unwrap();
+        assert!(developer_content.starts_with("You are Claude Code.\n\n"));
+        assert!(developer_content.contains("no more than 5 web search calls"));
+        // 搜索上限只出现一次（不在 instructions 里残留第二份）
+        let serialized = result.to_string();
+        assert_eq!(
+            serialized
+                .matches("no more than 5 web search calls")
+                .count(),
+            1,
+            "search cap must appear exactly once"
+        );
+    }
+
+    #[test]
+    fn test_codex_oauth_gpt62_preserves_cache_key_and_history_order() {
+        // prompt_cache_key 与历史顺序不受移动影响
+        let input = json!({
+            "model": "gpt-6.2-sol",
+            "max_tokens": 1024,
+            "system": "You are Claude Code.",
+            "messages": [
+                {"role": "user", "content": "First question"},
+                {"role": "assistant", "content": "First answer"},
+                {"role": "user", "content": "Second question"}
+            ]
+        });
+
+        let result = anthropic_to_responses(input, Some("stable-session-key"), true, false).unwrap();
+
+        assert_eq!(result["prompt_cache_key"], json!("stable-session-key"));
+        let input_items = result["input"].as_array().unwrap();
+        assert_eq!(input_items.len(), 4);
+        assert_eq!(input_items[0]["role"], json!("developer"));
+        assert_eq!(input_items[1]["role"], json!("user"));
+        assert_eq!(
+            input_items[1]["content"],
+            json!([{"type": "input_text", "text": "First question"}])
+        );
+        assert_eq!(input_items[2]["role"], json!("assistant"));
+        assert_eq!(input_items[3]["role"], json!("user"));
     }
 
     #[test]

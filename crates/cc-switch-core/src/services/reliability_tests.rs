@@ -513,3 +513,87 @@ fn reliability_messages_match_the_renderer_contract() {
         .iter()
         .all(|check| check.evidence.is_empty()));
 }
+
+#[test]
+#[serial]
+fn diagnostic_detects_agy_proxy_placeholder_without_false_positive_mismatch() {
+    let home = Home::new();
+    let state = home.state();
+    let mut gateway = Provider::with_id(
+        "agy-gw".into(),
+        "AGY Gateway".into(),
+        json!({
+            "env": {
+                "GEMINI_API_KEY": "sk-real-agy-key",
+                "GOOGLE_GEMINI_BASE_URL": "https://relay.example.com"
+            },
+            "gateway": {
+                "wireProtocol": "genai",
+                "models": ["gemini-3.8-flash"]
+            }
+        }),
+        None,
+    );
+    gateway.category = Some("third_party".into());
+    crate::ProviderService::add(&state, AppType::Agy, gateway, false).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    crate::block_on(async {
+        let mut proxy = state.db.get_global_proxy_config().await.unwrap();
+        proxy.listen_port = port;
+        state.db.update_global_proxy_config(proxy).await.unwrap();
+        let provider = plans::preview(&state, plans::ConfigurationAction::Provider {
+            app: AppType::Agy,
+            provider_id: "agy-gw".into(),
+        }).unwrap();
+        assert_eq!(provider.fields.len(), 2);
+        assert!(!serde_json::to_string(&provider).unwrap().contains("sk-real-agy-key"));
+        assert!(plans::apply(&state, &provider, false).await.succeeded());
+
+        // Enter proxy mode for AGY -> writes PROXY_MANAGED contract to config.json.
+        let mode_plan = plans::preview(
+            &state,
+            plans::ConfigurationAction::Mode {
+                app: AppType::Agy,
+                target: plans::TargetMode::Route,
+                provider_id: Some("agy-gw".into()),
+            },
+        )
+        .unwrap();
+        let applied = plans::apply(&state, &mode_plan, false).await;
+        assert!(applied.succeeded(), "{applied:?}");
+        assert!(state.proxy_service.live_has_proxy_placeholder(&AppType::Agy));
+        let report = diagnostics::inspect(Some(&state), &AppType::Agy);
+        assert!(
+            !report.checks.iter().any(|c| c.code == "config.mode_mismatch"),
+            "attached AGY proxy mode must not emit config.mode_mismatch: {report:?}"
+        );
+
+        // Switch back to direct mode, then leave stale PROXY_MANAGED in config.json -> must flag mismatch.
+        let direct_plan = plans::preview(
+            &state,
+            plans::ConfigurationAction::Mode {
+                app: AppType::Agy,
+                target: plans::TargetMode::Direct,
+                provider_id: None,
+            },
+        )
+        .unwrap();
+        assert!(plans::apply(&state, &direct_plan, false).await.succeeded());
+        assert!(!state.proxy_service.is_running().await);
+    });
+    let cfg_path = crate::agy_config::gateway_config_path();
+    fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    fs::write(
+        &cfg_path,
+        json!({"gateway": {"enabled": true, "apiKey": "PROXY_MANAGED"}}).to_string(),
+    )
+    .unwrap();
+    let report_stale = diagnostics::inspect(Some(&state), &AppType::Agy);
+    assert!(
+        report_stale
+            .checks
+            .iter()
+            .any(|c| c.code == "config.mode_mismatch"),
+        "stale PROXY_MANAGED in direct mode must emit config.mode_mismatch: {report_stale:?}"
+    );
+}

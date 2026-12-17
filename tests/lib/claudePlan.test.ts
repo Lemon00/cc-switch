@@ -9,10 +9,10 @@ const t = ((
   },
 ) => options?.defaultValue ?? key) as unknown as TFunction;
 describe("claudePlanLabel", () => {
-  it("names each plan, telling Max 5x from 20x", () => {
+  it("names each plan, telling Max from Ultra", () => {
     expect(claudePlanLabel(t, "pro", null)).toBe("Pro");
-    expect(claudePlanLabel(t, "max", "default_claude_max_20x")).toBe("Max 20x");
-    expect(claudePlanLabel(t, "max", "default_claude_max_5x")).toBe("Max 5x");
+    expect(claudePlanLabel(t, "max", "default_claude_max_20x")).toBe("Ultra");
+    expect(claudePlanLabel(t, "max", "default_claude_max_5x")).toBe("Max");
     expect(claudePlanLabel(t, "max", null)).toBe("Max");
     expect(claudePlanLabel(t, "team", null)).toBe("Team");
     expect(claudePlanLabel(t, "team", "default_claude_max_5x")).toBe(
@@ -20,6 +20,21 @@ describe("claudePlanLabel", () => {
     );
     expect(claudePlanLabel(t, "enterprise", "x")).toBe("Enterprise");
   });
+  it("prefers the plan name Claude Code cached from the server, so later renames show up by themselves", () => {
+    expect(
+      claudePlanLabel(t, "max", "default_claude_max_20x", "Ultra Plus"),
+    ).toBe("Ultra Plus");
+    // 凭据里记的套餐可能还是旧的（升级后没重新登录），服务器给的名字已经是新的
+    expect(claudePlanLabel(t, "pro", "default_claude_ai", " Ultra ")).toBe(
+      "Ultra",
+    );
+    // 没有或只有空白：照旧按对照表
+    expect(claudePlanLabel(t, "max", "default_claude_max_20x", null)).toBe(
+      "Ultra",
+    );
+    expect(claudePlanLabel(t, "max", "default_claude_max_5x", " ")).toBe("Max");
+  });
+
   it("shows an unknown plan as is and nothing when there is none", () => {
     expect(claudePlanLabel(t, "ultra", null)).toBe("Ultra");
     expect(claudePlanLabel(t, null, "default_claude_max_20x")).toBeNull();

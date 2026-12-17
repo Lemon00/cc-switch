@@ -8,6 +8,7 @@ import {
   ProviderList,
   type SwitchModeProps,
 } from "@/components/providers/ProviderList";
+import { FullScreenPanel } from "@/components/common/FullScreenPanel";
 import { server } from "../msw/server";
 vi.mock("sonner", () => ({
   toast: {
@@ -309,6 +310,34 @@ describe("ProviderList Component", () => {
       "claude",
     );
   });
+  it("keeps independent terminal actions in AGY switch mode and marks only the current card", () => {
+    const login = createProvider({ id: "login", category: "official" });
+    const relay = createProvider({
+      id: "relay",
+      settingsConfig: { env: { GEMINI_API_KEY: "fixture" } },
+    });
+    const launch = vi.fn();
+    useDragSortMock.mockReturnValue({
+      sortedProviders: [login, relay],
+      sensors: [],
+      handleDragEnd: vi.fn(),
+    });
+    renderWithQueryClient(
+      <ProviderList
+        {...baseProps}
+        providers={{ login, relay }}
+        currentProviderId="relay"
+        appId="agy"
+        switchMode={switchMode({ directId: "relay" })}
+        onOpenTerminal={launch}
+      />,
+    );
+    expect(lastProps("login").isCurrent).toBe(false);
+    expect(lastProps("relay").isCurrent).toBe(true);
+    lastProps("login").onOpenTerminal(login);
+    lastProps("relay").onOpenTerminal(relay);
+    expect(launch.mock.calls).toEqual([[login], [relay]]);
+  });
   it("shows queue sections while failover is on", () => {
     const providerA = createProvider({ id: "a", name: "A" });
     const providerB = createProvider({ id: "b", name: "B" });
@@ -365,6 +394,31 @@ describe("ProviderList Component", () => {
     expect(onRemoveFromConfig).toHaveBeenCalledWith(live);
     fireEvent.click(screen.getByTestId("add-a"));
     expect(onSwitch).toHaveBeenCalledWith(providerA);
+  });
+  it("leaves the search shortcut to the open editor", () => {
+    const alpha = createProvider({ id: "alpha", name: "Alpha Labs" });
+    useDragSortMock.mockReturnValue({
+      sortedProviders: [alpha],
+      sensors: [],
+      handleDragEnd: vi.fn(),
+    });
+    renderWithQueryClient(
+      <>
+        <ProviderList
+          {...baseProps}
+          providers={{ alpha }}
+          appId="codex"
+          switchMode={switchMode()}
+        />
+        <FullScreenPanel isOpen title="Edit provider" onClose={vi.fn()}>
+          <input aria-label="Provider name" />
+        </FullScreenPanel>
+      </>,
+    );
+    fireEvent.keyDown(window, { key: "f", metaKey: true });
+    expect(
+      screen.queryByRole("textbox", { name: "Search providers" }),
+    ).not.toBeInTheDocument();
   });
   it.each([{ ctrlKey: true }, { metaKey: true }])(
     "keeps search in the list flow and restores cards on close (%o)",

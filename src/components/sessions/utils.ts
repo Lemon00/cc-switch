@@ -20,6 +20,7 @@ export const SESSION_SOURCE_PATHS: Record<SessionAppId, string[]> = {
     "~/.gemini/antigravity/brain/<conversation>/.system_generated/logs",
     "~/.gemini/antigravity-acp/brain/<conversation>/.system_generated/logs",
     "~/.t3/userdata/providers/antigravity/<instance>/antigravity-acp/brain/<conversation>/.system_generated/logs",
+    "<app data>/orca/agy-sessions/<chat>/brain/<conversation>/.system_generated/logs",
   ],
 };
 /** 由客户端维护索引、不能在这里直接删除的会话。 */

@@ -14,6 +14,7 @@ import {
 } from "@/components/quota/quotaRules";
 import { useQuotaDisplay } from "@/components/quota/useQuotaDisplay";
 import {
+  notifyAgyGatewayQuotaHint,
   quotaFailureReason,
   quotaRows,
 } from "@/components/SubscriptionQuotaFooter";
@@ -55,6 +56,7 @@ interface AccountQuotaColumnProps {
   /** 账号名，拼进刷新按钮的无障碍名字 */
   login: string;
   state: AccountQuotaState;
+  snapshotReason?: string | null;
   queriedAt?: number | null;
   loading: boolean;
   onRefresh: () => void;
@@ -69,6 +71,7 @@ interface AccountQuotaColumnProps {
 export function AccountQuotaColumn({
   login,
   state,
+  snapshotReason,
   queriedAt,
   loading,
   onRefresh,
@@ -133,6 +136,14 @@ export function AccountQuotaColumn({
             className="me-[60px] max-w-[calc(100%-60px)] truncate self-end text-caption text-fg-3"
           >
             {state.text}
+          </span>
+        )}
+        {snapshotReason && (
+          <span
+            title={snapshotReason}
+            className="max-w-full truncate text-caption text-fg-3"
+          >
+            {t("authCenter.agy.snapshot")} · {snapshotReason}
           </span>
         )}
         {state.kind === "loading" && (
@@ -322,20 +333,33 @@ function subscriptionAccountQuota(
     return (
       <AccountQuotaColumn
         login={login}
+        snapshotReason={
+          manualSnapshot && quota?.success ? quota.credentialMessage : undefined
+        }
         state={
           subscriptionQuotaState(t, quota, loading, i18n.language, display) ??
-          (manualSnapshot
+          (manualSnapshot && quota?.credentialMessage && !quota.error
             ? {
                 kind: "note",
-                text: t("authCenter.agy.noQuotaSnapshot", {
-                  defaultValue: "尚无额度快照，请在当前账号上刷新。",
-                }),
+                text: `${t("authCenter.agy.gatewayEmpty")} · ${quota.credentialMessage}`,
               }
-            : null)
+            : manualSnapshot
+              ? {
+                  kind: "note",
+                  text: t("authCenter.agy.noQuotaSnapshot", {
+                    defaultValue: "尚无额度快照，请在当前账号上刷新。",
+                  }),
+                }
+              : null)
         }
         queriedAt={quota?.queriedAt ?? null}
         loading={loading}
-        onRefresh={() => void refetch()}
+        onRefresh={() => {
+          const result = refetch();
+          if (manualSnapshot) {
+            notifyAgyGatewayQuotaHint(t, result);
+          }
+        }}
       />
     );
   };

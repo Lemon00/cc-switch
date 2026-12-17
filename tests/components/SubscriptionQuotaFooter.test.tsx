@@ -10,7 +10,11 @@ import {
   it,
   vi,
 } from "vitest";
-import { SubscriptionQuotaView } from "@/components/SubscriptionQuotaFooter";
+import {
+  notifyAgyGatewayQuotaHint,
+  SubscriptionQuotaView,
+} from "@/components/SubscriptionQuotaFooter";
+import { toast } from "@/lib/toast";
 import type { QuotaTier, SubscriptionQuota } from "@/types/subscription";
 import type { QuotaDisplay } from "@/components/quota/quotaRules";
 import zh from "@/i18n/locales/zh.json";
@@ -69,6 +73,33 @@ function renderQuota(
 const sentence = (text: string) => (_: string, node: Element | null) =>
   node?.textContent === text &&
   !Array.from(node.children).some((child) => child.textContent === text);
+describe("Antigravity quota notices", () => {
+  it("preserves policy errors and only describes a snapshot if one exists", async () => {
+    const info = vi.spyOn(toast, "info").mockImplementation(() => "notice");
+    const data = {
+      tool: "agy",
+      credentialMessage: "管理员策略",
+      success: false,
+    };
+    notifyAgyGatewayQuotaHint(i18n.t, { data });
+    await Promise.resolve();
+    expect(info).toHaveBeenCalledWith(
+      `${zh.authCenter.agy.gatewayEmpty} · 管理员策略`,
+      expect.anything(),
+    );
+    notifyAgyGatewayQuotaHint(i18n.t, { data: { ...data, success: true } });
+    await Promise.resolve();
+    expect(info).toHaveBeenCalledWith(
+      `${zh.authCenter.agy.snapshot} · 管理员策略`,
+      expect.anything(),
+    );
+    notifyAgyGatewayQuotaHint(i18n.t, {
+      data: { ...data, credentialStatus: "expired", error: "expired" },
+    });
+    await Promise.resolve();
+    expect(info).toHaveBeenCalledTimes(2);
+  });
+});
 describe("Claude Fable subscription quota", () => {
   it("pins the shortest window first and merges the rest into one line", () => {
     renderQuota([

@@ -22,6 +22,30 @@ import { useSettingsMetadata } from "./useSettingsMetadata";
 interface SaveResult {
   requiresRestart: boolean;
 }
+// Several settings surfaces share one QueryClient. A refetch may still show the
+// previous revision when the next save starts; retain confirmed patches in flight.
+interface SaveQueue {
+  tail: Promise<void>;
+  confirmed: Partial<Settings>;
+}
+const saves = new WeakMap<object, SaveQueue>();
+function enqueueSave<T>(
+  client: object,
+  work: (confirmed: Partial<Settings>) => Promise<T>,
+) {
+  const queue: SaveQueue = saves.get(client) ?? {
+    tail: Promise.resolve(),
+    confirmed: {},
+  };
+  saves.set(client, queue);
+  const result = queue.tail.then(() => work(queue.confirmed));
+  const done = () => {
+    if (queue.tail === tail) saves.delete(client);
+  };
+  const tail = result.then(done, done);
+  queue.tail = tail;
+  return result;
+}
 export interface UseSettingsResult {
   settings: SettingsFormState | null;
   isLoading: boolean;
@@ -64,6 +88,35 @@ export function useSettings(): UseSettingsResult {
   const { data } = useSettingsQuery();
   const saveMutation = useSaveSettingsMutation();
   const queryClient = useQueryClient();
+  const persistPatch = useCallback(
+    async (patch: Partial<Settings>, confirmed: Partial<Settings>) => {
+      const previous = {
+        ...data,
+        ...queryClient.getQueryData<Settings>(["settings"]),
+        ...confirmed,
+      };
+      await saveMutation.mutateAsync(patch);
+      Object.assign(confirmed, patch);
+      if (
+        patch.launchOnStartup !== undefined &&
+        patch.launchOnStartup !== previous.launchOnStartup
+      ) {
+        try {
+          await settingsApi.setAutoLaunch(patch.launchOnStartup);
+        } catch (error) {
+          // Keep compensation inside the queue, before a newer toggle can run.
+          const rollback = {
+            launchOnStartup: previous.launchOnStartup ?? false,
+          };
+          await saveMutation.mutateAsync(rollback);
+          Object.assign(confirmed, rollback);
+          throw error;
+        }
+      }
+      return previous;
+    },
+    [data, queryClient, saveMutation],
+  );
   // 1️⃣ 表单状态管理
   const {
     settings,
@@ -175,104 +228,85 @@ export function useSettings(): UseSettingsResult {
   const autoSaveSettings = useCallback(
     async (updates: Partial<SettingsFormState>): Promise<SaveResult | null> => {
       if (!settings) return null;
-      try {
-        const {
-          webdavSync: _ignoredWebdavSync,
-          s3Sync: _ignoredS3Sync,
-          ...restSettings
-        } = updates;
-        const payload: Partial<Settings> = {
-          ...restSettings,
-        };
-        for (const { field } of DIRECTORY_APPS) {
-          delete payload[field];
-        }
-        // 在 mutate 之前从实时缓存捕获上一次持久化的插件集成状态，
-        // 避免 closure 里的 data 因 React 尚未 re-render 而滞后
-        const prevPluginEnabled = queryClient.getQueryData<Settings>([
-          "settings",
-        ])?.enableClaudePluginIntegration;
-        // 保存到配置文件
-        await saveMutation.mutateAsync(payload);
-        // 如果开机自启状态改变，调用系统 API
-        if (
-          payload.launchOnStartup !== undefined &&
-          payload.launchOnStartup !== data?.launchOnStartup
-        ) {
-          try {
-            await settingsApi.setAutoLaunch(payload.launchOnStartup);
-          } catch (error) {
-            console.error("Failed to update auto-launch:", error);
-            toast.error(
-              t("settings.autoLaunchFailed", {
-                defaultValue: "设置开机自启失败",
-              }),
-            );
+      return enqueueSave(queryClient, async (confirmed) => {
+        try {
+          const {
+            webdavSync: _ignoredWebdavSync,
+            s3Sync: _ignoredS3Sync,
+            ...restSettings
+          } = updates;
+          const payload: Partial<Settings> = {
+            ...restSettings,
+          };
+          for (const { field } of DIRECTORY_APPS) {
+            delete payload[field];
           }
-        }
-        // Claude Code 初次安装确认：开=写入 hasCompletedOnboarding=true；关=删除该字段
-        // 仅在本次更新包含 skipClaudeOnboarding 时触发，避免其它自动保存误触发
-        const nextSkipClaudeOnboarding = updates.skipClaudeOnboarding;
-        if (
-          nextSkipClaudeOnboarding !== undefined &&
-          nextSkipClaudeOnboarding !== (data?.skipClaudeOnboarding ?? false)
-        ) {
+          const previous = await persistPatch(payload, confirmed);
+          // Claude Code 初次安装确认：开=写入 hasCompletedOnboarding=true；关=删除该字段
+          // 仅在本次更新包含 skipClaudeOnboarding 时触发，避免其它自动保存误触发
+          const nextSkipClaudeOnboarding = updates.skipClaudeOnboarding;
+          if (
+            nextSkipClaudeOnboarding !== undefined &&
+            nextSkipClaudeOnboarding !==
+              (previous.skipClaudeOnboarding ?? false)
+          ) {
+            try {
+              if (nextSkipClaudeOnboarding) {
+                await settingsApi.applyClaudeOnboardingSkip();
+              } else {
+                await settingsApi.clearClaudeOnboardingSkip();
+              }
+            } catch (error) {
+              console.warn(
+                "[useSettings] Failed to sync Claude onboarding skip",
+                error,
+              );
+              toast.error(
+                nextSkipClaudeOnboarding
+                  ? t("notifications.skipClaudeOnboardingFailed", {
+                      defaultValue: "跳过 Claude Code 初次安装确认失败",
+                    })
+                  : t("notifications.clearClaudeOnboardingSkipFailed", {
+                      defaultValue: "恢复 Claude Code 初次安装确认失败",
+                    }),
+              );
+            }
+          }
+          await syncClaudePluginIfChanged(
+            payload.enableClaudePluginIntegration,
+            previous.enableClaudePluginIntegration,
+          );
+          // 持久化语言偏好
           try {
-            if (nextSkipClaudeOnboarding) {
-              await settingsApi.applyClaudeOnboardingSkip();
-            } else {
-              await settingsApi.clearClaudeOnboardingSkip();
+            if (typeof window !== "undefined" && updates.language) {
+              window.localStorage.setItem("language", updates.language);
             }
           } catch (error) {
             console.warn(
-              "[useSettings] Failed to sync Claude onboarding skip",
+              "[useSettings] Failed to persist language preference",
               error,
             );
-            toast.error(
-              nextSkipClaudeOnboarding
-                ? t("notifications.skipClaudeOnboardingFailed", {
-                    defaultValue: "跳过 Claude Code 初次安装确认失败",
-                  })
-                : t("notifications.clearClaudeOnboardingSkipFailed", {
-                    defaultValue: "恢复 Claude Code 初次安装确认失败",
-                  }),
-            );
           }
-        }
-        await syncClaudePluginIfChanged(
-          payload.enableClaudePluginIntegration,
-          prevPluginEnabled,
-        );
-        // 持久化语言偏好
-        try {
-          if (typeof window !== "undefined" && updates.language) {
-            window.localStorage.setItem("language", updates.language);
+          // 更新托盘菜单
+          try {
+            await providersApi.updateTrayMenu();
+          } catch (error) {
+            console.warn("[useSettings] Failed to refresh tray menu", error);
           }
+          return { requiresRestart: false };
         } catch (error) {
-          console.warn(
-            "[useSettings] Failed to persist language preference",
-            error,
+          console.error("[useSettings] Failed to auto-save settings", error);
+          toast.error(
+            t("notifications.settingsSaveFailed", {
+              defaultValue: "保存设置失败: {{error}}",
+              error: (error as Error)?.message ?? String(error),
+            }),
           );
+          throw error;
         }
-        // 更新托盘菜单
-        try {
-          await providersApi.updateTrayMenu();
-        } catch (error) {
-          console.warn("[useSettings] Failed to refresh tray menu", error);
-        }
-        return { requiresRestart: false };
-      } catch (error) {
-        console.error("[useSettings] Failed to auto-save settings", error);
-        toast.error(
-          t("notifications.settingsSaveFailed", {
-            defaultValue: "保存设置失败: {{error}}",
-            error: (error as Error)?.message ?? String(error),
-          }),
-        );
-        throw error;
-      }
+      });
     },
-    [data, queryClient, saveMutation, settings, syncClaudePluginIfChanged, t],
+    [persistPatch, queryClient, settings, syncClaudePluginIfChanged, t],
   );
   // 完整保存设置（用于 Advanced 标签页的手动保存）
   // 包含所有系统 API 调用和完整的验证流程
@@ -285,139 +319,128 @@ export function useSettings(): UseSettingsResult {
     ): Promise<SaveResult | null> => {
       const mergedSettings = settings ? { ...settings, ...overrides } : null;
       if (!mergedSettings) return null;
-      try {
-        const sanitizedAppDir = sanitizeDir(appConfigDir);
-        const previousAppDir = initialAppConfigDir;
-        const {
-          webdavSync: _ignoredWebdavSync,
-          s3Sync: _ignoredS3Sync,
-          ...restSettings
-        } = mergedSettings;
-        const payload: Settings = {
-          ...restSettings,
-          ...sanitizeDirectoryFields(mergedSettings),
-          language: mergedSettings.language,
-        };
-        const previousSettings = { ...data, ...sanitizeDirectoryFields(data) };
-        const patch: Partial<Settings> = Object.fromEntries(
-          Object.entries(payload).filter(
-            ([key, value]) =>
-              Object.prototype.hasOwnProperty.call(overrides ?? {}, key) ||
-              JSON.stringify(value) !==
-                JSON.stringify(previousSettings[key as keyof Settings]),
-          ),
-        );
-        // 在 mutate 之前从实时缓存捕获上一次持久化的插件集成状态，
-        // 避免 closure 里的 data 因 React 尚未 re-render 而滞后
-        const prevPluginEnabled = queryClient.getQueryData<Settings>([
-          "settings",
-        ])?.enableClaudePluginIntegration;
-        await saveMutation.mutateAsync(patch);
-        const appDirChanged = sanitizedAppDir !== (previousAppDir ?? undefined);
-        if (appDirChanged) {
-          await settingsApi.setAppConfigDirOverride(sanitizedAppDir ?? null);
-          commitAppConfigDir(sanitizedAppDir);
-        }
-        // 只在开机自启状态真正改变时调用系统 API
-        if (
-          payload.launchOnStartup !== undefined &&
-          payload.launchOnStartup !== data?.launchOnStartup
-        ) {
-          try {
-            await settingsApi.setAutoLaunch(payload.launchOnStartup);
-          } catch (error) {
-            console.error("Failed to update auto-launch:", error);
-            toast.error(
-              t("settings.autoLaunchFailed", {
-                defaultValue: "设置开机自启失败",
-              }),
-            );
+      return enqueueSave(queryClient, async (confirmed) => {
+        try {
+          const sanitizedAppDir = sanitizeDir(appConfigDir);
+          const previousAppDir = initialAppConfigDir;
+          const {
+            webdavSync: _ignoredWebdavSync,
+            s3Sync: _ignoredS3Sync,
+            ...restSettings
+          } = mergedSettings;
+          const payload: Settings = {
+            ...restSettings,
+            ...sanitizeDirectoryFields(mergedSettings),
+            language: mergedSettings.language,
+          };
+          const previousSettings = {
+            ...data,
+            ...sanitizeDirectoryFields(data),
+          };
+          const patch: Partial<Settings> = Object.fromEntries(
+            Object.entries(payload).filter(
+              ([key, value]) =>
+                Object.prototype.hasOwnProperty.call(overrides ?? {}, key) ||
+                JSON.stringify(value) !==
+                  JSON.stringify(previousSettings[key as keyof Settings]),
+            ),
+          );
+          const previous = await persistPatch(patch, confirmed);
+          const appDirChanged =
+            sanitizedAppDir !== (previousAppDir ?? undefined);
+          if (appDirChanged) {
+            await settingsApi.setAppConfigDirOverride(sanitizedAppDir ?? null);
+            commitAppConfigDir(sanitizedAppDir);
           }
-        }
-        // Claude Code 初次安装确认：开=写入 hasCompletedOnboarding=true；关=删除该字段
-        const prevSkipClaudeOnboarding = data?.skipClaudeOnboarding ?? false;
-        const nextSkipClaudeOnboarding = payload.skipClaudeOnboarding ?? false;
-        if (nextSkipClaudeOnboarding !== prevSkipClaudeOnboarding) {
+          // Claude Code 初次安装确认：开=写入 hasCompletedOnboarding=true；关=删除该字段
+          const prevSkipClaudeOnboarding =
+            previous.skipClaudeOnboarding ?? false;
+          const nextSkipClaudeOnboarding = patch.skipClaudeOnboarding;
+          if (
+            nextSkipClaudeOnboarding !== undefined &&
+            nextSkipClaudeOnboarding !== prevSkipClaudeOnboarding
+          ) {
+            try {
+              if (nextSkipClaudeOnboarding) {
+                await settingsApi.applyClaudeOnboardingSkip();
+              } else {
+                await settingsApi.clearClaudeOnboardingSkip();
+              }
+            } catch (error) {
+              console.warn(
+                "[useSettings] Failed to sync Claude onboarding skip",
+                error,
+              );
+              toast.error(
+                nextSkipClaudeOnboarding
+                  ? t("notifications.skipClaudeOnboardingFailed", {
+                      defaultValue: "跳过 Claude Code 初次安装确认失败",
+                    })
+                  : t("notifications.clearClaudeOnboardingSkipFailed", {
+                      defaultValue: "恢复 Claude Code 初次安装确认失败",
+                    }),
+              );
+            }
+          }
+          const pluginSynced = await syncClaudePluginIfChanged(
+            patch.enableClaudePluginIntegration,
+            previous.enableClaudePluginIntegration,
+          );
           try {
-            if (nextSkipClaudeOnboarding) {
-              await settingsApi.applyClaudeOnboardingSkip();
-            } else {
-              await settingsApi.clearClaudeOnboardingSkip();
+            if (typeof window !== "undefined" && payload.language) {
+              window.localStorage.setItem("language", payload.language);
             }
           } catch (error) {
             console.warn(
-              "[useSettings] Failed to sync Claude onboarding skip",
+              "[useSettings] Failed to persist language preference",
               error,
             );
-            toast.error(
-              nextSkipClaudeOnboarding
-                ? t("notifications.skipClaudeOnboardingFailed", {
-                    defaultValue: "跳过 Claude Code 初次安装确认失败",
-                  })
-                : t("notifications.clearClaudeOnboardingSkipFailed", {
-                    defaultValue: "恢复 Claude Code 初次安装确认失败",
-                  }),
+          }
+          try {
+            await providersApi.updateTrayMenu();
+          } catch (error) {
+            console.warn("[useSettings] Failed to refresh tray menu", error);
+          }
+          // 任一 app 的目录覆盖发生变化后，立即把当前状态投影到新的 live 目录。
+          // 如果插件同步已经执行过 syncCurrentProvidersLiveSafe，则跳过避免重复
+          const previousDirs = sanitizeDirectoryFields(data);
+          const dirChanged = (field: DirectoryField) =>
+            payload[field] !== previousDirs[field];
+          if (
+            !pluginSynced &&
+            DIRECTORY_APPS.some(
+              ({ field, syncsLive }) => syncsLive && dirChanged(field),
+            )
+          ) {
+            const syncResult = await syncCurrentProvidersLiveSafe();
+            if (!syncResult.ok) {
+              console.warn(
+                "[useSettings] Failed to sync current providers after directory change",
+                syncResult.error,
+              );
+            }
+          }
+          setRequiresRestart(appDirChanged);
+          if (!options?.silent) {
+            toast.success(
+              t("notifications.settingsSaved", {
+                defaultValue: "设置已保存",
+              }),
+              { closeButton: true },
             );
           }
-        }
-        const pluginSynced = await syncClaudePluginIfChanged(
-          patch.enableClaudePluginIntegration,
-          prevPluginEnabled,
-        );
-        try {
-          if (typeof window !== "undefined" && payload.language) {
-            window.localStorage.setItem("language", payload.language);
-          }
+          return { requiresRestart: appDirChanged };
         } catch (error) {
-          console.warn(
-            "[useSettings] Failed to persist language preference",
-            error,
-          );
-        }
-        try {
-          await providersApi.updateTrayMenu();
-        } catch (error) {
-          console.warn("[useSettings] Failed to refresh tray menu", error);
-        }
-        // 任一 app 的目录覆盖发生变化后，立即把当前状态投影到新的 live 目录。
-        // 如果插件同步已经执行过 syncCurrentProvidersLiveSafe，则跳过避免重复
-        const previousDirs = sanitizeDirectoryFields(data);
-        const dirChanged = (field: DirectoryField) =>
-          payload[field] !== previousDirs[field];
-        if (
-          !pluginSynced &&
-          DIRECTORY_APPS.some(
-            ({ field, syncsLive }) => syncsLive && dirChanged(field),
-          )
-        ) {
-          const syncResult = await syncCurrentProvidersLiveSafe();
-          if (!syncResult.ok) {
-            console.warn(
-              "[useSettings] Failed to sync current providers after directory change",
-              syncResult.error,
-            );
-          }
-        }
-        setRequiresRestart(appDirChanged);
-        if (!options?.silent) {
-          toast.success(
-            t("notifications.settingsSaved", {
-              defaultValue: "设置已保存",
+          console.error("[useSettings] Failed to save settings", error);
+          toast.error(
+            t("notifications.settingsSaveFailed", {
+              defaultValue: "保存设置失败: {{error}}",
+              error: (error as Error)?.message ?? String(error),
             }),
-            { closeButton: true },
           );
+          throw error;
         }
-        return { requiresRestart: appDirChanged };
-      } catch (error) {
-        console.error("[useSettings] Failed to save settings", error);
-        toast.error(
-          t("notifications.settingsSaveFailed", {
-            defaultValue: "保存设置失败: {{error}}",
-            error: (error as Error)?.message ?? String(error),
-          }),
-        );
-        throw error;
-      }
+      });
     },
     [
       appConfigDir,
@@ -425,7 +448,7 @@ export function useSettings(): UseSettingsResult {
       data,
       initialAppConfigDir,
       queryClient,
-      saveMutation,
+      persistPatch,
       settings,
       setRequiresRestart,
       syncClaudePluginIfChanged,

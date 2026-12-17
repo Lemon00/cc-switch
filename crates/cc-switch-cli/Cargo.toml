@@ -9,9 +9,8 @@ name = "cc-switch-cli"
 path = "src/main.rs"
 
 [dependencies]
-# 只依赖后端核心，不碰 Tauri/GTK/WebKit。session-monitor 默认关：
-# CLI 不读客户端会话文件做聚合，代理自身的请求日志不受影响。
-cc-switch-core = { path = "../cc-switch-core", default-features = false }
+# 复用核心会话解析器；只有显式会话命令读取客户端历史。
+cc-switch-core = { path = "../cc-switch-core", default-features = false, features = ["session-monitor"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 serde = "1.0"
 # 守护进程按 proxy_log 开关安装 logger，沿用 cli-proxy.log 的输出与轮换。

@@ -13,7 +13,8 @@ import { Notice } from "@/components/ui/notice";
 import { authApi, providersApi, settingsApi } from "@/lib/api";
 import type { AppId } from "@/lib/api/types";
 import { resolveManagedAccountId } from "@/lib/authBinding";
-import { isMac } from "@/lib/platform";
+import { isLinux, isWindows } from "@/lib/platform";
+import { refreshManagedAuthCaches } from "@/lib/query/authCache";
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import type { Provider } from "@/types";
@@ -212,27 +213,54 @@ export function OpenTerminalDialog({
   const queryClient = useQueryClient();
   // Antigravity 官方卡绑了账号：打开前会把 agy 的全局登录切过去，先说清楚
   const boundAgyAccount =
-    appId === "agy" && provider && provider.category === "official" && isMac()
-      ? resolveManagedAccountId(provider.meta, "agy_oauth")
+    appId === "agy" &&
+    provider &&
+    (provider.category === "official" ||
+      provider.meta?.partnerPromotionKey === "google-official") &&
+    (isWindows() || isLinux())
+      ? resolveManagedAccountId(provider.meta, "agy_oauth")?.trim() || null
       : null;
-  const { data: agyStatus } = useQuery({
+  const {
+    data: agyStatus,
+    isFetching: checkingLogin,
+    isError: loginFailed,
+    refetch: checkLogin,
+  } = useQuery({
     queryKey: ["managed-auth-status", "agy_oauth"],
     queryFn: () => authApi.authGetStatus("agy_oauth"),
     enabled: boundAgyAccount !== null,
+    refetchOnMount: "always",
+    retry: false,
   });
   const agyWillSwitch =
     boundAgyAccount !== null &&
     agyStatus !== undefined &&
-    agyStatus.default_account_id !== boundAgyAccount;
-  const { data: agyRunning } = useQuery({
+    (agyStatus.default_account_id !== boundAgyAccount ||
+      agyStatus.switch_incomplete === true);
+  const {
+    data: agyRunning,
+    isFetching: checkingProcess,
+    isError: processFailed,
+    refetch: checkProcess,
+  } = useQuery({
     queryKey: ["agy-running", provider?.id],
     queryFn: () => authApi.agyAccountIsRunning(),
-    enabled: agyWillSwitch,
+    enabled: agyWillSwitch && !checkingLogin && !loginFailed,
+    retry: false,
     staleTime: 0,
   });
-  const agyTargetLogin = agyStatus?.accounts.find(
+  const agyTarget = agyStatus?.accounts.find(
     (account) => account.id === boundAgyAccount,
-  )?.login;
+  );
+  const checkFailed =
+    boundAgyAccount !== null &&
+    (loginFailed || (agyWillSwitch && processFailed));
+  const blocked =
+    boundAgyAccount !== null &&
+    (checkingLogin ||
+      checkFailed ||
+      !agyTarget ||
+      (agyWillSwitch && (checkingProcess || agyRunning !== false)));
   useEffect(() => {
     if (!provider) return;
     const stored = readRecent();
@@ -259,7 +287,7 @@ export function OpenTerminalDialog({
     writeRecent(next);
   };
   const handleOpen = async () => {
-    if (!provider || !dir || opening) return;
+    if (!provider || !dir || opening || blocked) return;
     setOpening(true);
     const args = extraArgs.trim();
     try {
@@ -267,6 +295,9 @@ export function OpenTerminalDialog({
         cwd: dir,
         skipPermissions,
         ...(args ? { extraArgs: args } : {}),
+        ...(boundAgyAccount
+          ? { agyAccountId: boundAgyAccount, confirmAgySwitch: agyWillSwitch }
+          : {}),
       });
       writeRecent(
         [dir, ...recent.filter((item) => item !== dir)].slice(0, MAX_RECENT),
@@ -274,11 +305,6 @@ export function OpenTerminalDialog({
       writeSkipPermissions(appId, skipPermissions);
       writeExtraArgs(appId, args);
       toast.success(t("provider.terminalOpened"));
-      if (agyWillSwitch) {
-        void queryClient.invalidateQueries({
-          queryKey: ["managed-auth-status", "agy_oauth"],
-        });
-      }
       onClose();
     } catch (error) {
       console.error("[OpenTerminalDialog] Failed to open terminal", error);
@@ -287,6 +313,10 @@ export function OpenTerminalDialog({
         t("provider.terminalOpenFailed") + (message ? `: ${message}` : ""),
       );
       setOpening(false);
+    } finally {
+      // The native account can change before the terminal process fails to start.
+      if (boundAgyAccount)
+        void refreshManagedAuthCaches(queryClient, "agy_oauth");
     }
   };
   const otherRecent = recent.filter((item) => item !== dir);
@@ -322,7 +352,23 @@ export function OpenTerminalDialog({
             </Notice>
           )}
 
-          {agyWillSwitch && (
+          {checkFailed && (
+            <Notice
+              tone="warning"
+              title={t("provider.openTerminalDialog.agyCheckFailed")}
+            >
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() =>
+                  void (loginFailed ? checkLogin() : checkProcess())
+                }
+              >
+                {t("common.retry")}
+              </Button>
+            </Notice>
+          )}
+          {agyWillSwitch && !checkFailed && !checkingLogin && (
             <Notice
               tone={agyRunning ? "warning" : "neutral"}
               title={t("provider.openTerminalDialog.agySwitchTitle", {
@@ -333,7 +379,7 @@ export function OpenTerminalDialog({
                 defaultValue:
                   "打开前把 agy 的登录切换到 {{account}}，之后新开的 agy 都用这个号。",
                 account:
-                  agyTargetLogin ??
+                  agyTarget?.login ??
                   t("provider.form.agy.accountMissing", {
                     defaultValue: "不在这台电脑上的账号",
                   }),
@@ -342,7 +388,7 @@ export function OpenTerminalDialog({
                 " " +
                   t("provider.openTerminalDialog.agySwitchRunning", {
                     defaultValue:
-                      "检测到 agy 正在运行：已打开的 agy 仍用原账号，还可能把原账号写回去，最好先退出它们。",
+                      "检测到 agy 正在运行。请先退出所有 agy 进程再切换账号，避免旧会话写回登录。",
                   })}
             </Notice>
           )}
@@ -474,7 +520,7 @@ export function OpenTerminalDialog({
           </Button>
           <Button
             type="button"
-            disabled={!dir || opening}
+            disabled={!dir || opening || blocked}
             onClick={() => void handleOpen()}
           >
             {opening && <Loader2 className="h-3.5 w-3.5 animate-spin" />}

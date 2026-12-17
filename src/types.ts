@@ -143,6 +143,7 @@ export type CodexChatReasoningOutputFormat =
 export interface CodexChatReasoning {
   supportsThinking?: boolean;
   supportsEffort?: boolean;
+  // Remember the selected dialect while supportsThinking is explicitly false.
   thinkingParam?: CodexChatThinkingParam;
   effortParam?: CodexChatEffortParam;
   effortValueMode?: CodexChatEffortValueMode;
@@ -276,6 +277,7 @@ export interface CodexCatalogModel {
   // reasoningLevels; when omitted the backend keeps the template default if it
   // is still in the list, otherwise the highest declared level.
   defaultReasoningLevel?: string;
+  toolMode?: "direct" | "code_mode_only";
 }
 // Claude 认证字段类型
 export type ClaudeApiKeyField = "ANTHROPIC_AUTH_TOKEN" | "ANTHROPIC_API_KEY";

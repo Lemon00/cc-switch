@@ -41,6 +41,7 @@ export interface ProxyTakeoverStatus {
   claude: boolean;
   codex: boolean;
   dsh: boolean;
+  agy?: boolean;
   opencode: boolean;
 }
 /** Applied under the backend switch lock, not inferred from a possibly stale UI mode. */
@@ -74,6 +75,7 @@ export interface ProxyStackMember {
   route: boolean;
   /** 账号自身提供的模型数；多个账号可能贡献同一个公共模型。 */
   memberModels: number;
+  unpublishedReason?: "cannotRoute" | "wireProtocol" | "noModels";
 }
 /**
  * Codex Stack 模型客户端看不到或看不全：`routeOwnsCatalog` 路由供应商使用自己的模型目录文件，

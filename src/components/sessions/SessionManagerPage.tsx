@@ -48,6 +48,7 @@ import {
   ChevronDown,
   History,
   LayoutGrid,
+  Loader2,
   MoreHorizontal,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -78,6 +79,10 @@ type AppFilter = SessionAppId | "all";
 type ArchiveFilter = "all" | "archived" | "unarchived";
 type GroupMode = "time" | "project";
 type DeleteSource = "row" | "reader" | "bar";
+// 没有会话的应用（或明确传 "all"）落到「全部应用」
+const toAppFilter = (appId: string): AppFilter =>
+  isSessionAppId(appId) ? appId : "all";
+
 const readGroupMode = (): GroupMode => {
   try {
     const stored = window.localStorage.getItem(GROUP_MODE_STORAGE_KEY);
@@ -136,6 +141,7 @@ const LIST_ROW_HEIGHT = { time: 28, project: 36, session: 56 } as const;
 const linkButton =
   "h-[22px] rounded-[4px] px-0.5 text-caption text-fg-1 underline decoration-border-strong underline-offset-[3px] hover:decoration-fg-2";
 interface SessionManagerPageProps {
+  /** 初始的应用筛选：侧栏进来是 "all"，应用页 ⋯ 进来是那个应用 */
   appId: string;
   /** 打开设置里的「首选终端」 */
   onOpenTerminalSettings?: () => void;
@@ -147,8 +153,8 @@ export function SessionManagerPage({
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const { data: settings } = useSettingsQuery();
-  const [appFilter, setAppFilter] = useState<AppFilter>(
-    isSessionAppId(appId) ? appId : "claude",
+  const [appFilter, setAppFilter] = useState<AppFilter>(() =>
+    toAppFilter(appId),
   );
   const [query, setQuery] = useState("");
   const [archiveFilter, setArchiveFilter] = useState<ArchiveFilter>("all");
@@ -168,7 +174,7 @@ export function SessionManagerPage({
   const [whereOpen, setWhereOpen] = useState(false);
   const searchRef = useRef<HTMLInputElement | null>(null);
   useEffect(() => {
-    setAppFilter(isSessionAppId(appId) ? appId : "claude");
+    setAppFilter(toAppFilter(appId));
   }, [appId]);
   useEffect(() => {
     try {
@@ -607,7 +613,22 @@ export function SessionManagerPage({
   const noSessionsLabel = t("sessionManager.noSessionsCount", {
     defaultValue: "无会话",
   });
+  const loadingSessionsLabel = t("sessionManager.loadingSessions", {
+    defaultValue: "加载会话中...",
+  });
+  // 首次加载时还不知道各应用有几条会话，计数位先转圈，别显示「0 / 无会话」
+  const countSpinner = (
+    <>
+      <Loader2
+        aria-hidden="true"
+        className="h-3 w-3 animate-spin motion-reduce:animate-none"
+        strokeWidth={2}
+      />
+      <span className="sr-only">{loadingSessionsLabel}</span>
+    </>
+  );
   const sourceCountLabel = (id: string, count: number) => {
+    if (isLoading) return countSpinner;
     const partial = [...failedProviders, ...pendingProviders].some(
       (p) => id === "all" || p === id,
     );
@@ -1117,13 +1138,15 @@ export function SessionManagerPage({
                     <AppMenuItem
                       key={app}
                       pressed={appFilter === app}
-                      dimmed={count === 0}
+                      dimmed={!isLoading && count === 0}
                       icon={
                         <AppGlyph
                           app={app}
                           size={16}
                           badgeClassName="bg-popover"
-                          className={count === 0 ? "opacity-60" : undefined}
+                          className={
+                            !isLoading && count === 0 ? "opacity-60" : undefined
+                          }
                         />
                       }
                       label={APP_DISPLAY_NAME[app]}
@@ -1296,10 +1319,16 @@ export function SessionManagerPage({
             </p>
           )}
           {isLoading ? (
-            <div className="flex flex-1 items-center justify-center text-body text-fg-2">
-              {t("sessionManager.loadingSessions", {
-                defaultValue: "加载会话中...",
-              })}
+            <div
+              role="status"
+              className="flex flex-1 items-center justify-center gap-2 text-body text-fg-2"
+            >
+              <Loader2
+                aria-hidden="true"
+                className="h-4 w-4 animate-spin motion-reduce:animate-none"
+                strokeWidth={2}
+              />
+              {loadingSessionsLabel}
             </div>
           ) : isError && matches.length === 0 ? (
             <div role="alert" className="mx-6 mt-3">
@@ -1427,7 +1456,7 @@ function AppMenuItem({
   dimmed?: boolean;
   icon: React.ReactNode;
   label: string;
-  count: string;
+  count: React.ReactNode;
   onSelect: () => void;
 }) {
   return (

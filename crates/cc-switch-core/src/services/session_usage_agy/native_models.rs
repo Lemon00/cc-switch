@@ -278,38 +278,40 @@ pub(super) struct RecoveredStep {
     pub generation: Generation,
 }
 
-/// Read only completed steps that were never exported. Preserve the step's own
-/// counters; generation-level counters can aggregate multiple planner steps.
+#[derive(Default)]
+pub(super) struct NativeUsage {
+    pub recovered: Vec<RecoveredStep>,
+    pub foreign: HashSet<u64>,
+}
+
 pub(super) fn missing_usage(
     path: &Path,
     session: &str,
-    exported: &HashSet<u64>,
-) -> Result<Vec<RecoveredStep>, String> {
+    counted: &HashSet<u64>,
+) -> Result<NativeUsage, String> {
     let mut conn = crate::session_manager::providers::agy::open_db(path)
         .ok_or("cannot open native conversation database")?;
-    read_missing_usage(&mut conn, session, exported).map_err(|error| error.to_string())
+    read_missing_usage(&mut conn, session, counted).map_err(|error| error.to_string())
 }
 
 fn read_missing_usage(
     conn: &mut Connection,
     session: &str,
-    exported: &HashSet<u64>,
-) -> rusqlite::Result<Vec<RecoveredStep>> {
+    counted: &HashSet<u64>,
+) -> rusqlite::Result<NativeUsage> {
     let tx = conn.transaction()?;
     // A build without these tables/columns has nothing to recover; deferring would
     // re-read the whole transcript on every sync.
     let mut query =
         match tx.prepare("SELECT idx, metadata FROM steps WHERE step_type=15 AND status=3") {
-            Err(error) if is_schema_gap(&error) => return Ok(Vec::new()),
+            Err(error) if is_schema_gap(&error) => return Ok(NativeUsage::default()),
             query => query?,
         };
     let mut rows = query.query([])?;
-    let mut recovered = Vec::new();
+    let mut result = NativeUsage::default();
+    let current = uuid::Uuid::parse_str(session).ok();
     while let Some(row) = rows.next()? {
         let index: u64 = row.get(0)?;
-        if exported.contains(&index) {
-            continue;
-        }
         let metadata: Option<Vec<u8>> = row.get(1)?;
         let Some(metadata) = metadata
             .as_deref()
@@ -317,6 +319,16 @@ fn read_missing_usage(
         else {
             continue;
         };
+        if metadata.generation.as_ref()
+            .and_then(|reference| uuid::Uuid::parse_str(&reference.source_session).ok())
+            .is_some_and(|origin| Some(origin) != current)
+        {
+            result.foreign.insert(index);
+            continue;
+        }
+        if counted.contains(&index) {
+            continue;
+        }
         let Some(timestamp_ms) = metadata
             .created
             .and_then(|created| created.millis())
@@ -341,13 +353,7 @@ fn read_missing_usage(
         if tokens == [0; 4] {
             continue;
         }
-        // A fork can replay a step whose usage belongs to the original session.
         let generation = if let Some(reference) = metadata.generation {
-            if let Ok(origin) = uuid::Uuid::parse_str(&reference.source_session) {
-                if uuid::Uuid::parse_str(session).ok() != Some(origin) {
-                    continue;
-                }
-            }
             match tx.prepare_cached("SELECT data FROM gen_metadata WHERE idx=?1") {
                 Err(error) if is_schema_gap(&error) => Generation::default(),
                 statement => statement?
@@ -361,14 +367,14 @@ fn read_missing_usage(
         } else {
             Generation::default()
         };
-        recovered.push(RecoveredStep {
+        result.recovered.push(RecoveredStep {
             index,
             timestamp_ms,
             tokens,
             generation,
         });
     }
-    Ok(recovered)
+    Ok(result)
 }
 
 /// Prepare errors arrive as `SqliteFailure` or `SqlInputError` depending on the SQLite build.

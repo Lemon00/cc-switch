@@ -130,13 +130,21 @@ impl<'a> UsageLogger<'a> {
         Self { db }
     }
 
-    /// 记录成功的请求
     pub fn log_request(&self, log: &RequestLog) -> Result<(), AppError> {
+        self.store_request(log).map(|_| ())
+    }
+
+    /// 返回实际落库的主键，让 trace 和错误详情绑定到冲突处理后的那一行。
+    fn store_request(&self, log: &RequestLog) -> Result<Option<String>, AppError> {
+        use crate::database::usage::{
+            archived_session_request_exists, native_failure_id, remember_session_request,
+        };
         // CLI 用量开关关时：直接跳过写库，转发本身不受影响。
         if !cli_usage_recording_enabled() {
-            return Ok(());
+            return Ok(None);
         }
-        let conn = crate::database::lock_conn!(self.db.conn);
+        let mut guard = crate::database::lock_conn!(self.db.conn);
+        let conn = guard.transaction()?;
 
         let (input_cost, output_cost, cache_read_cost, cache_creation_cost, total_cost) =
             if let Some(cost) = &log.cost {
@@ -165,30 +173,58 @@ impl<'a> UsageLogger<'a> {
                 INPUT_TOKEN_SEMANTICS_FRESH
             };
         let semantic = UsageSemantic::from_log(log, input_token_semantics);
-        let existing = Self::load_existing_semantic(&conn, &log.request_id)?;
+        let native_source = match log.app_type.as_str() {
+            "agy" if log.request_id.starts_with("agy:") => Some("agy_session"),
+            "dsh" if log.request_id.starts_with("dsh:") => Some("dsh_session"),
+            _ => None,
+        };
+        let native_failure = native_source.is_some() && !(200..300).contains(&log.status_code);
+        let primary = if native_failure {
+            native_failure_id(&log.request_id)
+        } else {
+            log.request_id.clone()
+        };
+        let existing = Self::load_existing_semantic(&conn, &primary)?;
+        if let Some(source) = native_source {
+            if existing.is_none() && archived_session_request_exists(&conn, source, &primary)? {
+                return Ok(None);
+            }
+            // 原生失败记录可能先到。只替换同一步的失败，不覆盖已经成功的重试。
+            if native_failure && conn.execute(
+                "DELETE FROM proxy_request_logs WHERE request_id=?1 AND data_source=?2
+                 AND status_code NOT BETWEEN 200 AND 299",
+                rusqlite::params![log.request_id, source],
+            )? > 0 {
+                conn.execute(
+                    "DELETE FROM session_usage_dedup WHERE data_source=?1 AND request_id=?2",
+                    rusqlite::params![source, log.request_id],
+                )?;
+            }
+            remember_session_request(&conn, source, &primary)?;
+        }
 
         let (request_id, replace_session_log, collision) = match existing {
-            None => (log.request_id.clone(), false, false),
+            None => (primary, false, false),
             Some((data_source, _existing_semantic))
-                if data_source.as_deref() == Some("session_log") =>
+                if data_source.as_deref() == Some("session_log") || native_source.is_some_and(|s| data_source.as_deref() == Some(s)) =>
             {
-                (log.request_id.clone(), true, false)
+                (primary, true, false)
             }
             Some((data_source, existing_semantic))
                 if data_source.as_deref().unwrap_or("proxy") == "proxy"
                     && existing_semantic == semantic =>
             {
-                return Ok(());
+                return Ok(Some(primary));
             }
             Some(_) => {
-                let fallback = format!("{}:collision:{}", log.request_id, semantic.sha256());
+                let fallback = format!("{primary}:collision:{}", semantic.sha256());
                 if let Some((data_source, existing_semantic)) =
                     Self::load_existing_semantic(&conn, &fallback)?
                 {
                     if data_source.as_deref().unwrap_or("proxy") == "proxy"
                         && existing_semantic == semantic
                     {
-                        return Ok(());
+                        return Ok(Some(fallback));
                     }
                     return Err(AppError::Database(format!(
                         "usage collision fallback 主键发生 SHA-256 冲突: {fallback}"
@@ -250,6 +286,7 @@ impl<'a> UsageLogger<'a> {
             )
             .map_err(|e| AppError::Database(format!("记录请求日志失败: {e}")))?;
 
+        conn.commit()?;
         if affected_rows > 0 {
             if collision {
                 log::warn!(
@@ -260,7 +297,7 @@ impl<'a> UsageLogger<'a> {
             crate::usage_events::notify_log_recorded();
         }
 
-        Ok(())
+        Ok(Some(request_id))
     }
 
     fn load_existing_semantic(
@@ -420,11 +457,6 @@ impl<'a> UsageLogger<'a> {
         }
     }
 
-    /// 获取计费模式来源（按请求模型 / 按返回模型），只读应用级全局配置
-    pub async fn resolve_pricing_model_source(&self, app_type: &str) -> String {
-        self.resolve_pricing_model_source_sync(app_type)
-    }
-
     /// 计算并记录请求
     #[allow(clippy::too_many_arguments)]
     pub fn log_with_calculation(
@@ -435,6 +467,7 @@ impl<'a> UsageLogger<'a> {
         model: String,
         request_model: String,
         pricing_model: String,
+        fast: bool,
         usage: TokenUsage,
         latency_ms: u64,
         first_token_ms: Option<u64>,
@@ -442,8 +475,16 @@ impl<'a> UsageLogger<'a> {
         session_id: Option<String>,
         provider_type: Option<String>,
         is_streaming: bool,
-    ) -> Result<(), AppError> {
-        let pricing = self.get_model_pricing(&pricing_model)?;
+    ) -> Result<Option<String>, AppError> {
+        let mut pricing = self.get_model_pricing(&pricing_model)?;
+        if let Some(price) = pricing.as_mut() {
+            super::codex_pricing::adjust_context(
+                price,
+                &app_type,
+                &pricing_model,
+                usage.input_tokens,
+            );
+        }
 
         let has_usage = usage.input_tokens > 0
             || usage.output_tokens > 0
@@ -454,11 +495,12 @@ impl<'a> UsageLogger<'a> {
             log::warn!("[USG-002] 模型定价未找到，成本将记录为 0: {pricing_model}");
         }
 
+        let multiplier = super::codex_pricing::proxy_multiplier(&app_type, &pricing_model, fast, Decimal::ONE);
         let cost = CostCalculator::try_calculate_for_app(
             &app_type,
             &usage,
             pricing.as_ref(),
-            Decimal::ONE,
+            multiplier,
         );
 
         let log = RequestLog {
@@ -477,10 +519,10 @@ impl<'a> UsageLogger<'a> {
             session_id,
             provider_type,
             is_streaming,
-            cost_multiplier: "1".to_string(),
+            cost_multiplier: multiplier.to_string(),
         };
 
-        self.log_request(&log)
+        self.store_request(&log)
     }
 }
 
@@ -577,6 +619,7 @@ mod tests {
             "test-model".to_string(),
             "req-model".to_string(),
             "test-model".to_string(),
+            false,
             usage,
             100,
             None,

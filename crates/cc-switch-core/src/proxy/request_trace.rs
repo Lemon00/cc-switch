@@ -14,6 +14,7 @@ pub struct RequestTrace {
     next: AtomicU32,
     terminal: Mutex<Option<(String, u16, String)>>,
     secrets: Mutex<Vec<String>>,
+    usage_identity: Mutex<Option<String>>,
     routing: Mutex<Option<super::routing_decision::RoutingDecision>>,
     binding: Mutex<Option<super::routing_decision::Binding>>,
 }
@@ -81,6 +82,13 @@ impl Drop for AttemptCancellation {
 }
 
 impl RequestTrace {
+    pub fn set_usage_identity(&self, id: Option<String>) {
+        *self.usage_identity.lock().unwrap_or_else(|e| e.into_inner()) = id;
+    }
+    pub fn usage_identity(&self) -> Option<String> {
+        self.usage_identity.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub fn new(db: Arc<Database>, enabled: bool) -> Arc<Self> {
         Arc::new(Self {
             id: uuid::Uuid::new_v4().to_string(),
@@ -89,6 +97,7 @@ impl RequestTrace {
             next: AtomicU32::new(0),
             terminal: Mutex::new(None),
             secrets: Mutex::new(Vec::new()),
+            usage_identity: Mutex::new(None),
             routing: Mutex::new(None),
             binding: Mutex::new(None),
         })

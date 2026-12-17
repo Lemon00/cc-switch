@@ -155,8 +155,8 @@ pub fn import_provider_with_receipt(
         }
     }
 
-    // If enabled=true, set as current provider. Antigravity 没有「启用」，只导入。
-    let activation_error = if !additive && activate && app_type != AppType::Agy {
+    // If enabled=true, set as current provider.
+    let activation_error = if !additive && activate {
         match ProviderService::switch(state, app_type.clone(), &provider_id) {
             Ok(result) => {
                 warnings.extend(result.warnings);
@@ -224,7 +224,7 @@ impl ApiFormat {
         use ApiFormat::*;
         match (app_type, self) {
             (AppType::Claude, Anthropic) => Some("anthropic"),
-            (AppType::Claude | AppType::Codex, OpenAiChat) => Some("openai_chat"),
+            (AppType::Claude | AppType::Codex | AppType::Agy, OpenAiChat) => Some("openai_chat"),
             (AppType::Claude | AppType::Codex, OpenAiResponses) => Some("openai_responses"),
             (AppType::Claude | AppType::Codex | AppType::Agy, GeminiNative) => {
                 Some("gemini_native")
@@ -336,13 +336,20 @@ pub(crate) fn build_provider_from_request(
         }
 
         AppType::Agy => {
-            let mut settings = build_agy_base_settings(request);
-            settings["env"]
-                .as_object_mut()
-                .unwrap()
-                .remove("GEMINI_MODEL");
-            if let Some(model) = &request.model {
-                settings["config"] = json!({"model": {"name": model}});
+            let mut settings = json!({ "env": {
+                "GEMINI_API_KEY": request.api_key,
+                "GOOGLE_GEMINI_BASE_URL": get_primary_endpoint(request),
+            }});
+            let config = decode_link_config(request)?;
+            let mut gateway = agy_model_table(
+                config.as_ref().and_then(|value| value.get("gateway")),
+                request.model.as_deref(),
+            )?;
+            if api_format == Some(ApiFormat::OpenAiChat) {
+                gateway.insert("wireProtocol".into(), json!("openai"));
+            }
+            if !gateway.is_empty() {
+                settings["gateway"] = serde_json::Value::Object(gateway);
             }
             settings
         }
@@ -546,7 +553,7 @@ fn build_claude_settings(request: &DeepLinkImportRequest) -> serde_json::Value {
     // Now overwrite / fill in the standard fields from URL params. URL params
     // are authoritative because they're what the deeplink builder put on the
     // wire — for Claude these are: ANTHROPIC_AUTH_TOKEN, ANTHROPIC_BASE_URL,
-    // ANTHROPIC_MODEL, and the haiku/sonnet/opus model aliases.
+    // ANTHROPIC_MODEL, and the haiku/sonnet/opus/fable model aliases.
     env.insert(
         "ANTHROPIC_AUTH_TOKEN".to_string(),
         json!(request.api_key.clone().unwrap_or_default()),
@@ -578,6 +585,12 @@ fn build_claude_settings(request: &DeepLinkImportRequest) -> serde_json::Value {
         env.insert(
             "ANTHROPIC_DEFAULT_OPUS_MODEL".to_string(),
             json!(opus_model),
+        );
+    }
+    if let Some(fable_model) = &request.fable_model {
+        env.insert(
+            "ANTHROPIC_DEFAULT_FABLE_MODEL".to_string(),
+            json!(fable_model),
         );
     }
 
@@ -905,6 +918,12 @@ fn merge_claude_config(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
     }
+    if request.fable_model.is_none() {
+        request.fable_model = env
+            .get("ANTHROPIC_DEFAULT_FABLE_MODEL")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+    }
 
     Ok(())
 }
@@ -971,7 +990,59 @@ fn merge_codex_config(
     Ok(())
 }
 
-/// Import only credentials, endpoint and model; arbitrary native settings are not applied.
+fn agy_model_table(
+    gateway: Option<&serde_json::Value>,
+    requested: Option<&str>,
+) -> Result<serde_json::Map<String, serde_json::Value>, AppError> {
+    use serde_json::{Map, Value};
+    let gateway = gateway.filter(|value| !value.is_null());
+    if gateway.is_some_and(|value| !value.is_object()) {
+        return Err(AppError::InvalidInput("Antigravity config/gateway must be an object".into()));
+    }
+    let field = |name: &str| gateway.and_then(|value| value.get(name));
+    let input = json!({
+        "models": field("models"), "defaultModel": field("defaultModel"),
+        "modelOptions": field("modelOptions"),
+    });
+    crate::services::provider::agy_direct::validate_gateway_options(Some(&input), true)?;
+    let default = requested.map(str::trim).filter(|id| !id.is_empty())
+        .or_else(|| input["defaultModel"].as_str());
+    let listed = input["models"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let mut seen = std::collections::HashSet::new();
+    let models: Vec<_> = default.into_iter().chain(listed).map(str::trim)
+        .filter(|id| !id.is_empty() && seen.insert(*id)).collect();
+    let mut table = Map::new();
+    let Some(first) = models.first() else { return Ok(table) };
+    let mut options = Map::new();
+    for &id in &models {
+        let given = &input["modelOptions"][id];
+        let mut own = Map::new();
+        for key in ["displayName", "maxTokens", "maxOutputTokens", "supportsThinking",
+                    "supportsImages", "effortVariants", "defaultEffort"] {
+            if !given[key].is_null() {
+                own.insert(key.to_string(), given[key].clone());
+            }
+        }
+        if let Some(Value::Object(known)) = cc_switch_core::live::project::agy::gemini_4_model_options(id) {
+            let custom_limits = own.contains_key("maxTokens") || own.contains_key("maxOutputTokens");
+            for (key, value) in known {
+                if !custom_limits || !matches!(key.as_str(), "maxTokens" | "maxOutputTokens") {
+                    own.entry(key).or_insert(value);
+                }
+            }
+        }
+        if !own.is_empty() {
+            options.insert(id.to_string(), Value::Object(own));
+        }
+    }
+    table.insert("defaultModel".into(), json!(first));
+    table.insert("models".into(), json!(models));
+    if !options.is_empty() {
+        table.insert("modelOptions".into(), Value::Object(options));
+    }
+    Ok(table)
+}
+
 fn merge_agy_config(
     request: &mut DeepLinkImportRequest,
     config: &serde_json::Value,
@@ -982,7 +1053,10 @@ fn merge_agy_config(
             "Antigravity config/env must be an object".into(),
         ));
     }
-    // Match the regular editor: URL model > config.model.name > GEMINI_MODEL.
+    let table = agy_model_table(config.get("gateway"), request.model.as_deref())?;
+    if let Some(model) = table.get("defaultModel").and_then(serde_json::Value::as_str) {
+        request.model = Some(model.to_owned());
+    }
     if request.model.is_none() {
         request.model = config
             .pointer("/config/model/name")
@@ -1088,21 +1162,6 @@ mod tests {
     }
 }
 
-fn build_agy_base_settings(request: &DeepLinkImportRequest) -> serde_json::Value {
-    let mut env = serde_json::Map::new();
-    env.insert("GEMINI_API_KEY".to_string(), json!(request.api_key));
-    env.insert(
-        "GOOGLE_GEMINI_BASE_URL".to_string(),
-        json!(get_primary_endpoint(request)),
-    );
-
-    // Add model if provided
-    if let Some(model) = &request.model {
-        env.insert("GEMINI_MODEL".to_string(), json!(model));
-    }
-
-    json!({ "env": env })
-}
 fn merge_agy_env_config(
     request: &mut DeepLinkImportRequest,
     config: &serde_json::Value,

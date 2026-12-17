@@ -593,18 +593,20 @@ describe("Codex [agents] sub-agent concurrency limit", () => {
     "[mcp_servers.fs]",
     'command = "fs"',
   ].join("\n");
-  it("writes max_threads into a new [agents] table and removes it when cleared", () => {
+  it("writes max_concurrent_threads_per_session into a new [agents] table and removes it when cleared", () => {
     const updated = setCodexAgentsMaxThreads(base, 8);
-    expect((parseToml(updated) as any).agents).toEqual({ max_threads: 8 });
+    expect((parseToml(updated) as any).agents).toEqual({
+      max_concurrent_threads_per_session: 8,
+    });
     expect(extractCodexAgentsMaxThreads(updated)).toBe(8);
     const cleared = setCodexAgentsMaxThreads(updated, undefined);
     expect(cleared.trim()).toBe(base);
     expect(extractCodexAgentsMaxThreads(cleared)).toBeUndefined();
   });
-  it("keeps the canonical name in place and the other [agents] keys", () => {
+  it("migrates legacy max_threads to max_concurrent_threads_per_session and keeps the other [agents] keys", () => {
     const input = [
       "[agents]",
-      "max_concurrent_threads_per_session = 2 # mine",
+      "max_threads = 2 # mine",
       'default_subagent_model = "m"',
     ].join("\n");
     expect(extractCodexAgentsMaxThreads(input)).toBe(2);
@@ -617,13 +619,14 @@ describe("Codex [agents] sub-agent concurrency limit", () => {
       default_subagent_model: "m",
     });
   });
-  it("drops the duplicate spelling so Codex does not reject the config", () => {
+  it("updates max_concurrent_threads_per_session in place and drops duplicate legacy spelling", () => {
     const input =
       "[agents]\nmax_threads = 2\nmax_concurrent_threads_per_session = 3\n";
     const updated = setCodexAgentsMaxThreads(input, 5);
     expect((parseToml(updated) as any).agents).toEqual({
       max_concurrent_threads_per_session: 5,
     });
+    expect(updated).not.toContain("max_threads =");
   });
   it("does not mistake the multi_agent_v2 key for the [agents] one", () => {
     const input = [
@@ -634,7 +637,7 @@ describe("Codex [agents] sub-agent concurrency limit", () => {
     expect(extractCodexAgentsMaxThreads(input)).toBeUndefined();
     expect(extractCodexMultiAgentV2Total(input)).toBe(6);
     const parsed = parseToml(setCodexAgentsMaxThreads(input, 4)) as any;
-    expect(parsed.agents).toEqual({ max_threads: 4 });
+    expect(parsed.agents).toEqual({ max_concurrent_threads_per_session: 4 });
     expect(
       parsed.features.multi_agent_v2.max_concurrent_threads_per_session,
     ).toBe(6);
@@ -648,7 +651,7 @@ describe("Codex [agents] sub-agent concurrency limit", () => {
       "max_concurrent_threads_per_session = 6",
     ].join("\n");
     const parsed = parseToml(setCodexAgentsMaxThreads(input, 8)) as any;
-    expect(parsed.agents).toEqual({ max_threads: 8 });
+    expect(parsed.agents).toEqual({ max_concurrent_threads_per_session: 8 });
     expect(
       parsed.features.multi_agent_v2.max_concurrent_threads_per_session,
     ).toBe(6);
@@ -657,7 +660,9 @@ describe("Codex [agents] sub-agent concurrency limit", () => {
     const input = "[agents] # mine\nmax_threads = 4\n";
     const updated = setCodexAgentsMaxThreads(input, 8);
     expect(updated).toContain("[agents] # mine");
-    expect((parseToml(updated) as any).agents).toEqual({ max_threads: 8 });
+    expect((parseToml(updated) as any).agents).toEqual({
+      max_concurrent_threads_per_session: 8,
+    });
     expect(
       extractCodexAgentsMaxThreads(
         "[agents] # mine\nmax_threads = 7\nbroken = [",

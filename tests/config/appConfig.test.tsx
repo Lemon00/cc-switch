@@ -15,13 +15,13 @@ describe("appConfig provider lifecycle", () => {
     expect(isAdditiveAppId(appId)).toBe(false);
   });
 });
-// Antigravity shares management UI, but has independent configuration and no CCS proxy.
+// Antigravity shares management UI and supports direct, proxy, and stack routing.
 describe("Antigravity capabilities", () => {
-  it("supports skills and MCP with direct provider switching", () => {
+  it("supports skills, MCP, and local proxy with direct provider switching", () => {
     expect(SKILLS_APP_IDS).toContain("agy");
     expect(MCP_APP_IDS).toContain("agy");
     expect(isAdditiveAppId("agy")).toBe(false);
-    expect(isProxyAppId("agy")).toBe(false);
+    expect(isProxyAppId("agy")).toBe(true);
   });
 });
 describe("orderAppIds", () => {

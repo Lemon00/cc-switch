@@ -8,6 +8,7 @@ use crate::live::engine::sha256_hex;
 use serde_json::{json, Map, Value};
 
 use crate::live::project::claude::ClaudeProjection;
+use crate::live::project::agy::AgyProjection;
 
 use super::state::Contract;
 
@@ -111,5 +112,17 @@ mod tests {
             contract_for(first, "http://127.0.0.1:15721").key,
             contract_for(second, "http://127.0.0.1:15721").key
         );
+    }
+}
+
+pub fn agy(projection: &AgyProjection) -> Contract {
+    Contract {
+        version: CONTRACT_VERSION,
+        key: key_of(&json!({
+            "app": "agy",
+            "version": CONTRACT_VERSION,
+            "top": sorted(&projection.top),
+        })),
+        exclusive: Map::new(),
     }
 }

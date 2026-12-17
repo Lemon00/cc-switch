@@ -6,6 +6,7 @@ export interface ParsedDeepLinkConfig {
   type: "claude" | "codex" | "agy";
   env?: Record<string, string>;
   model?: string;
+  models?: { id: string; effort: string }[];
   auth?: Record<string, string>;
   tomlConfig?: string;
 }
@@ -38,7 +39,10 @@ const sanitizeTomlForPreview = (configToml: string): string => {
   return `${stringifyToml(maskStructuredSecrets(parsed) as Record<string, unknown>).trim()}\n`;
 };
 export function parseDeepLinkConfigPreview(
-  request: Pick<DeepLinkImportRequest, "app" | "config" | "configFormat">,
+  request: Pick<
+    DeepLinkImportRequest,
+    "app" | "config" | "configFormat" | "model"
+  >,
 ): ParsedDeepLinkConfig | null {
   if (!request.config) return null;
   try {
@@ -69,9 +73,41 @@ export function parseDeepLinkConfigPreview(
             };
           }
         | undefined;
-      const model = config?.model?.name ?? values.GEMINI_MODEL;
+      const gateway = parsed.gateway as
+        | {
+            models?: unknown[];
+            defaultModel?: string;
+            modelOptions?: Record<
+              string,
+              { effortVariants?: string[]; defaultEffort?: string }
+            >;
+          }
+        | undefined;
+      const listed = Array.isArray(gateway?.models)
+        ? gateway.models
+            .filter((id): id is string => typeof id === "string")
+            .map((id) => id.trim())
+            .filter(Boolean)
+        : [];
+      const primary =
+        request.model?.trim() || gateway?.defaultModel?.trim() || listed[0];
+      const model = primary ?? config?.model?.name ?? values.GEMINI_MODEL;
+      const models =
+        primary && gateway
+          ? [...new Set([primary, ...listed])].map((id) => {
+              const options = gateway.modelOptions?.[id];
+              const effort =
+                options?.effortVariants
+                  ?.map((level) =>
+                    level === options.defaultEffort ? `${level}*` : level,
+                  )
+                  .join(" / ") ?? "";
+              return { id, effort };
+            })
+          : undefined;
       return {
         type: "agy",
+        models,
         env: Object.fromEntries(
           ["GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GEMINI_BASE_URL"]
             .filter((key) => typeof values[key] === "string")

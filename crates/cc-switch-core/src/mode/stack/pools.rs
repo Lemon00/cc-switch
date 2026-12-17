@@ -159,16 +159,27 @@ pub fn group_codex_catalog(catalog: &mut Value, members: &[Member]) {
     *rows = published;
 }
 
+fn normalized_tool_mode(value: &Value) -> &str {
+    match value.as_str() {
+        Some("") | None => "direct",
+        Some(mode) => mode,
+    }
+}
+
 fn intersect_capabilities(row: &mut Value, other: &Value) {
     // A group can span native Responses and converted Chat/Anthropic. Use
     // ordinary function tools when the members disagree on the tool protocol.
-    if ["tool_mode", "shell_type", "apply_patch_tool_type"]
-        .iter()
-        .any(|key| row[*key] != other[*key])
+    let tool_mode_mismatch =
+        normalized_tool_mode(&row["tool_mode"]) != normalized_tool_mode(&other["tool_mode"]);
+    if tool_mode_mismatch
+        || ["shell_type", "apply_patch_tool_type"]
+            .iter()
+            .any(|key| row[*key] != other[*key])
     {
         if let Some(object) = row.as_object_mut() {
             for key in [
                 "tool_mode",
+                "cc_switch_tool_mode",
                 "apply_patch_tool_type",
                 "web_search_tool_type",
                 "tools",
@@ -360,5 +371,41 @@ mod tests {
         assert_eq!(model["use_responses_lite"], false);
         assert_eq!(model["supported_reasoning_levels"], json!([]));
         assert!(model["default_reasoning_level"].is_null());
+    }
+
+    #[test]
+    fn explicit_direct_tool_mode_matches_default_omitted_without_downgrade() {
+        let members = vec![member("a", &["shared"]), member("b", &["shared"])];
+        let mut catalog = json!({"models": [
+            {"slug": "ccs-a/shared", "tool_mode": "direct", "shell_type": "local_shell",
+             "apply_patch_tool_type": "custom", "web_search_tool_type": "native", "tools": ["custom"],
+             "comp_hash": "orig"},
+            {"slug": "ccs-b/shared", "shell_type": "local_shell",
+             "apply_patch_tool_type": "custom", "web_search_tool_type": "native", "tools": ["custom"],
+             "comp_hash": "orig"}
+        ]});
+        group_codex_catalog(&mut catalog, &members);
+        let model = &catalog["models"].as_array().unwrap()[0];
+        assert_eq!(model["shell_type"], "local_shell");
+        assert_eq!(model["apply_patch_tool_type"], "custom");
+        assert_eq!(model["web_search_tool_type"], "native");
+        assert_eq!(model["comp_hash"], "orig");
+    }
+
+    #[test]
+    fn code_mode_only_and_direct_downgrade_and_strip_cc_switch_tool_mode() {
+        let members = vec![member("a", &["shared"]), member("b", &["shared"])];
+        let mut catalog = json!({"models": [
+            {"slug": "ccs-a/shared", "tool_mode": "code_mode_only", "cc_switch_tool_mode": "code_mode_only",
+             "shell_type": "local_shell", "apply_patch_tool_type": "custom"},
+            {"slug": "ccs-b/shared", "tool_mode": "direct", "cc_switch_tool_mode": "direct",
+             "shell_type": "local_shell", "apply_patch_tool_type": "custom"}
+        ]});
+        group_codex_catalog(&mut catalog, &members);
+        let model = &catalog["models"].as_array().unwrap()[0];
+        assert!(model.get("tool_mode").is_none());
+        assert!(model.get("cc_switch_tool_mode").is_none());
+        assert_eq!(model["shell_type"], "shell_command");
+        assert_eq!(model["comp_hash"], "cc-switch");
     }
 }

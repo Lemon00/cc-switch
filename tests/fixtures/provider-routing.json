@@ -52,6 +52,28 @@
       "settingsConfig": {}
     },
     "needsRouting": false,
+    "failover": false
+  },
+  {
+    "name": "agy custom CA requires direct mode",
+    "app": "agy",
+    "provider": {
+      "id": "agy-ca",
+      "name": "AGY CA",
+      "settingsConfig": {"env":{"GEMINI_API_KEY":"fixture"},"gateway":{"caCertPath":"custom.pem"}}
+    },
+    "needsRouting": false,
+    "failover": false
+  },
+  {
+    "name": "agy Google key supports routing without a custom address",
+    "app": "agy",
+    "provider": {
+      "id": "agy-google",
+      "name": "AGY Google",
+      "settingsConfig": {"env":{"GEMINI_API_KEY":"fixture"}}
+    },
+    "needsRouting": false,
     "failover": true
   },
   {

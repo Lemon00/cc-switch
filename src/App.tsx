@@ -768,11 +768,13 @@ function App() {
       return;
     }
     if (page === "usage") setUsageAppFilter("all");
+    if (page === "sessions") setSessionsAppFilter("all");
     openPage(page);
   };
   const openSettingsRef = useRef(openSettings);
   openSettingsRef.current = openSettings;
   const [usageAppFilter, setUsageAppFilter] = useState<AppTypeFilter>("all");
+  const [sessionsAppFilter, setSessionsAppFilter] = useState<string>("all");
   const exitSettingsRef = useRef(exitSettings);
   exitSettingsRef.current = exitSettings;
   const leaveToSkills = () => {
@@ -1115,7 +1117,12 @@ function App() {
         <DropdownMenuItem onSelect={() => setDiagnosticsApp(activeApp)}>
           {t("reliability.diagnostics", { defaultValue: "配置诊断与预览" })}
         </DropdownMenuItem>
-        <DropdownMenuItem onSelect={() => openPage("sessions")}>
+        <DropdownMenuItem
+          onSelect={() => {
+            setSessionsAppFilter(sharedFeatureApp);
+            openPage("sessions");
+          }}
+        >
           {t("appPage.viewSessions")}
         </DropdownMenuItem>
         {activeUsageApp && (
@@ -1430,8 +1437,7 @@ function App() {
         // 页头（含 ⋯ 菜单）由会话页自己画：菜单里的操作都在页面状态里
         return (
           <SessionManagerPage
-            key={sharedFeatureApp}
-            appId={sharedFeatureApp}
+            appId={sessionsAppFilter}
             onOpenTerminalSettings={() => openSettings("general")}
           />
         );

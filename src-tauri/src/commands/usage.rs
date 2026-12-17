@@ -365,6 +365,7 @@ pub async fn rebuild_codex_usage(
 ) -> Result<crate::services::session_usage::SessionSyncResult, AppError> {
     let db = state.db.clone();
     run_session_usage_work(move || {
+        let _guard = crate::services::session_usage::lock_session_files()?;
         db.backup_database_file()?;
         db.reset_codex_usage()?;
         let result = crate::services::session_usage_codex::sync_codex_usage(&db);

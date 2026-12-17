@@ -261,15 +261,73 @@ impl CodexCatalogToolProfile {
     }
 }
 
-/// Reserved built-in provider IDs from OpenAI Codex's config/model-provider
-/// catalog. Keep in sync with Codex `RESERVED_MODEL_PROVIDER_IDS` (0.149:
-/// exactly these five; 0.148 is the same minus `amazon-bedrock-runtime`).
+pub const LEGACY_CC_SWITCH_CODEX_MODEL_PROVIDER_ID: &str = "ccswitch";
+// If a Codex preset ever used a temporary routing key, keep that old key here
+// so local history can be bucketed under the current custom provider id.
+pub const CC_SWITCH_LEGACY_CODEX_MODEL_PROVIDER_IDS: &[&str] = &[
+    LEGACY_CC_SWITCH_CODEX_MODEL_PROVIDER_ID,
+    "aicodemirror",
+    "aicoding",
+    "aigocode",
+    "aihubmix",
+    "ark_agentplan",
+    "bailian",
+    "bailing",
+    "byteplus",
+    "claudecn",
+    "compshare",
+    "compshare_coding",
+    "crazyrouter",
+    "ctok",
+    "cubence",
+    "deepseek",
+    "dmxapi",
+    "doubaoseed",
+    "eflowcode",
+    "etok",
+    "kimi",
+    "lemondata",
+    "longcat",
+    "micu",
+    "minimax",
+    "minimax_en",
+    "modelscope",
+    "novita",
+    "nvidia",
+    "openrouter",
+    "packycode",
+    "patewayai",
+    "pipellm",
+    "qianfan_coding",
+    "relaxycode",
+    "rightcode",
+    "runapi",
+    "shengsuanyun",
+    "siliconflow",
+    "siliconflow_en",
+    "sssaicode",
+    "stepfun",
+    "stepfun_en",
+    "therouter",
+    "xiaomi_mimo",
+    "xiaomi_mimo_token_plan",
+    "zhipu_glm",
+    "zhipu_glm_en",
+];
+
+pub fn is_known_cc_switch_legacy_codex_model_provider_id(provider_id: &str) -> bool {
+    CC_SWITCH_LEGACY_CODEX_MODEL_PROVIDER_IDS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(provider_id))
+}
+
 /// `oss` / `ollama-chat` are NOT reserved on 0.148/0.149 — both load as
 /// ordinary custom tables — so listing them here would strand their bearer
 /// token in the ignored top level. Mirror: providerConfigUtils.ts.
 const CODEX_RESERVED_MODEL_PROVIDER_IDS: &[&str] = &[
     "amazon-bedrock",
     "amazon-bedrock-runtime",
+    "gcp",
     "openai",
     "ollama",
     "lmstudio",
@@ -831,6 +889,92 @@ pub fn sync_codex_managed_oauth_live_auth_after_refresh(
     Ok(true)
 }
 
+const CODEX_UNMANAGED_MCP_SERVERS: &[&str] = &["node_repl", "computer-use"];
+
+/// Codex 自己生成和更新的 MCP 条目（如 `node_repl`、`computer-use`）。
+/// 它们指向 Codex 自带或版本化的运行时路径，Codex 升级或启停功能后会自行更新，
+/// 因此不能由 CC Switch 的数据库快照接管。
+pub(crate) fn is_codex_unmanaged_mcp_server(id: &str) -> bool {
+    CODEX_UNMANAGED_MCP_SERVERS.contains(&id)
+}
+
+/// 整文件重写 `config.toml` 时保留 Codex 自管 MCP 的 live 状态。
+///
+/// 只从 live 复制当前仍存在的条目；live 已删除时不会用旧快照把它复活。
+/// 普通用户 MCP 不受影响。
+pub(crate) fn preserve_codex_unmanaged_mcp_servers(
+    live_text: &str,
+    proposed_text: &str,
+) -> Result<String, AppError> {
+    let mut proposed = proposed_text
+        .parse::<DocumentMut>()
+        .map_err(|e| AppError::McpValidation(format!("解析 proposed config.toml 失败: {e}")))?;
+    let live = if live_text.trim().is_empty() {
+        DocumentMut::new()
+    } else {
+        live_text
+            .parse::<DocumentMut>()
+            .map_err(|e| AppError::McpValidation(format!("解析 live config.toml 失败: {e}")))?
+    };
+
+    for id in CODEX_UNMANAGED_MCP_SERVERS {
+        remove_mcp_entry_from_doc(&mut proposed, id);
+        if let Some(entry) = live
+            .get("mcp_servers")
+            .and_then(|servers| servers.get(id))
+            .cloned()
+        {
+            let servers = ensure_mcp_table(proposed.as_table_mut(), "mcp_servers");
+            servers.insert(id, entry);
+        }
+        if let Some(entry) = live
+            .get("mcp")
+            .and_then(|mcp| mcp.get("servers"))
+            .and_then(|servers| servers.get(id))
+            .cloned()
+        {
+            let mcp = ensure_mcp_table(proposed.as_table_mut(), "mcp");
+            let servers = ensure_mcp_table(mcp, "servers");
+            servers.insert(id, entry);
+        }
+    }
+
+    Ok(proposed.to_string())
+}
+
+fn remove_mcp_entry_from_doc(doc: &mut DocumentMut, id: &str) {
+    if let Some(servers) = doc
+        .get_mut("mcp_servers")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        servers.remove(id);
+    }
+    if let Some(servers) = doc
+        .get_mut("mcp")
+        .and_then(|mcp| mcp.get_mut("servers"))
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        servers.remove(id);
+    }
+}
+
+fn ensure_mcp_table<'a>(
+    parent: &'a mut dyn toml_edit::TableLike,
+    key: &str,
+) -> &'a mut dyn toml_edit::TableLike {
+    if parent
+        .get(key)
+        .and_then(toml_edit::Item::as_table_like)
+        .is_none()
+    {
+        parent.insert(key, toml_edit::Item::Table(toml_edit::Table::new()));
+    }
+    parent
+        .get_mut(key)
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .expect("MCP table was normalized above")
+}
+
 /// 获取 Codex config.toml 路径
 pub fn get_codex_config_path() -> PathBuf {
     get_codex_config_dir().join("config.toml")
@@ -864,10 +1008,22 @@ pub fn write_codex_live_atomic(
         None
     };
 
-    // 准备写入内容
+    // 准备写入内容。整文件写入口也必须保留 Codex 自管 MCP，避免旧快照或
+    // 空配置把 node_repl、computer-use 等自管运行时配置覆盖掉。
     let cfg_text = match config_text_opt {
         Some(s) => s.to_string(),
         None => String::new(),
+    };
+    let cfg_text = if let Some(old_bytes) = &_old_config {
+        let old_text = std::str::from_utf8(old_bytes).map_err(|e| {
+            AppError::io(
+                &config_path,
+                std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+            )
+        })?;
+        preserve_codex_unmanaged_mcp_servers(old_text, &cfg_text)?
+    } else {
+        cfg_text
     };
     if !cfg_text.trim().is_empty() {
         toml::from_str::<toml::Table>(&cfg_text).map_err(|e| AppError::toml(&config_path, e))?;
@@ -1253,7 +1409,18 @@ fn codex_catalog_input_modalities(
         ImageInputCapability::Unsupported => &["text"][..],
         ImageInputCapability::Supported | ImageInputCapability::Unknown => &["text", "image"][..],
     };
-    modalities.iter().map(|item| (*item).to_string()).collect()
+    let mut modalities: Vec<String> = modalities.iter().map(|item| (*item).to_string()).collect();
+    // 音频只认声明，不推断：没声明时 Codex 把音频附件当路径发成文字，请求照常成功；
+    // 声明了它才发 `input_audio`，接不了音频的上游会直接拒收。
+    let declares_audio = declared_modalities.is_some_and(|items| {
+        items
+            .iter()
+            .any(|item| item.trim().eq_ignore_ascii_case("audio"))
+    });
+    if declares_audio {
+        modalities.push("audio".to_string());
+    }
+    modalities
 }
 
 /// Canonical reasoning effort levels Codex understands, with the same
@@ -1338,6 +1505,30 @@ fn apply_codex_reasoning_level_override(
         entry_obj.insert("default_reasoning_level".to_string(), json!(default_level));
     }
     true
+}
+
+/// 持续模式（∞）在官方目录里也是一档，但表单最高只到 ultra，选不了它；用户的档位覆盖
+/// 会整表替换，官方条目带的这一档要补回来。
+const CODEX_PERSISTENT_EFFORT: &str = "persistent";
+
+fn keep_official_persistent_level(
+    entry_obj: &mut serde_json::Map<String, Value>,
+    official: &Value,
+) {
+    let level = official
+        .get("supported_reasoning_levels")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|level| level.get("effort").and_then(Value::as_str) == Some(CODEX_PERSISTENT_EFFORT));
+    if let (Some(level), Some(levels)) = (
+        level,
+        entry_obj
+            .get_mut("supported_reasoning_levels")
+            .and_then(Value::as_array_mut),
+    ) {
+        levels.push(level.clone());
+    }
 }
 
 /// Explicit, non-empty user instructions override the template / official entry
@@ -1483,6 +1674,7 @@ struct CodexCatalogModelSpec {
     /// template default is kept if it is still in the list, otherwise the last
     /// (highest) declared level wins.
     default_reasoning_level: Option<String>,
+    tool_mode: Option<String>,
 }
 
 fn codex_catalog_model_specs(settings: &Value) -> Vec<CodexCatalogModelSpec> {
@@ -1571,7 +1763,9 @@ fn codex_catalog_model_specs(settings: &Value) -> Vec<CodexCatalogModelSpec> {
             .filter(|level| !level.is_empty())
             .map(str::to_string);
 
+        let tool_mode = model_config.get("toolMode").or_else(|| model_config.get("tool_mode")).and_then(Value::as_str).filter(|m| matches!(*m, "direct" | "code_mode_only")).map(str::to_string);
         specs.push(CodexCatalogModelSpec {
+            tool_mode,
             model: model.to_string(),
             display_name,
             context_window,
@@ -1606,6 +1800,11 @@ const CODEX_DESKTOP_CLI_IN_BUNDLE: &[&str] = &[
     "Contents/Resources/codex-cli/bin/codex",
     "Contents/Resources/codex",
 ];
+
+/// Linux 桌面版自带的 Codex CLI（相对根目录）：ChatGPT 的 `.deb` 包装在
+/// `/usr/lib/chatgpt/resources/codex`（`dpkg -S` 归属 `chatgpt` 包，#10445）。
+#[cfg(any(target_os = "linux", test))]
+const CODEX_DESKTOP_CLI_LINUX: &[&str] = &["usr/lib/chatgpt/resources/codex"];
 
 /// 新结构的 bundle 里，自带 CLI 的包描述（`version` 字段就是它的版本）。旧结构没有。
 const CODEX_DESKTOP_CLI_PACKAGE_IN_BUNDLE: &str = "Contents/Resources/codex-cli/codex-package.json";
@@ -1990,7 +2189,8 @@ fn codex_cli_candidates() -> Vec<PathBuf> {
 ///   排在前面，不管装在哪个目录（别的系统上不存在，自然跳过）；
 /// - Windows：先取微软商店 MSIX 安装包（`OpenAI.Codex_*`，按包版本号从高到低）里的
 ///   `app\resources\codex.exe`，再兜底 `%LOCALAPPDATA%\OpenAI\Codex\bin\<版本>\codex.exe`
-///   （按修改时间从新到旧）。
+///   （按修改时间从新到旧）；
+/// - Linux：ChatGPT `.deb` 包里的 `/usr/lib/chatgpt/resources/codex`（见 [`CODEX_DESKTOP_CLI_LINUX`]）。
 fn push_desktop_codex_cli_candidates(
     candidates: &mut Vec<PathBuf>,
     seen: &mut HashSet<String>,
@@ -2026,6 +2226,21 @@ fn push_desktop_codex_cli_candidates(
                 "codex.exe",
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    push_linux_desktop_codex_cli_candidates(candidates, seen, Path::new("/"));
+}
+
+/// `root` 下 Linux 桌面版自带的 Codex CLI（存在的才加）。`root` 只为测试可换。
+#[cfg(any(target_os = "linux", test))]
+fn push_linux_desktop_codex_cli_candidates(
+    candidates: &mut Vec<PathBuf>,
+    seen: &mut HashSet<String>,
+    root: &Path,
+) {
+    for relative in CODEX_DESKTOP_CLI_LINUX {
+        push_existing_codex_cli_candidate(candidates, seen, root.join(relative));
     }
 }
 
@@ -2768,6 +2983,18 @@ fn is_codex_official_mirror(entry: &Value, model: &str, official: &Value) -> boo
 
 /// The catalog for one provider's models: its official vendor catalog when the
 /// gateway ships one, otherwise the profile's template.
+fn apply_codex_tool_modes(entries: &mut [Value], specs: &[CodexCatalogModelSpec], profile: CodexCatalogToolProfile) {
+    if profile != CodexCatalogToolProfile::NativeResponses {
+        return;
+    }
+    for (entry, spec) in entries.iter_mut().zip(specs) {
+        if let (Some(obj), Some(mode)) = (entry.as_object_mut(), spec.tool_mode.as_ref()) {
+            obj.insert("cc_switch_tool_mode".into(), json!(mode));
+            obj.insert("tool_mode".into(), json!(mode));
+        }
+    }
+}
+
 fn codex_catalog_from_specs_for_row(
     specs: &[CodexCatalogModelSpec],
     config_text: &str,
@@ -2780,7 +3007,7 @@ fn codex_catalog_from_specs_for_row(
     // reasoning levels are load-bearing (the harness tells the model to use
     // apply_patch, so catalog and harness must stay consistent).
     if let Some(vendor_models) = codex_official_vendor_catalog_models(config_text, profile) {
-        let entries: Vec<Value> = specs
+        let mut entries: Vec<Value> = specs
             .iter()
             .enumerate()
             .map(|(index, spec)| {
@@ -2794,6 +3021,7 @@ fn codex_catalog_from_specs_for_row(
                 entry
             })
             .collect();
+        apply_codex_tool_modes(&mut entries, specs, profile);
         return Ok(json!({ "models": entries }));
     }
 
@@ -2815,7 +3043,7 @@ fn codex_catalog_from_specs_for_row(
             codex_openai_official_models()
         }
     };
-    let entries: Vec<Value> = specs
+    let mut entries: Vec<Value> = specs
         .iter()
         .enumerate()
         .map(|(index, spec)| {
@@ -2832,11 +3060,16 @@ fn codex_catalog_from_specs_for_row(
                         spec.display_name.as_deref(),
                     );
                     if let Some(obj) = entry.as_object_mut() {
-                        apply_codex_reasoning_level_override(
+                        let overridden = apply_codex_reasoning_level_override(
                             obj,
                             found.get("default_reasoning_level").and_then(Value::as_str),
                             spec,
                         );
+                        // 只给原生 Responses 补：持续模式发的是 `effort: "disabled"`，转成
+                        // Chat 时会被当成关闭思考。
+                        if overridden && profile == CodexCatalogToolProfile::NativeResponses {
+                            keep_official_persistent_level(obj, found);
+                        }
                     }
                     entry
                 }
@@ -2863,6 +3096,7 @@ fn codex_catalog_from_specs_for_row(
             entry
         })
         .collect();
+    apply_codex_tool_modes(&mut entries, specs, profile);
     Ok(json!({ "models": entries }))
 }
 
@@ -2996,8 +3230,8 @@ const CODEX_STACK_COMP_HASH: &str = "cc-switch";
 /// 老会话记下的值不变。
 fn join_stack_history(obj: &mut serde_json::Map<String, Value>) {
     let comp_hash = match obj.get("tool_mode").and_then(Value::as_str) {
-        Some(mode) => format!("{CODEX_STACK_COMP_HASH}-{mode}"),
-        None => CODEX_STACK_COMP_HASH.to_string(),
+        Some(mode) if mode != "direct" => format!("{CODEX_STACK_COMP_HASH}-{mode}"),
+        _ => CODEX_STACK_COMP_HASH.to_string(),
     };
     obj.insert("comp_hash".to_string(), json!(comp_hash));
 }
@@ -3443,13 +3677,18 @@ fn build_simplified_catalog_from_texts(config_text: &str, catalog_text: &str) ->
                         || entry.get("default_reasoning_level")
                             != found.get("default_reasoning_level"))
                 {
-                    restored["reasoningLevels"] = json!(levels);
+                    // 持续模式不是用户填的档位，生成时会按官方条目补回。
+                    restored["reasoningLevels"] = levels
+                        .into_iter()
+                        .filter(|effort| effort != CODEX_PERSISTENT_EFFORT)
+                        .collect();
                     if let Some(default) =
                         entry.get("default_reasoning_level").and_then(Value::as_str)
                     {
                         restored["defaultReasoningLevel"] = json!(default);
                     }
                 }
+                if let Some(mode) = entry.get("cc_switch_tool_mode").and_then(Value::as_str).filter(|m| matches!(*m, "direct" | "code_mode_only")) { restored["toolMode"] = json!(mode); }
                 entries.push(restored);
                 continue;
             }
@@ -3457,6 +3696,7 @@ fn build_simplified_catalog_from_texts(config_text: &str, catalog_text: &str) ->
 
         let mut obj = serde_json::Map::new();
         obj.insert("model".to_string(), json!(model));
+        if let Some(mode) = entry.get("cc_switch_tool_mode").and_then(Value::as_str).filter(|m| matches!(*m, "direct" | "code_mode_only")) { obj.insert("toolMode".into(), json!(mode)); }
 
         if let Some(display_name) = entry
             .get("display_name")
@@ -3730,6 +3970,152 @@ mod tests {
     use std::ffi::OsString;
 
     mod reasoning_overrides;
+
+    #[test]
+    fn preserving_codex_owned_mcp_keeps_the_live_entry_and_drops_stale_proposed_copy() {
+        let live = r#"
+    [mcp_servers.node_repl]
+    command = "C:/current-runtime/node_repl.exe"
+
+    [mcp_servers.computer-use]
+    type = "stdio"
+    command = "C:/managed-runtime/computer-use.exe"
+    args = ["mcp"]
+    cwd = "."
+    enabled = false
+
+    [mcp_servers.keep]
+    command = "keep"
+    "#;
+        let proposed = r#"
+    model = "gpt-5"
+
+    [mcp_servers.node_repl]
+    command = "C:/stale-runtime/node_repl.exe"
+
+    [mcp_servers.computer-use]
+    command = "./stale/SkyComputerUseClient"
+    enabled = true
+
+    [mcp_servers.keep]
+    command = "keep"
+
+    [mcp_servers.added]
+    command = "added"
+    "#;
+
+        let preserved = preserve_codex_unmanaged_mcp_servers(live, proposed).expect("preserve");
+        let doc: toml::Table = toml::from_str(&preserved).expect("parse preserved");
+
+        assert_eq!(
+            doc["mcp_servers"]["node_repl"]["command"].as_str(),
+            Some("C:/current-runtime/node_repl.exe")
+        );
+        assert_eq!(
+            doc["mcp_servers"]["computer-use"]["command"].as_str(),
+            Some("C:/managed-runtime/computer-use.exe")
+        );
+        assert_eq!(
+            doc["mcp_servers"]["computer-use"]["enabled"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            doc["mcp_servers"]["computer-use"]["cwd"].as_str(),
+            Some(".")
+        );
+        assert_eq!(doc["mcp_servers"]["keep"]["command"].as_str(), Some("keep"));
+        assert_eq!(
+            doc["mcp_servers"]["added"]["command"].as_str(),
+            Some("added")
+        );
+        assert_eq!(doc["model"].as_str(), Some("gpt-5"));
+    }
+
+    #[test]
+    fn preserving_codex_owned_mcp_does_not_resurrect_a_removed_live_entry() {
+        let proposed = r#"
+    [mcp_servers.node_repl]
+    command = "C:/stale-runtime/node_repl.exe"
+
+    [mcp_servers.computer-use]
+    command = "C:/managed-runtime/computer-use.exe"
+
+    [mcp_servers.keep]
+    command = "keep"
+    "#;
+
+        let preserved =
+            preserve_codex_unmanaged_mcp_servers("model = \"gpt-5\"\n", proposed).expect("preserve");
+        let doc: toml::Table = toml::from_str(&preserved).expect("parse preserved");
+
+        assert!(doc["mcp_servers"].get("node_repl").is_none());
+        assert!(doc["mcp_servers"].get("computer-use").is_none());
+        assert_eq!(doc["mcp_servers"]["keep"]["command"].as_str(), Some("keep"));
+    }
+
+    #[test]
+    #[serial]
+    fn atomic_codex_write_preserves_live_codex_owned_mcp_servers() {
+        let home = CodexLiveTestHome::new();
+        let codex_dir = home._dir.path().join(".codex");
+        std::fs::create_dir_all(&codex_dir).expect("create codex dir");
+        let config_path = codex_dir.join("config.toml");
+        std::fs::write(
+            &config_path,
+            concat!(
+                "[mcp_servers.node_repl]\n",
+                "command = \"C:/current-runtime/node_repl.exe\"\n\n",
+                "[mcp_servers.computer-use]\n",
+                "command = \"C:/managed-runtime/computer-use.exe\"\n",
+                "args = [\"mcp\"]\n",
+                "cwd = \".\"\n",
+                "enabled = false\n",
+            ),
+        )
+        .expect("write live config");
+
+        write_codex_live_atomic(
+            &json!({}),
+            Some(concat!(
+                "model = \"gpt-5\"\n",
+                "[mcp_servers.node_repl]\n",
+                "command = \"C:/stale-runtime/node_repl.exe\"\n",
+                "[mcp_servers.computer-use]\n",
+                "command = \"./stale/SkyComputerUseClient\"\n",
+            )),
+        )
+        .expect("atomic write");
+
+        let written = std::fs::read_to_string(&config_path).expect("read written config");
+        let doc: toml::Table = toml::from_str(&written).expect("parse written config");
+        assert_eq!(
+            doc["mcp_servers"]["node_repl"]["command"].as_str(),
+            Some("C:/current-runtime/node_repl.exe")
+        );
+        assert_eq!(
+            doc["mcp_servers"]["computer-use"]["command"].as_str(),
+            Some("C:/managed-runtime/computer-use.exe")
+        );
+        assert_eq!(
+            doc["mcp_servers"]["computer-use"]["enabled"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(doc["model"].as_str(), Some("gpt-5"));
+    }
+
+    #[test]
+    #[serial]
+    fn atomic_codex_write_refuses_invalid_live_config_instead_of_overwriting_it() {
+        let home = CodexLiveTestHome::new();
+        let codex_dir = home._dir.path().join(".codex");
+        std::fs::create_dir_all(&codex_dir).expect("create codex dir");
+        let config_path = codex_dir.join("config.toml");
+        let invalid = "[mcp_servers.node_repl\ncommand = \"broken\"\n";
+        std::fs::write(&config_path, invalid).expect("write invalid live config");
+
+        assert!(write_codex_live_atomic(&json!({}), Some("model = \"gpt-5\"\n")).is_err());
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), invalid);
+    }
 
     #[test]
     fn official_proxy_route_is_recognized_by_its_address() {
@@ -4417,6 +4803,7 @@ experimental_bearer_token = "stale-table-key"
         fill_template_fields_from_static(&mut template);
         let specs = vec![CodexCatalogModelSpec {
             model: "k3".to_string(),
+            tool_mode: None,
             display_name: Some("Kimi K3".to_string()),
             context_window: Some(262_144),
             supports_parallel_tool_calls: None,
@@ -4664,6 +5051,91 @@ experimental_bearer_token = "stale-table-key"
             Some("You are Codex, a coding agent based on a third-party model."),
             "official prefix aliases must also honor the explicit instructions override"
         );
+    }
+
+    #[test]
+    fn catalog_audio_requires_a_declaration() {
+        for profile in [CodexCatalogToolProfile::NativeResponses, CodexCatalogToolProfile::ProxyChat] {
+            let entries = catalog_for(json!([
+                {"model":"voice-only", "inputModalities":["text","audio"]},
+                {"model":"multimodal", "inputModalities":["text","image","audio"]},
+                {"model":"plain"}
+            ]), "", profile);
+            assert_eq!(entries[0]["input_modalities"], json!(["text","audio"]));
+            assert_eq!(entries[1]["input_modalities"], json!(["text","image","audio"]));
+            assert!(!entries[2]["input_modalities"].as_array().unwrap().contains(&json!("audio")));
+        }
+    }
+
+    #[test]
+    fn reasoning_overrides_keep_the_official_persistent_level() {
+        let mut rows = official_gpt_rows();
+        for row in rows.iter_mut().filter(|row| row["slug"] == "gpt-6-sol") {
+            row["supported_reasoning_levels"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({ "effort": "persistent", "description": "p" }));
+        }
+        let efforts = |entry: &Value| -> Vec<String> {
+            entry["supported_reasoning_levels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|level| level["effort"].as_str().unwrap().to_string())
+                .collect()
+        };
+        with_official_models(rows, || {
+            let native = CodexCatalogToolProfile::NativeResponses;
+            for (spec, profile, expected) in [
+                // 没填档位：照搬官方。
+                (
+                    json!({ "model": "gpt-6-sol" }),
+                    native,
+                    vec!["low", "xhigh", "persistent"],
+                ),
+                (
+                    json!({ "model": "gpt-6-sol", "reasoningLevels": ["low", "ultra"] }),
+                    native,
+                    vec!["low", "ultra", "persistent"],
+                ),
+                (
+                    json!({ "model": "openai/gpt-6-sol", "reasoningLevels": ["high"] }),
+                    native,
+                    vec!["high", "persistent"],
+                ),
+                // 官方条目没有这一档、或要转成 Chat 的，不补。
+                (
+                    json!({ "model": "gpt-5.5", "reasoningLevels": ["high"] }),
+                    native,
+                    vec!["high"],
+                ),
+                (
+                    json!({ "model": "gpt-6-sol", "reasoningLevels": ["high"] }),
+                    CodexCatalogToolProfile::ProxyChat,
+                    vec!["high"],
+                ),
+            ] {
+                let entries = catalog_for(json!([spec]), "", profile);
+                assert_eq!(efforts(&entries[0]), expected, "{spec}: {profile:?}");
+                assert_ne!(entries[0]["default_reasoning_level"], "persistent");
+            }
+
+            // 反向解析不把它存成用户档位，再生成时仍只有一份。
+            let entries = catalog_for(
+                json!([{ "model": "gpt-6-sol", "reasoningLevels": ["low", "ultra"] }]),
+                "",
+                native,
+            );
+            let recovered =
+                build_simplified_catalog_from_texts("", &json!({ "models": entries }).to_string())
+                    .unwrap();
+            assert_eq!(
+                recovered["models"][0]["reasoningLevels"],
+                json!(["low", "ultra"])
+            );
+            let again = catalog_for(recovered["models"].clone(), "", native);
+            assert_eq!(efforts(&again[0]), ["low", "ultra", "persistent"]);
+        });
     }
 
     #[test]
@@ -5031,6 +5503,7 @@ experimental_bearer_token = "stale-table-key"
         let specs = vec![
             CodexCatalogModelSpec {
                 model: "gpt-5.4".to_string(),
+                tool_mode: None,
                 display_name: Some("GPT 5.4".to_string()),
                 context_window: Some(128_000),
                 supports_parallel_tool_calls: None,
@@ -5041,6 +5514,7 @@ experimental_bearer_token = "stale-table-key"
             },
             CodexCatalogModelSpec {
                 model: "qwen/qwen3-coder-plus".to_string(),
+                tool_mode: None,
                 display_name: Some("Qwen3 Coder Plus".to_string()),
                 context_window: Some(128_000),
                 supports_parallel_tool_calls: None,
@@ -5051,6 +5525,7 @@ experimental_bearer_token = "stale-table-key"
             },
             CodexCatalogModelSpec {
                 model: "deepseek/deepseek-v4-flash-0731".to_string(),
+                tool_mode: None,
                 display_name: Some("DeepSeek V4 Flash 0731".to_string()),
                 context_window: Some(128_000),
                 supports_parallel_tool_calls: None,
@@ -5061,6 +5536,7 @@ experimental_bearer_token = "stale-table-key"
             },
             CodexCatalogModelSpec {
                 model: "glm-5.2v".to_string(),
+                tool_mode: None,
                 display_name: Some("GLM 5.2V".to_string()),
                 context_window: Some(128_000),
                 supports_parallel_tool_calls: None,
@@ -5071,6 +5547,7 @@ experimental_bearer_token = "stale-table-key"
             },
             CodexCatalogModelSpec {
                 model: "deepseek-v4-flash".to_string(),
+                tool_mode: None,
                 display_name: Some("Explicit Visual Override".to_string()),
                 context_window: Some(128_000),
                 supports_parallel_tool_calls: None,
@@ -5081,6 +5558,7 @@ experimental_bearer_token = "stale-table-key"
             },
             CodexCatalogModelSpec {
                 model: "custom-text-alias".to_string(),
+                tool_mode: None,
                 display_name: Some("Explicit Text Override".to_string()),
                 context_window: Some(128_000),
                 supports_parallel_tool_calls: None,
@@ -5395,6 +5873,7 @@ wire_api = "responses"
         let template = load_codex_native_responses_template();
         let specs = vec![CodexCatalogModelSpec {
             model: "x".to_string(),
+            tool_mode: None,
             display_name: Some("x".to_string()),
             context_window: Some(128_000),
             supports_parallel_tool_calls: None,
@@ -6909,6 +7388,19 @@ wire_api = "responses"
     }
 
     #[test]
+    fn linux_desktop_cli_comes_from_the_chatgpt_deb_layout() {
+        let root = tempfile::tempdir().expect("create temp root");
+        let mut candidates = Vec::new();
+        push_linux_desktop_codex_cli_candidates(&mut candidates, &mut HashSet::new(), root.path());
+        assert!(candidates.is_empty(), "没装桌面版时不加候选");
+
+        let bundled = root.path().join("usr/lib/chatgpt/resources/codex");
+        create_cli_candidate(&bundled);
+        push_linux_desktop_codex_cli_candidates(&mut candidates, &mut HashSet::new(), root.path());
+        assert_eq!(candidates, vec![bundled]);
+    }
+
+    #[test]
     #[serial]
     fn codex_cli_candidates_try_the_desktop_app_cli_after_standalone_installs() {
         let test_home = CodexLiveTestHome::new();
@@ -7329,5 +7821,48 @@ model_catalog_json = "cc-switch-model-catalog.json"
 
     fn desktop_cli(applications: &Path, bundle: &str, layout: &str) -> PathBuf {
         applications.join(bundle).join(layout)
+    }
+
+    #[test]
+    fn per_model_tool_mode_applies_only_to_native_responses_and_round_trips() {
+        let specs = vec![
+            CodexCatalogModelSpec {
+                model: "m-code".into(),
+                tool_mode: Some("code_mode_only".into()),
+                ..Default::default()
+            },
+            CodexCatalogModelSpec {
+                model: "m-default".into(),
+                tool_mode: None,
+                ..Default::default()
+            },
+        ];
+
+        let native = codex_catalog_from_specs_for_row(
+            &specs,
+            "",
+            CodexCatalogToolProfile::NativeResponses,
+        )
+        .unwrap();
+        let native_rows = native["models"].as_array().unwrap();
+        assert_eq!(native_rows[0]["tool_mode"], "code_mode_only");
+        assert_eq!(native_rows[0]["cc_switch_tool_mode"], "code_mode_only");
+        assert!(native_rows[1].get("tool_mode").is_none());
+        assert!(native_rows[1].get("cc_switch_tool_mode").is_none());
+
+        let restored = build_simplified_catalog_from_texts("", &native.to_string()).unwrap();
+        let restored_rows = restored["models"].as_array().unwrap();
+        assert_eq!(restored_rows[0]["toolMode"], "code_mode_only");
+        assert!(restored_rows[1].get("toolMode").is_none());
+
+        let chat = codex_catalog_from_specs_for_row(
+            &specs,
+            "",
+            CodexCatalogToolProfile::ProxyChat,
+        )
+        .unwrap();
+        let chat_rows = chat["models"].as_array().unwrap();
+        assert!(chat_rows[0].get("tool_mode").is_none());
+        assert!(chat_rows[0].get("cc_switch_tool_mode").is_none());
     }
 }

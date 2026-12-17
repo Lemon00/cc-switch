@@ -50,6 +50,269 @@ fn run(home: &std::path::Path, args: &[&str]) -> (i32, Value) {
     (status.code().unwrap(), value)
 }
 
+fn session_fixture(
+    home: &std::path::Path,
+    folder: &str,
+    id: &str,
+    text: &str,
+) -> std::path::PathBuf {
+    let dir = home.join(".codex/sessions").join(folder);
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("rollout-2026-12-15T10-30-00-{id}.jsonl"));
+    let rows = [
+        json!({"timestamp":"2026-12-15T02:30:00Z","type":"session_meta","payload":{"id":id,"cwd":"/tmp/example"}}),
+        json!({"timestamp":"2026-12-15T02:30:01Z","type":"turn_context","payload":{"model":"gpt-5.4"}}),
+        json!({"timestamp":"2026-12-15T02:30:02Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}}),
+        json!({"timestamp":"2026-12-15T02:30:03Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":120,"output_tokens":30,"total_tokens":150},"last_token_usage":{"input_tokens":120,"output_tokens":30,"total_tokens":150}}}}),
+    ];
+    fs::write(
+        &file,
+        rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+    )
+    .unwrap();
+    file
+}
+
+#[test]
+fn sessions_are_read_only_scoped_and_require_an_unambiguous_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let id = "00000000-1111-2222-3333-444444444444";
+    let a = session_fixture(home, "a", id, &"例".repeat(5000));
+    let b = session_fixture(home, "b", id, "another");
+    use std::io::Write;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&b)
+        .unwrap()
+        .write_all(b"{\"unfinished\":")
+        .unwrap();
+    let query = |offset| {
+        run(
+            home,
+            &[
+                "sessions", "list", "--offset", offset, "--limit", "1", "--json",
+            ],
+        )
+    };
+    let (code, page) = query("0");
+    assert_eq!(code, 0, "{page}");
+    assert_eq!(page["total"], 2, "{page}");
+    assert_ne!(
+        page["sessions"][0]["sourcePath"],
+        query("1").1["sessions"][0]["sourcePath"]
+    );
+    assert_eq!(query("0").1, page);
+    assert_eq!(
+        run(home, &["sessions", "search", "EXAMPLE", "--json"]).1["total"],
+        2
+    );
+    for action in ["show", "resume"] {
+        let mut args = vec!["sessions", action, id, "--json"];
+        if action == "resume" {
+            args.push("--print");
+        }
+        assert!(run(home, &args).1.to_string().contains("--source"));
+    }
+    let source = page["sessions"][0]["sourcePath"].as_str().unwrap();
+    assert_eq!(std::path::Path::new(source), a.as_path());
+    let (code, show) = run(
+        home,
+        &["sessions", "show", id, "--source", source, "--json"],
+    );
+    assert_eq!(code, 0, "{show}");
+    assert_eq!(show["messages"][0]["truncated"], true);
+    assert_eq!(
+        show["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count(),
+        4096
+    );
+    assert_eq!(
+        run(
+            home,
+            &["sessions", "resume", id, "--source", source, "--print", "--json"]
+        )
+        .1["resumeCommand"],
+        format!("codex resume {id}")
+    );
+    fs::write(
+        &a,
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"different-id\"}}\n",
+    )
+    .unwrap();
+    assert_eq!(
+        run(
+            home,
+            &["sessions", "show", id, "--source", source, "--json"]
+        )
+        .0,
+        1
+    );
+    assert_eq!(
+        run(home, &["usage", "summary", "--range", "7d", "--json"]).0,
+        1
+    );
+    assert!(!home.join(".cc-switch").exists());
+    fs::create_dir(home.join(".cc-switch")).unwrap();
+    fs::write(
+        home.join(".cc-switch/frontend-apps.json"),
+        r#"{"cli":["agy"]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run(home, &["sessions", "list", "--all", "--json"]).1["total"],
+        0
+    );
+    assert_eq!(
+        run(home, &["--app", "codex", "sessions", "list", "--json"]).0,
+        1
+    );
+}
+
+struct TestHome {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl TestHome {
+    fn enter(home: &std::path::Path) -> Self {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = Self {
+            _lock: LOCK.lock().unwrap_or_else(|e| e.into_inner()),
+            previous: std::env::var_os("CC_SWITCH_TEST_HOME"),
+        };
+        std::env::set_var("CC_SWITCH_TEST_HOME", home);
+        config::set_app_config_dir_override(home.join(".cc-switch"));
+        cc_switch_core::settings::update_settings(Default::default()).unwrap();
+        guard
+    }
+}
+
+impl Drop for TestHome {
+    fn drop(&mut self) {
+        config::clear_app_config_dir_override();
+        match self.previous.take() {
+            Some(value) => std::env::set_var("CC_SWITCH_TEST_HOME", value),
+            None => std::env::remove_var("CC_SWITCH_TEST_HOME"),
+        }
+        let _ = cc_switch_core::settings::refresh_settings_read_only();
+    }
+}
+
+#[test]
+fn sync_reports_file_errors_separately_from_partial_imports() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let _reset = TestHome::enter(home);
+    let db = Database::init().unwrap();
+    let sessions = home.join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let corrupt =
+        sessions.join("rollout-2026-12-15T10-30-00-00000000-1111-2222-3333-666666666666.jsonl.zst");
+    fs::write(corrupt, b"invalid zstd stream").unwrap();
+    let sync = || {
+        run(
+            home,
+            &["--app", "codex", "sessions", "sync-usage", "--json"],
+        )
+    };
+    let (code, failed) = sync();
+    assert_eq!(code, 1, "{failed}");
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["failed"], 1);
+    assert_eq!(failed["imported"], 0);
+
+    session_fixture(
+        home,
+        "good",
+        "00000000-1111-2222-3333-444444444444",
+        "valid",
+    );
+    let (code, partial) = sync();
+    assert_eq!(code, 2, "{partial}");
+    assert_eq!(partial["status"], "partial");
+    assert_eq!(partial["failed"], 1);
+    assert_eq!(partial["imported"], 1);
+    assert_eq!(
+        db.get_usage_summary(None, None, Some("codex"), None, None)
+            .unwrap()
+            .total_requests,
+        1
+    );
+}
+
+#[test]
+fn explicit_sync_serializes_processes_and_range_queries_do_not_import() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let _reset = TestHome::enter(home);
+    let db = Database::init().unwrap();
+    session_fixture(home, "a", "00000000-1111-2222-3333-444444444444", "hello");
+    for range in ["today", "7d", "30d"] {
+        let (code, report) = run(home, &["usage", "summary", "--range", range, "--json"]);
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(report["summary"]["totalRequests"], 0);
+        assert_eq!(report["models"], json!([]));
+        assert_eq!(report["providers"], json!([]));
+    }
+    assert!(!home.join(".cc-switch/session-usage.lock").exists());
+    let sync = || {
+        run(
+            home,
+            &["--app", "codex", "sessions", "sync-usage", "--json"],
+        )
+    };
+    let guard = cc_switch_core::services::session_usage::lock_session_files().unwrap();
+    std::thread::scope(|s| {
+        let a = s.spawn(sync);
+        let b = s.spawn(sync);
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(!a.is_finished() && !b.is_finished());
+        drop(guard);
+        let reports = [a.join().unwrap(), b.join().unwrap()];
+        assert!(reports.iter().all(|(code, _)| *code == 0), "{reports:?}");
+        assert_eq!(
+            reports
+                .iter()
+                .map(|(_, r)| r["imported"].as_u64().unwrap())
+                .sum::<u64>(),
+            1,
+            "{reports:?}"
+        );
+    });
+    assert_eq!(sync().1["status"], "skipped");
+    assert_eq!(
+        db.get_usage_summary(None, None, Some("codex"), None, None)
+            .unwrap()
+            .total_requests,
+        1
+    );
+    // Exercise the desktop Codex rebuild critical section while the CLI waits.
+    use cc_switch_core::services::{session_usage, session_usage_codex};
+    session_fixture(home, "b", "00000000-1111-2222-3333-555555555555", "second");
+    std::thread::scope(|s| {
+        let _local = session_usage::session_sync_mutex().blocking_lock();
+        let guard = session_usage::lock_session_files().unwrap();
+        let worker = s.spawn(sync);
+        db.reset_codex_usage().unwrap();
+        let rebuilt = session_usage_codex::sync_codex_usage(&db).unwrap();
+        assert_eq!(rebuilt.imported, 2, "{rebuilt:?}");
+        drop(guard);
+        let (code, report) = worker.join().unwrap();
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(report["imported"], 0);
+    });
+    assert_eq!(
+        db.get_usage_summary(None, None, Some("codex"), None, None)
+            .unwrap()
+            .total_requests,
+        2
+    );
+}
+
 #[test]
 fn real_cli_diagnoses_without_initializing_and_restores_a_previewed_database() {
     let home = tempfile::tempdir().unwrap();
@@ -65,22 +328,7 @@ fn real_cli_diagnoses_without_initializing_and_restores_a_previewed_database() {
     assert_eq!(code, 1);
     assert_eq!(error["status"], "failed");
 
-    let previous = std::env::var_os("CC_SWITCH_TEST_HOME");
-    std::env::set_var("CC_SWITCH_TEST_HOME", home.path());
-    config::set_app_config_dir_override(home.path().join(".cc-switch"));
-    struct Reset(Option<std::ffi::OsString>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            config::clear_app_config_dir_override();
-            match self.0.take() {
-                Some(value) => std::env::set_var("CC_SWITCH_TEST_HOME", value),
-                None => std::env::remove_var("CC_SWITCH_TEST_HOME"),
-            }
-            let _ = cc_switch_core::settings::refresh_settings_read_only();
-        }
-    }
-    let _reset = Reset(previous);
-    cc_switch_core::settings::update_settings(Default::default()).unwrap();
+    let _reset = TestHome::enter(home.path());
     let db = Database::init().unwrap();
     let original = Provider::with_id(
         "original".into(),

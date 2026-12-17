@@ -88,6 +88,27 @@ pub(super) struct FailureEntry {
     pub failure: SessionFailure,
 }
 
+/// Native and proxy copies of a failed attempt share a key, separate from a
+/// successful retry. Older imports used the bare ID: keep its tombstone or
+/// retained failure, but never attach the error to a successful request.
+pub(super) fn failure_key(
+    conn: &Connection,
+    source: &str,
+    id: &str,
+) -> Result<String, AppError> {
+    let key = crate::database::usage::native_failure_id(id);
+    if archived_session_request_exists(conn, source, &key)? {
+        return Ok(key);
+    }
+    let legacy: bool = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM session_usage_dedup d
+         LEFT JOIN proxy_request_logs l ON l.request_id=d.request_id
+         WHERE d.data_source=?1 AND d.request_id=?2
+         AND (l.request_id IS NULL OR l.status_code NOT BETWEEN 200 AND 299))",
+    )?.query_row(params![source, id], |row| row.get(0))?;
+    Ok(if legacy { id.to_owned() } else { key })
+}
+
 /// Keep any real usage already imported for this message. A failure without usage
 /// gets zero counters/cost, and the retention receipt prevents resurrection.
 pub(super) fn write_failure(

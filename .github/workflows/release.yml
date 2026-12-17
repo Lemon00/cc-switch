@@ -117,14 +117,14 @@ jobs:
           $ErrorActionPreference = 'Stop'
           # 只打 MSI 安装器（和便携版 exe），不打用不上的 NSIS 安装包
           if ($env:HAS_SIGNING_KEY -eq 'true') {
-            pnpm tauri build --bundles msi -- --locked
+            pnpm tauri build --bundles msi '--' --locked
           } else {
             # fork 没配 updater 私钥：关掉 updater 产物，否则 Tauri CLI 见到 pubkey
             # 就强制要 TAURI_SIGNING_PRIVATE_KEY，构建阶段直接失败，走不到后面
             # "发无签名版"的降级逻辑。
             $config = Join-Path $env:RUNNER_TEMP 'no-updater.json'
             '{"bundle":{"createUpdaterArtifacts":false}}' | Set-Content -Encoding utf8 $config
-            pnpm tauri build --bundles msi --config "$config" -- --locked
+            pnpm tauri build --bundles msi --config "$config" '--' --locked
           }
 
       - name: Build Tauri App (Linux)

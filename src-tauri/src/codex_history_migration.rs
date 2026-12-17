@@ -5,6 +5,8 @@
 
 use crate::app_config::AppType;
 use crate::codex_config::{
+    is_known_cc_switch_legacy_codex_model_provider_id, CC_SWITCH_LEGACY_CODEX_MODEL_PROVIDER_IDS,
+    LEGACY_CC_SWITCH_CODEX_MODEL_PROVIDER_ID,
     get_codex_config_dir, read_codex_config_text, CC_SWITCH_CODEX_MODEL_PROVIDER_ID,
     CC_SWITCH_CODEX_OFFICIAL_PROXY_PROVIDER_ID,
 };
@@ -54,59 +56,6 @@ pub(crate) fn lock_history_op_for_backup_cleanup() -> std::sync::MutexGuard<'sta
 /// Codex 内建默认 provider id：config.toml 没有 `model_provider` 键时会话归入此桶。
 /// 官方订阅（ChatGPT OAuth / OpenAI API key）的历史会话都记录这个 id。
 const OFFICIAL_OPENAI_CODEX_MODEL_PROVIDER_ID: &str = "openai";
-const LEGACY_CC_SWITCH_CODEX_MODEL_PROVIDER_ID: &str = "ccswitch";
-// If a Codex preset ever used a temporary routing key, keep that old key here
-// so local history can be bucketed under the current custom provider id.
-const CC_SWITCH_LEGACY_CODEX_MODEL_PROVIDER_IDS: &[&str] = &[
-    LEGACY_CC_SWITCH_CODEX_MODEL_PROVIDER_ID,
-    "aicodemirror",
-    "aicoding",
-    "aigocode",
-    "aihubmix",
-    "ark_agentplan",
-    "bailian",
-    "bailing",
-    "byteplus",
-    "claudecn",
-    "compshare",
-    "compshare_coding",
-    "crazyrouter",
-    "ctok",
-    "cubence",
-    "deepseek",
-    "dmxapi",
-    "doubaoseed",
-    "eflowcode",
-    "etok",
-    "kimi",
-    "lemondata",
-    "longcat",
-    "micu",
-    "minimax",
-    "minimax_en",
-    "modelscope",
-    "novita",
-    "nvidia",
-    "openrouter",
-    "packycode",
-    "patewayai",
-    "pipellm",
-    "qianfan_coding",
-    "relaxycode",
-    "rightcode",
-    "runapi",
-    "shengsuanyun",
-    "siliconflow",
-    "siliconflow_en",
-    "sssaicode",
-    "stepfun",
-    "stepfun_en",
-    "therouter",
-    "xiaomi_mimo",
-    "xiaomi_mimo_token_plan",
-    "zhipu_glm",
-    "zhipu_glm_en",
-];
 
 #[derive(Debug, Clone, Default)]
 pub struct CodexHistoryProviderBucketMigrationOutcome {
@@ -870,12 +819,6 @@ fn migration_backup_root(migration_name: &str) -> PathBuf {
             Local::now().format("%Y%m%d_%H%M%S"),
             uuid::Uuid::new_v4()
         ))
-}
-
-fn is_known_cc_switch_legacy_codex_model_provider_id(provider_id: &str) -> bool {
-    CC_SWITCH_LEGACY_CODEX_MODEL_PROVIDER_IDS
-        .iter()
-        .any(|known| known.eq_ignore_ascii_case(provider_id))
 }
 
 fn legacy_codex_model_provider_id_from_normalized_config(config_text: &str) -> Option<String> {

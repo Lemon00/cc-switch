@@ -153,3 +153,80 @@ describe("Codex model list drag handles", () => {
     );
   });
 });
+
+// #7688：glm-5.3 行改名成 glm-5.3-flash 后沿用了它隐藏的 ["text"]，Codex 拦下图片；
+// 界面上又没有改回来的地方。
+describe("hidden image-input declaration", () => {
+  const textOnlyRow = {
+    model: "glm-5.3",
+    displayName: "GLM-5.3",
+    contextWindow: "1048576",
+    inputModalities: ["text"],
+  };
+
+  it("drops it when the row's model changes", async () => {
+    const onCatalogModelsChange = vi.fn();
+    render(
+      <Harness
+        {...makeProps({
+          codexModel: "glm-5.3",
+          catalogModels: [textOnlyRow],
+          onCatalogModelsChange,
+        })}
+      />,
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "实际请求模型" }), {
+      target: { value: "glm-5.3-flash" },
+    });
+    await waitFor(() =>
+      expect(onCatalogModelsChange).toHaveBeenLastCalledWith([
+        expect.objectContaining({ model: "glm-5.3-flash" }),
+      ]),
+    );
+    expect(onCatalogModelsChange.mock.calls.at(-1)?.[0][0]).not.toHaveProperty(
+      "inputModalities",
+    );
+  });
+
+  it("keeps it when only other fields change", async () => {
+    const onCatalogModelsChange = vi.fn();
+    render(
+      <Harness
+        {...makeProps({
+          codexModel: "glm-5.3",
+          catalogModels: [textOnlyRow],
+          onCatalogModelsChange,
+        })}
+      />,
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "菜单显示名" }), {
+      target: { value: "GLM 5.3" },
+    });
+    await waitFor(() =>
+      expect(onCatalogModelsChange).toHaveBeenLastCalledWith([
+        expect.objectContaining({
+          model: "glm-5.3",
+          displayName: "GLM 5.3",
+          inputModalities: ["text"],
+        }),
+      ]),
+    );
+  });
+});
+
+describe("default model outside catalog", () => {
+  it("allows switching default model directly to the first model in list", async () => {
+    const props = makeProps({
+      codexModel: "gpt-5.5",
+      catalogModels: [
+        { model: "deepseek-v4", displayName: "DeepSeek V4" },
+        { model: "deepseek-r2", displayName: "DeepSeek R2" },
+      ],
+    });
+    render(<Harness {...props} />);
+    expect(screen.getByText(/gpt-5\.5/)).toBeInTheDocument();
+    const useFirstBtn = screen.getByRole("button", { name: "改用列表第一项" });
+    fireEvent.click(useFirstBtn);
+    expect(props.onModelChange).toHaveBeenCalledWith("deepseek-v4");
+  });
+});

@@ -85,9 +85,10 @@ const CODEX_USER_AGENT: &str = "cc-switch-codex-oauth";
 
 // Shared by model discovery and generation: ChatGPT gates models by this
 // client identity.
-// Bump together when a new model raises its minimal_client_version or catalog gate.
+// Bump together when a new model raises its minimal_client_version or catalog gate
+// (upstream codex-rs/models-manager/models.json; gpt-6.3-astra needs 0.177.0).
 pub const CODEX_OAUTH_ORIGINATOR: &str = "codex_cli_rs";
-pub const CODEX_OAUTH_CLIENT_VERSION: &str = "0.169.0";
+pub const CODEX_OAUTH_CLIENT_VERSION: &str = "0.177.3";
 
 /// Codex OAuth 错误
 #[derive(Debug, thiserror::Error)]
@@ -415,6 +416,14 @@ pub struct CodexOAuthManager {
 }
 
 impl CodexOAuthManager {
+    /// The tray is synchronous. Use the same persisted default selection as the manager.
+    pub fn default_id_on_disk(data_dir: &std::path::Path) -> Option<String> {
+        let file = std::fs::File::open(data_dir.join("codex_oauth_auth.json")).ok()?;
+        let store: CodexOAuthStore = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
+        store.default_account_id.filter(|id| store.accounts.contains_key(id))
+            .or_else(|| Self::fallback_default_account_id(&store.accounts))
+    }
+
     pub fn new(data_dir: PathBuf) -> Self {
         let storage_path = data_dir.join("codex_oauth_auth.json");
 

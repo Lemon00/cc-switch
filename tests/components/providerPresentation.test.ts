@@ -82,6 +82,48 @@ const setDefaultItem = (sections: ProviderSection[], id: string) => {
   if (!found) throw new Error(`no setDefault menu item on ${id}`);
   return found;
 };
+describe("Antigravity gateway eligibility", () => {
+  const providers = [
+    provider("private", {
+      settingsConfig: {
+        env: { GEMINI_API_KEY: "test" },
+        gateway: { caCertPath: "ca.pem" },
+      },
+    }),
+    provider("missing"),
+    provider("ready", { settingsConfig: { env: { GEMINI_API_KEY: "test" } } }),
+  ];
+  it("distinguishes custom CAs and incomplete gateways from official login", () => {
+    const { sections } = build({
+      app: "agy",
+      active: "direct",
+      view: "route",
+      providers,
+    });
+    expect(item(sections, "private").chips[0]).toMatchObject({
+      key: "customCa",
+      title: "providerCard.reason.agyCa",
+    });
+    expect(item(sections, "missing").chips[0]).toMatchObject({
+      key: "invalidGateway",
+      title: "providerCard.reason.invalidGateway",
+    });
+    expect(item(sections, "ready").dim).not.toBe(true);
+  });
+  it.each(["route", "stack"] as const)(
+    "rejects unsupported gateways in %s",
+    (view) => {
+      const { sections } = build({ app: "agy", active: view, view, providers });
+      expect(button(sections, "private", "blocked").disabledReason).toBe(
+        "providerCard.reason.agyCa",
+      );
+      expect(button(sections, "missing", "blocked").disabledReason).toBe(
+        "providerCard.reason.invalidGateway",
+      );
+      expect(item(sections, "ready").dim).not.toBe(true);
+    },
+  );
+});
 describe("buildSwitchSections — direct", () => {
   it("marks the direct provider in use and asks before switching to one that needs routing", () => {
     const { sections, input } = build({ active: "direct", view: "direct" });

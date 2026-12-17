@@ -26,6 +26,8 @@ const CLAUDE_SEPARATOR: &str = "--";
 /// Codex 的 Stack 模型 id：`ccs-<key>/<model>`。
 const CODEX_PREFIX: &str = "ccs-";
 const CODEX_SEPARATOR: char = '/';
+const AGY_PREFIX: &str = "ccs-";
+const AGY_SEPARATOR: &str = "--";
 /// key 的最大长度：只是为了模型 id 不至于太长。
 const KEY_MAX_LEN: usize = 24;
 
@@ -97,6 +99,7 @@ fn slug(text: &str) -> String {
 pub fn encode(app: &AppType, key: &str, model: &str, one_m: bool) -> String {
     match app {
         AppType::Codex => format!("{CODEX_PREFIX}{key}{CODEX_SEPARATOR}{model}"),
+        AppType::Agy => format!("{AGY_PREFIX}{key}{AGY_SEPARATOR}{model}"),
 
         _ => {
             let marker = if one_m { ONE_M_MARKER_FOR_CLIENT } else { "" };
@@ -141,6 +144,10 @@ pub fn decode<'a>(app: &AppType, id: &'a str) -> Decoded<'a> {
             (rest, "/", false)
         }
 
+        AppType::Agy => {
+            let Some(rest) = id.strip_prefix(AGY_PREFIX) else { return Decoded::Plain; };
+            (rest, AGY_SEPARATOR, false)
+        }
         _ => return Decoded::Plain,
     };
     match rest.split_once(separator) {
@@ -353,6 +360,7 @@ pub use crate::model_names::{model_description, provider_model_description};
 /// 的默认第三方账号也参与；公开名称由模型池统一生成。
 fn model_ids_of(app: &AppType, key: &str, provider: &Provider) -> Vec<String> {
     match app {
+        AppType::Agy => agy_models(key, provider, None).iter().filter_map(|entry| entry["modelId"].as_str().map(str::to_string)).collect(),
         AppType::Dsh => provider.settings_config["models"]
             .as_object()
             .into_iter()
@@ -587,6 +595,16 @@ pub fn resolve(
     if !stack.is_member(provider_id) {
         return Ok(Resolved::Miss(StackMiss::Removed));
     }
+    if *app == AppType::Agy {
+        let route = view.mode_state.proxy_route.as_deref().map(|id| db.get_provider_by_id(id, app)).transpose()?.flatten();
+        let Some(route) = route.filter(|route| route.id != provider.id) else {
+            return Ok(Resolved::Miss(StackMiss::Unknown));
+        };
+        let protocol = crate::live::project::agy::row_wire_protocol(&route.settings_config);
+        if !agy_models(key, &provider, Some(protocol)).iter().any(|entry| entry["modelId"].as_str() == Some(model)) {
+            return Ok(Resolved::Miss(StackMiss::Unknown));
+        }
+    }
     // Claude 发往上游的是行里配置的原值（可能带 1M 标记），和路由请求映射出来的一样；
     // 行里已经没有这个模型时照原样发（上游自己决定认不认）。Codex 的 id 就是行里的模型名。
     let upstream_model = match app {
@@ -619,7 +637,7 @@ fn resolve_public(
     app: &AppType,
     model: &str,
 ) -> Result<Resolved, AppError> {
-    if !supports_stack(app) {
+    if !supports_stack(app) || *app == AppType::Agy {
         return Ok(Resolved::Plain);
     }
     let Some((namespace, part)) = model.split_once('/') else {
@@ -705,6 +723,8 @@ pub struct StackMemberView {
     pub route: bool,
     /// 账号自身提供的模型数量；合并后的公共模型可能由多家共同提供。
     pub member_models: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unpublished_reason: Option<&'static str>,
 }
 
 /// 给前端：Codex 聚合面板「子代理模型」下拉的一项（见 `codex_direct::stack_subagent_choices`）。
@@ -756,12 +776,29 @@ pub struct StackView {
 }
 
 pub fn member_views(app: &AppType, members: &[Member]) -> Vec<StackMemberView> {
+    if *app == AppType::Agy {
+        let protocol = members.iter().find(|member| member.route).map(|member| {
+            crate::live::project::agy::row_wire_protocol(&member.provider.settings_config)
+        });
+        return members.iter().map(|member| {
+            let unpublished_reason = if member.route { None } else { agy_unpublished_reason(&member.provider, protocol) };
+            let model_ids = if member.route || unpublished_reason.is_some() { Vec::new() } else { member.model_ids.clone() };
+            StackMemberView {
+                provider_id: member.provider.id.clone(),
+                route: member.route,
+                member_models: if member.route { agy_model_entries(&member.provider).len() } else { model_ids.len() },
+                model_ids,
+                unpublished_reason,
+            }
+        }).collect();
+    }
     let pools = model_pools(app, members);
     members
         .iter()
         .enumerate()
         .map(|(index, member)| StackMemberView {
             provider_id: member.provider.id.clone(),
+            unpublished_reason: None,
             model_ids: if supports_stack(app) {
                 pools
                     .iter()
@@ -1377,4 +1414,103 @@ mod tests {
             Resolved::Plain
         ));
     }
+}
+
+pub mod agy_unpublished {
+    /// 只能直连的卡：没有 Key、用了自定义 CA 证书。
+    pub const CANNOT_ROUTE: &str = "cannotRoute";
+    /// 协议和默认那家不同：agy 一个网关只讲一种协议，代理不转格式。
+    pub const WIRE_PROTOCOL: &str = "wireProtocol";
+    /// 没在模型里列出模型：成员的模型要写进选择器，列表只能由 CC Switch 给。
+    pub const NO_MODELS: &str = "noModels";
+}
+
+/// Antigravity 这家作为成员发布不了模型的原因（见 [`agy_unpublished`]）。`route_protocol` 是默认
+/// 那家的协议，不在代理模式时为 `None`，不按协议比。
+pub fn agy_unpublished_reason(
+    provider: &Provider,
+    route_protocol: Option<&str>,
+) -> Option<&'static str> {
+    use crate::services::provider::agy_direct;
+    if !agy_direct::can_route(provider) {
+        return Some(agy_unpublished::CANNOT_ROUTE);
+    }
+    let protocol = crate::live::project::agy::row_wire_protocol(&provider.settings_config);
+    if route_protocol.is_some_and(|route| route != protocol) {
+        return Some(agy_unpublished::WIRE_PROTOCOL);
+    }
+    if !provider.settings_config.pointer("/gateway/models")
+        .and_then(Value::as_array)
+        .is_some_and(|models| models.iter().any(|id| id.as_str().is_some_and(|s| !s.trim().is_empty())))
+    {
+        return Some(agy_unpublished::NO_MODELS);
+    }
+    None
+}
+
+/// 这家路由时的模型表条目（含推理强度变体，见 `AgyProjection::route_models`），id 还没加前缀。
+fn agy_model_entries(provider: &Provider) -> Vec<Value> {
+    crate::services::provider::agy_direct::projection(provider)
+        .ok()
+        .and_then(|projection| projection.route_models)
+        .and_then(|mut block| match block.get_mut("list")?.take() {
+            Value::Array(list) => Some(list),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Antigravity 成员发布的模型：`config.json` 的 `models.list[]` 条目，id 换成带前缀的
+/// （变体是 `ccs-<key>--<模型>@effort-<档位>`），显示名是 `<显示名>（<供应商名>）`，上下文、输出上限
+/// 照这家自己的模型选项。发布不了的（[`agy_unpublished_reason`]）没有。
+pub fn agy_models(key: &str, provider: &Provider, route_protocol: Option<&str>) -> Vec<Value> {
+    if agy_unpublished_reason(provider, route_protocol).is_some() {
+        return Vec::new();
+    }
+    agy_model_entries(provider)
+        .into_iter()
+        .filter_map(|entry| {
+            let Value::Object(mut entry) = entry else { return None };
+            let model = entry.get("modelId")?.as_str()?.to_string();
+            let name = entry
+                .get("displayName")
+                .and_then(Value::as_str)
+                .unwrap_or(&model)
+                .to_string();
+            entry.insert(
+                "modelId".into(),
+                Value::String(encode(&AppType::Agy, key, &model, false)),
+            );
+            // 档位留在最后（`<模型>（<供应商>） (High)`）：桌面版按 `<主干> (<档位>)` 把同一
+            // 成员的变体收成一行，供应商名夹在中间就认不出来。
+            let (stem, effort) = crate::live::project::agy::split_effort_label(&name);
+            entry.insert(
+                "displayName".into(),
+                Value::String(format!("{}{effort}", display_name(stem, &provider.name))),
+            );
+            Some(Value::Object(entry))
+        })
+        .collect()
+}
+
+/// Antigravity 的这些成员发布给客户端的模型条目，按名单顺序。默认那家不发布：它的模型表就是
+/// 不带前缀的那几行（和路由模式一样）。
+pub fn agy_published(members: &[Member], route_protocol: Option<&str>) -> Vec<Value> {
+    members
+        .iter()
+        .filter(|member| !member.route)
+        .flat_map(|member| agy_models(&member.key, &member.provider, route_protocol))
+        .collect()
+}
+
+
+pub fn agy_published_now(db: &Database) -> Result<Vec<Value>, AppError> {
+    let app = AppType::Agy;
+    let store = DeviceStore::for_device();
+    let view = state::stack_view(&store, app.as_str())?;
+    if !view.enabled { return Ok(Vec::new()); }
+    let route = view.mode_state.proxy_route.as_deref();
+    let provider = route.map(|id| db.get_provider_by_id(id, &app)).transpose()?.flatten();
+    let protocol = provider.as_ref().map(|p| crate::live::project::agy::row_wire_protocol(&p.settings_config));
+    Ok(agy_published(&members(db, &app, &view.stack, route)?, protocol))
 }

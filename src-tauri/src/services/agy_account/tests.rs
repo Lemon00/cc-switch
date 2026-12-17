@@ -86,9 +86,71 @@ async fn add(manager: &AgyAccountManager, sub: &str) {
 }
 
 // 以下测试只在支持切号的平台上有意义。
-#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux"))]
 mod switching {
     use super::*;
+
+    #[test]
+    fn agy_process_detection_matches_only_the_executable() {
+        #[cfg(windows)]
+        {
+            assert!(is_agy_process(r#""AGY.EXE","321","Console""#));
+            assert!(is_agy_process(r#""Antigravity.exe","654","Console""#));
+            assert!(!is_agy_process(r#""not-agy.exe","321","agy.exe""#));
+            assert!(!is_agy_process(r#""antigravity-helper.exe","654","Console""#));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert!(is_agy_process(" /usr/bin/agy"));
+            assert!(is_agy_process("/usr/bin/antigravity"));
+            assert!(is_agy_process("Antigravity"));
+            assert!(!is_agy_process("agy-helper"));
+        }
+    }
+
+    #[tokio::test]
+    async fn agy_terminal_requires_confirmation_and_keeps_login_stable_until_dispatch() {
+        let (_dir, login, manager) = manager();
+        add(&manager, "alice").await;
+        add(&manager, "bob").await;
+        set_live(&login, &credential("alice", "a1"));
+        assert!(manager.prepare_terminal(Some("bob"), false).await.is_err());
+        assert_eq!(live_sub(&login).as_deref(), Some("alice"));
+        assert_eq!(*login.writes.lock().unwrap(), 0);
+        let dispatch = manager.prepare_terminal(Some("bob"), true).await.unwrap();
+        assert_eq!(live_sub(&login).as_deref(), Some("bob"));
+        assert!(manager.login_transition.try_lock().is_err());
+        drop(dispatch);
+        drop(manager.prepare_terminal(Some("bob"), false).await.unwrap());
+        assert_eq!(*login.writes.lock().unwrap(), 1);
+        let pending = manager.start_login_desktop().await.unwrap();
+        assert!(manager.prepare_terminal(Some("alice"), true).await.is_err());
+        assert!(manager.cancel_login(&pending.flow_id).await);
+        assert_eq!(live_sub(&login).as_deref(), Some("bob"));
+    }
+
+    #[tokio::test]
+    async fn running_or_unknown_process_state_blocks_only_account_changes() {
+        let (_dir, login, mut manager) = manager();
+        add(&manager, "alice").await;
+        add(&manager, "bob").await;
+        set_live(&login, &credential("alice", "a1"));
+        manager.running = || Ok(true);
+        manager.switch_to("alice").await.unwrap();
+        assert!(matches!(manager.start_login().await, Err(AppError::Localized { key, .. }) if key == "agy.account.running"));
+        assert!(matches!(manager.start_login_acp(std::path::Path::new("unused")).await, Err(AppError::Localized { key, .. }) if key == "agy.account.running"));
+        assert!(matches!(manager.switch_to("bob").await, Err(AppError::Localized { key, .. }) if key == "agy.account.running"));
+        manager.running = || Err(AppError::Message("probe unavailable".into()));
+        assert!(manager.start_login().await.is_err());
+        assert!(!manager.has_pending_login().await);
+        assert!(manager.switch_to("bob").await.is_err());
+        assert_eq!(live_sub(&login).as_deref(), Some("alice"));
+        assert_eq!(*login.writes.lock().unwrap(), 0);
+        assert!(!manager.store.lock().await.switch_incomplete);
+        manager.running = || Ok(false);
+        manager.switch_to("bob").await.unwrap();
+        assert_eq!(live_sub(&login).as_deref(), Some("bob"));
+    }
 
     #[tokio::test]
     async fn status_reports_an_uncollected_login_and_import_collects_it() {
@@ -739,12 +801,17 @@ mod switching {
 
     #[tokio::test]
     async fn reopening_the_terminal_ignores_the_old_terminal_exit() {
-        let (_dir, login, manager) = manager();
+        let (_dir, login, mut manager) = manager();
         set_live(&login, &credential("alice", "a1"));
         let start = manager.start_login().await.unwrap();
         let old = start.exit_status_file.clone().unwrap();
 
-        let renewed = manager.renew_login_exit_file().await.unwrap();
+        manager.running = || Ok(true);
+        assert!(manager.renew_login_exit_file().await.is_err());
+        manager.running = || Ok(false);
+        let (dispatch, renewed) = manager.renew_login_exit_file().await.unwrap();
+        assert!(manager.login_transition.try_lock().is_err());
+        drop(dispatch);
         assert_ne!(renewed, old);
         // 旧终端里的 agy 之后退出：只写旧文件，这次登录照常等待
         std::fs::write(&old, "0\n").unwrap();
@@ -760,7 +827,7 @@ mod switching {
         let (_dir, _login, manager) = manager();
         let start = manager.start_login_desktop().await.unwrap();
         assert!(start.exit_status_file.is_none());
-        assert!(manager.renew_login_exit_file().await.is_none());
+        assert!(manager.renew_login_exit_file().await.is_err());
     }
 
     #[tokio::test]
@@ -886,7 +953,17 @@ async fn last_quota_reads_stored_snapshot_without_touching_keychain() {
     };
     manager.record_quota("alice", &saved).await;
 
+    let mut older = saved.clone();
+    older.queried_at = Some(1);
+    manager.record_quota("alice", &older).await;
+    for id in ["alice", "bob"] {
+        let result = crate::services::agy_quota::snapshot(&manager, Some(id), Some("gateway".into())).await.unwrap();
+        assert_eq!(result.success, id == "alice");
+        assert_eq!(result.queried_at, (id == "alice").then_some(1_700_000_000_000));
+        assert_eq!(result.credential_message.as_deref(), Some("gateway"));
+    }
     let alice = manager.last_quota("alice").await.expect("stored snapshot");
+    assert_eq!(alice.credential_message, None);
     assert!(alice.success);
     assert_eq!(alice.queried_at, Some(1_700_000_000_000));
     assert_eq!(alice.tiers.len(), 1);
@@ -1102,7 +1179,6 @@ mod running_guard_and_scope {
 
         let start = manager.start_login().await.unwrap();
         assert!(login.value.lock().unwrap().is_none());
-        // 读 manager 自己的状态，不读进程级的 last_known_status：同进程里并发的测试会改写它
         assert_eq!(
             manager.status().await.unwrap().current_account_id,
             None,
@@ -1167,6 +1243,24 @@ mod running_guard_and_scope {
         assert!(!manager.cancel_login(&first.flow_id).await);
         assert!(manager.cancel_login(&second.flow_id).await);
         assert_eq!(live_sub(&login).as_deref(), Some("alice"));
+    }
+
+    #[tokio::test]
+    async fn expired_login_without_poll_restores_before_the_next_quota_or_status_check() {
+        for next in ["quota", "status", "reopen"] {
+            let (_dir, _desktop_dir, login, manager) = test_env();
+            set_live(&login, &credential("alice", "a1"));
+            let start = manager.start_login().await.unwrap();
+            assert!(live_sub(&login).is_none());
+            manager.pending.lock().await.get_mut(&start.flow_id).unwrap().deadline = Instant::now();
+            match next {
+                "quota" => drop(manager.quota_operation().await.unwrap()),
+                "status" => drop(manager.status().await.unwrap()),
+                _ => assert!(manager.renew_login_exit_file().await.is_err()),
+            }
+            assert_eq!(live_sub(&login).as_deref(), Some("alice"));
+            assert!(!manager.cancel_login(&start.flow_id).await);
+        }
     }
 
     #[tokio::test]
@@ -1376,6 +1470,10 @@ mod running_guard_and_scope {
             Some(desktop_dir.path().to_path_buf()),
         );
         // A partially completed switch must not take the current-account no-op path.
+        let status = reopened.status().await.unwrap();
+        assert!(status.switch_incomplete);
+        assert_eq!(status.current_account_id.as_deref(), Some("bob"));
+        assert!(reopened.prepare_terminal(Some("bob"), false).await.is_err());
         assert!(reopened.switch_to("bob").await.is_err());
         assert!(file.is_dir());
 
@@ -1388,6 +1486,7 @@ mod running_guard_and_scope {
         set_live(&keychain, &credential("bob", "refreshed"));
         let writes_before = *keychain.writes.lock().unwrap();
         reopened.switch_to("bob").await.unwrap();
+        assert!(!reopened.status().await.unwrap().switch_incomplete);
         assert_eq!(
             keychain::decode(&std::fs::read_to_string(&file).unwrap()).unwrap(),
             credential("bob", "refreshed")
@@ -1563,6 +1662,26 @@ mod acp {
 
     #[cfg(windows)]
     #[tokio::test]
+    async fn windows_login_mode_reprobes_after_an_upgrade_and_prefers_no_browser() {
+        use crate::services::agy_account::acp_login::{resolve_in_app_login_mode, InAppLoginMode};
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("agy-probe.cmd");
+        std::fs::write(&bin, "@echo off\r\nexit /b 1\r\n").unwrap();
+        assert_eq!(resolve_in_app_login_mode(&bin).await, None);
+        let legacy = "@echo off\r\nif \"%1\"==\"acp\" echo --login\r\n";
+        std::fs::write(&bin, legacy).unwrap();
+        assert_eq!(
+            resolve_in_app_login_mode(&bin).await,
+            Some(InAppLoginMode::AcpLogin)
+        );
+        std::fs::write(&bin, format!("{legacy}if \"%1\"==\"login\" echo --no-browser\r\n")).unwrap();
+        let mode = resolve_in_app_login_mode(&bin).await.unwrap();
+        assert_eq!(mode, InAppLoginMode::CliLoginNoBrowser);
+        assert_eq!(mode.args(), &["login", "--no-browser"]);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
     async fn windows_supports_acp_login_caches_probe_result_by_file_metadata() {
         use crate::services::agy_account::acp_login::supports_acp_login;
 
@@ -1579,6 +1698,53 @@ mod acp {
         assert!(supports_acp_login(&probe_cmd).await);
         let calls = std::fs::read_to_string(&count_file).unwrap();
         assert_eq!(calls.lines().count(), 1, "second probe should hit cache");
+    }
+
+    #[tokio::test]
+    async fn drain_stdout_detects_split_plan_prompt_without_newline_and_ignores_normal_eof() {
+        use std::time::Duration;
+
+        use tokio::io::AsyncWriteExt;
+
+        use crate::services::agy_account::acp_login::{
+            drain_output_with_plan_detection, wait_for_plan_prompt,
+        };
+
+        // 1. 跨 chunk 切分的无换行多 Plan 提示可被识别并触发通知，且继续排空剩余输出。
+        let (mut writer, reader) = tokio::io::duplex(256);
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let drain_task = tokio::spawn(drain_output_with_plan_detection(reader, true, Some(tx)));
+
+        writer
+            .write_all(b"Multiple plans found.\nEnter pl")
+            .await
+            .unwrap();
+        writer
+            .write_all(b"an number (1-2, or q to cancel): ")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), wait_for_plan_prompt(rx))
+            .await
+            .expect("split plan prompt must notify promptly");
+        drop(writer);
+        drain_task.await.unwrap();
+
+        // 2. 正常输出在没有多 Plan 提示时关闭 EOF，wait_for_plan_prompt 不得误触发。
+        let (mut writer, reader) = tokio::io::duplex(256);
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let drain_task = tokio::spawn(drain_output_with_plan_detection(reader, true, Some(tx)));
+        writer
+            .write_all(b"Signed in successfully.\n")
+            .await
+            .unwrap();
+        drop(writer);
+        drain_task.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), wait_for_plan_prompt(rx))
+                .await
+                .is_err(),
+            "normal EOF must keep wait_for_plan_prompt pending"
+        );
     }
 
     #[tokio::test]
@@ -1689,16 +1855,16 @@ exit 2
 
         async fn wait_pid(pid_file: &Path) -> i32 {
             for _ in 0..40 {
-                if pid_file.exists() {
-                    break;
+                if let Ok(text) = std::fs::read_to_string(pid_file) {
+                    if text.ends_with('\n') {
+                        if let Ok(pid) = text.trim().parse::<i32>() {
+                            if pid > 0 { return pid; }
+                        }
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            std::fs::read_to_string(pid_file)
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap()
+            panic!("Timed out waiting for a complete PID: {}", pid_file.display());
         }
 
         async fn assert_process_exited(pid: i32, context: &str) {
@@ -1790,7 +1956,7 @@ exit 0
             assert!(start.exit_status_file.is_none());
             assert!(!start.already_signed_in);
             assert!(manager.list().await.is_empty());
-            assert!(manager.renew_login_exit_file().await.is_none());
+            assert!(manager.renew_login_exit_file().await.is_err());
 
             // 仍在等待退出时 poll 返回 Ok(None)
             assert!(manager.poll_login(&start.flow_id).await.unwrap().is_none());
@@ -2668,6 +2834,217 @@ exit 0
                 "failed rename must clean up temp file"
             );
         }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn resolves_cli_login_no_browser_before_acp_login_and_completes_unified_login() {
+            use crate::services::agy_account::acp_login::{
+                resolve_in_app_login_mode, InAppLoginMode,
+            };
+
+            let dir = tempfile::tempdir().unwrap();
+            let paste_out = dir.path().join("unified-pasted.txt");
+            let unified_bin = write_script(
+                dir.path(),
+                "agy-unified",
+                &format!(
+                    r#"
+if [ "$1" = "login" ] && [ "$2" = "--help" ]; then
+  echo '  --no-browser  Print the sign-in URL and paste the authorization code'
+  exit 0
+fi
+if [ "$1" = "acp" ] && [ "$2" = "--help" ]; then
+  echo '  --login  Log in with Google interactively'
+  exit 0
+fi
+if [ "$1" = "acp" ] && [ "$2" = "--login" ]; then
+  echo "Error: unified Google session is active; run 'agy login' to sign in again" >&2
+  exit 1
+fi
+if [ "$1" = "login" ] && [ "$2" = "--no-browser" ]; then
+  echo 'Open this URL in a browser to sign in with Google:'
+  echo ''
+  printf '  %s\n' '{VALID_URL}'
+  echo ''
+  echo 'Paste the authorization code (or full callback URL) and press Enter:'
+  IFS= read -r line
+  printf '%s' "$line" > '{}'
+  exit 0
+fi
+exit 2
+"#,
+                    paste_out.display()
+                ),
+            );
+            let legacy_bin = mock_agy_named(dir.path(), "agy-legacy-acp", "exit 0", true);
+            let old_bin = mock_agy_named(dir.path(), "agy-old", "exit 0", false);
+
+            assert_eq!(
+                resolve_in_app_login_mode(&unified_bin).await,
+                Some(InAppLoginMode::CliLoginNoBrowser)
+            );
+            assert_eq!(
+                resolve_in_app_login_mode(&legacy_bin).await,
+                Some(InAppLoginMode::AcpLogin)
+            );
+            assert_eq!(resolve_in_app_login_mode(&old_bin).await, None);
+
+            let flag_file = dir.path().join(keychain::UNIFIED_SESSION_FLAG_FILENAME);
+            std::fs::write(&flag_file, b"").unwrap();
+            let fallback_file = dir.path().join(keychain::STANDALONE_TOKEN_FILENAME);
+            let legacy_kc = Arc::new(MemoryLogin::default());
+            let unified_kc = Arc::new(MemoryLogin::default());
+
+            let stale_legacy = json!({
+                "token": {"access_token": "old", "refresh_token": "r-stale-legacy"},
+                "auth_method": "consumer",
+                "id_token_email": "legacy@example.com"
+            });
+            let unified_alice = json!({
+                "token": {"access_token": "a1", "refresh_token": "r-unified-alice"},
+                "auth_method": "consumer",
+                "unified": true,
+                "id_token_email": "alice@example.com"
+            });
+            let unified_bob = json!({
+                "token": {"access_token": "b1", "refresh_token": "r-unified-bob"},
+                "auth_method": "consumer",
+                "unified": true,
+                "id_token_email": "bob@example.com"
+            });
+            set_live(&legacy_kc, &stale_legacy);
+            set_live(&unified_kc, &unified_alice);
+
+            let login = Arc::new(keychain::AgyLogin::with_keychains(
+                fallback_file,
+                legacy_kc.clone(),
+                unified_kc.clone(),
+            ));
+            let manager = AgyAccountManager::with_login_store(dir.path().to_path_buf(), login);
+
+            // 1. status() / import_current() 应看到 unified 账号，忽略旧槽位残留的 legacy@example.com。
+            let status = manager.status().await.unwrap();
+            assert_eq!(
+                status.uncollected_login.as_deref(),
+                Some("alice@example.com")
+            );
+            let imported = manager.import_current().await.unwrap();
+            assert_eq!(imported.email.as_deref(), Some("alice@example.com"));
+
+            // 2. 应用内登录走 `agy login --no-browser`，成功收录第二个 unified 账号。
+            let start = manager
+                .start_login_in_app(&unified_bin, InAppLoginMode::CliLoginNoBrowser)
+                .await
+                .unwrap();
+            assert_eq!(start.auth_url.as_deref(), Some(VALID_URL));
+            let callback =
+                "https://antigravity.google/oauth-callback?state=state-abc-123&code=unified-code";
+            set_live(&unified_kc, &unified_bob);
+            manager
+                .submit_paste(&start.flow_id, callback)
+                .await
+                .unwrap();
+            let second = wait_poll(&manager, &start.flow_id)
+                .await
+                .unwrap()
+                .expect("second unified account");
+            assert_eq!(second.email.as_deref(), Some("bob@example.com"));
+            assert_eq!(std::fs::read_to_string(&paste_out).unwrap(), callback);
+
+            // 3. 在两个 unified 账号之间切换只改 unified 槽位，保持标记文件存在，不碰旧槽位。
+            manager.switch_to(&imported.id).await.unwrap();
+            assert!(flag_file.exists());
+            assert_eq!(
+                keychain::decode(&unified_kc.value.lock().unwrap().clone().unwrap()).unwrap(),
+                unified_alice
+            );
+            assert_eq!(
+                keychain::decode(&legacy_kc.value.lock().unwrap().clone().unwrap()).unwrap(),
+                stale_legacy
+            );
+
+            // 4. 在 unified 模式下支持直接切回旧版非 unified 账号（移除标记文件并清理 unified 槽位），
+            //    且能再次切回 unified 账号（重建标记文件并写入 unified 槽位）。
+            {
+                let mut store = manager.store.lock().await;
+                let claims = identity::IdentityClaims {
+                    sub: Some("legacy-sub".to_string()),
+                    email: Some("legacy@example.com".to_string()),
+                    name: None,
+                };
+                upsert(&mut store, stale_legacy.clone(), &claims);
+                manager.persist(&store).unwrap();
+            }
+            manager.switch_to("legacy-sub").await.unwrap();
+            assert!(!flag_file.exists());
+            assert!(unified_kc.value.lock().unwrap().is_none());
+            assert_eq!(
+                keychain::decode(&legacy_kc.value.lock().unwrap().clone().unwrap()).unwrap(),
+                stale_legacy
+            );
+
+            manager.switch_to(&imported.id).await.unwrap();
+            assert!(flag_file.exists());
+            assert_eq!(
+                keychain::decode(&unified_kc.value.lock().unwrap().clone().unwrap()).unwrap(),
+                unified_alice
+            );
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn cli_login_no_browser_detects_multi_plan_prompt_without_newline_and_aborts_promptly(
+        ) {
+            use crate::services::agy_account::acp_login::InAppLoginMode;
+
+            let dir = tempfile::tempdir().unwrap();
+            let bin = write_script(
+                dir.path(),
+                "agy-multi-plan",
+                &format!(
+                    r#"
+if [ "$1" = "login" ] && [ "$2" = "--no-browser" ]; then
+  printf '  %s\n' '{VALID_URL}'
+  IFS= read -r _line
+  printf '  1. Personal\n  2. Workspace\nEnter plan number (1-2, or q to cancel): '
+  IFS= read -r _plan || true
+  exit 0
+fi
+exit 2
+"#
+                ),
+            );
+
+            let fallback_file = dir.path().join(keychain::STANDALONE_TOKEN_FILENAME);
+            let legacy_kc = Arc::new(MemoryLogin::default());
+            let unified_kc = Arc::new(MemoryLogin::default());
+            let login = Arc::new(keychain::AgyLogin::with_keychains(
+                fallback_file,
+                legacy_kc,
+                unified_kc,
+            ));
+            let manager = AgyAccountManager::with_login_store(dir.path().to_path_buf(), login);
+
+            let start = manager
+                .start_login_in_app(&bin, InAppLoginMode::CliLoginNoBrowser)
+                .await
+                .unwrap();
+            manager
+                .submit_paste(
+                    &start.flow_id,
+                    "https://antigravity.google/oauth-callback?state=state-abc-123&code=code-1",
+                )
+                .await
+                .unwrap();
+
+            let err =
+                tokio::time::timeout(Duration::from_secs(5), wait_poll(&manager, &start.flow_id))
+                    .await
+                    .expect("multi-plan prompt must abort without waiting for login timeout")
+                    .unwrap_err();
+            assert!(matches!(err, AppError::Message(_)));
+            assert!(err.to_string().contains("agy login"));
+        }
     }
 }
 
@@ -2685,6 +3062,23 @@ async fn failed_removal_preserves_accounts_and_dismissal_state() {
     assert!(store.accounts.contains_key("alice"));
     assert!(store.dismissed.is_empty());
     assert!(store.dismissed_emails.is_empty());
+}
+
+#[tokio::test]
+async fn agy_quota_operation_serializes_switch_cycle_and_removal() {
+    let (_dir, login, manager) = manager();
+    add(&manager, "alice").await;
+    add(&manager, "bob").await;
+    set_live(&login, &credential("alice", "fresh"));
+    let operation = manager.quota_operation().await.unwrap();
+    let blocked = std::time::Duration::from_millis(20);
+    assert!(tokio::time::timeout(blocked, manager.switch_to("bob")).await.is_err());
+    assert!(tokio::time::timeout(blocked, manager.remove("alice")).await.is_err());
+    drop(operation);
+    for id in ["bob", "alice"] {
+        manager.switch_to(id).await.unwrap();
+        assert_eq!(manager.current_account_id().await.as_deref(), Some(id));
+    }
 }
 
 #[tokio::test]
@@ -2713,4 +3107,59 @@ async fn noncurrent_quota_uses_saved_snapshot_even_when_keychain_is_unreadable()
         Some(123)
     );
     assert!(state.usage_cache.agy_query_cache().lock().await.is_none());
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[tokio::test]
+async fn rejected_or_noop_switch_keeps_pending_login_and_blocks_import_current() {
+    let (_dir, login, mut manager) = manager();
+    add(&manager, "alice").await;
+    add(&manager, "bob").await;
+    set_live(&login, &credential("alice", "a1"));
+
+    let pending = manager.start_login_desktop().await.unwrap();
+    // 1. import_current is serialized behind idle_login_operation and rejected while login is pending.
+    let err = manager.import_current().await.unwrap_err();
+    assert!(matches!(
+        err,
+        AppError::Localized { key, .. } if key == "agy.account.login_pending"
+    ));
+
+    // 2. No-op switch to already-current alice keeps pending login alive.
+    assert!(!manager.switch_to_inner("alice", true).await.unwrap());
+    assert!(manager.has_pending_login().await);
+
+    // 3. Rejected switch (running == true) keeps pending login alive.
+    manager.running = || Ok(true);
+    let err = manager.switch_to("bob").await.unwrap_err();
+    assert!(matches!(
+        err,
+        AppError::Localized { key, .. } if key == "agy.account.running"
+    ));
+    assert!(manager.has_pending_login().await);
+
+    manager.running = || Ok(false);
+    assert!(manager.cancel_login(&pending.flow_id).await);
+}
+
+#[test]
+fn no_auth_url_error_reports_admin_and_user_gateway_states() {
+    let admin = acp_login::no_auth_url_error_with(
+        Some(PathBuf::from("/etc/antigravity/admin_settings.json")),
+        true,
+    );
+    assert!(matches!(
+        admin,
+        AppError::Localized { key, .. } if key == "agy.account.acp_admin_gateway"
+    ));
+    let user_gw = acp_login::no_auth_url_error_with(None, true);
+    assert!(matches!(
+        user_gw,
+        AppError::Localized { key, .. } if key == "agy.account.acp_gateway_in_use"
+    ));
+    let no_gw = acp_login::no_auth_url_error_with(None, false);
+    assert!(matches!(
+        no_gw,
+        AppError::Localized { key, .. } if key == "agy.account.acp_no_auth_url"
+    ));
 }

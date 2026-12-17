@@ -12,6 +12,7 @@
 //! - `transform`: 格式转换
 
 pub mod adapter;
+pub mod agy;
 pub mod auth;
 pub mod claude;
 pub mod claude_reasoning;
@@ -262,7 +263,7 @@ pub fn get_adapter(app_type: &AppType) -> Option<Box<dyn ProviderAdapter>> {
         AppType::Codex => Box::new(CodexAdapter::new()),
 
         AppType::OpenCode | AppType::Dsh => Box::new(CodexAdapter::new()),
-        AppType::Agy => return None,
+        AppType::Agy => Box::new(agy::AgyAdapter::new()),
     })
 }
 

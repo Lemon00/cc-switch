@@ -30,6 +30,7 @@ export interface PromptMutationReceipt {
 }
 export type PromptSummary = Pick<Prompt, "id" | "name" | "enabled">;
 export const promptsApi = {
+  openFolder: (app: AppId) => invoke<boolean>("open_prompt_folder", { app }),
   async getSummaries(app: AppId): Promise<Record<string, PromptSummary>> {
     return await invoke("get_prompt_summaries", { app });
   },

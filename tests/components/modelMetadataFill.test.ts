@@ -15,6 +15,23 @@ const metadata: KnownModelMetadata = {
 };
 const CODEX_LEVELS = ["none", "low", "medium", "high", "xhigh", "max"];
 describe("fillCodexCatalogModel", () => {
+  it("retains declared audio, without guessing it from image input", () => {
+    const row = { model: "voice", contextWindow: "" };
+    expect(
+      fillCodexCatalogModel(
+        row,
+        { inputModalities: ["text", "image", "audio", "video"] },
+        CODEX_LEVELS,
+      ),
+    ).toMatchObject({ inputModalities: ["text", "image", "audio"] });
+    expect(
+      fillCodexCatalogModel(
+        row,
+        { inputModalities: ["text", "audio"] },
+        CODEX_LEVELS,
+      ),
+    ).toMatchObject({ inputModalities: ["text", "audio"] });
+  });
   it("fills blank fields in Codex's level order", () => {
     expect(
       fillCodexCatalogModel(

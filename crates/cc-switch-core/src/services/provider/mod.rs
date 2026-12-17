@@ -3,6 +3,7 @@
 //! Handles provider CRUD operations, switching, and configuration management.
 
 pub mod agy_direct;
+mod agy_editor;
 mod catalog;
 pub mod claude_direct;
 pub mod claude_editor;
@@ -185,7 +186,7 @@ fn lock_native_provider_operations(
         // or deciding whether this mutation should write direct provider nodes.
         return crate::mode::controller::lock_settled_blocking(state, app_type);
     }
-    Ok(matches!(app_type, AppType::OpenCode | AppType::Agy)
+    Ok(matches!(app_type, AppType::OpenCode)
         .then(|| futures::executor::block_on(state.operations.lock_for_app(app_type.as_str()))))
 }
 
@@ -5025,6 +5026,9 @@ impl ProviderService {
         let _switch_guard = crate::mode::controller::lock_settled_blocking(state, &app_type)?;
         EditorSaveKind::Add.validate_target(state, &app_type, &provider.id)?;
         state.db.save_provider(&app_type, &provider)?;
+        if app_type == AppType::Agy {
+            agy_direct::ensure_login_card(&state.db)?;
+        }
         Ok(true)
     }
 
@@ -5125,8 +5129,17 @@ impl ProviderService {
                     );
                 }
 
-                // Antigravity 的卡只用来打开终端，添加不写任何文件。
-                AppType::Agy => return Ok(true),
+                AppType::Agy => {
+                    Self::keep_row_if_written(
+                        state,
+                        &app_type,
+                        &provider.id,
+                        existing_row.as_ref(),
+                        agy_direct::switch_to(&state.db, None, &provider).map(|_| ()),
+                    )?;
+                    agy_direct::ensure_login_card(&state.db)?;
+                    return Ok(true);
+                }
 
                 _ => {}
             }
@@ -5134,6 +5147,9 @@ impl ProviderService {
             // use the transactional path above because token resolution can fail.
             state.db.set_current_provider(&app_type, &provider.id)?;
             write_live_for_state(state, &app_type, &provider)?;
+        }
+        if app_type == AppType::Agy {
+            agy_direct::ensure_login_card(&state.db)?;
         }
 
         Ok(true)
@@ -5212,6 +5228,7 @@ impl ProviderService {
         meta: Option<&ProviderMeta>,
     ) -> Result<EditorView, AppError> {
         match app_type {
+            AppType::Agy => agy_editor::view(state, settings_config, category),
             AppType::Claude => claude_editor::view(state, settings_config),
             AppType::Codex => {
                 let stored_meta = match (meta, provider_id) {
@@ -5276,6 +5293,7 @@ impl ProviderService {
     ) -> Result<bool, AppError> {
         let _dataset = crate::dataset::read()?;
         match (app_type, editor) {
+            (AppType::Agy, Some(editor)) => Self::save_agy_from_editor(state, provider, editor, EditorSaveKind::Add, None),
             (AppType::Claude, Some(editor)) => {
                 Self::add_claude_from_editor(state, provider, editor)
             }
@@ -5317,6 +5335,7 @@ impl ProviderService {
             .filter(|id| *id != provider.id)
             .map(|id| state.usage_cache.script_identity_change(&app_type, id));
         match (app_type, editor) {
+            (AppType::Agy, Some(editor)) if original_id.is_none_or(|id| id == provider.id) => Self::save_agy_from_editor(state, provider, editor, EditorSaveKind::Update, expected),
             (AppType::Claude, Some(editor))
                 if original_id.is_none_or(|original| original == provider.id) =>
             {
@@ -5336,6 +5355,31 @@ impl ProviderService {
 
             (app_type, _) => Self::update_checked(state, app_type, original_id, provider, expected),
         }
+    }
+
+    fn save_agy_from_editor(state: &AppState, mut provider: Provider, editor: EditorSave, kind: EditorSaveKind, expected: Option<&Provider>) -> Result<bool, AppError> {
+        let app = AppType::Agy;
+        let _guard = crate::mode::controller::lock_settled_blocking(state, &app)?;
+        kind.validate_target(state, &app, &provider.id)?;
+        let existing = state.db.get_provider_by_id(&provider.id, &app)?;
+        Self::validate_edit_snapshot(existing.as_ref(), expected)?;
+        let plan = agy_editor::plan_save(&provider.settings_config, &editor.base, editor.on_conflict)?;
+        provider.settings_config = plan.row_settings;
+        Self::validate_provider_settings(&app, &provider)?;
+        let target = agy_direct::projection(&provider)?;
+        let mode = crate::mode::current::mode_state(&app);
+        let key_fields = kind.writes_key_fields(state, &app, &mode, &provider.id)?;
+        let previous = crate::mode::current::direct_provider(&state.db, &app)?.as_ref().map(agy_direct::projection).transpose()?;
+        let patch = crate::live::project::agy::direct_patch(previous.as_ref(), &target);
+        let patch = agy_editor::ConfigWrite { edits: Some(&plan.edits), key_fields: key_fields.then_some(&patch) };
+        let pointer = (key_fields && kind == EditorSaveKind::Add).then(|| provider.id.clone());
+        state.db.save_provider(&app, &provider)?;
+        let written = if key_fields || !plan.edits.is_empty() {
+            agy_direct::run(&state.db, crate::mode::state::op::APPLY, Some(&patch), crate::mode::state::PendingTarget::pointer(pointer)).map(|_| ())
+        } else { Ok(()) }.and_then(|_| if key_fields { Ok(()) } else { Self::resync_proxy_for_saved_row(state, &app, &provider) });
+        Self::keep_row_if_written(state, &app, &provider.id, existing.as_ref(), written)?;
+        agy_direct::ensure_login_card(&state.db)?;
+        Ok(true)
     }
 
     fn validate_edit_snapshot(
@@ -5805,6 +5849,19 @@ impl ProviderService {
                 is_direct_current,
             );
         }
+        if app_type == AppType::Agy {
+            state.db.save_provider(&app_type, &provider)?;
+            let written = if mode.is_proxy() {
+                Self::resync_proxy_for_saved_row(state, &app_type, &provider)
+            } else if is_direct_current {
+                agy_direct::reapply(&state.db, existing_provider.as_ref(), &provider).map(|_| ())
+            } else {
+                Ok(())
+            };
+            Self::keep_row_if_written(state, &app_type, &provider.id, existing_provider.as_ref(), written)?;
+            agy_direct::ensure_login_card(&state.db)?;
+            return Ok(true);
+        }
         // Desktop 直连模式下正在用的这张卡改成了要经路由的（模型映射、托管账号）：直连写不
         // 进去，存了行也同步不到 Desktop。先进入路由模式再改。
 
@@ -5890,8 +5947,10 @@ impl ProviderService {
         let _dataset = crate::dataset::read()?;
         let _script_identity = state.usage_cache.script_identity_change(&app_type, id);
         let _native_guard = lock_native_provider_operations(state, &app_type)?;
+        let _switch_guard = (app_type != AppType::Dsh)
+            .then(|| crate::mode::controller::lock_settled_blocking(state, &app_type))
+            .transpose()?;
         if !app_type.capabilities().live_providers {
-            let _guard = crate::mode::controller::lock_settled_blocking(state, &app_type)?;
             return state.db.delete_provider(&app_type, id);
         }
         if matches!(app_type, AppType::Dsh) {
@@ -5916,9 +5975,6 @@ impl ProviderService {
                 state.db.delete_provider(&app_type, id)
             });
         }
-
-        // 与切换共用应用锁：累加式删 live / 删 DB 也不能被 switch 插入旧快照写 live。
-        let _switch_guard = crate::mode::controller::lock_settled_blocking(state, &app_type)?;
 
         // Additive mode apps - no current provider concept
         if app_type.is_additive_mode() {
@@ -5990,10 +6046,10 @@ impl ProviderService {
             return Ok(());
         }
 
-        // For other apps: 本地记录、DB、代理路由任何一处指着它都不能删。Antigravity 没有
-        // 「启用」，旧版留下的直连指针不拦删除。
-        if app_type != AppType::Agy
-            && crate::mode::current::is_referenced(&state.db, &app_type, id)?
+        if app_type == AppType::Agy && agy_direct::last_login_card(&state.db, id)? {
+            return Err(AppError::localized("agy.gateway.last_login", "仍有网关卡，请保留一张可切回原生登录的官方卡。", "Keep a native sign-in card while gateway cards exist."));
+        }
+        if crate::mode::current::is_referenced(&state.db, &app_type, id)?
         {
             return Err(AppError::Message(
                 "无法删除当前正在使用的供应商".to_string(),
@@ -6017,7 +6073,6 @@ impl ProviderService {
     /// 正被使用的照样不能删。
     fn delete_unreadable(state: &AppState, app_type: &AppType, id: &str) -> Result<(), AppError> {
         if !app_type.is_additive_mode()
-            && *app_type != AppType::Agy
             && crate::mode::current::is_referenced(&state.db, app_type, id)?
         {
             return Err(AppError::Message(
@@ -6142,15 +6197,6 @@ impl ProviderService {
         id: &str,
     ) -> Result<SwitchResult, AppError> {
         let _native_guard = lock_native_provider_operations(state, &app_type)?;
-
-        // Antigravity 的卡只作用于它打开的终端，没有「启用」（见 agy_config 模块说明）。
-        if app_type == AppType::Agy {
-            return Err(AppError::localized(
-                "agy.switch.unsupported",
-                "Antigravity 的卡片不需要启用，用「打开终端」启动即可",
-                "Antigravity cards are not enabled; use Open terminal to start one",
-            ));
-        }
 
         // Check if provider exists. 别的行读不出来不拦这次切换（它们在下面只用来找上一家；
         // 上一家读不出来就和它不在库里一样处理）；要切到的这一行读不出来则报错。
@@ -6277,6 +6323,12 @@ impl ProviderService {
         }
         if matches!(app_type, AppType::Codex) {
             return Self::switch_codex_direct(state, provider, providers);
+        }
+
+        if matches!(app_type, AppType::Agy) {
+            let previous = crate::mode::current::direct_provider(&state.db, &app_type)?;
+            agy_direct::switch_to(&state.db, previous.as_ref(), provider)?;
+            return Ok(SwitchResult::default());
         }
 
         // OMO ↔ OMO Slim are mutually exclusive; activating one removes the other's config file.
@@ -6975,7 +7027,7 @@ impl ProviderService {
                 }
             }
 
-            AppType::Agy => crate::agy_config::validate_settings(&provider.settings_config)?,
+            AppType::Agy => { agy_direct::projection(provider)?; },
 
             AppType::OpenCode => {
                 // OpenCode uses a different config structure: { npm, options, models }

@@ -2,8 +2,10 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ComponentProps, PropsWithChildren } from "react";
 import { useState } from "react";
 import { useForm } from "react-hook-form";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import userEvent from "@testing-library/user-event";
 import { CodexFormFields } from "@/components/providers/forms/CodexFormFields";
+import { normalizeCodexChatReasoningForSave } from "@/components/providers/forms/helpers/codexFormSave";
 import { Form } from "@/components/ui/form";
 import type { FetchedModel } from "@/lib/api/model-fetch";
 import type { CodexChatReasoning } from "@/types";
@@ -20,8 +22,7 @@ vi.mock("@/lib/api/model-fetch", async (importOriginal) => ({
   modelFetchRequestHeaders: modelFetchApiMock.modelFetchRequestHeaders,
   showFetchModelsError: modelFetchApiMock.showFetchModelsError,
 }));
-// 上游 v4.0.0 起 CodexFormFields 内部使用 useModelMetadataFill（依赖
-// QueryClientProvider）；本文件只测 model fetch 行为，mock 成 no-op 即可。
+// Model metadata filling is unrelated to request identity and reasoning controls.
 vi.mock("@/hooks/useModelMetadataFill", () => ({
   useModelMetadataFill: () => () => {},
 }));
@@ -120,6 +121,15 @@ function renderReasoningForm(initial?: CodexChatReasoning) {
   }
   return render(<Harness />);
 }
+function savedReasoning(): CodexChatReasoning {
+  return JSON.parse(
+    JSON.stringify(
+      normalizeCodexChatReasoningForSave(
+        JSON.parse(screen.getByTestId("reasoning-state").textContent!),
+      ),
+    ),
+  );
+}
 async function fetchAndSettleModels(models: FetchedModel[]) {
   modelFetchApiMock.fetchModelsForConfig.mockResolvedValueOnce(models);
   fireEvent.click(
@@ -181,52 +191,182 @@ describe("CodexFormFields model fetch identity", () => {
   });
 });
 describe("CodexFormFields reasoning effort", () => {
-  it("#8970: enables effort without injecting a thinking parameter and survives reopening", () => {
-    const view = renderReasoningForm({
-      supportsThinking: false,
-      supportsEffort: false,
+  const scrollIntoView = Object.getOwnPropertyDescriptor(
+    Element.prototype,
+    "scrollIntoView",
+  );
+  beforeEach(() => {
+    // Radix scrolls the selected option into view; jsdom has no layout API.
+    Object.defineProperty(Element.prototype, "scrollIntoView", {
+      configurable: true,
+      value: vi.fn(),
     });
-    fireEvent.click(screen.getByRole("button", { name: "高级选项" }));
-    fireEvent.click(screen.getByRole("switch", { name: "支持思考等级" }));
-    const saved = JSON.parse(
-      screen.getByTestId("reasoning-state").textContent!,
-    );
-    expect(saved).toMatchObject({
-      supportsThinking: false,
-      thinkingParam: "none",
-      supportsEffort: true,
-      effortParam: "reasoning_effort",
-    });
-    expect(
-      screen.getByRole("switch", { name: "支持思考模式" }),
-    ).toHaveAttribute("aria-checked", "false");
-    view.unmount();
-    renderReasoningForm(saved);
-    expect(
-      screen.getByRole("switch", { name: "支持思考模式" }),
-    ).toHaveAttribute("aria-checked", "false");
-    expect(
-      screen.getByRole("switch", { name: "支持思考等级" }),
-    ).toHaveAttribute("aria-checked", "true");
   });
-  it("#8970: turning thinking off preserves effort, and turning it back on restores its parameter", () => {
-    renderReasoningForm();
-    const toggle = screen.getByRole("switch", { name: "支持思考模式" });
-    fireEvent.click(toggle);
-    expect(
-      JSON.parse(screen.getByTestId("reasoning-state").textContent!),
-    ).toMatchObject({
+  afterEach(() => {
+    if (scrollIntoView)
+      Object.defineProperty(
+        Element.prototype,
+        "scrollIntoView",
+        scrollIntoView,
+      );
+    else Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+  });
+  it.each([{}, { supportsThinking: false, supportsEffort: false }])(
+    "#8970: enables effort independently from %j and survives reopening",
+    (initial) => {
+      const view = renderReasoningForm(initial);
+      fireEvent.click(screen.getByRole("button", { name: "高级选项" }));
+      fireEvent.click(screen.getByRole("switch", { name: "支持思考等级" }));
+      const saved = savedReasoning();
+      expect(saved).toMatchObject({
+        supportsThinking: false,
+        thinkingParam: "none",
+        supportsEffort: true,
+        effortParam: "reasoning_effort",
+      });
+      expect(
+        screen.getByRole("switch", { name: "支持思考模式" }),
+      ).toHaveAttribute("aria-checked", "false");
+      view.unmount();
+      renderReasoningForm(saved);
+      expect(
+        screen.getByRole("switch", { name: "支持思考模式" }),
+      ).toHaveAttribute("aria-checked", "false");
+      expect(
+        screen.getByRole("switch", { name: "支持思考等级" }),
+      ).toHaveAttribute("aria-checked", "true");
+    },
+  );
+  it.each(["thinking", "enable_thinking", "reasoning_split"] as const)(
+    "restores %s after disabling, saving and reopening",
+    (thinkingParam) => {
+      const view = renderReasoningForm({
+        supportsThinking: true,
+        supportsEffort: true,
+        thinkingParam,
+      });
+      fireEvent.click(screen.getByRole("switch", { name: "支持思考模式" }));
+      expect(
+        screen.getByRole("combobox", { name: "思考开关字段" }),
+      ).toHaveTextContent("不发送");
+      const saved = savedReasoning();
+      expect(saved).toMatchObject({
+        supportsThinking: false,
+        thinkingParam,
+        supportsEffort: true,
+      });
+      view.unmount();
+      renderReasoningForm(saved);
+      expect(
+        screen.getByRole("switch", { name: "支持思考模式" }),
+      ).toHaveAttribute("aria-checked", "false");
+      fireEvent.click(screen.getByRole("switch", { name: "支持思考模式" }));
+      expect(savedReasoning()).toMatchObject({
+        supportsThinking: true,
+        thinkingParam,
+        supportsEffort: true,
+      });
+      expect(
+        screen.getByRole("combobox", { name: "思考开关字段" }),
+      ).toHaveTextContent(thinkingParam);
+    },
+  );
+  it("selects each dialect and none without disabling effort", async () => {
+    const user = userEvent.setup();
+    renderReasoningForm({
       supportsThinking: false,
-      thinkingParam: "none",
       supportsEffort: true,
+      thinkingParam: "none",
     });
-    fireEvent.click(toggle);
+    for (const thinkingParam of [
+      "thinking",
+      "enable_thinking",
+      "reasoning_split",
+    ] as const) {
+      await user.click(screen.getByRole("combobox", { name: "思考开关字段" }));
+      await user.click(
+        await screen.findByRole("option", { name: thinkingParam }),
+      );
+      expect(savedReasoning()).toMatchObject({
+        supportsThinking: true,
+        supportsEffort: true,
+        thinkingParam,
+      });
+    }
+    await user.click(screen.getByRole("combobox", { name: "思考开关字段" }));
+    await user.click(await screen.findByRole("option", { name: "不发送" }));
+    expect(savedReasoning()).toMatchObject({
+      supportsThinking: false,
+      supportsEffort: true,
+      thinkingParam: "reasoning_split",
+    });
     expect(
-      JSON.parse(screen.getByTestId("reasoning-state").textContent!),
-    ).toMatchObject({
+      screen.getByRole("switch", { name: "支持思考模式" }),
+    ).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(screen.getByRole("switch", { name: "支持思考模式" }));
+    expect(
+      screen.getByRole("combobox", { name: "思考开关字段" }),
+    ).toHaveTextContent("reasoning_split");
+  });
+  it("keeps legacy thinking enabled when saving or turning effort off", () => {
+    renderReasoningForm({ supportsEffort: true });
+    expect(
+      screen.getByRole("switch", { name: "支持思考模式" }),
+    ).toHaveAttribute("aria-checked", "true");
+    expect(savedReasoning()).toMatchObject({
+      supportsThinking: true,
+      supportsEffort: true,
+      thinkingParam: "thinking",
+    });
+    fireEvent.click(screen.getByRole("switch", { name: "支持思考等级" }));
+    expect(savedReasoning()).toMatchObject({
+      supportsThinking: true,
+      supportsEffort: false,
+      thinkingParam: "thinking",
+    });
+  });
+  it("displays legacy none as disabled and can explicitly enable thinking", () => {
+    renderReasoningForm({
+      supportsThinking: true,
+      supportsEffort: true,
+      thinkingParam: "none",
+    });
+    expect(
+      screen.getByRole("switch", { name: "支持思考模式" }),
+    ).toHaveAttribute("aria-checked", "false");
+    expect(
+      screen.getByRole("combobox", { name: "思考开关字段" }),
+    ).toHaveTextContent("不发送");
+    fireEvent.click(screen.getByRole("switch", { name: "支持思考模式" }));
+    expect(savedReasoning()).toMatchObject({
       supportsThinking: true,
       thinkingParam: "thinking",
-      supportsEffort: true,
+    });
+  });
+  it("retains the dialect with both switches off across save and reopen", () => {
+    const view = renderReasoningForm({
+      supportsThinking: true,
+      supportsEffort: false,
+      thinkingParam: "enable_thinking",
+    });
+    fireEvent.click(screen.getByRole("switch", { name: "支持思考模式" }));
+    const saved = savedReasoning();
+    expect(saved).toMatchObject({
+      supportsThinking: false,
+      supportsEffort: false,
+      thinkingParam: "enable_thinking",
+    });
+    expect(
+      screen.queryByRole("combobox", { name: "思考开关字段" }),
+    ).not.toBeInTheDocument();
+    view.unmount();
+    renderReasoningForm(saved);
+    fireEvent.click(screen.getByRole("button", { name: "高级选项" }));
+    fireEvent.click(screen.getByRole("switch", { name: "支持思考模式" }));
+    expect(savedReasoning()).toMatchObject({
+      supportsThinking: true,
+      supportsEffort: false,
+      thinkingParam: "enable_thinking",
     });
   });
   it("restores the default parameter after effort support is disabled and re-enabled", () => {

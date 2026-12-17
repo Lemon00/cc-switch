@@ -6,6 +6,8 @@ use cc_switch_core::services::{configuration_plan, diagnostics, recovery};
 use cc_switch_core::{frontend_apps, AppState, AppType};
 use serde_json::{json, Value};
 
+mod sessions;
+
 pub fn run(raw: &[String]) -> Option<i32> {
     let mut arguments = raw.to_vec();
     let mut app_name = None;
@@ -23,7 +25,7 @@ pub fn run(raw: &[String]) -> Option<i32> {
     }
     let recognized = matches!(
         arguments.first().map(String::as_str),
-        Some("doctor" | "backup" | "failover" | "routing" | "models")
+        Some("doctor" | "backup" | "failover" | "routing" | "models" | "sessions" | "usage")
     ) || arguments.first().map(String::as_str) == Some("config")
         && matches!(
             arguments.get(1).map(String::as_str),
@@ -39,6 +41,8 @@ pub fn run(raw: &[String]) -> Option<i32> {
         Ok((value, code)) => {
             if json_output {
                 println!("{}", serde_json::to_string(&value).unwrap());
+            } else if let Some(command) = value.get("resumeCommand").and_then(Value::as_str) {
+                println!("{command}");
             } else {
                 println!("{}", serde_json::to_string_pretty(&value).unwrap());
             }
@@ -111,6 +115,9 @@ fn read_plan<ValueType: serde::de::DeserializeOwned>(path: &str) -> Result<Value
 fn execute(arguments: &[String], app_name: Option<&str>) -> Result<(Value, i32), String> {
     let args: Vec<_> = arguments.iter().map(String::as_str).collect();
     match args.as_slice() {
+        ["sessions", rest @ ..] => sessions::execute(rest, app_name),
+        ["usage", "summary", "--range", range] => sessions::summary(&select_app(app_name)?, range),
+        ["usage", ..] => Err("用法：usage summary --range today|7d|30d [--json]".into()),
         ["models", "profile", id] => serialized(cc_switch_core::services::model_profiles::inspect(&read_state()?.db, &select_app(app_name)?, id)?, 0),
         ["models", "apply", id, revision] => {
             let state = write_state()?;

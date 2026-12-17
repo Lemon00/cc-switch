@@ -180,10 +180,15 @@ export function SwitchModePanel({
   const stackMembers = useMemo(() => {
     const members = new Map<string, number>();
     for (const member of stack?.members ?? []) {
-      members.set(member.providerId, member.modelIds.length);
+      members.set(
+        member.providerId,
+        app === "agy" && member.route
+          ? member.memberModels
+          : member.modelIds.length,
+      );
     }
     return members;
-  }, [stack?.members]);
+  }, [app, stack?.members]);
   const queueIds = useMemo(
     () => (queue ?? []).map((item) => item.providerId),
     [queue],
@@ -325,7 +330,8 @@ export function SwitchModePanel({
             lead: t("mode.status.stackLead"),
             value: t("mode.status.stackValue", {
               name: nameOf(routeId),
-              count: otherMembers.length,
+              count: otherMembers.filter((member) => !member.unpublishedReason)
+                .length,
               models: otherModels,
             }),
           };
@@ -401,6 +407,20 @@ export function SwitchModePanel({
     }
   };
   const notices: React.ReactNode[] = [];
+  if (app === "agy" && active === "stack" && view === "stack") {
+    for (const member of otherMembers) {
+      if (!member.unpublishedReason) continue;
+      notices.push(
+        <Notice
+          key={member.providerId}
+          tone="warning"
+          title={t(`mode.notice.agy.${member.unpublishedReason}`, {
+            name: nameOf(member.providerId),
+          })}
+        />,
+      );
+    }
+  }
   if (app === "dsh" && active !== "direct") {
     notices.push(
       <Notice

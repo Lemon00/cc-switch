@@ -166,13 +166,13 @@ fn normalized_source_path(path: &Path) -> PathBuf {
     match fs::canonicalize(path) {
         Ok(canonical) => canonical,
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                std::env::current_dir()
-                    .map(|cwd| cwd.join(path))
-                    .unwrap_or_else(|_| path.to_path_buf())
+            let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+            for ancestor in absolute.ancestors().skip(1) {
+                if let Ok(parent) = fs::canonicalize(ancestor) {
+                    return parent.join(absolute.strip_prefix(ancestor).expect("ancestor"));
+                }
             }
+            absolute
         }
         Err(_) => path.to_path_buf(),
     }
@@ -340,6 +340,23 @@ mod tests {
             .find(|p| !p.to_string_lossy().ends_with(".source"))
             .unwrap();
         assert_eq!(fs::read(backup).unwrap(), b"original");
+    }
+
+    #[test]
+    fn first_write_of_a_missing_file_never_backs_up_generated_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DeviceStore::at(dir.path().join("device"));
+        let path = dir.path().join("new").join("config.json");
+        ensure_first_write_backup(&store, &path, None).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"generated").unwrap();
+        ensure_first_write_backup(&store, &path, Some(b"generated")).unwrap();
+        let entries = fs::read_dir(store.first_write_backup_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].extension().unwrap(), "source");
     }
 
     #[test]

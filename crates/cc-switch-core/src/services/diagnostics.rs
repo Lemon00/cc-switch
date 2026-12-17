@@ -101,7 +101,7 @@ pub fn client_paths(app: &AppType) -> Result<Vec<PathBuf>, String> {
             paths.push(crate::dsh_config::credentials_path());
             paths
         }
-        AppType::Agy => vec![crate::agy_config::settings_path()],
+        AppType::Agy => vec![crate::agy_config::settings_path(), crate::agy_config::gateway_config_path()],
     })
 }
 
@@ -414,14 +414,10 @@ pub fn inspect(state: Option<&AppState>, app: &AppType) -> DiagnosticReport {
         );
     }
     if app == &AppType::Agy {
-        report.add(
-            "client.launch_scoped",
-            "configuration",
-            CheckStatus::Ok,
-            "Antigravity 供应商仅作用于从卡片打开的终端",
-            vec![],
-            &["launch_client"],
-        );
+        match crate::agy_config::validate_gateway_launch(false) {
+            Ok(()) => {},
+            Err(error) => report.add("agy.admin_gateway", "configuration", CheckStatus::Warning, "系统级 Antigravity 网关配置需要检查", vec![ReportText::message("evidence.agy_admin_gateway", error.to_string())], &["open_config"]),
+        }
     }
     if app == &AppType::Codex && live.attached {
         let revision = super::provider::codex_client_catalog::revision();

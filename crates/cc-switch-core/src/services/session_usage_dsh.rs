@@ -21,14 +21,26 @@
 //! 语义入库。耗时用 `step/start` 到 `assistant/message` 的时间差估算，首字时间
 //! 取 `stream` 里最早的一块时间戳。
 //!
+//! `/compact` 和自动压缩另发一次模型请求，不产生 `assistant/message`，用量挂在
+//! `compaction/summary` 上，口径相同，模型和路由直接写在 `data` 里：
+//!
+//! ```json
+//! {"type":"compaction/summary","time":1792746645334,"data":{
+//!   "compactionId":"...","provider":"deepseek-account","model":"deepseek-flash",
+//!   "usage":{"inputTokens":1895,"outputTokens":561,"cacheReadTokens":8704},
+//!   "summary":[...]}}
+//! ```
+//!
 //! 数据流：
 //! ```text
-//! ~/.dsh/sessions/*/*/session.v4.jsonl.zstd → 逐帧解压 → 解析 assistant/message
+//! ~/.dsh/sessions/*/*/session.v4.jsonl.zstd → 逐帧解压 → 解析 assistant/message、compaction/summary
 //!   → 去重 → 费用计算 → proxy_request_logs 表
 //! ```
 
 use crate::database::sql_helpers::INPUT_TOKEN_SEMANTICS_FRESH;
-use crate::database::usage::find_model_pricing;
+use crate::database::usage::{
+    find_model_pricing, has_matching_proxy_usage_log, DedupKey, LEGACY_DSH_IDS,
+};
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use crate::proxy::usage::parser::TokenUsage;
@@ -40,7 +52,7 @@ use rust_decimal::Decimal;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     fs,
     io::{Read, Seek, SeekFrom},
@@ -49,7 +61,7 @@ use std::{
 
 /// 写入 `proxy_request_logs.app_type` 的应用标识。
 ///
-/// DSH 没有路由服务，用量只来自会话日志。Web 和 Desktop 共用 `$DSH_HOME/sessions`，
+/// Web 和 Desktop 共用 `$DSH_HOME/sessions`，
 /// 会话里也没记是哪一端建的，所以两端的用量合并记在 `dsh` 名下。
 pub const DSH_APP_TYPE: &str = "dsh";
 
@@ -72,6 +84,7 @@ const ZSTD_MAGIC: u32 = 0xFD2F_B528;
 /// 一张从会话日志里解析出来、还没入库的请求。
 struct PendingRequest {
     request_id: String,
+    failure: Option<super::session_usage_failure::SessionFailure>,
     model: String,
     usage: TokenUsage,
     created_at_ms: i64,
@@ -133,9 +146,10 @@ pub fn sync_dsh_usage_from(db: &Database, root: &Path) -> Result<SessionSyncResu
             .iter()
             .map(|(_, path)| format!("dsh:{}", path.to_string_lossy())),
     )?;
+    let mut legacy_ids = None;
     for (session_id, path) in files {
         let key = format!("dsh:{}", path.to_string_lossy());
-        match sync_file(db, &path, &session_id, &key, &cursors) {
+        match sync_file(db, &path, &session_id, &key, &cursors, &mut legacy_ids) {
             Ok(part) => result.merge(part),
             Err(error) => result
                 .errors
@@ -172,6 +186,7 @@ fn sync_file(
     session_id: &str,
     key: &str,
     cursors: &HashMap<String, SyncCursor>,
+    legacy_ids: &mut Option<HashSet<String>>,
 ) -> Result<SessionSyncResult, AppError> {
     let metadata = fs::metadata(path).map_err(|error| AppError::io(path, error))?;
     let modified = metadata_modified_nanos(&metadata);
@@ -221,8 +236,7 @@ fn sync_file(
     } else {
         HashMap::new()
     };
-    let pending = collect_requests(&chunk.text, session_id, &mut step_starts);
-    let failures = collect_failures(&chunk.text, session_id);
+    let (pending, failures) = collect_requests(&chunk.text, session_id, &mut step_starts);
     let parser_state = serde_json::to_string(&step_starts.into_iter().collect::<Vec<_>>())
         .map_err(|error| AppError::Config(error.to_string()))?;
     // 游标推进到这批增量最后一个完整帧的末尾：下一轮只读新追加的部分。测试与真实日志里
@@ -239,7 +253,12 @@ fn sync_file(
     };
     let mut conn = lock_conn!(db.conn);
     let tx = conn.transaction()?;
-    for request in pending {
+    for mut request in pending {
+        if request.failure.is_some() {
+            request.request_id = super::session_usage_failure::failure_key(
+                &tx, DSH_DATA_SOURCE, &request.request_id,
+            )?;
+        }
         // 先记长期收据：日志被重写、分叉或明细行被汇总剪掉之后，都不会重导。
         if tx.execute(
             "INSERT OR IGNORE INTO session_usage_dedup (data_source, request_id, semantic_id, has_entry_id)
@@ -247,6 +266,38 @@ fn sync_file(
             rusqlite::params![DSH_DATA_SOURCE, request.request_id],
         )? == 0
         {
+            result.skipped += 1;
+            continue;
+        }
+        // Load legacy IDs lazily once per sync. New proxy writes use the indexed native ID.
+        if legacy_ids.is_none() {
+            let mut query = tx.prepare_cached(LEGACY_DSH_IDS)?;
+            let rows = query.query_map([], |row| row.get(0))?;
+            *legacy_ids = Some(rows.collect::<rusqlite::Result<_>>()?);
+        }
+        let proxied: bool = tx.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM proxy_request_logs WHERE request_id=?1
+             AND app_type='dsh' AND COALESCE(data_source,'proxy')='proxy'
+             AND status_code >= 200 AND status_code < 300)",
+        )?.query_row([&request.request_id], |r| r.get(0))?;
+        if proxied || legacy_ids.as_ref().is_some_and(|ids| ids.contains(&request.request_id)) {
+            result.skipped += 1;
+            continue;
+        }
+        let fingerprint_matched = request.failure.is_none() && has_matching_proxy_usage_log(
+            &tx,
+            &DedupKey {
+                app_type: DSH_APP_TYPE,
+                data_source: DSH_DATA_SOURCE,
+                model: &request.model,
+                input_tokens: request.usage.input_tokens,
+                output_tokens: request.usage.output_tokens,
+                cache_read_tokens: request.usage.cache_read_tokens,
+                cache_creation_tokens: request.usage.cache_creation_tokens,
+                created_at: request.created_at_ms / 1000,
+            },
+        )?;
+        if fingerprint_matched {
             result.skipped += 1;
             continue;
         }
@@ -267,8 +318,8 @@ fn sync_file(
                 input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                 input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
                 latency_ms, first_token_ms, status_code, session_id, provider_type, is_streaming,
-                cost_multiplier, created_at, data_source, input_token_semantics
-            ) VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 200, ?17, ?18, 1, '1', ?19, ?20, ?21)",
+                cost_multiplier, created_at, data_source, input_token_semantics, error_message
+            ) VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?22, ?17, ?18, 1, '1', ?19, ?20, ?21, ?23)",
             rusqlite::params![
                 request.request_id,
                 if request.via_account {
@@ -299,17 +350,22 @@ fn sync_file(
                 request.created_at_ms / 1000,
                 DSH_DATA_SOURCE,
                 INPUT_TOKEN_SEMANTICS_FRESH,
+                request.failure.as_ref().map_or(200, |failure| failure.status),
+                request.failure.as_ref().map(|failure| failure.message.as_str()),
             ],
         )?;
         result.imported += 1;
     }
-    for entry in &failures {
+    for mut entry in failures {
+        entry.request_id = super::session_usage_failure::failure_key(
+            &tx, DSH_DATA_SOURCE, &entry.request_id,
+        )?;
         if super::session_usage_failure::write_failure(
             &tx,
             DSH_APP_TYPE,
             DSH_DATA_SOURCE,
             DSH_PROVIDER_ID,
-            entry,
+            &entry,
         )? {
             result.imported += 1;
         } else {
@@ -500,66 +556,43 @@ fn scan_zstd_frames(buffer: &[u8]) -> (Vec<(usize, usize)>, Option<usize>) {
     (frames, None)
 }
 
-/// 逐行解析会话日志，收集所有带用量的 `assistant/message`。
-fn collect_failures(
-    text: &[u8],
+fn parse_failure(
+    value: &Value,
     session_id: &str,
-) -> Vec<super::session_usage_failure::FailureEntry> {
+) -> Option<super::session_usage_failure::FailureEntry> {
     use super::session_usage_failure::{FailureEntry, SessionFailure};
-    text.split(|byte| *byte == b'\n')
-        .filter_map(|line| {
-            let value: Value = serde_json::from_slice(line).ok()?;
-            if !matches!(
-                value["type"].as_str(),
-                Some("assistant/attempt" | "assistant/message")
-            ) {
-                return None;
-            }
-            let data = &value["data"];
-            let failure = data
-                .get("stream")?
-                .as_array()?
-                .iter()
-                .rev()
-                .find_map(|part| {
-                    let chunk = part.get("chunk")?;
-                    if chunk["type"] != "finish" || chunk["reason"]["kind"] != "error" {
-                        return None;
-                    }
-                    SessionFailure::from_value(&chunk["reason"]["failure"])
-                })?;
-            let request_id = data
-                .pointer("/message/id")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-                .map(|id| format!("dsh:{id}"))
-                .unwrap_or_else(|| {
-                    format!(
-                        "dsh:error:{:x}",
-                        Sha256::digest(value.to_string().as_bytes())
-                    )
-                });
-            Some(FailureEntry {
-                request_id,
-                model: data
-                    .pointer("/message/source/model")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown")
-                    .into(),
-                session_id: session_id.into(),
-                created_at: value.get("time")?.as_i64()? / 1000,
-                failure,
-            })
-        })
-        .collect()
+    let data = &value["data"];
+    let failure = data.get("stream")?.as_array()?.iter().rev().find_map(|part| {
+        let chunk = part.get("chunk")?;
+        if chunk["type"] != "finish" || chunk["reason"]["kind"] != "error" {
+            return None;
+        }
+        SessionFailure::from_value(&chunk["reason"]["failure"])
+    })?;
+    let request_id = data
+        .pointer("/message/id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("dsh:{id}"))
+        .unwrap_or_else(|| format!("dsh:error:{:x}", Sha256::digest(value.to_string().as_bytes())));
+    Some(FailureEntry {
+        request_id,
+        model: data.pointer("/message/source/model").and_then(Value::as_str)
+            .unwrap_or("unknown").into(),
+        session_id: session_id.into(),
+        created_at: value.get("time")?.as_i64()? / 1000,
+        failure,
+    })
 }
 
+/// 一次解析同时收集用量和失败。重试可能复用消息 ID，失败状态只属于当前行。
 fn collect_requests(
     text: &[u8],
     session_id: &str,
     step_starts: &mut HashMap<(u64, u64), i64>,
-) -> Vec<PendingRequest> {
+) -> (Vec<PendingRequest>, Vec<super::session_usage_failure::FailureEntry>) {
     let mut requests = Vec::new();
+    let mut failures = Vec::new();
     // (turn, step) → step/start 时间，用来估算本次请求的耗时与首字。
     for line in text.split(|byte| *byte == b'\n') {
         if line.iter().all(|byte| byte.is_ascii_whitespace()) {
@@ -579,19 +612,33 @@ fn collect_requests(
                     step_starts.insert(key, time);
                 }
             }
-            Some("assistant/message") => {
-                if let Some(request) = parse_assistant_message(&value, session_id, step_starts) {
+            Some(kind @ ("assistant/message" | "assistant/attempt")) => {
+                let failure = parse_failure(&value, session_id);
+                if kind == "assistant/attempt" {
+                    failures.extend(failure);
+                    continue;
+                }
+                if let Some(mut request) = parse_assistant_message(&value, session_id, step_starts) {
+                    if let Some(entry) = failure {
+                        request.request_id = entry.request_id;
+                        request.failure = Some(entry.failure);
+                    }
                     requests.push(request);
                     step_starts.remove(&(
                         value["data"]["turn"].as_u64().unwrap_or(u64::MAX),
                         value["data"]["step"].as_u64().unwrap_or(u64::MAX),
                     ));
+                } else {
+                    failures.extend(failure);
                 }
+            }
+            Some("compaction/summary") => {
+                requests.extend(parse_compaction_summary(&value, session_id));
             }
             _ => {}
         }
     }
-    requests
+    (requests, failures)
 }
 
 fn parse_assistant_message(
@@ -600,18 +647,7 @@ fn parse_assistant_message(
     step_starts: &HashMap<(u64, u64), i64>,
 ) -> Option<PendingRequest> {
     let data = value.get("data")?;
-    let usage = data.get("usage")?;
-    let input_tokens = token_count(usage.get("inputTokens"));
-    let output_tokens = token_count(usage.get("outputTokens"));
-    let cache_read_tokens = token_count(usage.get("cacheReadTokens"));
-    let cache_creation_tokens = token_count(usage.get("cacheWriteTokens"));
-    if input_tokens == 0
-        && output_tokens == 0
-        && cache_read_tokens == 0
-        && cache_creation_tokens == 0
-    {
-        return None;
-    }
+    let usage = parse_usage(data)?;
     let created_at_ms = value.get("time").and_then(Value::as_i64)?;
     let message = data.get("message");
     let message_id = message
@@ -649,15 +685,12 @@ fn parse_assistant_message(
         // 按 message id 去重，不按会话：分叉出来的会话会把父会话的前缀原样抄进新日志
         // （header.seedLength），同一次模型调用会在两个文件里各出现一次，只应记一次。
         request_id: format!("dsh:{message_id}"),
+        failure: None,
         model: model.to_owned(),
         usage: TokenUsage {
-            input_tokens,
-            output_tokens,
-            cache_read_tokens,
-            cache_creation_tokens,
-            cache_creation_1h_tokens: 0,
             model: Some(model.to_owned()),
             message_id: Some(message_id),
+            ..usage
         },
         created_at_ms,
         latency_ms,
@@ -665,6 +698,54 @@ fn parse_assistant_message(
         session_id: session_id.to_owned(),
         via_account,
     })
+}
+
+/// 一次压缩（`/compact` 或自动压缩）的摘要请求。
+///
+/// `compactionId` 是 DSH 给每次压缩生成的 UUID，分叉会话会原样抄过去，所以和
+/// message id 一样跨文件去重。没有它的只有最早的 v0 日志，DSH 迁移时会补一个新 id，
+/// 按内容指纹去重会把迁移前后的两份各记一次，直接跳过。
+fn parse_compaction_summary(value: &Value, session_id: &str) -> Option<PendingRequest> {
+    let data = value.get("data")?;
+    let usage = parse_usage(data)?;
+    let text = |key: &str| {
+        data.get(key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+    };
+    let compaction_id = text("compactionId")?;
+    let model = text("model").unwrap_or("unknown");
+    Some(PendingRequest {
+        request_id: format!("dsh:compaction:{compaction_id}"),
+        failure: None,
+        model: model.to_owned(),
+        usage: TokenUsage {
+            model: Some(model.to_owned()),
+            ..usage
+        },
+        created_at_ms: value.get("time").and_then(Value::as_i64)?,
+        latency_ms: 0,
+        first_token_ms: None,
+        session_id: session_id.to_owned(),
+        via_account: text("provider") == Some(DSH_ACCOUNT_ROUTE),
+    })
+}
+
+/// 读事件 `data.usage` 里的四项 token；没有用量或全为 0 时返回 `None`。
+fn parse_usage(data: &Value) -> Option<TokenUsage> {
+    let usage = data.get("usage")?;
+    let usage = TokenUsage {
+        input_tokens: token_count(usage.get("inputTokens")),
+        output_tokens: token_count(usage.get("outputTokens")),
+        cache_read_tokens: token_count(usage.get("cacheReadTokens")),
+        cache_creation_tokens: token_count(usage.get("cacheWriteTokens")),
+        ..Default::default()
+    };
+    (usage.input_tokens != 0
+        || usage.output_tokens != 0
+        || usage.cache_read_tokens != 0
+        || usage.cache_creation_tokens != 0)
+        .then_some(usage)
 }
 
 /// `stream` 里最早一块的时间戳：`time` 是整块的发送时间，`time0` 是打包块的起始时间。
@@ -755,6 +836,25 @@ mod tests {
         })
     }
 
+    fn compaction_summary(id: &str, time: i64, provider: &str, usage: Option<Value>) -> Value {
+        let mut event = json!({
+            "type":"compaction/summary","seq":5,"time":time,
+            "data":{
+                "compactionId":id,
+                "summary":[{"type":"text","text":"summary"}],
+                "rawOutput":[{"type":"text","text":"summary"}],
+                "llmStreamCall":true,
+                "shadowedRange":{"start":1,"end":4},"shadowedSeqs":[1,2,3,4],
+                "shadowedTokenCount":5_000,
+                "provider":provider,"model":"deepseek-flash","maxTokens":8_192
+            }
+        });
+        if let Some(usage) = usage {
+            event["data"]["usage"] = usage;
+        }
+        event
+    }
+
     fn write_lines(path: &Path, events: &[Value]) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(
@@ -775,6 +875,70 @@ mod tests {
                 row.get(0)
             })
             .unwrap()
+    }
+
+    #[test]
+    fn native_retry_keeps_dsh_failure_usage_and_success_separate() {
+        let db = Database::memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("project/session-one/session.v4.jsonl");
+        let mut failed = assistant_message(1, 1, "same", 1700000001000, "m", 2, 1, 0, 0);
+        failed["data"]["stream"] = json!([{"chunk":{"type":"finish","reason":{
+            "kind":"error","failure":{"message":"status: 504"}}}}]);
+        let retry = assistant_message(1, 2, "same", 1700000002000, "m", 100, 20, 0, 0);
+        write_lines(&path, &[header(), failed, retry]);
+        for _ in 0..2 {
+            let sync = sync_dsh_usage_from(&db, dir.path()).unwrap();
+            assert!(sync.errors.is_empty(), "{:?}", sync.errors);
+            let logs = db.get_request_logs(&Default::default(), 0, 10).unwrap();
+            assert_eq!(logs.total, 2);
+            let success = db.get_request_detail("dsh:same").unwrap().unwrap();
+            assert_eq!((success.status_code, success.output_tokens), (200, 20));
+            let error = logs.data.iter().find(|log| log.status_code == 504).unwrap();
+            assert_eq!(error.output_tokens, 1);
+            db.conn.lock().unwrap().execute("DELETE FROM session_log_sync", []).unwrap();
+        }
+    }
+
+    #[test]
+    fn native_retry_dsh_failure_without_id_is_not_also_counted_as_success() {
+        let db = Database::memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("project/session-one/session.v4.jsonl");
+        let mut failed = assistant_message(1, 1, "", 1700000001000, "m", 2, 1, 0, 0);
+        failed["data"]["stream"] = json!([{"chunk":{"type":"finish","reason":{
+            "kind":"error","failure":{"message":"status: 504"}}}}]);
+        write_lines(&path, &[header(), failed]);
+        let sync = sync_dsh_usage_from(&db, dir.path()).unwrap();
+        assert!(sync.errors.is_empty(), "{:?}", sync.errors);
+        let logs = db.get_request_logs(&Default::default(), 0, 10).unwrap();
+        assert_eq!(logs.total, 1);
+        assert_eq!((logs.data[0].status_code, logs.data[0].output_tokens), (504, 1));
+    }
+
+    #[test]
+    fn proxy_failure_does_not_hide_a_successful_dsh_retry_in_the_same_batch() {
+        let db = Database::memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("project/session-one/session.v4.jsonl");
+        let mut failed = assistant_message(1, 1, "same", 1700000001000, "m", 2, 1, 0, 0);
+        failed["data"]["stream"] = json!([{"chunk":{"type":"finish","reason":{
+            "kind":"error","failure":{"message":"status: 504"}}}}]);
+        let retry = assistant_message(1, 2, "same", 1700000002000, "m", 100, 20, 0, 0);
+        write_lines(&path, &[header(), failed, retry]);
+        crate::proxy::usage::logger::UsageLogger::new(&db)
+            .log_with_calculation(
+                "dsh:same".into(), "relay".into(), "dsh".into(), "m".into(), "m".into(),
+                "m".into(), false, TokenUsage::default(), 20, None, 504, None, None, true,
+            )
+            .unwrap();
+        assert_eq!(sync_dsh_usage_from(&db, dir.path()).unwrap().imported, 1);
+        let success = db.get_request_detail("dsh:same").unwrap().unwrap();
+        assert_eq!((success.status_code, success.output_tokens), (200, 20));
+        assert_eq!(row_count(&db), 2);
+        db.conn.lock().unwrap().execute("DELETE FROM session_log_sync", []).unwrap();
+        assert_eq!(sync_dsh_usage_from(&db, dir.path()).unwrap().imported, 0);
+        assert_eq!(row_count(&db), 2);
     }
 
     #[test]
@@ -823,6 +987,104 @@ mod tests {
                 .status_code,
             200
         );
+    }
+
+    #[test]
+    fn dsh_usage_counts_each_compaction_request_once() {
+        let db = Database::memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("--proj--");
+        let path = project.join("session-test").join("session.v4.jsonl.zstd");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let time = 1_700_000_003_000;
+        let conversation = [
+            header(),
+            step_start(1, 1, time - 3_000),
+            assistant_message(1, 1, "m1", time, "deepseek-flash", 100, 50, 900, time),
+        ];
+        // 推理 token 已含在输出里，不另外相加。
+        let usage = json!({"inputTokens":30,"outputTokens":400,"cacheReadTokens":4_000,
+            "cacheWriteTokens":7,"reasoningTokens":120,"totalTokens":4_437});
+        let compactions = [
+            json!({"type":"compaction/start","seq":4,"time":time + 1_000,
+                   "data":{"compactionId":"c1","turn":null}}),
+            compaction_summary("c1", time + 9_000, DSH_ACCOUNT_ROUTE, Some(usage.clone())),
+            json!({"type":"compaction/end","seq":7,"time":time + 9_000,
+                   "data":{"compactionId":"c1","turn":null}}),
+            compaction_summary("c2", time + 20_000, "my-relay", Some(usage.clone())),
+            // 供应商没报用量、用量全 0、v0 日志没有 compactionId：都不入库。
+            compaction_summary("c3", time + 30_000, "my-relay", None),
+            compaction_summary(
+                "c4",
+                time + 40_000,
+                "my-relay",
+                Some(json!({"inputTokens":0,"outputTokens":0})),
+            ),
+            compaction_summary("", time + 50_000, "my-relay", Some(usage)),
+        ];
+
+        fs::write(&path, frame(&conversation)).unwrap();
+        assert_eq!(sync_dsh_usage_from(&db, dir.path()).unwrap().imported, 1);
+        // 压缩事件在已有游标之后追加，按增量读到。
+        let mut bytes = frame(&conversation);
+        bytes.extend(frame(&compactions));
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(sync_dsh_usage_from(&db, dir.path()).unwrap().imported, 2);
+
+        {
+            let conn = db.conn.lock().unwrap();
+            let rows = conn
+                .prepare(
+                    "SELECT request_id, provider_id, model, input_tokens, output_tokens,
+                            cache_read_tokens, cache_creation_tokens, created_at, session_id
+                     FROM proxy_request_logs WHERE request_id LIKE 'dsh:compaction:%'
+                     ORDER BY created_at",
+                )
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        [row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?],
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, String>(8)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<(String, String, String, [i64; 4], i64, String)>, _>>()
+                .unwrap();
+            let expected = |id: &str, provider: &str, at_ms: i64| {
+                (
+                    format!("dsh:compaction:{id}"),
+                    provider.to_string(),
+                    "deepseek-flash".to_string(),
+                    [30, 400, 4_000, 7],
+                    at_ms / 1000,
+                    "session-test".to_string(),
+                )
+            };
+            assert_eq!(
+                rows,
+                vec![
+                    expected("c1", DSH_ACCOUNT_PROVIDER_ID, time + 9_000),
+                    expected("c2", DSH_PROVIDER_ID, time + 20_000),
+                ]
+            );
+        }
+
+        // 游标丢失后整份重读、分叉会话抄走同一段日志，都不重复计数。
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM session_log_sync", [])
+            .unwrap();
+        let fork = project.join("session-fork").join("session.v4.jsonl.zstd");
+        fs::create_dir_all(fork.parent().unwrap()).unwrap();
+        fs::write(&fork, &bytes).unwrap();
+        let again = sync_dsh_usage_from(&db, dir.path()).unwrap();
+        assert_eq!((again.imported, again.skipped), (0, 6));
+        assert_eq!(row_count(&db), 3);
     }
 
     #[test]
@@ -1639,6 +1901,146 @@ mod tests {
         assert_eq!(result.imported, 2);
         assert_eq!(result.skipped, 1);
         assert_eq!(row_count(&db), 2);
+    }
+
+    #[test]
+    fn dsh_cross_source_dedup_covers_compaction_and_ignores_failed_proxy() -> Result<(), AppError> {
+        let db = Database::memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("--proj--")
+            .join("session-cross")
+            .join("session.v4.jsonl");
+        let ts_ms = 1_700_000_100_000i64;
+        let ts_sec = ts_ms / 1000;
+        write_lines(
+            &path,
+            &[
+                header(),
+                step_start(1, 1, ts_ms - 1000),
+                // 1) Compaction event whose proxy request had a different request_id (UUID) but matching 2xx fingerprint.
+                json!({
+                    "type": "compaction/summary",
+                    "time": ts_ms,
+                    "data": {
+                        "compactionId": "cmp-proxy-first",
+                        "provider": "deepseek",
+                        "model": "deepseek-flash",
+                        "usage": {
+                            "inputTokens": 300,
+                            "outputTokens": 40,
+                            "cacheReadTokens": 1200,
+                            "cacheWriteTokens": 0
+                        }
+                    }
+                }),
+                // 2) Normal assistant message already logged in proxy_request_logs as 200 -> skipped on import.
+                assistant_message(1, 2, "m-proxied", ts_ms + 2000, "deepseek-flash", 100, 50, 900, ts_ms + 1200),
+                assistant_message(1, 4, "m-distinct", ts_ms + 2000, "deepseek-flash", 100, 50, 900, ts_ms + 1200),
+                // 3) Assistant message whose proxy attempt failed (500) -> must NOT suppress successful DSH log row.
+                assistant_message(1, 3, "m-retry", ts_ms + 5000, "deepseek-flash", 80, 20, 400, ts_ms + 4200),
+                // 4) Compaction event imported first, then matching 2xx proxy row arrives later -> dashboard dedups to 1.
+                json!({
+                    "type": "compaction/summary",
+                    "time": ts_ms + 8000,
+                    "data": {
+                        "compactionId": "cmp-log-first",
+                        "provider": "deepseek",
+                        "model": "deepseek-flash",
+                        "usage": {
+                            "inputTokens": 150,
+                            "outputTokens": 25,
+                            "cacheReadTokens": 500,
+                            "cacheWriteTokens": 0
+                        }
+                    }
+                }),
+            ],
+        );
+
+        {
+            let conn = lock_conn!(db.conn);
+            // Proxy row for cmp-proxy-first (UUID request_id, 200 OK).
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, request_model, pricing_model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
+                    latency_ms, status_code, data_source, input_token_semantics, created_at
+                ) VALUES ('uuid-cmp-1', 'p1', 'dsh', 'deepseek-flash', 'deepseek-flash', 'deepseek-flash', 300, 40, 1200, 0, '0.01', '0.01', '0', '0', '0.02', 500, 200, 'proxy', 1, ?1)",
+                [ts_sec],
+            ).unwrap();
+            // Proxy row for m-proxied (session:dsh:p1:m-proxied, 200 OK).
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, request_model, pricing_model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
+                    latency_ms, status_code, data_source, input_token_semantics, created_at
+                ) VALUES ('session:dsh:p1:m-proxied', 'p1', 'dsh', 'deepseek-flash', 'deepseek-flash', 'deepseek-flash', 100, 50, 900, 0, '0.01', '0.01', '0', '0', '0.02', 500, 200, 'proxy', 1, ?1)",
+                [ts_sec + 2],
+            ).unwrap();
+            // Failed 500 proxy row for m-retry -> must NOT suppress DSH log row.
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, request_model, pricing_model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
+                    latency_ms, status_code, data_source, input_token_semantics, created_at
+                ) VALUES ('session:dsh:p1:m-retry', 'p1', 'dsh', 'deepseek-flash', 'deepseek-flash', 'deepseek-flash', 80, 20, 400, 0, '0', '0', '0', '0', '0', 500, 500, 'proxy', 1, ?1)",
+                [ts_sec + 5],
+            ).unwrap();
+        }
+
+        // A source breakdown before the import must not consume the retry's ID.
+        let total_changes = || -> Result<i64, AppError> {
+            Ok(lock_conn!(db.conn).query_row("SELECT total_changes()", [], |row| row.get(0))?)
+        };
+        let changes = total_changes()?;
+        crate::services::session_usage::get_data_source_breakdown(&db)?;
+        assert_eq!(total_changes()?, changes);
+        let synced = sync_dsh_usage_from(&db, dir.path()).unwrap();
+        assert_eq!(synced.imported, 3, "m-distinct, m-retry and cmp-log-first should import");
+        assert_eq!(synced.skipped, 2, "cmp-proxy-first and m-proxied must be skipped");
+
+        // Now simulate proxy row arriving after cmp-log-first was imported.
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, request_model, pricing_model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
+                    latency_ms, status_code, data_source, input_token_semantics, created_at
+                ) VALUES ('uuid-cmp-2', 'p1', 'dsh', 'deepseek-flash', 'deepseek-flash', 'deepseek-flash', 150, 25, 500, 0, '0.01', '0.01', '0', '0', '0.02', 500, 200, 'proxy', 1, ?1)",
+                [ts_sec + 8],
+            ).unwrap();
+        }
+
+        let summary = db
+            .get_usage_summary(None, None, Some("dsh"), None, None)
+            .unwrap();
+        // Effective requests: uuid-cmp-1 (200), session:dsh:p1:m-proxied (200), dsh:m-distinct (200),
+        // dsh:m-retry (200), session:dsh:p1:m-retry (500, failed proxy row), uuid-cmp-2 (200; suppresses dsh:compaction:cmp-log-first).
+        assert_eq!(summary.total_requests, 6);
+        let logs = db
+            .get_request_logs(
+                &crate::database::usage::LogFilters {
+                    app_type: Some("dsh".into()),
+                    status_code: Some(200),
+                    ..Default::default()
+                },
+                0,
+                50,
+            )
+            .unwrap();
+        assert_eq!(logs.total, 5);
+
+        // Rescan remains idempotent.
+        let rescan = sync_dsh_usage_from(&db, dir.path()).unwrap();
+        assert_eq!(rescan.imported, 0);
+        Ok(())
     }
 
     #[test]

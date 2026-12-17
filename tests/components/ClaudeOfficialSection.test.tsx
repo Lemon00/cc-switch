@@ -220,7 +220,7 @@ describe("ClaudeOfficialSection", () => {
     ];
     mocks.useManagedAuth.mockReturnValue(auth);
     renderSection();
-    expect(screen.getByText(/Max 20x/)).toBeInTheDocument();
+    expect(screen.getByText(/Ultra/)).toBeInTheDocument();
     expect(screen.queryByText(/^Pro$|^Max$/)).not.toBeInTheDocument();
   });
   it("lets the user paste the code when the browser can't come back", async () => {

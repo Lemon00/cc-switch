@@ -1618,9 +1618,10 @@ impl SkillService {
                 if let Some(deployment) =
                     Self::inspect_skill_destination(&dest, &destination, &skill.directory)?
                 {
+                    let deployment = if Self::requires_copy(&app) { SkillDeployment::Copy } else { deployment };
                     deployments.push((destination.clone(), deployment));
                 }
-                native_targets.push(destination);
+                native_targets.push((destination, Self::sync_method_for(&app)));
             }
 
             // An update must preserve the recoverable old contents before replacing them.
@@ -1707,7 +1708,7 @@ impl SkillService {
         ssot: &Path,
         directory: &str,
         deployments: &[(PathBuf, SkillDeployment)],
-        native_targets: &[PathBuf],
+        native_targets: &[(PathBuf, SyncMethod)],
         commit: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         Self::validate_sync_source_dir(source, directory)?;
@@ -1725,14 +1726,14 @@ impl SkillService {
                 matches!(deployment, SkillDeployment::Symlink),
             ));
         }
-        for native in native_targets {
+        for (native, method) in native_targets {
             if !native.exists()
                 && !Self::is_symlink(native)
                 && !targets
                     .iter()
                     .any(|(path, _)| Self::same_path_entry(path, native))
             {
-                targets.push((native.clone(), Self::get_sync_method() != SyncMethod::Copy));
+                targets.push((native.clone(), *method != SyncMethod::Copy));
             }
         }
 
@@ -2353,7 +2354,7 @@ impl SkillService {
                 .prefix(".skill-install-")
                 .tempdir_in(parent)?;
             let replacement = stage.path().join("new");
-            match Self::get_sync_method() {
+            match Self::sync_method_for(app) {
                 SyncMethod::Copy => Self::copy_dir_recursive(source, &replacement)?,
                 method => {
                     if let Err(error) = Self::create_symlink(&ssot, &replacement) {
@@ -2392,6 +2393,14 @@ impl SkillService {
         crate::settings::get_skill_sync_method()
     }
 
+    fn requires_copy(app: &AppType) -> bool {
+        cfg!(windows) && *app == AppType::Agy
+    }
+
+    fn sync_method_for(app: &AppType) -> SyncMethod {
+        if Self::requires_copy(app) { SyncMethod::Copy } else { Self::get_sync_method() }
+    }
+
     /// 同步 Skill 到应用目录（使用 symlink 或 copy）
     ///
     /// 根据配置和平台选择最佳同步方式：
@@ -2416,7 +2425,7 @@ impl SkillService {
             Self::ensure_managed_skill_destination(&source, &dest, &directory)?;
         }
 
-        let sync_method = Self::get_sync_method();
+        let sync_method = Self::sync_method_for(app);
         // WSL targets reject directory symlinks outright (ERROR_ACCESS_DENIED),
         // so Auto skips the doomed symlink attempt and goes straight to copy.
         let sync_method =
@@ -6257,6 +6266,40 @@ mod tests {
             result.is_err(),
             "backup source must reject a traversal directory"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[serial_test::serial]
+    fn agy_windows_replaces_managed_links_with_independent_copies() {
+        let temp = tempdir().unwrap();
+        let _guard = TestHomeGuard::set(temp.path());
+        let directory = "agy-demo";
+        let source = SkillService::get_ssot_dir().unwrap().join(directory);
+        let dest = SkillService::get_app_skills_dir(&AppType::Agy).unwrap().join(directory);
+        write_skill(&source, "before");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        SkillService::create_symlink(&source, &dest).unwrap();
+        assert!(SkillService::is_symlink(&dest));
+        SkillService::sync_to_app_dir(directory, &AppType::Agy).unwrap();
+        assert!(!SkillService::is_symlink(&dest));
+        let read_dest = || fs::read_to_string(dest.join("SKILL.md")).unwrap();
+        assert!(read_dest().contains("before"));
+        write_skill(&source, "after");
+        assert!(read_dest().contains("before"));
+        assert!(SkillService::sync_to_app_dir(directory, &AppType::Agy).is_err());
+        assert!(read_dest().contains("before"));
+        write_skill(&source, "before");
+        let update = temp.path().join("updated");
+        write_skill(&update, "after");
+        let deployment = SkillService::inspect_skill_destination(&source, &dest, directory)
+            .unwrap().unwrap();
+        SkillService::update_managed_skill_files(
+            &update, &source, directory, &[(dest.clone(), deployment)],
+            &[(dest.clone(), SkillService::sync_method_for(&AppType::Agy))], || Ok(())
+        ).unwrap();
+        assert!(!SkillService::is_symlink(&dest));
+        assert!(read_dest().contains("after"));
     }
 
     #[test]

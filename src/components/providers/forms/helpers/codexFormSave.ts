@@ -1,5 +1,8 @@
 import type { CodexCatalogModel, CodexChatReasoning } from "@/types";
-import { normalizeEnabledCodexChatEffortParam } from "./codexChatReasoning";
+import {
+  normalizeEnabledCodexChatEffortParam,
+  resolveCodexChatThinking,
+} from "./codexChatReasoning";
 export const normalizeCodexCatalogModelsForSave = (
   models: CodexCatalogModel[],
 ): CodexCatalogModel[] => {
@@ -41,6 +44,9 @@ export const normalizeCodexCatalogModelsForSave = (
         ? { reasoningLevels }
         : {}),
       ...(defaultReasoningLevel ? { defaultReasoningLevel } : {}),
+      ...(item.toolMode === "direct" || item.toolMode === "code_mode_only"
+        ? { toolMode: item.toolMode }
+        : {}),
     });
   }
   return normalized;
@@ -49,32 +55,19 @@ export const normalizeCodexChatReasoningForSave = (
   value?: CodexChatReasoning,
 ): CodexChatReasoning | undefined => {
   const supportsEffort = value?.supportsEffort === true;
-  // #8970: supportsThinking 只取显式值，不再由 supportsEffort 派生，
-  // 否则“只透传 reasoning_effort、不注入 thinking”在保存时会被改回 thinking。
-  const supportsThinking = value?.supportsThinking === true;
+  const { supportsThinking, thinkingParam } = resolveCodexChatThinking(value);
   const hasExplicitConfig = value && Object.keys(value).length > 0;
-  if (!supportsThinking && !supportsEffort) {
-    return hasExplicitConfig
-      ? {
-          supportsThinking: false,
-          supportsEffort: false,
-          thinkingParam: "none",
-          effortParam: "none",
-          outputFormat: value?.outputFormat ?? "auto",
-        }
-      : undefined;
-  }
+  // Keep automatic provider inference when the user has not configured either switch.
+  if (!hasExplicitConfig) return undefined;
   return {
     supportsThinking,
     supportsEffort,
-    // 只透传 reasoning_effort 的上游：supportsThinking=false 必须显式写
-    // thinkingParam="none"，否则预设/导入卡里残留的 "thinking" 会让后端继续注入
-    // thinking 字段，界面上「支持思考模式」显示为关却关不掉（#8970）。
-    // supportsThinking=true 时保留显式值（含 "none"：后端 none 优先，是合法的
-    // effort-only 组合），只在缺省时补 "thinking"。
-    thinkingParam: !supportsThinking
-      ? "none"
-      : value?.thinkingParam || "thinking",
+    // Explicit false prevents injection in the proxy. Retain the selected field
+    // while disabled so reopening the form and enabling it restores that dialect.
+    thinkingParam:
+      supportsThinking || value?.thinkingParam !== undefined
+        ? thinkingParam
+        : "none",
     effortParam: supportsEffort
       ? normalizeEnabledCodexChatEffortParam(value?.effortParam)
       : "none",

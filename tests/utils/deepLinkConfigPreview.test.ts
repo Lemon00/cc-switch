@@ -3,6 +3,29 @@ import { parseDeepLinkConfigPreview } from "@/utils/deepLinkConfigPreview";
 const encodeBase64 = (value: string) =>
   btoa(String.fromCharCode(...new TextEncoder().encode(value)));
 describe("parseDeepLinkConfigPreview", () => {
+  it("previews the AGY model table in import order and shows the default effort", () => {
+    const config = encodeBase64(
+      JSON.stringify({
+        gateway: {
+          models: ["first", "second", "first"],
+          defaultModel: "second",
+          modelOptions: {
+            second: { effortVariants: ["low", "high"], defaultEffort: "high" },
+          },
+        },
+      }),
+    );
+    const preview = parseDeepLinkConfigPreview({ app: "agy", config });
+    expect(preview?.model).toBe("second");
+    expect(preview?.models).toEqual([
+      { id: "second", effort: "low / high*" },
+      { id: "first", effort: "" },
+    ]);
+    expect(
+      parseDeepLinkConfigPreview({ app: "agy", config, model: "first" })
+        ?.models?.[0].id,
+    ).toBe("first");
+  });
   it("also masks secrets in Codex TOML previews", () => {
     const preview = parseDeepLinkConfigPreview({
       app: "codex",

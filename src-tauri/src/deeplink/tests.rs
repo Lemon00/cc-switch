@@ -294,6 +294,7 @@ fn test_deeplink_usage_script_does_not_copy_provider_credentials() {
         haiku_model: None,
         sonnet_model: None,
         opus_model: None,
+        fable_model: None,
         api_format: None,
         config: None,
         config_format: None,
@@ -343,6 +344,7 @@ fn usage_script_request(code: &str, usage_enabled: Option<bool>) -> DeepLinkImpo
         haiku_model: None,
         sonnet_model: None,
         opus_model: None,
+        fable_model: None,
         api_format: None,
         config: None,
         config_format: None,
@@ -461,6 +463,7 @@ fn test_deeplink_usage_script_omits_explicit_credentials_that_match_provider() {
         haiku_model: None,
         sonnet_model: None,
         opus_model: None,
+        fable_model: None,
         api_format: None,
         config: None,
         config_format: None,
@@ -511,6 +514,7 @@ fn test_deeplink_usage_script_preserves_distinct_usage_credentials() {
         haiku_model: None,
         sonnet_model: None,
         opus_model: None,
+        fable_model: None,
         api_format: None,
         config: None,
         config_format: None,
@@ -566,6 +570,7 @@ fn test_parse_and_merge_config_claude() {
         haiku_model: None,
         sonnet_model: None,
         opus_model: None,
+        fable_model: None,
         api_format: None,
         config: Some(config_b64),
         config_format: Some("json".to_string()),
@@ -659,6 +664,7 @@ fn test_parse_and_merge_config_url_override() {
         haiku_model: None,
         sonnet_model: None,
         opus_model: None,
+        fable_model: None,
         api_format: None,
         config: Some(config_b64),
         config_format: Some("json".to_string()),
@@ -705,7 +711,8 @@ fn test_build_claude_provider_preserves_custom_env_fields() {
         "ANTHROPIC_CUSTOM_HEADERS":"Cookie: session=abc",
         "API_TIMEOUT_MS":"3000000",
         "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS":"1",
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL":"haiku-from-config"
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL":"haiku-from-config",
+        "ANTHROPIC_DEFAULT_FABLE_MODEL":"fable-from-config"
     }}"#;
     let config_b64 = BASE64_STANDARD.encode(config_json.as_bytes());
 
@@ -724,6 +731,7 @@ fn test_build_claude_provider_preserves_custom_env_fields() {
         haiku_model: Some("haiku-from-url".to_string()),
         sonnet_model: None,
         opus_model: None,
+        fable_model: None,
         api_format: None,
         config: Some(config_b64),
         config_format: Some("json".to_string()),
@@ -758,6 +766,7 @@ fn test_build_claude_provider_preserves_custom_env_fields() {
     assert_eq!(env["ANTHROPIC_BASE_URL"], "https://api.example.com");
     assert_eq!(env["ANTHROPIC_MODEL"], "main-model");
     assert_eq!(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "haiku-from-url");
+    assert_eq!(env["ANTHROPIC_DEFAULT_FABLE_MODEL"], "fable-from-config");
 }
 
 #[test]
@@ -781,6 +790,7 @@ fn test_build_claude_provider_without_config_unchanged() {
         haiku_model: None,
         sonnet_model: None,
         opus_model: None,
+        fable_model: None,
         api_format: None,
         config: None,
         config_format: None,
@@ -1625,7 +1635,7 @@ fn agy_deeplink_provider_config_precedence_and_protocol() {
     assert_eq!(merged.api_key.as_deref(), Some("fixture"));
     let provider = super::provider::build_provider_from_request(&AppType::Agy, &merged).unwrap();
     assert_eq!(
-        provider.settings_config["config"]["model"]["name"],
+        provider.settings_config["gateway"]["models"][0],
         "native-model"
     );
     assert!(provider.settings_config["env"]
@@ -1642,12 +1652,45 @@ fn agy_deeplink_provider_config_precedence_and_protocol() {
     assert_eq!(merged.model.as_deref(), Some("url-model"));
     assert_eq!(merged.api_key.as_deref(), Some("url-key"));
     assert_eq!(merged.endpoint.as_deref(), Some("https://explicit.example"));
-    for format in ["anthropic", "openai_chat", "openai_responses"] {
+    for format in ["anthropic", "openai_responses"] {
         assert!(parse_deeplink_url(&format!(
             "ccswitch://v1/import?resource=provider&app=agy&name=Test&apiFormat={format}"
         ))
         .is_err());
     }
+    let openai = parse_deeplink_url(
+        "ccswitch://v1/import?resource=provider&app=agy&name=Test&apiFormat=openai_chat",
+    )
+    .unwrap();
+    let openai = super::provider::build_provider_from_request(&AppType::Agy, &openai).unwrap();
+    assert_eq!(openai.settings_config["gateway"]["wireProtocol"], "openai");
+}
+
+#[test]
+fn agy_deeplink_keeps_only_listed_model_options_and_honors_url_default() {
+    let config = BASE64_URL_SAFE_NO_PAD.encode(serde_json::json!({
+        "gateway": {
+            "models": ["first", "second", "first"], "defaultModel": "second",
+            "caCertPath": "ignored", "customHeaders": {"ignored": "value"},
+            "modelOptions": {"second": {"effortVariants": ["low", "high"], "defaultEffort": "high", "unknown": 1}, "unused": {"displayName": "ignored"}}
+        },
+        "config": {"model": {"name": "legacy"}}
+    }).to_string());
+    for (suffix, expected) in [("", "second"), ("&model=first", "first")] {
+        let request = parse_deeplink_url(&format!("ccswitch://v1/import?resource=provider&app=agy&name=Test&config={config}{suffix}")).unwrap();
+        let merged = parse_and_merge_config(&request).unwrap();
+        assert_eq!(merged.model.as_deref(), Some(expected));
+        let provider = super::provider::build_provider_from_request(&AppType::Agy, &merged).unwrap();
+        let gateway = &provider.settings_config["gateway"];
+        assert_eq!(gateway["defaultModel"], expected);
+        assert_eq!(gateway["models"][0], expected);
+        assert_eq!(gateway["models"].as_array().unwrap().len(), 2);
+        assert_eq!(gateway["modelOptions"], serde_json::json!({"second": {"effortVariants": ["low", "high"], "defaultEffort": "high"}}));
+        assert!(gateway.get("caCertPath").is_none() && gateway.get("customHeaders").is_none());
+    }
+    let invalid = BASE64_URL_SAFE_NO_PAD.encode(r#"{"gateway":{"models":["bad"],"modelOptions":{"bad":{"defaultEffort":"invalid"}}}}"#);
+    let request = parse_deeplink_url(&format!("ccswitch://v1/import?resource=provider&app=agy&name=Test&config={invalid}")).unwrap();
+    assert!(parse_and_merge_config(&request).is_err());
 }
 
 #[test]
@@ -1790,23 +1833,28 @@ fn enabled_deeplink_prompt_failure_does_not_leave_a_disabled_record() {
 }
 
 #[test]
-#[cfg(unix)]
 #[serial_test::serial]
-fn agy_deeplink_enabled_key_provider_stays_out_of_live_files() {
+fn agy_deeplink_enabled_key_provider_writes_gateway_and_private_launch_config() {
     let _home = TestHomeGuard::new();
     let state = AppState::new(Arc::new(Database::memory().unwrap()));
     let request = parse_deeplink_url("ccswitch://v1/import?resource=provider&app=agy&name=Agy&endpoint=https://relay.example&apiKey=fixture&model=link-model&enabled=true").unwrap();
     let id = super::provider::import_provider_from_deeplink(&state, request).unwrap();
-    // Antigravity cards have no "enable": enabled=true only imports the card.
     let current = crate::mode::current::provider_for(
         &state.db,
         &AppType::Agy,
         crate::mode::current::Purpose::Direct,
     )
     .unwrap();
-    assert_eq!(current, None);
-    // A key card never creates or changes the native settings: it only applies
-    // to agy started from "Open Terminal" with its private profile.
+    assert_eq!(current.as_deref(), Some(id.as_str()));
+    let live: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(crate::agy_config::gateway_config_path()).unwrap(),
+    ).unwrap();
+    assert_eq!(live["models"]["defaultModelId"], "link-model");
+    assert_eq!(live["gateway"]["enabled"], true);
+    for require_keychain in [true, false] {
+        let result = cc_switch_core::block_on(crate::commands::lock_native_login(&state, require_keychain));
+        assert!(result.is_err());
+    }
     assert!(!crate::agy_config::settings_path().exists());
     assert!(!crate::config::get_home_dir().join(".gemini/.env").exists());
     let row = state
@@ -1815,22 +1863,19 @@ fn agy_deeplink_enabled_key_provider_stays_out_of_live_files() {
         .unwrap()
         .unwrap();
     let launch = crate::services::provider::agy_direct::terminal_launch(&row).unwrap();
-    assert_eq!(
-        launch.env[0],
-        ("GEMINI_API_KEY", Some("fixture".to_string()))
-    );
+    assert!(launch.env.iter().all(|(_, value)| value.is_none()));
     let private: serde_json::Value = serde_json::from_slice(
         &std::fs::read(
             launch
                 .gemini_dir
                 .unwrap()
-                .join("antigravity-cli/settings.json"),
+                .join("config/config.json"),
         )
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(private["model"], "link-model");
-    assert_eq!(private["modelProvider"], "gemini");
+    assert_eq!(private["models"], live["models"]);
+    assert_eq!(private["gateway"], live["gateway"]);
 }
 
 #[test]

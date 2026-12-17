@@ -197,6 +197,16 @@ impl ProviderDraft {
             _ => match field {
                 1 => vec!["env", "GOOGLE_GEMINI_BASE_URL"],
                 2 => vec!["env", "GEMINI_API_KEY"],
+                _ if self.app == AppType::Agy
+                    && self
+                        .provider
+                        .settings_config
+                        .pointer("/env/GEMINI_API_KEY")
+                        .and_then(Value::as_str)
+                        .is_some_and(|key| !key.trim().is_empty()) =>
+                {
+                    vec!["gateway", "defaultModel"]
+                }
                 _ => vec!["config", "model", "name"],
             },
         }
@@ -353,7 +363,7 @@ impl ProviderDraft {
                         return Err("模型配置必须是 JSON 对象".into());
                     }
                     let mut node = &mut next;
-                    for key in path {
+                    for &key in &path {
                         node = node
                             .as_object_mut()
                             .ok_or("模型配置的父节点必须是 JSON 对象")?
@@ -365,6 +375,27 @@ impl ProviderDraft {
                     set_json_text(&mut next, &path, text)?;
                 }
                 if field == 3 && self.app == AppType::Agy {
+                    if path.first() == Some(&"gateway") {
+                        if let Some(model) = next
+                            .pointer_mut("/config/model")
+                            .and_then(Value::as_object_mut)
+                        {
+                            model.remove("name");
+                        }
+                        if !text.is_empty() {
+                            let gateway = next["gateway"]
+                                .as_object_mut()
+                                .ok_or("网关必须是 JSON 对象")?;
+                            let models = gateway
+                                .entry("models")
+                                .or_insert_with(|| json!([]))
+                                .as_array_mut()
+                                .ok_or("网关模型必须是数组")?;
+                            if !models.iter().any(|model| model.as_str() == Some(text)) {
+                                models.push(json!(text));
+                            }
+                        }
+                    }
                     if let Some(env) = next.get_mut("env").and_then(Value::as_object_mut) {
                         env.remove("GEMINI_MODEL");
                     }

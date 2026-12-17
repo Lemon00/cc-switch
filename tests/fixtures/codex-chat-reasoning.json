@@ -1,0 +1,186 @@
+[
+  {
+    "name": "legacy effort without thinking flag",
+    "input": {
+      "supportsEffort": true
+    },
+    "saved": {
+      "supportsThinking": true,
+      "supportsEffort": true,
+      "thinkingParam": "thinking",
+      "effortParam": "reasoning_effort",
+      "effortValueMode": "passthrough",
+      "outputFormat": "auto"
+    },
+    "wire": {
+      "thinking": {
+        "type": "enabled"
+      },
+      "reasoning_effort": "high"
+    }
+  },
+  {
+    "name": "explicit false with default field",
+    "input": {
+      "supportsThinking": false,
+      "supportsEffort": true
+    },
+    "saved": {
+      "supportsThinking": false,
+      "supportsEffort": true,
+      "thinkingParam": "none",
+      "effortParam": "reasoning_effort",
+      "effortValueMode": "passthrough",
+      "outputFormat": "auto"
+    },
+    "wire": {
+      "reasoning_effort": "high"
+    }
+  },
+  {
+    "name": "legacy explicit none overrides true",
+    "input": {
+      "supportsThinking": true,
+      "supportsEffort": true,
+      "thinkingParam": "none"
+    },
+    "saved": {
+      "supportsThinking": false,
+      "supportsEffort": true,
+      "thinkingParam": "none",
+      "effortParam": "reasoning_effort",
+      "effortValueMode": "passthrough",
+      "outputFormat": "auto"
+    },
+    "wire": {
+      "reasoning_effort": "high"
+    }
+  },
+  {
+    "name": "legacy none with spaces and case",
+    "input": {
+      "supportsEffort": true,
+      "thinkingParam": " NONE "
+    },
+    "saved": {
+      "supportsThinking": false,
+      "supportsEffort": true,
+      "thinkingParam": "none",
+      "effortParam": "reasoning_effort",
+      "effortValueMode": "passthrough",
+      "outputFormat": "auto"
+    },
+    "wire": {
+      "reasoning_effort": "high"
+    }
+  },
+  {
+    "name": "disabled thinking retains enable_thinking",
+    "input": {
+      "supportsThinking": false,
+      "supportsEffort": true,
+      "thinkingParam": "enable_thinking"
+    },
+    "saved": {
+      "supportsThinking": false,
+      "supportsEffort": true,
+      "thinkingParam": "enable_thinking",
+      "effortParam": "reasoning_effort",
+      "effortValueMode": "passthrough",
+      "outputFormat": "auto"
+    },
+    "wire": {
+      "reasoning_effort": "high"
+    }
+  },
+  {
+    "name": "both disabled retain reasoning_split",
+    "input": {
+      "supportsThinking": false,
+      "supportsEffort": false,
+      "thinkingParam": "reasoning_split"
+    },
+    "saved": {
+      "supportsThinking": false,
+      "supportsEffort": false,
+      "thinkingParam": "reasoning_split",
+      "effortParam": "none",
+      "outputFormat": "auto"
+    },
+    "wire": {}
+  },
+  {
+    "name": "legacy dialect with case and spaces",
+    "input": {
+      "supportsEffort": true,
+      "thinkingParam": " ENABLE_THINKING "
+    },
+    "saved": {
+      "supportsThinking": true,
+      "supportsEffort": true,
+      "thinkingParam": "enable_thinking",
+      "effortParam": "reasoning_effort",
+      "effortValueMode": "passthrough",
+      "outputFormat": "auto"
+    },
+    "wire": {
+      "enable_thinking": true,
+      "reasoning_effort": "high"
+    }
+  },
+  {
+    "name": "thinking without effort",
+    "input": {
+      "supportsThinking": true,
+      "thinkingParam": "reasoning_split"
+    },
+    "saved": {
+      "supportsThinking": true,
+      "supportsEffort": false,
+      "thinkingParam": "reasoning_split",
+      "effortParam": "none",
+      "outputFormat": "auto"
+    },
+    "wire": {
+      "reasoning_split": true
+    }
+  },
+  {
+    "name": "empty field stays disabled",
+    "input": {
+      "supportsThinking": true,
+      "supportsEffort": true,
+      "thinkingParam": ""
+    },
+    "saved": {
+      "supportsThinking": false,
+      "supportsEffort": true,
+      "thinkingParam": "none",
+      "effortParam": "reasoning_effort",
+      "effortValueMode": "passthrough",
+      "outputFormat": "auto"
+    },
+    "wire": {
+      "reasoning_effort": "high"
+    }
+  },
+  {
+    "name": "unknown field stays disabled",
+    "input": {
+      "supportsThinking": true,
+      "supportsEffort": true,
+      "thinkingParam": "custom"
+    },
+    "saved": {
+      "supportsThinking": false,
+      "supportsEffort": true,
+      "thinkingParam": "none",
+      "effortParam": "reasoning_effort",
+      "effortValueMode": "passthrough",
+      "outputFormat": "auto"
+    },
+    "wire": {
+      "reasoning_effort": "high"
+    }
+  }
+]

@@ -255,3 +255,8 @@ mod tests {
         );
     }
 }
+
+/// Antigravity gateway connection and model catalog belong to the selected provider.
+pub const AGY_FLOOR_TOP: &[&str] = &["gateway", "models"];
+pub const AGY_EXCLUSIVE_TOP: &[&str] = &["caCertPath"];
+pub fn agy_floor_top(key: &str) -> bool { AGY_FLOOR_TOP.contains(&key) }

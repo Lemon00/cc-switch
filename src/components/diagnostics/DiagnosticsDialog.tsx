@@ -265,18 +265,16 @@ export function DiagnosticsDialog({
               </label>
             )}
             <div className="flex flex-wrap gap-2">
-              {app !== "agy" && (
-                <Button
-                  disabled={!selected}
-                  onClick={() =>
-                    setAction({ kind: "provider", app, providerId: selected })
-                  }
-                >
-                  {t("reliability.previewProvider", {
-                    defaultValue: "预览应用供应商",
-                  })}
-                </Button>
-              )}
+              <Button
+                disabled={!selected}
+                onClick={() =>
+                  setAction({ kind: "provider", app, providerId: selected })
+                }
+              >
+                {t("reliability.previewProvider", {
+                  defaultValue: "预览应用供应商",
+                })}
+              </Button>
               {APP_CAPABILITIES[app].mode && (
                 <>
                   {(["direct", "route", "aggregation"] as const).map(

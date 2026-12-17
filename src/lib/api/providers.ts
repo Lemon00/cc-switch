@@ -30,6 +30,8 @@ export interface OpenTerminalOptions {
   skipPermissions?: boolean;
   /** 追加在生成的参数后面，后端按空白拆分、引号括起的算一个 */
   extraArgs?: string;
+  agyAccountId?: string;
+  confirmAgySwitch?: boolean;
 }
 /** 编辑器保存时，live 里的键在编辑期间被别的程序改过怎么办。 */
 export type EditorConflictPolicy = "refuse" | "keepMine" | "keepTheirs";
@@ -185,6 +187,8 @@ export const providersApi = {
       cwd,
       skipPermissions,
       extraArgs,
+      agyAccountId: options?.agyAccountId,
+      confirmAgySwitch: options?.confirmAgySwitch,
     });
   },
   /**

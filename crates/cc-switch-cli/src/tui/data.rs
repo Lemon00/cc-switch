@@ -73,6 +73,45 @@ impl Page {
     }
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum UsageRange {
+    #[default]
+    All,
+    Today,
+    Week,
+    Month,
+}
+
+impl UsageRange {
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Today,
+            Self::Today => Self::Week,
+            Self::Week => Self::Month,
+            Self::Month => Self::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Today => "今天",
+            Self::Week => "近 7 天",
+            Self::Month => "近 30 天",
+        }
+    }
+
+    pub fn start(self) -> Result<Option<i64>, String> {
+        let range = match self {
+            Self::All => return Ok(None),
+            Self::Today => "today",
+            Self::Week => "7d",
+            Self::Month => "30d",
+        };
+        cc_switch_core::database::usage::usage_range_start(range).map(Some)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Data {
     pub mcp: Vec<McpServer>,
@@ -91,7 +130,18 @@ pub(super) struct Data {
 
 impl Data {
     // Each module fails independently: a corrupt MCP record must not hide providers.
+    #[cfg(test)]
     pub fn load(state: &AppState, app: &AppType, page: Page, log_page: u32) -> Self {
+        Self::load_range(state, app, page, log_page, UsageRange::All)
+    }
+
+    pub fn load_range(
+        state: &AppState,
+        app: &AppType,
+        page: Page,
+        log_page: u32,
+        range: UsageRange,
+    ) -> Self {
         let mut data = Self::default();
         macro_rules! load {
             ($field:ident, $label:expr, $value:expr) => {
@@ -136,15 +186,23 @@ impl Data {
             load!(repos, "技能仓库", state.db.get_skill_repos());
         }
         if page == Page::Usage {
+            let start = match range.start() {
+                Ok(start) => start,
+                Err(error) => {
+                    data.warnings.push(error);
+                    return data;
+                }
+            };
             load!(
                 usage,
                 "用量",
                 state
                     .db
-                    .get_usage_summary(None, None, Some(app.as_str()), None, None)
+                    .get_usage_summary(start, None, Some(app.as_str()), None, None)
                     .map(Some)
             );
             let filters = LogFilters {
+                start_date: start,
                 app_type: Some(app.as_str().into()),
                 ..Default::default()
             };
@@ -156,8 +214,7 @@ impl Data {
         }
         if matches!(page, Page::Home | Page::Proxy) {
             data.proxy = if app.supports_local_proxy() {
-                super::actions::capture_cli(app, &["proxy".into(), "show".into()])
-                    .unwrap_or_else(|e| format!("读取失败：{e}"))
+                crate::proxy_snapshot(state, app).unwrap_or_else(|e| format!("读取失败：{e}"))
             } else {
                 format!("{} 使用原生配置，不经过本地路由。", app.as_str())
             };
@@ -236,7 +293,6 @@ mod tests {
             })
             .unwrap();
 
-        // Agy Home avoids spawning the real CLI to inspect proxy status.
         let home = Data::load(&state, &AppType::Agy, Page::Home, 0);
         assert_eq!(
             (home.mcp.len(), home.prompts.len(), home.skills.len()),

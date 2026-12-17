@@ -3,7 +3,7 @@
 //! Aggregates proxy_request_logs into daily rollups and prunes old detail rows.
 
 use crate::database::sql_helpers::{fresh_input_sql, INPUT_TOKEN_SEMANTICS_FRESH};
-use crate::database::usage::effective_usage_log_filter;
+use crate::database::usage::{effective_usage_log_filter, DEDUP_SESSION_SOURCES_SQL, LEGACY_DSH_IDS};
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use chrono::{Duration, Local, TimeZone};
@@ -209,9 +209,9 @@ impl Database {
         // A session row can match a proxy row from a different batch. Archive
         // sessions first while their proxy counterparts are still available.
         let selected = conn.execute(
-            "INSERT INTO temp.usage_prune_batch SELECT rowid FROM proxy_request_logs
-             WHERE data_source IN ('session_log','codex_session','opencode_session')
-               AND created_at < ?1 ORDER BY created_at LIMIT ?2",
+            &format!("INSERT INTO temp.usage_prune_batch SELECT rowid FROM proxy_request_logs
+             WHERE data_source IN ({DEDUP_SESSION_SOURCES_SQL})
+               AND created_at < ?1 ORDER BY created_at LIMIT ?2"),
             params![cutoff, BATCH_SIZE],
         )?;
         if selected == 0
@@ -286,18 +286,34 @@ impl Database {
             .map_err(|e| AppError::Database(format!("Rollup aggregation failed: {e}")))?;
         merge_rollup_costs(conn, &effective_filter)?;
 
+        // A legacy proxy can straddle midnight with its hidden DSH transcript copy.
+        // Remove only exact, successful duplicates, never a time/token fingerprint.
+        conn.execute(
+            &format!(
+                "INSERT OR IGNORE INTO temp.usage_prune_batch
+                 SELECT rowid FROM proxy_request_logs
+                 WHERE app_type = 'dsh' AND data_source = 'dsh_session'
+                   AND status_code >= 200 AND status_code < 300
+                   AND request_id GLOB 'dsh:?*'
+                   AND request_id IN ({LEGACY_DSH_IDS} AND rowid IN (SELECT id FROM temp.usage_prune_batch))"
+            ),
+            [],
+        )?;
+
         // Keep identities in the same transaction as the rollup and deletion.
         // Mutable session files are reread in full; detail-only deduplication
         // would otherwise count their archived messages again.
         conn.execute(
-            "INSERT OR IGNORE INTO session_usage_dedup
+            &format!("INSERT OR IGNORE INTO session_usage_dedup
                 (data_source, request_id, semantic_id, has_entry_id)
              SELECT CASE WHEN COALESCE(data_source, 'proxy') = 'proxy' THEN 'session_log' ELSE data_source END,
                     request_id, request_id, 1 FROM proxy_request_logs
              WHERE rowid IN (SELECT id FROM temp.usage_prune_batch)
-               AND (data_source IN ('session_log', 'opencode_session', 'codex_session')
+               AND (data_source IN ({DEDUP_SESSION_SOURCES_SQL})
                     OR (COALESCE(data_source, 'proxy') = 'proxy' AND app_type = 'claude'
-                        AND request_id LIKE 'session:%'))",
+                        AND request_id LIKE 'session:%'))
+             UNION ALL SELECT 'dsh_session', native_id, native_id, 1
+             FROM ({LEGACY_DSH_IDS} AND rowid IN (SELECT id FROM temp.usage_prune_batch))"),
             [],
         )?;
 
@@ -357,6 +373,73 @@ mod tests {
             assert!(super::compute_local_midnight_cutoff(chrono::Local::now(), days).is_err());
         }
     }
+    #[test]
+    fn dsh_rollup_keeps_totals_across_prune_batches() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            // The proxy is in the first 256-row batch, the matching session is in the next.
+            conn.execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<256)
+                 INSERT INTO proxy_request_logs
+                    (request_id, provider_id, app_type, model, input_tokens, output_tokens,
+                     latency_ms, status_code, created_at, data_source, total_cost_usd)
+                 SELECT 'session:dsh:p:'||i, 'p', 'dsh', 'm', i, 2, 0, 200, i, 'proxy', '1' FROM n;
+                 INSERT INTO proxy_request_logs
+                    (request_id, provider_id, app_type, model, input_tokens, output_tokens,
+                     latency_ms, status_code, created_at, data_source, total_cost_usd)
+                 VALUES ('dsh:1', 's', 'dsh', 'm', 1, 2, 0, 200, 300, 'dsh_session', '1');",
+            )?;
+        }
+        let summary = || db.get_usage_summary(None, None, Some("dsh"), None, None);
+        let before = summary()?;
+        assert_eq!(before.total_requests, 256);
+        assert_eq!(db.rollup_and_prune(30)?, 257);
+        let after = summary()?;
+        assert_eq!(after.total_requests, before.total_requests);
+        assert_eq!(after.total_cost, before.total_cost);
+        let conn = lock_conn!(db.conn);
+        assert!(crate::database::usage::archived_session_request_exists(
+            &conn, "dsh_session", "dsh:256"
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn dsh_rollup_does_not_reveal_duplicates_across_midnight() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let cutoff = super::compute_local_midnight_cutoff(chrono::Local::now(), 30)?;
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO proxy_request_logs
+                    (request_id, provider_id, app_type, model, input_tokens, output_tokens,
+                     latency_ms, status_code, created_at, data_source, total_cost_usd)
+                 VALUES ('session:dsh:p:ok', 'p', 'dsh', 'm', 1, 2, 0, 200, ?1-1, 'proxy', '1'),
+                        ('session:dsh:p:retry', 'p', 'dsh', 'm', 1, 2, 0, 500, ?1-1, 'proxy', '0'),
+                        ('dsh:ok', 's', 'dsh', 'm', 1, 2, 0, 200, ?1, 'dsh_session', '1'),
+                        ('dsh:retry', 's', 'dsh', 'm', 1, 2, 0, 200, ?1, 'dsh_session', '1'),
+                        ('dsh:other', 's', 'dsh', 'm', 1, 2, 0, 200, ?1, 'dsh_session', '1')",
+                [cutoff],
+            )?;
+        }
+        let summary = || db.get_usage_summary(None, None, Some("dsh"), None, None);
+        let before = summary()?;
+        assert_eq!(before.total_requests, 4);
+        assert_eq!(db.rollup_and_prune(30)?, 3);
+        let after = summary()?;
+        assert_eq!(after.total_requests, before.total_requests);
+        assert_eq!(after.total_cost, before.total_cost);
+        let conn = lock_conn!(db.conn);
+        let retained: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM proxy_request_logs WHERE request_id IN ('dsh:other', 'dsh:retry')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(retained, 2);
+        Ok(())
+    }
+
     #[test]
     fn archive_receipts_and_rollup_are_committed_atomically() -> Result<(), AppError> {
         let db = Database::memory()?;

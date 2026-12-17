@@ -121,17 +121,17 @@ impl Summary {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_owned(),
-                settings
-                    .pointer("/config/model/name")
-                    .and_then(|v| v.as_str())
-                    .filter(|v| !v.trim().is_empty())
-                    .or_else(|| {
-                        settings
-                            .pointer("/env/GEMINI_MODEL")
-                            .and_then(|v| v.as_str())
-                    })
-                    .unwrap_or("")
-                    .to_owned(),
+                [
+                    "/gateway/defaultModel",
+                    "/gateway/models/0",
+                    "/config/model/name",
+                    "/env/GEMINI_MODEL",
+                ]
+                .into_iter()
+                .filter_map(|path| settings.pointer(path)?.as_str())
+                .find(|value| !value.trim().is_empty())
+                .unwrap_or("")
+                .to_owned(),
             )
         };
         let endpoint = if endpoint.trim().is_empty() {
@@ -202,7 +202,7 @@ pub(crate) fn terminal_list(
     let rows: Vec<(bool, &str, String)> = providers
         .iter()
         .map(|provider| {
-            let active = *app != AppType::Agy && provider.id == current;
+            let active = provider.id == current;
             (active, provider.id.as_str(), clean(&provider.name))
         })
         .collect();
@@ -265,7 +265,7 @@ pub(crate) fn terminal_list(
     writeln!(output, "{}", divider("└", "┴", "┘")).unwrap();
     writeln!(output).unwrap();
     let hint = if *app == AppType::Agy {
-        "启动：agy launch <ID>"
+        "切换：provider switch <ID> · 启动：agy launch <ID>"
     } else {
         "切换：provider switch <ID>"
     };
@@ -347,7 +347,8 @@ mod tests {
         assert!(!output.contains("模型"));
         assert!(!output.contains("地址"));
         let output = terminal_list(&[&provider], &provider.id, &AppType::Agy, 80, false);
-        assert!(!output.lines().any(|line| line.starts_with("│ *")));
+        assert!(output.lines().any(|line| line.starts_with("│ *")));
+        assert!(output.contains("provider switch <ID>"));
         assert!(output.contains("agy launch <ID>"));
     }
 

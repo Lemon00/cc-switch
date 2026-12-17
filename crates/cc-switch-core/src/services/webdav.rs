@@ -243,15 +243,12 @@ pub async fn put_bytes(
     bytes: Vec<u8>,
     content_type: &str,
 ) -> Result<(), AppError> {
-    put_bytes_conditional(
-        url,
-        auth,
-        bytes,
-        content_type,
-        &super::sync_protocol::PublishCondition::Overwrite,
-    )
-    .await
-    .map(|_| ())
+    let body = bytes::Bytes::from(bytes);
+    let put = || put_once(url, auth, body.clone(), content_type, &super::sync_protocol::PublishCondition::Overwrite);
+    match put().await {
+        Err(AppError::RetryableSync(_)) => put().await.and_then(|response| put_result(url, response)).map(|_| ()),
+        result => result.and_then(|response| put_result(url, response)).map(|_| ()),
+    }
 }
 
 pub async fn put_bytes_conditional(
@@ -261,10 +258,47 @@ pub async fn put_bytes_conditional(
     content_type: &str,
     condition: &super::sync_protocol::PublishCondition,
 ) -> Result<Option<String>, AppError> {
+    use super::sync_protocol::{publication_conflict, PublishCondition, MAX_MANIFEST_BYTES};
+    let body = bytes::Bytes::from(bytes);
+    let put = || put_once(url, auth, body.clone(), content_type, condition);
+    let mut retried = false;
+    loop {
+        let failure = match put().await {
+            Ok(response) => return put_result(url, response),
+            Err(error @ AppError::RetryableSync(_)) => error,
+            Err(error) => return Err(error),
+        };
+        let observed = get_bytes(url, auth, MAX_MANIFEST_BYTES).await?;
+        if let Some((remote, etag)) = &observed {
+            if remote.as_slice() == body.as_ref() {
+                return Ok(etag.clone());
+            }
+        }
+        match (condition, &observed) {
+            (PublishCondition::Create, None) | (PublishCondition::Overwrite, _) => {}
+            (PublishCondition::Match(expected), Some((_, Some(actual)))) if expected == actual => {
+                PublishCondition::from_remote(Some(actual), true)?;
+            }
+            _ => return Err(publication_conflict()),
+        }
+        if retried {
+            return Err(failure);
+        }
+        retried = true;
+    }
+}
+
+async fn put_once(
+    url: &str,
+    auth: &WebDavAuth,
+    bytes: bytes::Bytes,
+    content_type: &str,
+    condition: &super::sync_protocol::PublishCondition,
+) -> Result<reqwest::Response, AppError> {
     let client = http_client::no_redirect().map_err(AppError::Message)?;
     let mut headers = reqwest::header::HeaderMap::new();
     condition.apply(&mut headers)?;
-    let resp = apply_auth(
+    apply_auth(
         client
             .put(url)
             .headers(headers)
@@ -275,8 +309,10 @@ pub async fn put_bytes_conditional(
     )
     .send()
     .await
-    .map_err(|e| webdav_transport_error("webdav.put_failed", "PUT 请求", "PUT request", url, e))?;
+    .map_err(|e| webdav_transport_error("webdav.put_failed", "PUT 请求", "PUT request", url, e))
+}
 
+fn put_result(url: &str, resp: reqwest::Response) -> Result<Option<String>, AppError> {
     if resp.status().is_success() {
         return Ok(resp
             .headers()
@@ -507,6 +543,94 @@ fn ensure_content_length_within_limit(
 mod tests {
     use super::*;
     use reqwest::header::{HeaderMap, HeaderValue, CONTENT_LENGTH};
+
+    async fn scripted_server(steps: Vec<(&'static str, &'static str)>) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            for (expected, response) in steps {
+                let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
+                }
+                assert!(headers.to_ascii_lowercase().contains(expected), "{headers}");
+                if headers.starts_with("PUT ") {
+                    let mut body = [0; 3];
+                    stream.read_exact(&mut body).await.unwrap();
+                    assert_eq!(&body, b"new");
+                }
+                if !response.is_empty() {
+                    stream.write_all(format!("HTTP/1.1 {response}").as_bytes()).await.unwrap();
+                }
+            }
+        });
+        (url, task)
+    }
+
+    #[tokio::test]
+    async fn webdav_disconnect_checks_publication_before_retrying() {
+        use crate::services::sync_protocol::PublishCondition;
+        const OLD: &str = "200 OK\r\nETag: \"a\"\r\nContent-Length: 3\r\n\r\nold";
+        const NEW: &str = "200 OK\r\nETag: \"b\"\r\nContent-Length: 3\r\n\r\nnew";
+        const OTHER: &str = "200 OK\r\nETag: \"c\"\r\nContent-Length: 3\r\n\r\nxyz";
+        const MATCH: &str = "if-match: \"a\"";
+        const OK: &str = "204 OK\r\nETag: \"b\"\r\n\r\n";
+        const CONFLICT: &str = "412 Conflict\r\nContent-Length: 0\r\n\r\n";
+        for (steps, conflict) in [
+            (vec![(MATCH, ""), ("get /file", NEW)], false),
+            (vec![(MATCH, ""), ("get /file", OTHER)], true),
+            (vec![(MATCH, ""), ("get /file", OLD), (MATCH, OK)], false),
+            (vec![(MATCH, ""), ("get /file", OLD), (MATCH, CONFLICT)], true),
+            (vec![(MATCH, ""), ("get /file", OLD), (MATCH, ""), ("get /file", NEW)], false),
+        ] {
+            let (url, server) = scripted_server(steps).await;
+            let result = put_bytes_conditional(&url, &None, b"new".to_vec(), "application/json", &PublishCondition::Match("\"a\"".into())).await;
+            server.await.unwrap();
+            if conflict {
+                assert!(matches!(result, Err(AppError::Conflict(_))));
+            } else {
+                assert_eq!(result.unwrap().as_deref(), Some("\"b\""));
+            }
+        }
+        let (url, server) = scripted_server(vec![("if-none-match: *", ""), ("get /file", "404 Missing\r\nContent-Length: 0\r\n\r\n"), ("if-none-match: *", OK)]).await;
+        let result = put_bytes_conditional(&url, &None, b"new".to_vec(), "application/json", &PublishCondition::Create).await;
+        server.await.unwrap();
+        assert_eq!(result.unwrap().as_deref(), Some("\"b\""));
+
+        // Overwrite: disconnect before landing retries once; disconnect after landing succeeds on readback; 401/412 do not retry.
+        let (url, server) = scripted_server(vec![("put /file", ""), ("get /file", OLD), ("put /file", OK)]).await;
+        let result = put_bytes_conditional(&url, &None, b"new".to_vec(), "application/json", &PublishCondition::Overwrite).await;
+        server.await.unwrap();
+        assert_eq!(result.unwrap().as_deref(), Some("\"b\""));
+
+        let (url, server) = scripted_server(vec![("put /file", ""), ("get /file", NEW)]).await;
+        let result = put_bytes_conditional(&url, &None, b"new".to_vec(), "application/json", &PublishCondition::Overwrite).await;
+        server.await.unwrap();
+        assert_eq!(result.unwrap().as_deref(), Some("\"b\""));
+
+        for status in ["401 Unauthorized\r\nContent-Length: 0\r\n\r\n", CONFLICT] {
+            let (url, server) = scripted_server(vec![("put /file", status)]).await;
+            let result = put_bytes_conditional(&url, &None, b"new".to_vec(), "application/json", &PublishCondition::Overwrite).await;
+            server.await.unwrap();
+            assert!(result.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn webdav_artifact_retries_disconnect_only() {
+        let (url, server) = scripted_server(vec![("put /file", ""), ("put /file", "204 OK\r\n\r\n")]).await;
+        put_bytes(&url, &None, b"new".to_vec(), "application/sql").await.unwrap();
+        server.await.unwrap();
+        for status in ["401 Unauthorized\r\n\r\n", "429 Limited\r\n\r\n", "503 Unavailable\r\n\r\n"] {
+            let (url, server) = scripted_server(vec![("put /file", status)]).await;
+            let error = put_bytes(&url, &None, b"new".to_vec(), "application/sql").await.unwrap_err();
+            server.await.unwrap();
+            assert!(error.to_string().contains(&status[..3]));
+        }
+    }
 
     #[test]
     fn build_remote_url_encodes_path_segments() {

@@ -128,6 +128,7 @@ export function DshProviderForm({
     toOpencodeExtraOptions(config.options ?? {}),
   );
   const [busy, setBusy] = useState(false);
+  const [modelIdPending, setModelIdPending] = useState(false);
   const [error, setError] = useState("");
   const isEdit = Boolean(initialData);
   const [providerKey, setProviderKey] = useState(providerId ?? "");
@@ -153,6 +154,7 @@ export function DshProviderForm({
   const name = form.watch("name");
   const ready = Boolean(
     !isAccountLogin &&
+      !modelIdPending &&
       jsonValid &&
       name.trim() &&
       (isEdit || (providerKey && !keyInvalid && !keyTaken)) &&
@@ -324,7 +326,9 @@ export function DshProviderForm({
             }
           />
           <OpenCodeFormFields
+            key={presetId}
             modelDialect={appId === "dsh" ? "dsh" : "opencode"}
+            onModelIdPendingChange={setModelIdPending}
             apiFormats={API_FORMATS}
             presetModelSources={dshPresetModelSources}
             npm={config.api ?? "anthropic-messages"}

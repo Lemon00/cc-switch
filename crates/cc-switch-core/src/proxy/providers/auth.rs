@@ -105,6 +105,8 @@ pub enum AuthStrategy {
     ///
     /// - Header: `x-goog-api-key: <api_key>`
     Google,
+    /// Gemini relay accepting both Google key and bearer authentication.
+    GoogleWithBearer,
 
     /// Google OAuth 认证方式
     ///

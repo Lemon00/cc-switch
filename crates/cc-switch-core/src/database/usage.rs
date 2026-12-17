@@ -738,7 +738,9 @@ fn session_proxy_model_match_sql(
     let s_model = strip_model_prefix_sql(session_model);
     let p_req_model = strip_model_prefix_sql(proxy_request_model);
     format!(
-        "(
+        "NOT ({session_data_source} = 'dsh_session'
+              AND ({proxy_request_id} GLOB 'session:dsh:?*:?*'
+                   OR {proxy_request_id} GLOB 'dsh:?*')) AND (
             (
                 NULLIF({p_model}, '') IS NOT NULL
                 AND NULLIF({s_model}, '') IS NOT NULL
@@ -764,8 +766,26 @@ fn session_proxy_model_match_sql(
     )
 }
 
+// Older proxies prefixed the message ID with the provider ID. Normalize the
+// successful rows once per query, not once for every DSH session row.
+pub(crate) const LEGACY_DSH_IDS: &str = "SELECT 'dsh:' || substr(request_id,
+        length('session:dsh:' || provider_id || ':') + 1) AS native_id
+    FROM proxy_request_logs
+    WHERE app_type='dsh' AND COALESCE(data_source,'proxy')='proxy'
+      AND status_code >= 200 AND status_code < 300
+      AND request_id GLOB 'session:dsh:*'
+      AND substr(request_id, 1, length('session:dsh:' || provider_id || ':'))
+          = 'session:dsh:' || provider_id || ':'";
+
+fn native_identity_filter(alias: &str) -> String {
+    format!("NOT ({alias}.app_type='dsh' AND {alias}.data_source IS 'dsh_session'
+        AND {alias}.status_code >= 200 AND {alias}.status_code < 300
+        AND {alias}.request_id GLOB 'dsh:?*' AND {alias}.request_id IN ({LEGACY_DSH_IDS}))")
+}
+
 pub fn effective_usage_log_filter(log_alias: &str) -> String {
     let data_source = data_source_expr(log_alias);
+    let native_filter = native_identity_filter(log_alias);
     let proxy_data_source = data_source_expr("proxy_dedup");
     let app_type_match =
         dedup_app_type_match_sql("proxy_dedup.app_type", &format!("{log_alias}.app_type"));
@@ -778,8 +798,8 @@ pub fn effective_usage_log_filter(log_alias: &str) -> String {
         &data_source,
     );
     format!(
-        "NOT (
-            {data_source} IN ('session_log', 'codex_session', 'opencode_session')
+        "{native_filter} AND NOT (
+            {data_source} IN ({DEDUP_SESSION_SOURCES_SQL})
             AND {log_alias}.status_code >= 200 AND {log_alias}.status_code < 300
             AND EXISTS (
                 SELECT 1
@@ -795,7 +815,7 @@ pub fn effective_usage_log_filter(log_alias: &str) -> String {
                       proxy_dedup.cache_creation_tokens = {log_alias}.cache_creation_tokens
                       OR (
                           {log_alias}.cache_creation_tokens = 0
-                          AND {data_source} IN ('codex_session', 'opencode_session')
+                          AND {data_source} IN ('codex_session', 'opencode_session', 'dsh_session')
                       )
                       OR (
                           proxy_dedup.cache_creation_tokens = 0
@@ -813,7 +833,8 @@ pub fn effective_usage_log_filter(log_alias: &str) -> String {
 }
 
 /// 参与跨源去重的会话日志来源（和 [`effective_usage_log_filter`] 同口径）。
-const DEDUP_SESSION_SOURCES_SQL: &str = "'session_log', 'codex_session', 'opencode_session'";
+pub(crate) const DEDUP_SESSION_SOURCES_SQL: &str =
+    "'session_log', 'codex_session', 'opencode_session', 'dsh_session'";
 
 /// Dashboard 读路径用的去重条件：语义和 [`effective_usage_log_filter`] 完全一致，
 /// 只是先看时间窗口里两类日志各有多少，再挑便宜的写法。
@@ -853,7 +874,7 @@ pub fn effective_usage_log_filter_for_range(
     )?;
 
     if proxy_count == 0 || session_count == 0 {
-        return Ok("1 = 1".to_string());
+        return Ok(native_identity_filter(log_alias));
     }
     if proxy_count > session_count {
         return Ok(effective_usage_log_filter(log_alias));
@@ -869,8 +890,9 @@ pub fn effective_usage_log_filter_for_range(
         "dedup_s.app_type",
         &ds_source,
     );
+    let native_filter = native_identity_filter(log_alias);
     Ok(format!(
-        "{log_alias}.rowid NOT IN (
+        "{native_filter} AND {log_alias}.rowid NOT IN (
             SELECT dedup_s.rowid
             FROM proxy_request_logs dedup_p
             JOIN proxy_request_logs dedup_s
@@ -887,7 +909,7 @@ pub fn effective_usage_log_filter_for_range(
                  dedup_p.cache_creation_tokens = dedup_s.cache_creation_tokens
                  OR (
                      dedup_s.cache_creation_tokens = 0
-                     AND {ds_source} IN ('codex_session', 'opencode_session')
+                     AND {ds_source} IN ('codex_session', 'opencode_session', 'dsh_session')
                  )
                  OR (
                      dedup_p.cache_creation_tokens = 0
@@ -1011,6 +1033,11 @@ pub fn should_skip_session_insert(
     Ok(false)
 }
 
+/// 失败流和成功重试可能共用一个原生步骤。失败收据只防止再导入同一次失败。
+pub(crate) fn native_failure_id(native_id: &str) -> String {
+    format!("failure:{native_id}")
+}
+
 pub(crate) fn remember_session_request(
     conn: &Connection,
     data_source: &str,
@@ -1085,7 +1112,7 @@ static MATCHING_PROXY_USAGE_LOG_SQL: LazyLock<String> = LazyLock::new(|| {
 
 pub fn has_matching_proxy_usage_log(conn: &Connection, key: &DedupKey) -> Result<bool, AppError> {
     let allow_missing_cache_creation =
-        matches!(key.app_type, "codex" | "opencode") && key.cache_creation_tokens == 0;
+        matches!(key.app_type, "codex" | "opencode" | "dsh") && key.cache_creation_tokens == 0;
     let allow_legacy_proxy_cache_creation = key.app_type == "codex";
 
     conn.prepare_cached(&MATCHING_PROXY_USAGE_LOG_SQL)
@@ -1219,6 +1246,20 @@ fn push_rollup_date_filters(conditions: &mut SqlWhere, column: &str, bounds: &Ro
     if let Some(end) = &bounds.end {
         conditions.push(format!("{column} <= ?"), end.clone());
     }
+}
+
+/// Use local calendar dates, not multiples of 24 hours across DST transitions.
+pub fn usage_range_start(range: &str) -> Result<i64, String> {
+    let days = match range {
+        "today" => 0,
+        "7d" => 6,
+        "30d" => 29,
+        _ => return Err("时间范围应为 today、7d 或 30d".into()),
+    };
+    let day = Local::now().date_naive() - chrono::Days::new(days);
+    let midnight = day.and_hms_opt(0, 0, 0).unwrap();
+    (0..1440).find_map(|minutes| Local.from_local_datetime(&(midnight + chrono::Duration::minutes(minutes))).earliest())
+        .map(|time| time.timestamp()).ok_or_else(|| format!("无法确定本地日期 {day} 的起点"))
 }
 
 fn local_day_start_rfc3339(day: NaiveDate) -> String {
@@ -2504,7 +2545,7 @@ impl Database {
     fn maybe_backfill_log_costs(
         conn: &Connection,
         log: &mut RequestLogDetail,
-        pricing_cache: &mut HashMap<String, PricingInfo>,
+        pricing_cache: &mut HashMap<String, ModelPricing>,
     ) -> Result<bool, AppError> {
         let existing_cost = rust_decimal::Decimal::from_str(&log.total_cost_usd)
             .unwrap_or(rust_decimal::Decimal::ZERO);
@@ -2518,10 +2559,20 @@ impl Database {
             return Ok(false);
         }
 
-        let pricing = match Self::get_log_model_pricing_cached(conn, pricing_cache, log)? {
+        let mut pricing = match Self::get_log_model_pricing_cached(conn, pricing_cache, log)? {
             Some(info) => info,
             None => return Ok(false),
         };
+        let model = log.pricing_model.as_deref()
+            .filter(|model| !is_placeholder_pricing_model(model))
+            .unwrap_or_else(|| {
+                if is_placeholder_pricing_model(&log.model) {
+                    log.request_model.as_deref().unwrap_or(&log.model)
+                } else {
+                    &log.model
+                }
+            });
+        crate::proxy::usage::codex_pricing::adjust_context(&mut pricing, &log.app_type, model, log.input_tokens);
         let multiplier =
             rust_decimal::Decimal::from_str(&log.cost_multiplier).unwrap_or_else(|e| {
                 log::warn!(
@@ -2613,9 +2664,9 @@ impl Database {
 
     fn get_model_pricing_cached(
         conn: &Connection,
-        cache: &mut HashMap<String, PricingInfo>,
+        cache: &mut HashMap<String, ModelPricing>,
         model: &str,
-    ) -> Result<Option<PricingInfo>, AppError> {
+    ) -> Result<Option<ModelPricing>, AppError> {
         if let Some(info) = cache.get(model) {
             return Ok(Some(info.clone()));
         }
@@ -2642,9 +2693,9 @@ impl Database {
 
     fn get_log_model_pricing_cached(
         conn: &Connection,
-        cache: &mut HashMap<String, PricingInfo>,
+        cache: &mut HashMap<String, ModelPricing>,
         log: &RequestLogDetail,
-    ) -> Result<Option<PricingInfo>, AppError> {
+    ) -> Result<Option<ModelPricing>, AppError> {
         // 写入时的计价基准已落库（v11+）：回填只按它重算，找不到就保持 0 成本
         // 等补价。不能换用 model/request_model 猜——路由接管 + request 计价模式下
         // 三者可能各不相同（model=上游回显、request_model=客户端别名、
@@ -2699,6 +2750,7 @@ pub(super) struct PricingCandidate {
 
 /// 直接定价查询：只认精确匹配及命名空间/版本/日期/点号标准化后的精确匹配，
 /// 不走推理档位回退，也不走 `LIKE 'base-%'` 前缀匹配，避免缺失基础定价时借用邻近档位价格。
+/// 也不查点号 Claude 别名：主查价里别名排在前缀之后，这里没有前缀层，查了会和实际计费的基础价不一致。
 fn find_direct_model_pricing_row(
     conn: &impl PricingLookup,
     model_id: &str,
@@ -2771,6 +2823,12 @@ fn lookup_model_pricing(
         }
     }
 
+    for candidate in &candidates {
+        if let Some(row) = conn.dotted_claude_alias(&candidate.model_id)? {
+            return Ok(Some(row));
+        }
+    }
+
     Ok(None)
 }
 
@@ -2813,6 +2871,9 @@ type PricingRow = (String, String, String, String);
 trait PricingLookup {
     fn exact(&self, model: &str) -> Result<Option<PricingRow>, AppError>;
     fn prefix(&self, model: &str) -> Result<Option<PricingRow>, AppError>;
+    /// Exact match against a dotted Claude row's dashed alias; see
+    /// [`dotted_claude_pricing_alias`].
+    fn dotted_claude_alias(&self, model: &str) -> Result<Option<PricingRow>, AppError>;
 }
 
 impl PricingLookup for Connection {
@@ -2822,6 +2883,28 @@ impl PricingLookup for Connection {
     fn prefix(&self, model: &str) -> Result<Option<PricingRow>, AppError> {
         query_model_pricing_prefix(self, model)
     }
+    fn dotted_claude_alias(&self, model: &str) -> Result<Option<PricingRow>, AppError> {
+        query_model_pricing_dotted_claude_alias(self, model)
+    }
+}
+
+/// models.dev aggregators (OpenRouter, Kilo, Vercel, ...) spell Claude versions with a
+/// dot (`claude-mythos-5.2`), and importing them keeps that spelling, while Anthropic and
+/// Claude Code use dashes (`claude-mythos-5-2`). Such a row answers to its dashed form,
+/// but only after every real exact and prefix match has failed, so it never replaces a
+/// price that already matched. Only `claude-*`: a dot is the official spelling of
+/// `gpt-5.2`, `gemini-2.5` and the non-Anthropic models Claude Desktop prefixes with
+/// `claude-`, mirroring the dot rule in [`model_pricing_candidates`].
+fn dotted_claude_pricing_alias(model_id: &str) -> Option<String> {
+    let model_id = model_id.to_ascii_lowercase();
+    let rest = model_id.strip_prefix("claude-")?;
+    let other_family = [
+        "abab", "ark-code", "arctic", "astron", "codex", "command-r", "deepseek", "doubao",
+        "ernie", "gemini", "gemma", "glm", "gpt", "grok", "hermes", "hy3", "hunyuan", "jamba",
+        "kimi", "lfm", "llama", "longcat", "mercury", "mimo", "minimax", "mistral", "mixtral",
+        "moonshot", "nemotron", "nova-", "openai", "qianfan", "qwen", "seed-", "solar", "stepfun",
+    ].iter().any(|marker| rest.starts_with(marker));
+    (rest.contains('.') && !other_family).then(|| model_id.replace('.', "-"))
 }
 
 /// A statistics request owns one immutable pricing snapshot. Every reasoning
@@ -2830,6 +2913,7 @@ impl PricingLookup for Connection {
 struct PricingCatalog {
     exact: HashMap<String, PricingRow>,
     prefixes: HashMap<String, PricingRow>,
+    dotted_claude_aliases: HashMap<String, PricingRow>,
 }
 
 impl PricingCatalog {
@@ -2853,10 +2937,19 @@ impl PricingCatalog {
         let mut catalog = Self {
             exact: HashMap::new(),
             prefixes: HashMap::new(),
+            dotted_claude_aliases: HashMap::new(),
         };
         for row in rows {
             let (model, pricing) = row?;
             let model = model.to_ascii_lowercase();
+            // Rows sharing an alias have the same length, so the first by rowid wins,
+            // as in `query_model_pricing_dotted_claude_alias`.
+            if let Some(alias) = dotted_claude_pricing_alias(&model) {
+                catalog
+                    .dotted_claude_aliases
+                    .entry(alias)
+                    .or_insert_with(|| pricing.clone());
+            }
             for (at, _) in model.match_indices('-') {
                 catalog
                     .prefixes
@@ -2876,6 +2969,47 @@ impl PricingLookup for PricingCatalog {
     fn prefix(&self, model: &str) -> Result<Option<PricingRow>, AppError> {
         Ok(self.prefixes.get(&model.to_ascii_lowercase()).cloned())
     }
+    fn dotted_claude_alias(&self, model: &str) -> Result<Option<PricingRow>, AppError> {
+        Ok(self
+            .dotted_claude_aliases
+            .get(&model.to_ascii_lowercase())
+            .cloned())
+    }
+}
+
+fn query_model_pricing_dotted_claude_alias(
+    conn: &Connection,
+    model_id: &str,
+) -> Result<Option<PricingRow>, AppError> {
+    let model_id = model_id.to_ascii_lowercase();
+    if !model_id.starts_with("claude-") {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT model_id, input_cost_per_million, output_cost_per_million,
+                cache_read_cost_per_million, cache_creation_cost_per_million
+         FROM model_pricing
+         WHERE model_id LIKE 'claude-%' AND instr(model_id, '.') > 0
+         ORDER BY rowid",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            (
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ),
+        ))
+    })?;
+    for row in rows {
+        let (row_model, pricing) = row?;
+        if dotted_claude_pricing_alias(&row_model).as_deref() == Some(model_id.as_str()) {
+            return Ok(Some(pricing));
+        }
+    }
+    Ok(None)
 }
 
 fn query_model_pricing_exact(
@@ -2937,11 +3071,26 @@ fn model_pricing_candidates(model_id: &str) -> Vec<PricingCandidate> {
         return Vec::new();
     }
 
+    // Only known snapshot and gateway spellings. Never let an inferred ID
+    // pick up a longer sibling's price through the prefix fallback.
+    let raw = model_id.trim().to_ascii_lowercase();
+    let alias = match cleaned.as_str() {
+        "deepseek-v4.1-flash-1017" | "deepseek-v4p1-flash" => Some("deepseek-v4.1-flash"),
+        "glm-5p3" => Some("glm-5.3"),
+        "m3.1-flash" if raw.rsplit_once('/').is_some_and(|(path, _)| path.rsplit('/').next() == Some("minimax")) => Some("minimax-m3.1-flash"),
+        _ => None,
+    };
     let mut candidates = Vec::new();
+    if alias.is_some() && raw != cleaned {
+        candidates.push(PricingCandidate { model_id: raw, allow_prefix_match: false });
+    }
     let mut queue = VecDeque::from([PricingCandidate {
         model_id: cleaned,
-        allow_prefix_match: true,
+        allow_prefix_match: alias.is_none(),
     }]);
+    if let Some(model_id) = alias {
+        queue.push_back(PricingCandidate { model_id: model_id.to_owned(), allow_prefix_match: false });
+    }
 
     while let Some(candidate) = queue.pop_front() {
         let allow_prefix_match = candidate.allow_prefix_match;
@@ -2962,8 +3111,8 @@ fn model_pricing_candidates(model_id: &str) -> Vec<PricingCandidate> {
         if let Some(stripped) = strip_bedrock_model_version_suffix(&candidate) {
             push_derived(&mut queue, stripped);
         }
-        if candidate.starts_with("claude-") && candidate.contains('.') {
-            push_derived(&mut queue, candidate.replace('.', "-"));
+        if let Some(alias) = dotted_claude_pricing_alias(&candidate) {
+            push_derived(&mut queue, alias);
         }
         if let Some(stripped) = strip_model_date_suffix(&candidate) {
             push_derived(&mut queue, stripped);
@@ -2993,6 +3142,12 @@ fn model_pricing_candidates(model_id: &str) -> Vec<PricingCandidate> {
     }
 
     candidates
+}
+
+pub(crate) fn codex_pricing_model(model: &str) -> String {
+    let model = clean_model_id_for_pricing(model);
+    let model = strip_reasoning_effort_suffix(&model).unwrap_or(model);
+    strip_model_date_suffix(&model).unwrap_or(model)
 }
 
 fn clean_model_id_for_pricing(model_id: &str) -> String {
@@ -3520,6 +3675,7 @@ mod tests {
         conn.execute(
             "CREATE TABLE proxy_request_logs (
                 request_id TEXT PRIMARY KEY,
+                provider_id TEXT NOT NULL DEFAULT 'p',
                 app_type TEXT NOT NULL,
                 model TEXT NOT NULL,
                 request_model TEXT,
@@ -3534,6 +3690,47 @@ mod tests {
             )",
             [],
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_dsh_message_ids_survive_matching_usage_fingerprints() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            for (id, source) in [("dsh:one", "proxy"), ("dsh:two", "dsh_session")] {
+                insert_usage_log(&conn, id, "dsh", "p", "same", source, 1000, 4, 2, 0, 0, 200, "1")?;
+            }
+            let key = DedupKey {
+                app_type: "dsh", data_source: "dsh_session", model: "same", created_at: 1000,
+                input_tokens: 4, output_tokens: 2, cache_read_tokens: 0, cache_creation_tokens: 0,
+            };
+            assert!(!has_matching_proxy_usage_log(&conn, &key)?);
+        }
+        assert_eq!(db.get_usage_summary(None, None, Some("dsh"), None, None)?.total_requests, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn dsh_dedup_requires_the_same_native_request_in_both_query_paths() -> Result<(), AppError> {
+        let conn = Connection::open_in_memory()?;
+        create_legacy_nullable_logs_table(&conn)?;
+        for (id, source, app, timestamp) in [
+            ("session:dsh:p:one", "proxy", "dsh", 1000),
+            ("dsh:one", "dsh_session", "dsh", 9000),
+            ("dsh:two", "dsh_session", "dsh", 1000),
+            ("session:dsh:p:two", "proxy", "codex", 1000),
+        ] {
+            conn.execute("INSERT INTO proxy_request_logs
+                (request_id, app_type, model, input_tokens, output_tokens, cache_read_tokens,
+                 cache_creation_tokens, status_code, created_at, data_source)
+                VALUES (?1, ?2, 'same', 4, 2, 0, 0, 200, ?3, ?4)",
+                params![id, app, timestamp, source])?;
+        }
+        for filter in [effective_usage_log_filter("l"), effective_usage_log_filter_for_range(&conn, "l", None, None)?] {
+            let ids: String = conn.query_row(&format!("SELECT group_concat(request_id) FROM proxy_request_logs l WHERE data_source='dsh_session' AND {filter}"), [], |row| row.get(0))?;
+            assert_eq!(ids, "dsh:two");
+        }
         Ok(())
     }
 
@@ -4413,6 +4610,36 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_aliases_are_exact_last_resorts_and_backfill_is_stable() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let snapshot = "deepseek-v4.1-flash-1017";
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute("DELETE FROM model_pricing", [])?;
+            let price = |model: &str, cost: &str| conn.execute(
+                "INSERT INTO model_pricing (model_id,display_name,input_cost_per_million,output_cost_per_million) VALUES (?1,?1,?2,'0')", params![model,cost]);
+            for (alias, base) in [(snapshot,"deepseek-v4.1-flash"), ("accounts/fireworks/models/glm-5p3","glm-5.3"), ("minimax/m3.1-flash", "minimax-m3.1-flash")] {
+                price(&format!("{base}-other"), "9")?;
+                assert!(find_model_pricing_row(&conn, alias)?.is_none());
+                price(base, "2")?;
+                assert_eq!(find_model_pricing_row(&conn, alias)?.unwrap().0, "2");
+                insert_usage_log(&conn, alias, "dsh", "_dsh_session", alias, "dsh_session", 1000, 1_000_000,0,0,0,200,"0")?;
+            }
+            assert!(find_model_pricing_row(&conn, "deepseek-v4.1-flash-9999")?.is_none());
+            assert!(find_model_pricing_row(&conn, "other/m3.1-flash")?.is_none());
+            price("minimax/m3.1-flash", "3")?;
+            price(snapshot, "4")?;
+            assert_eq!(find_model_pricing_row(&conn, snapshot)?.unwrap().0, "4");
+        }
+        for _ in 0..2 {
+            db.backfill_missing_usage_costs()?;
+            let sum = db.get_usage_summary(None, None, Some("dsh"), None, None)?;
+            assert_eq!(sum.total_cost.parse::<f64>().unwrap(), 9.0);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_backfill_missing_usage_costs_uses_new_gpt_5_5_pricing() -> Result<(), AppError> {
         let db = Database::memory()?;
 
@@ -4465,19 +4692,31 @@ mod tests {
                 "OpenAI/GPT-6-SOL@HIGH",
                 "codex",
                 3_000_000,
-                ["2.000000", "10.000000", "0.200000", "2.500000", "14.700000"],
+                ["4.000000", "15.000000", "0.400000", "5.000000", "24.400000"],
             ),
             (
                 "OpenAI/GPT-6.1-SOL@HIGH",
                 "codex",
                 3_000_000,
-                ["2.000000", "10.000000", "0.100000", "2.500000", "14.600000"],
+                ["4.000000", "15.000000", "0.200000", "5.000000", "24.200000"],
+            ),
+            (
+                "gpt-6.3-astra",
+                "codex",
+                3_000_000,
+                [
+                    "16.000000",
+                    "60.000000",
+                    "0.800000",
+                    "20.000000",
+                    "96.800000",
+                ],
             ),
             (
                 "gpt-6-luna",
                 "codex",
                 3_000_000,
-                ["0.100000", "0.500000", "0.010000", "0.125000", "0.735000"],
+                ["0.200000", "0.750000", "0.020000", "0.250000", "1.220000"],
             ),
             (
                 "gpt-5.6-cyber",
@@ -4518,7 +4757,7 @@ mod tests {
             conn.execute(
                 "DELETE FROM model_pricing WHERE model_id IN
                  ('claude-opus-5-5', 'gpt-6-sol', 'gpt-6.1-sol', 'gpt-6-luna', 'gpt-5.6-cyber',
-                  'gpt-5.5-pro', 'gpt-4o-mini')",
+                  'gpt-6.3-astra', 'gpt-5.5-pro', 'gpt-4o-mini')",
                 [],
             )?;
             for (model, app, input, _) in &cases {
@@ -7587,6 +7826,64 @@ mod tests {
         );
         let plan: String = conn.query_row("EXPLAIN QUERY PLAN SELECT input_cost_per_million FROM model_pricing WHERE model_id = ? COLLATE NOCASE", ["GPT-5"], |row| row.get(3))?;
         assert!(plan.contains("idx_model_pricing_nocase"), "{plan}");
+        Ok(())
+    }
+
+    #[test]
+    fn dotted_claude_pricing_rows_answer_to_dashed_models_without_overriding_matches(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        // #10433: models.dev aggregators import Claude rows with a dotted version.
+        conn.execute(
+            "DELETE FROM model_pricing WHERE model_id = 'claude-mythos-5-2'",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO model_pricing (model_id, display_name, input_cost_per_million, output_cost_per_million)
+             VALUES ('claude-mythos-5.2', 'kilo', '1', '2'),
+                    ('claude-dual-5.2', 'dotted', '3', '4'),
+                    ('claude-dual-5-2', 'dashed', '5', '6'),
+                    ('claude-pref-5.2', 'dotted', '7', '8'),
+                    ('claude-pref-5-2-fast', 'prefix', '9', '10'),
+                    ('claude-pref-5-2-high', 'same as dotted', '7', '8'),
+                    ('Claude-Case-5.2', 'dotted', '11', '12'),
+                    ('claude-case-5.2', 'later dup', '13', '14'),
+                    ('gpt-novel-9.1', 'dotted', '15', '16'),
+                    ('claude-gpt-9.1', 'desktop', '17', '18')",
+            [],
+        )?;
+        let catalog = PricingCatalog::load(&conn)?;
+        let input_price = |model: &str| -> Result<Option<String>, AppError> {
+            let sql = find_model_pricing_row(&conn, model)?;
+            assert_eq!(lookup_model_pricing(&catalog, model)?, sql, "{model}");
+            Ok(sql.map(|row| row.0))
+        };
+
+        for (model, expected) in [
+            ("claude-mythos-5-2", Some("1")),
+            ("CLAUDE-MYTHOS-5-2", Some("1")),
+            ("claude-mythos-5-2-20261201", Some("1")),
+            ("anthropic/claude-mythos-5-2", Some("1")),
+            ("claude-mythos-5.2", Some("1")),
+            // A dashed row still wins over its dotted twin.
+            ("claude-dual-5-2", Some("5")),
+            // So does an existing prefix match.
+            ("claude-pref-5-2", Some("9")),
+            // Case variants keep the first row by rowid.
+            ("claude-case-5-2", Some("11")),
+            // Dots stay significant outside Anthropic's own models.
+            ("gpt-novel-9-1", None),
+            ("claude-gpt-9-1", None),
+        ] {
+            assert_eq!(input_price(model)?.as_deref(), expected, "{model}");
+        }
+        // The base is billed through its prefix row, so its dotted twin's price must not
+        // merge an effort tier into it.
+        assert_eq!(
+            statistics_model(&conn, "claude-pref-5-2-high")?,
+            "claude-pref-5-2-high"
+        );
         Ok(())
     }
 

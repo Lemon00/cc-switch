@@ -36,6 +36,29 @@ fn save_key() -> KeyEvent {
 }
 
 #[test]
+fn usage_range_resets_paging_and_only_confirmed_sync_writes() {
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let mut app = app();
+    app.draft = None;
+    app.page = Page::Usage;
+    app.log_page = 2;
+    app.key(key(KeyCode::Char('t')), &state).unwrap();
+    assert_eq!(app.log_page, 0);
+    assert_eq!(app.usage_range, data::UsageRange::Today);
+    assert!(matches!(app.pending.take(), Some(Action::Refresh)));
+    for (k, label) in [('m', "模型"), ('p', "供应商")] {
+        app.key(key(KeyCode::Char(k)), &state).unwrap();
+        let effect =
+            actions::execute(app.pending.take().unwrap(), &state, &AppType::Codex).unwrap();
+        assert_eq!(effect.view.unwrap().0, format!("今天 · {label}"));
+    }
+    app.key(key(KeyCode::Char('s')), &state).unwrap();
+    assert!(app.pending.is_none());
+    app.key(key(KeyCode::Char('y')), &state).unwrap();
+    assert!(matches!(app.pending, Some(Action::SyncUsage)));
+}
+
+#[test]
 fn routing_controls_open_shared_policy_and_failover_actions() {
     let state = AppState::new(Arc::new(Database::memory().unwrap()));
     let mut app = app();
@@ -91,6 +114,7 @@ fn rescue_keys_select_backup_and_require_confirmation_before_restore() {
     );
     let plan = serde_json::from_value(json!({"schemaVersion":1,"revision":"test","backup":{"filename":"selected.db","fingerprint":"test","schemaVersion":1,"providers":1,"mcpServers":0,"prompts":0},"effects":["Create safety backup"]})).unwrap();
     app.complete(actions::Completed {
+        synced: false,
         refresh: false,
         effect: Ok(actions::Effect {
             message: "preview".into(),
@@ -417,7 +441,6 @@ fn provider_save_roundtrip_uses_core_editor_and_preserves_live_changes() {
     );
     assert!(!live_path.with_file_name("auth.json").exists());
 
-    // Antigravity is a launch card: editing it does not create a native settings file.
     let agy = Provider::with_id(
         "agy-test".into(),
         "Agy".into(),
@@ -436,8 +459,12 @@ fn provider_save_roundtrip_uses_core_editor_and_preserves_live_changes() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        saved.settings_config["config"]["model"]["name"],
+        saved.settings_config["gateway"]["defaultModel"],
         "agy-model"
+    );
+    assert_eq!(
+        saved.settings_config["gateway"]["models"],
+        json!(["agy-model"])
     );
     assert_eq!(saved.settings_config["env"]["GEMINI_API_KEY"], "agy-key");
     assert!(!cc_switch_core::agy_config::settings_path().exists());
@@ -1103,6 +1130,7 @@ fn all_pages_render_at_terminal_sizes_without_exposing_credentials() {
             .map(|id| cc_switch_core::mode::stack::StackMemberView {
                 provider_id: (*id).into(),
                 model_ids: vec!["group/model".into()],
+                unpublished_reason: None,
                 route: *id == "test",
                 member_models: 1,
             })
@@ -1266,6 +1294,7 @@ fn aggregation_navigation_filters_members_and_confirms_mode_changes() {
         members: vec![StackMemberView {
             provider_id: "other".into(),
             model_ids: vec!["other/model".into()],
+            unpublished_reason: None,
             route: true,
             member_models: 1,
         }],
@@ -1295,14 +1324,25 @@ fn aggregation_navigation_filters_members_and_confirms_mode_changes() {
     app.key(key(KeyCode::Esc), &state).unwrap();
     app.key(key(KeyCode::Esc), &state).unwrap();
     assert_eq!(app.page, Page::Providers);
-    for page in [Page::Providers, Page::Proxy, Page::Aggregation] {
-        assert!(!keymap::bindings(page, &AppType::Agy)
+    for (page, expected) in [
+        (Page::Providers, Intent::AggregateMode),
+        (Page::Proxy, Intent::ProxyListener),
+        (Page::Aggregation, Intent::ToggleMember),
+    ] {
+        assert!(keymap::bindings(page, &AppType::Agy)
             .iter()
-            .any(|b| matches!(
-                b.intent,
-                Intent::AggregateMode | Intent::ToggleMember | Intent::ProxyListener
-            )));
+            .any(|binding| binding.intent == expected));
     }
+    let mut agy = App::with_apps(vec![AppType::Agy], 0);
+    agy.page = Page::Providers;
+    agy.nav_focus = false;
+    agy.providers = app.providers.clone();
+    agy.key(key(KeyCode::Char('u')), &state).unwrap();
+    assert!(agy.confirm.is_some() && agy.pending.is_none());
+    agy.key(key(KeyCode::Char('y')), &state).unwrap();
+    assert!(
+        matches!(&agy.pending, Some(Action::Cli(args)) if args == &["provider", "switch", agy.providers[0].id.as_str()])
+    );
     app.page = Page::Providers;
     app.pending = None;
     app.selected = 1;
@@ -1406,6 +1446,7 @@ fn export_tui_preview_when_requested() {
             .map(|id| cc_switch_core::mode::stack::StackMemberView {
                 provider_id: (*id).into(),
                 model_ids: vec!["group/shared-model".into()],
+                unpublished_reason: None,
                 route: *id == "test",
                 member_models: 2,
             })

@@ -13,7 +13,7 @@ import type { AppId } from "@/lib/api";
 import { authApi } from "@/lib/api";
 import { resolveManagedAccountId } from "@/lib/authBinding";
 import { claudePlanLabel } from "@/lib/claudePlan";
-import { isMac } from "@/lib/platform";
+import { isLinux, isWindows } from "@/lib/platform";
 import type { ProviderHealthBadge } from "@/types/proxy";
 import { useUsageQuery } from "@/lib/query/queries";
 import { useClaudeDefaultPlan } from "@/lib/query/subscription";
@@ -153,6 +153,11 @@ function isOfficialProvider(provider: Provider, appId: AppId): boolean {
 /** Antigravity 卡片直接显示当前模型，省得进编辑才知道。 */
 function extractAgyModel(provider: Provider): string | null {
   const config = provider.settingsConfig as Record<string, any>;
+  const gatewayDefault = config?.gateway?.defaultModel;
+  if (typeof gatewayDefault === "string" && gatewayDefault.trim())
+    return gatewayDefault.trim();
+  const first = config?.gateway?.models?.[0];
+  if (typeof first === "string" && first.trim()) return first.trim();
   const model = config?.config?.model?.name;
   if (typeof model === "string" && model.trim()) return model.trim();
   const envModel = config?.env?.GEMINI_MODEL;
@@ -270,14 +275,29 @@ export function ProviderCard({
         t,
         claudeDefaultPlan?.subscriptionType,
         claudeDefaultPlan?.rateLimitTier,
+        claudeDefaultPlan?.displayName,
       )
     : null;
 
-  // Antigravity 官方卡绑了授权中心的账号：额度查绑定的号（只有 macOS 能切号，其他平台忽略绑定）
   const agyBoundAccountId =
-    appId === "agy" && isOfficial && isMac()
+    appId === "agy" && isOfficial && (isWindows() || isLinux())
       ? resolveManagedAccountId(provider.meta, "agy_oauth")?.trim() || null
       : null;
+  const { data: agyStatus, isError: agyStatusFailed } = useQuery({
+    queryKey: ["managed-auth-status", "agy_oauth"],
+    queryFn: () => authApi.authGetStatus("agy_oauth"),
+    enabled: Boolean(agyBoundAccountId),
+    staleTime: 30_000,
+    retry: false,
+  });
+  const binding =
+    agyBoundAccountId && agyStatus && !agyStatusFailed
+      ? agyStatus.accounts.find((account) => account.id === agyBoundAccountId)
+      : null;
+  const nativeLogin =
+    agyStatus?.accounts.find(
+      (account) => account.id === agyStatus.default_account_id,
+    )?.login ?? agyStatus?.uncollected_login;
   // 获取用量数据以判断是否有多套餐，按用户配置刷新，不依赖供应商启用状态。
   const autoQueryInterval = provider.meta?.usage_script?.autoQueryInterval ?? 0;
   // 脚本用量只在「已启用 + 非官方 + 非官方订阅模板」时才查询；展开判定必须复用同一谓词，
@@ -448,6 +468,22 @@ export function ProviderCard({
               note={manualNote}
               showPlan={usageEnabled}
             />
+          ) : agyBoundAccountId ? (
+            <div className="mt-0.5 min-w-0 break-all text-caption text-fg-2">
+              {agyModel && <span>{agyModel} · </span>}
+              {binding
+                ? t("authCenter.agy.bindingStatus", {
+                    bound: binding.login,
+                    current: nativeLogin ?? t("common.unknown"),
+                  })
+                : t("authCenter.agy.bindingUnknown")}
+              {agyStatus?.switch_incomplete && (
+                <span className="text-warning-text">
+                  {" "}
+                  · {t("authCenter.agy.finishSwitch")}
+                </span>
+              )}
+            </div>
           ) : agyModel ? (
             <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-caption text-fg-2">
               <span className="min-w-0 truncate" title={agyModel}>

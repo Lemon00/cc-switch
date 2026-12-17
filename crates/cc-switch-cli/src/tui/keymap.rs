@@ -9,6 +9,7 @@ pub(super) enum Intent {
     Copy,
     Delete,
     Activate,
+    SwitchProvider,
     Import,
     Refresh,
     Search,
@@ -24,6 +25,10 @@ pub(super) enum Intent {
     StopProxy,
     PreviousPage,
     NextPage,
+    CycleRange,
+    UsageModels,
+    UsageProviders,
+    SyncUsage,
     Providers,
     Aggregation,
     DirectMode,
@@ -69,6 +74,9 @@ pub(super) fn bindings(page: Page, app: &AppType) -> Vec<Binding> {
             add(KeyCode::Char('p'), "p", "供应商", Providers);
         }
         Page::Providers => {
+            if *app == AppType::Agy {
+                add(KeyCode::Char('u'), "u", "切换全局配置", SwitchProvider);
+            }
             add(KeyCode::Char('v'), "v", "模型能力档案", ModelProfiles);
             add(
                 KeyCode::Enter,
@@ -154,6 +162,10 @@ pub(super) fn bindings(page: Page, app: &AppType) -> Vec<Binding> {
             }
         }
         Page::Usage => {
+            add(KeyCode::Char('t'), "t", "时间范围", CycleRange);
+            add(KeyCode::Char('m'), "m", "按模型", UsageModels);
+            add(KeyCode::Char('p'), "p", "按供应商", UsageProviders);
+            add(KeyCode::Char('s'), "s", "同步用量", SyncUsage);
             add(KeyCode::Enter, "Enter", "请求详情", Edit);
             add(KeyCode::Char(','), ",", "上一页", PreviousPage);
             add(KeyCode::Char('.'), ".", "下一页", NextPage);

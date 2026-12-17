@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Notice } from "@/components/ui/notice";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import {
   Select,
   SelectContent,
@@ -178,7 +179,26 @@ export const AgyOAuthSection: React.FC<AgyOAuthSectionProps> = ({
       toast.error(extractErrorMessage(e) || String(e));
     },
   });
-  const notice = uncollectedLogin ? (
+  const pendingAccount = authStatus?.switch_incomplete
+    ? accounts.find((account) => account.id === defaultAccountId)
+    : undefined;
+  const notice = pendingAccount ? (
+    <Notice
+      tone="warning"
+      title={t("authCenter.agy.incomplete", { login: pendingAccount.login })}
+      actions={
+        <Button
+          type="button"
+          variant="neutral"
+          size="compact"
+          disabled={isSettingDefaultAccount || isAddingAccount}
+          onClick={() => setDefaultAccount(pendingAccount.id)}
+        >
+          {t("authCenter.agy.finishSwitch")}
+        </Button>
+      }
+    />
+  ) : uncollectedLogin ? (
     <Notice
       title={t("authCenter.agy.uncollected", {
         defaultValue: "Antigravity 现在登着 {{login}}，还没收录到这里。",
@@ -200,6 +220,12 @@ export const AgyOAuthSection: React.FC<AgyOAuthSectionProps> = ({
     />
   ) : null;
   const accountUsers = useManagedAccountUsers("agy_oauth", defaultAccountId);
+  const [switchTargetId, setSwitchTargetId] = React.useState<string | null>(
+    null,
+  );
+  const switchTarget = accounts.find(
+    (account) => account.id === switchTargetId && !account.requires_reauth,
+  );
   const [removeTarget, setRemoveTarget] =
     React.useState<ManagedAccountRemoveTarget | null>(null);
 
@@ -283,7 +309,7 @@ export const AgyOAuthSection: React.FC<AgyOAuthSectionProps> = ({
         defaultValue: "切换 {{app}} 到这个账号",
         app: "Antigravity",
       })}
-      onSetDefault={setDefaultAccount}
+      onSetDefault={setSwitchTargetId}
       canReauth={false}
       onReauth={addAccount}
       settingDefault={isSettingDefaultAccount}
@@ -351,6 +377,29 @@ export const AgyOAuthSection: React.FC<AgyOAuthSectionProps> = ({
             }),
       }}
     >
+      {switchTarget && (
+        <ConfirmDialog
+          isOpen
+          variant="info"
+          title={t("authCenter.agy.confirmTitle", {
+            defaultValue: "切换 Antigravity 登录？",
+          })}
+          message={t("authCenter.agy.confirmBody", {
+            defaultValue:
+              "桌面端和 agy 将共用 {{login}} 的登录。请先退出两端，避免旧会话写回原账号。",
+            login: switchTarget.login,
+          })}
+          confirmText={t("authCenter.agy.confirmSwitch", {
+            defaultValue: "确认切换",
+          })}
+          pending={isSettingDefaultAccount}
+          onCancel={() => setSwitchTargetId(null)}
+          onConfirm={() => {
+            setSwitchTargetId(null);
+            setDefaultAccount(switchTarget.id);
+          }}
+        />
+      )}
       <ManagedAccountRemoveDialog
         target={removeTarget}
         serviceName="Antigravity"

@@ -149,3 +149,17 @@ pub async fn get_prompt_file_location(app: String) -> Result<PromptFileLocation,
     .await
     .map_err(|e| format!("读取提示词位置任务失败: {e}"))?
 }
+
+#[tauri::command]
+pub async fn open_prompt_folder(handle: tauri::AppHandle, app: String) -> Result<bool, String> {
+    use tauri_plugin_opener::OpenerExt;
+    let app = AppType::from_str(&app).map_err(|e| e.to_string())?;
+    let folder = tauri::async_runtime::spawn_blocking(move || {
+        let path = crate::prompt_files::prompt_file_path(&app).map_err(|e| e.to_string())?;
+        let folder = path.parent().ok_or("Prompt file has no parent directory")?.to_path_buf();
+        std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+        Ok::<_, String>(folder)
+    }).await.map_err(|e| e.to_string())??;
+    handle.opener().open_path(folder.to_string_lossy().to_string(), None::<String>).map_err(|e| e.to_string())?;
+    Ok(true)
+}

@@ -825,9 +825,9 @@ impl RequestForwarder {
                 }
                 Err(mut e) => {
                     // 检测是否需要触发整流器（上游为 Anthropic Messages 的供应商）
-                    let is_anthropic_provider = uses_anthropic_rectifiers(
-                        ProviderType::from_app_type_and_config(app_type, provider),
-                    );
+                    let provider_type = ProviderType::from_app_type_and_config(app_type, provider);
+                    let is_anthropic_provider = uses_anthropic_rectifiers(provider_type);
+                    let thinking_rectifier_provider = thinking_rectifiers_allowed(provider_type);
                     let mut signature_rectifier_non_retryable_client_error = false;
 
                     if self.media_retry_should_trigger(
@@ -1132,9 +1132,10 @@ impl RequestForwarder {
                         }
                     }
 
-                    // 检测是否需要触发 budget 整流器（上游为 Anthropic Messages 的供应商）；
+                    // 检测是否需要触发 budget 整流器（上游为 Anthropic Messages 的供应商，
+                    // 以及透传该协议的 OpenRouter）；
                     // 上游拒绝关思考（#8887、#9671）也走这条重试路径
-                    if is_anthropic_provider {
+                    if thinking_rectifier_provider {
                         let error_message = extract_error_message(&e);
                         let budget_hit = should_rectify_thinking_budget(
                             error_message.as_deref(),
@@ -1462,7 +1463,7 @@ impl RequestForwarder {
         let codex_official_auth_passthrough = matches!(app_type, AppType::Codex)
             && super::providers::is_codex_official_provider(provider);
         let codex_stack_request = self.stack_request && matches!(app_type, AppType::Codex);
-        let mut quota_token = None;
+        let mut quota_request = None;
 
         if codex_official_auth_passthrough {
             let (expected_chatgpt_account_id, managed_session_matches) = match provider
@@ -1510,7 +1511,7 @@ impl RequestForwarder {
                 })?;
                 let request_model = body.get("model").and_then(|value| value.as_str());
                 super::codex_quota_protection::admit(token, headers, request_model).await?;
-                quota_token = Some(token);
+                quota_request = Some((token, request_model.map(str::to_owned)));
             }
         }
 
@@ -2531,6 +2532,22 @@ impl RequestForwarder {
             }
         }
 
+        if *app_type == AppType::Agy {
+            if !crate::services::provider::agy_direct::can_route(provider) {
+                return Err(ProxyError::AuthError("Antigravity native sign-in cannot be routed".into()));
+            }
+            for (name, value) in super::providers::agy::upstream_headers(provider) {
+                // Connection/framing and local router credentials cannot be overridden.
+                let name = http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| ProxyError::InvalidRequest("Invalid gateway header name".into()))?;
+                if matches!(name.as_str(), "host" | "content-length" | "connection" | "transfer-encoding" | "x-cc-switch-token") { continue; }
+                let value = http::HeaderValue::from_str(&value).map_err(|_| ProxyError::InvalidRequest("Invalid gateway header value".into()))?;
+                ordered_headers.insert(name, value);
+            }
+            if crate::live::project::agy::key_only_in_goog_header(crate::live::project::agy::row_wire_protocol(&provider.settings_config), &base_url) {
+                ordered_headers.remove(http::header::AUTHORIZATION);
+            }
+        }
+
         reject_proxy_placeholder_for_managed_account_upstream(&url, &ordered_headers)?;
 
         // 日志目标 URL 的脱敏分两种情形：
@@ -2645,8 +2662,13 @@ impl RequestForwarder {
 
         // Official responses (errors included) carry the account's usage headers;
         // they feed the next request's quota check without an extra lookup.
-        if let Some(token) = quota_token {
-            super::codex_quota_protection::observe_response(token, headers, response.headers());
+        if let Some((token, request_model)) = &quota_request {
+            super::codex_quota_protection::observe_response(
+                token,
+                headers,
+                request_model.as_deref(),
+                response.headers(),
+            );
         }
 
         // 检查响应状态
@@ -3089,6 +3111,14 @@ fn uses_anthropic_rectifiers(provider_type: Option<ProviderType>) -> bool {
     )
 }
 
+/// budget/disabled 整流的供应商门控：除签名整流的原门控外，额外放行 OpenRouter。
+/// OpenRouter 以 Anthropic Messages 透传 `/v1/messages`，其常开思考模型拒绝
+/// `thinking: disabled`（如返回 "Reasoning is mandatory … cannot be disabled"），
+/// 与原生 Anthropic 供应商走同一条关键词匹配 + 可整流才重试的路径。
+fn thinking_rectifiers_allowed(provider_type: Option<ProviderType>) -> bool {
+    uses_anthropic_rectifiers(provider_type) || provider_type == Some(ProviderType::OpenRouter)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3101,6 +3131,31 @@ mod tests {
     use serde_json::json;
     use std::collections::HashMap;
     use std::time::Duration;
+
+    #[test]
+    fn thinking_rectifiers_allow_openrouter_but_signature_gate_unchanged() {
+        use crate::proxy::providers::ProviderType;
+        // OpenRouter 走 Anthropic Messages 透传：budget/disabled 整流放行，
+        // 签名整流维持原门控（不放行 OpenRouter）。
+        assert!(thinking_rectifiers_allowed(Some(ProviderType::OpenRouter)));
+        assert!(!uses_anthropic_rectifiers(Some(ProviderType::OpenRouter)));
+        for ty in [
+            ProviderType::Claude,
+            ProviderType::ClaudeAuth,
+        ] {
+            assert!(thinking_rectifiers_allowed(Some(ty)), "{ty:?}");
+            assert!(uses_anthropic_rectifiers(Some(ty)), "{ty:?}");
+        }
+        for ty in [
+            ProviderType::Gemini,
+            ProviderType::GeminiOAuth,
+            ProviderType::CodexOAuth,
+            ProviderType::Codex,
+        ] {
+            assert!(!thinking_rectifiers_allowed(Some(ty)), "{ty:?}");
+        }
+        assert!(!thinking_rectifiers_allowed(None));
+    }
 
     #[test]
     fn opencode_upstream_host_matching() {
@@ -5669,6 +5724,36 @@ mod tests {
                 error.error,
                 ProxyError::UpstreamError { status: 400, .. }
             ));
+            assert_eq!(upstream.seen.lock().await.len(), 2);
+        }
+
+        /// 经 LiteLLM 转发的 Bedrock 验不了别家的推理密文（#10421）：同样去掉推理条目，只重试一次。
+        #[tokio::test]
+        async fn litellm_bedrock_invalid_encrypted_reasoning_is_retried_once() {
+            let rejection = (
+                400,
+                json!({ "error": {
+                    "message": "litellm.BadRequestError: BedrockException - {\"error\":{\"message\":\"invalid encrypted reasoning\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"validation_error\"}}",
+                    "type": null, "param": null, "code": "400"
+                } }),
+            );
+            let upstream = scripted_upstream(vec![rejection.clone(), response_ok()]).await;
+            forward_codex(&forwarder(true), provider(&upstream, "openai_responses"))
+                .await
+                .map_err(|error| error.error)
+                .expect("retried");
+            let seen = upstream.seen.lock().await;
+            assert_eq!(seen.len(), 2);
+            assert!(carries_reasoning(&seen[0]));
+            assert!(!carries_reasoning(&seen[1]));
+            drop(seen);
+
+            let upstream = scripted_upstream(vec![rejection.clone(), rejection]).await;
+            assert!(
+                forward_codex(&forwarder(true), provider(&upstream, "openai_responses"))
+                    .await
+                    .is_err()
+            );
             assert_eq!(upstream.seen.lock().await.len(), 2);
         }
 

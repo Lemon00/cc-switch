@@ -13,12 +13,6 @@ use std::time::{Duration, Instant};
 // The HTTP clients are process-wide, so their persisted configuration and
 // runtime update must share one lock across all command invocations.
 
-/// Rebuild outbound clients from the restored database under the same lock as
-/// interactive proxy saves. Do not rewrite the restored value on failure.
-pub(crate) fn reload_proxy_from_database(db: &crate::database::Database) -> Result<(), String> {
-    cc_switch_core::startup::reload_outbound_http(db)
-}
-
 fn save_and_apply_proxy(
     db: &crate::database::Database,
     url: Option<&str>,

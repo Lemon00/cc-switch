@@ -21,6 +21,7 @@ import {
   useSlidingIndicator,
 } from "@/components/ui/sliding-indicator";
 import { DEFAULT_VISIBLE_APPS } from "@/config/appConfig";
+import { orderAppIds } from "@/config/appCapabilities";
 import { useUsageAutoRefresh } from "@/hooks/useUsageAutoRefresh";
 import { useUsageEventBridge } from "@/hooks/useUsageEventBridge";
 import { usageApi } from "@/lib/api/usage";
@@ -520,8 +521,10 @@ export function UsageDashboard({
   const { data: settings } = useSettingsQuery();
   const filterApps = useMemo(() => {
     const visible = { ...DEFAULT_VISIBLE_APPS, ...settings?.visibleApps };
-    return KNOWN_APP_TYPES.filter((app) => visible[app] || app === appType);
-  }, [settings?.visibleApps, appType]);
+    return orderAppIds(settings?.appOrder).filter(
+      (app) => visible[app] || app === appType,
+    );
+  }, [settings?.visibleApps, settings?.appOrder, appType]);
   const appFilterIndicator = useSlidingIndicator<HTMLDivElement>(
     '[aria-pressed="true"]',
     appType,

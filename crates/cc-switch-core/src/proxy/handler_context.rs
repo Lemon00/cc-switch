@@ -56,6 +56,8 @@ pub struct RequestContext {
     /// usage 归因的兜底顺序：上游响应回显 → outbound_model → request_model。
     /// 不能直接用 request_model 兜底：接管场景下它是映射前的客户端别名。
     pub outbound_model: Option<String>,
+    /// Fallback for Codex responses that do not report the tier actually served.
+    pub(crate) requested_fast: bool,
     /// 日志标签（如 "Claude"、"Codex"、"Gemini"）
     pub tag: &'static str,
     /// 应用类型字符串（如 "claude"、"codex"、"gemini"）
@@ -251,6 +253,8 @@ impl RequestContext {
             route_revision,
             request_model,
             outbound_model: None,
+            requested_fast: app_type_str == "codex"
+                && super::usage::codex_pricing::fast_tier(body).unwrap_or(false),
             tag,
             app_type_str,
             app_type,
@@ -261,21 +265,6 @@ impl RequestContext {
 
             is_stack,
         })
-    }
-
-    /// 从 URI 提取模型名称（Gemini 专用）
-    ///
-    /// Gemini API 的模型名称在 URI 中，格式如：
-    /// `/v1beta/models/gemini-pro:generateContent`
-    pub fn with_model_from_uri(mut self, uri: &axum::http::Uri) -> Self {
-        // 用 path() 而不是 path_and_query()：模型名必须从路径段中解析，
-        // 否则 GET /v1beta/models/<id>?key=... 会把 query 拼到 request_model 上。
-        let endpoint = uri.path();
-
-        self.request_model =
-            extract_gemini_model_from_path(endpoint).unwrap_or_else(|| "unknown".to_string());
-
-        self
     }
 
     /// 创建 RequestForwarder
@@ -375,21 +364,34 @@ impl RequestContext {
 /// `/v1/models/gemini-1.5-flash`, `gemini/v1beta/models/<model>:streamGenerateContent`.
 /// Returns `None` when no `models/<name>` segment is present.
 pub fn extract_gemini_model_from_path(endpoint: &str) -> Option<String> {
-    let segments: Vec<&str> = endpoint.split('/').collect();
-    segments
-        .iter()
-        .position(|s| *s == "models")
-        .and_then(|i| segments.get(i + 1).copied())
-        // 防御性裁剪：即便调用方传入带 ? 或 :action 的字符串，也只保留 model id 本身
-        .map(|s| s.split('?').next().unwrap_or(s))
-        .map(|s| s.split(':').next().unwrap_or(s))
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
+    let path = endpoint.split('?').next()?;
+    let rest = path
+        .strip_prefix("models/")
+        .or_else(|| path.split_once("/models/").map(|(_, rest)| rest))?;
+    // AGY 的中转模型可以带 vendor/ 前缀，档位标记也可能写成 %40。
+    let model = rest.split(':').next()?;
+    (!model.is_empty()).then(|| model.replace("%40", "@"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::extract_gemini_model_from_path;
+
+    #[test]
+    fn agy_usage_preserves_the_full_model_and_decodes_effort() {
+        let path = "/v1beta/models/vendor/gemini-pro%40effort-high:streamGenerateContent";
+        assert_eq!(
+            extract_gemini_model_from_path(path).as_deref(),
+            Some("vendor/gemini-pro@effort-high")
+        );
+        let mut body = serde_json::json!({});
+        let (upstream, _) =
+            crate::proxy::providers::agy::rewrite_effort_variant(path, &mut body).unwrap();
+        assert_eq!(
+            extract_gemini_model_from_path(&upstream).as_deref(),
+            Some("vendor/gemini-pro")
+        );
+    }
 
     #[test]
     fn extract_model_with_action() {

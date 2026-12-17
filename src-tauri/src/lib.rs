@@ -491,7 +491,10 @@ pub fn run() {
             // 预先决定配置目录覆盖（env > Store > 默认），确保后续路径读取正确
             // （日志/数据库等）。必须在 Database::init 之前。
             let _ = app_store::refresh_app_config_dir_override(app.handle());
-            panic_hook::init_app_config_dir(crate::config::get_app_config_dir());
+            let app_config_dir = crate::config::get_app_config_dir();
+            #[cfg(target_os = "linux")]
+            crate::config::ensure_app_config_dir(&app_config_dir)?;
+            panic_hook::init_app_config_dir(app_config_dir);
 
             // 初始化日志（输出到 <app_config_dir>/logs/cc-switch.log）
             {
@@ -700,6 +703,7 @@ pub fn run() {
             commands::import_prompt_record,
             commands::get_current_prompt_file_content,
             commands::get_prompt_file_location,
+            commands::open_prompt_folder,
             commands::list_profiles,
             commands::create_profile,
             commands::update_profile,
@@ -1185,13 +1189,11 @@ fn cleanup_before_system_exit(app_handle: &tauri::AppHandle) {
 ///
 /// 通过 `set_visible(false)` 走 `WM_USER_HIDE_TRAYICON` 消息路径，
 /// 触发 tray-icon 内部的 `remove_tray_icon` → `Shell_NotifyIconW(NIM_DELETE)`，
-/// 在进程结束前干净地把图标摘掉。其它平台 `set_visible(false)` 也是
-/// 正常的隐藏/移除语义，作为跨平台兜底也安全。
+/// 在进程结束前干净地把图标摘掉。Linux 由退出清理，避免托盘宿主退出竞态。
 pub(crate) fn remove_tray_icon_before_exit(app_handle: &tauri::AppHandle) {
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "windows"))]
     let _ = app_handle;
-    // macOS retains the user-selected menu bar position when the process exits.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     if let Some(tray) = app_handle.tray_by_id(tray::TRAY_ID) {
         if let Err(e) = tray.set_visible(false) {
             log::warn!("退出时移除托盘图标失败: {e}");

@@ -42,9 +42,6 @@ export const APP_STORAGE_KEY = "cc-switch-last-app";
 export function isAppPage(view: View): view is AppPage {
   return (APP_PAGES as string[]).includes(view);
 }
-export function isGlobalPage(view: View): view is GlobalPage {
-  return (GLOBAL_PAGES as string[]).includes(view);
-}
 export function parseView(value: string | null | undefined): View | null {
   if (!value) return null;
   if (value === "settings") return "settings";
@@ -86,28 +83,6 @@ export function storeApp(app: AppId): void {
     localStorage.setItem(APP_STORAGE_KEY, app);
   } catch {
     // 偏好持久化失败不应中断当前导航。
-  }
-}
-/**
- * 旧的设置页签名 → 新的设置分组。用量统计、认证已经搬成全局页，由调用方改走全局页。
- */
-export function normalizeSettingsSection(
-  tab: string | null | undefined,
-): SettingsSection {
-  switch (tab) {
-    case "proxy":
-    case "routing":
-      return "routing";
-    case "advanced":
-    case "data":
-      return "data";
-    case "appConfig":
-    case "network":
-    case "about":
-    case "general":
-      return tab;
-    default:
-      return "general";
   }
 }
 export function sharedFeatureAppOf(app: AppId): AppId {
