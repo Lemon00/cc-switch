@@ -609,9 +609,7 @@ fn is_cc_switch_catalog(value: &str) -> bool {
 /// default_permissions 的用户表现为 plan 模式 turn/start 硬失败。写绝对路径，
 /// 启动读取器（相对路径按配置目录解析）与严格重读器就都认这个指针。
 ///
-/// 例外：对宿主 OS 不是绝对路径的目录、或只有 WSL 侧 Codex 会读的 Windows UNC
-/// 目录（`\\wsl.localhost\...`）——绝对形态对读取器无意义，保留裸文件名由
-/// Codex 按自己的配置目录解析（#3614）。
+/// 例外：相对目录和 UNC 目录使用裸文件名，由 Codex 按自己的配置目录解析。
 fn catalog_pointer_value(config_dir: &Path) -> String {
     let catalog_path = config_dir.join(CATALOG_FILENAME);
     let text = catalog_path.to_string_lossy();
@@ -753,7 +751,7 @@ impl CodexConfigPatch {
         }
         let row_pointer = self.top.iter().any(|(key, _)| key == MODEL_CATALOG_JSON);
         if self.catalog && !row_pointer {
-            // 见 [`catalog_pointer_value`]：原生绝对目录写绝对指针，WSL 形态保裸文件名。
+            // 见 [`catalog_pointer_value`]：绝对目录写绝对指针，相对目录保留裸文件名。
             let pointer = path
                 .parent()
                 .map_or_else(|| CATALOG_FILENAME.to_string(), catalog_pointer_value);
@@ -1387,11 +1385,7 @@ command = "keep"
 
     #[test]
     fn catalog_pointer_keeps_the_bare_filename_for_a_unc_config_dir() {
-        // 只有 WSL 侧的 Codex 会读 UNC 目录里的配置；绝对指针对它无意义（#3614）。
-        let doc = apply_catalog(
-            "",
-            Path::new(r"\\wsl.localhost\Ubuntu\home\user\.codex\config.toml"),
-        );
+        let doc = apply_catalog("", Path::new(r"\\server\share\.codex\config.toml"));
         assert_eq!(catalog_pointer(&doc), CATALOG_FILENAME);
     }
 
@@ -1407,12 +1401,6 @@ command = "keep"
 
     #[test]
     #[cfg(target_os = "windows")]
-    fn catalog_pointer_keeps_the_bare_filename_for_a_wsl_style_config_dir() {
-        // Linux 形态目录对 Windows 宿主不是绝对路径；WSL 侧 Codex 需要裸文件名。
-        let doc = apply_catalog("", Path::new("/home/user/.codex/config.toml"));
-        assert_eq!(catalog_pointer(&doc), CATALOG_FILENAME);
-    }
-
     #[test]
     #[cfg(unix)]
     fn switching_away_removes_an_absolute_catalog_pointer() {

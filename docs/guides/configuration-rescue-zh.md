@@ -20,7 +20,7 @@ OpenCode 的 OMO/OMO Slim 包含额外的插件和 Agent 文件，本阶段普�
 
 ## 诊断含义与隐私
 
-- `client.not_found`：当前宿主 PATH 与常用目录没有启动入口，不能据此断言其他 shell/WSL 也未安装。只读诊断不执行客户端，版本显示未验证；在「应用」页主动检测版本。
+- `client.not_found`：当前宿主 PATH 与常用目录没有启动入口，不能据此断言其他 shell 或其他路径下也未安装。只读诊断不执行客户端，版本显示未验证；在「应用」页主动检测版本。
 - `config.path_invalid`、`config.invalid`、`config.unreadable`：路径、语法或访问失败。`config.environment_override` 只列可能影响客户端的变量名，不展示值。
 - `config.mode_mismatch`：原生配置中的路由接入字段与保存的状态不一致；预览后重新应用模式。尚不逐项比较所有客户端自有字段。
 - `route.port_occupied`：端口不可绑定，且没有验证为 CC Switch 状态接口。`route.stopped` 表示当前模式需要的服务未运行。

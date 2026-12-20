@@ -178,11 +178,17 @@ impl Database {
     ) -> Result<(), AppError> {
         let conn = lock_conn!(self.conn);
 
-        conn.execute(
-            "UPDATE providers SET in_failover_queue = 1 WHERE id = ?1 AND app_type = ?2",
-            rusqlite::params![provider_id, app_type],
-        )
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        let changed = conn
+            .execute(
+                "UPDATE providers SET in_failover_queue = 1
+             WHERE id = ?1 AND app_type = ?2 AND in_failover_queue = 0",
+                rusqlite::params![provider_id, app_type],
+            )
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+        if changed > 0 {
+            self.advance_route_revision(app_type);
+        }
 
         Ok(())
     }
@@ -199,9 +205,10 @@ impl Database {
             .map_err(|error| AppError::Database(error.to_string()))?;
 
         // 1. 从队列中移除
-        transaction
+        let removed = transaction
             .execute(
-                "UPDATE providers SET in_failover_queue = 0 WHERE id = ?1 AND app_type = ?2",
+                "UPDATE providers SET in_failover_queue = 0
+                 WHERE id = ?1 AND app_type = ?2 AND in_failover_queue = 1",
                 rusqlite::params![provider_id, app_type],
             )
             .map_err(|e| AppError::Database(e.to_string()))?;
@@ -218,6 +225,10 @@ impl Database {
             .commit()
             .map_err(|error| AppError::Database(error.to_string()))?;
 
+        if removed > 0 {
+            self.advance_route_revision(app_type);
+        }
+
         log::info!("已从故障转移队列移除供应商 {provider_id} ({app_type}), 并清除其健康状态");
 
         Ok(())
@@ -227,11 +238,16 @@ impl Database {
     pub fn clear_failover_queue(&self, app_type: &AppType) -> Result<(), AppError> {
         let conn = lock_conn!(self.conn);
 
-        conn.execute(
-            "UPDATE providers SET in_failover_queue = 0 WHERE app_type = ?1",
-            [app_type],
-        )
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        let changed = conn
+            .execute(
+                "UPDATE providers SET in_failover_queue = 0 WHERE app_type = ?1",
+                [app_type],
+            )
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+        if changed > 0 {
+            self.advance_route_revision(app_type);
+        }
 
         Ok(())
     }

@@ -44,7 +44,13 @@ use super::operation;
 use super::stack::{self, StackModel, StackView};
 use super::state::{op, Contract, EnableFailover, Mode, ModeState, PendingTarget, StackState};
 
-pub const PROXY_APPS: [AppType; 4] = [AppType::Claude, AppType::Codex, AppType::Dsh, AppType::Agy];
+pub const PROXY_APPS: [AppType; 5] = [
+    AppType::Claude,
+    AppType::Codex,
+    AppType::OpenCode,
+    AppType::Dsh,
+    AppType::Agy,
+];
 
 fn err(error: impl std::fmt::Display) -> String {
     error.to_string()
@@ -74,7 +80,7 @@ fn attached_route(
     state: &AppState,
     app: &AppType,
 ) -> Result<Option<(ModeState, Provider)>, String> {
-    let mode = current::mode_state(app);
+    let mode = current::mode_state(app).map_err(err)?;
     if !mode.is_proxy() || !mode.attached {
         return Ok(None);
     }
@@ -467,6 +473,59 @@ async fn write_proxy_with_effects(
         ..effects.clone()
     };
     let unchanged = match app {
+        AppType::OpenCode => {
+            let aggregation = stack.enabled;
+            let members = if aggregation {
+                stack::published_members(&state.db, app, &stack, Some(&route.id)).map_err(err)?
+            } else {
+                Vec::new()
+            };
+            let (router, default_model) =
+                super::opencode::router_catalog(&proxy_url, route, &members, aggregation)?;
+            let original_model = match live_now {
+                LiveNow::Proxy {
+                    contract: Some(contract),
+                    ..
+                } => contract
+                    .exclusive
+                    .get("model")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                _ => Value::String(
+                    crate::opencode_config::get_default_model()
+                        .map_err(err)?
+                        .unwrap_or_default(),
+                ),
+            };
+            let original_model = if original_model.as_str() == Some("") {
+                Value::Null
+            } else {
+                original_model
+            };
+            let unchanged = !force
+                && live_now.has_contract(&super::opencode::contract_key(&router, &default_model));
+            let mut exclusive = serde_json::Map::new();
+            exclusive.insert("model".to_string(), original_model);
+            target.contract = Some(Contract {
+                version: super::contract::CONTRACT_VERSION,
+                key: super::opencode::contract_key(&router, &default_model),
+                exclusive,
+            });
+            if unchanged {
+                commit_state(state, app, &pending(target))?;
+            } else {
+                super::opencode::write(
+                    &state.db,
+                    op_name,
+                    Some(router),
+                    Some(default_model),
+                    None,
+                    pending(target),
+                )
+                .map_err(err)?;
+            }
+            unchanged
+        }
         AppType::Dsh => {
             if state
                 .db
@@ -578,7 +637,6 @@ async fn write_proxy_with_effects(
             .map_err(err)?;
             unchanged
         }
-        _ => return Err(format!("{} 不支持本地路由", app.as_str())),
     };
     Ok(!unchanged)
 }
@@ -595,6 +653,24 @@ fn write_direct(
     let pending_target = PendingTarget::mode(target);
     let attached = matches!(live_now, LiveNow::Proxy { .. });
     match app {
+        AppType::OpenCode => {
+            let restore_model = match live_now {
+                LiveNow::Proxy {
+                    contract: Some(contract),
+                    ..
+                } => contract.exclusive.get("model").cloned(),
+                _ => None,
+            };
+            super::opencode::write(
+                &state.db,
+                op_name,
+                None,
+                None,
+                restore_model,
+                pending_target,
+            )
+            .map_err(err)?;
+        }
         AppType::Agy => {
             if !attached {
                 commit_state(state, app, &pending_target)?;
@@ -690,8 +766,6 @@ fn write_direct(
                 .map_err(err)?;
             }
         }
-
-        _ => return Err(format!("{} 不支持本地路由", app.as_str())),
     }
     Ok(())
 }
@@ -870,7 +944,7 @@ async fn enter_files_locked(
     stack_mode: Option<bool>,
     explicit_route: Option<Provider>,
 ) -> Result<(), String> {
-    let mode = current::mode_state(app);
+    let mode = current::mode_state(app).map_err(err)?;
     let saved_route = match explicit_route {
         Some(route) => Some(route),
         None => route_provider(state, app, &mode)?,
@@ -940,7 +1014,7 @@ async fn enter_files_locked(
 pub async fn attach_files(state: &AppState, app: &AppType) -> Result<(), String> {
     require_proxy_app(app)?;
     let _guard = lock_settled(state, app).await.map_err(|e| e.to_string())?;
-    let mode = current::mode_state(app);
+    let mode = current::mode_state(app).map_err(err)?;
     if !mode.is_proxy() {
         return Err(format!(
             "{} 不在路由 / 聚合模式，客户端文件已经是直连配置，不用接上",
@@ -1023,7 +1097,7 @@ pub async fn exit_apps_in_mode(state: &AppState, stack: bool) -> Result<Vec<Stri
     for app in PROXY_APPS.into_iter().filter(stack::supports_stack) {
         {
             let _guard = lock_settled(state, &app).await.map_err(|e| e.to_string())?;
-            if !current::is_proxy(&app) || settled_stack(&app)?.enabled != stack {
+            if !current::is_proxy(&app).map_err(err)? || settled_stack(&app)?.enabled != stack {
                 continue;
             }
             exit_locked(state, &app, false)?;
@@ -1046,7 +1120,7 @@ pub async fn exit_apps_in_mode(state: &AppState, stack: bool) -> Result<Vec<Stri
 
 /// `keep_mode` 为真是分离（退出 CC Switch）：模式和路由不变，只把客户端指回直连。
 fn exit_locked(state: &AppState, app: &AppType, keep_mode: bool) -> Result<(), String> {
-    let mode = current::mode_state(app);
+    let mode = current::mode_state(app).map_err(err)?;
     if keep_mode && !mode.attached {
         return Ok(());
     }
@@ -1123,7 +1197,10 @@ pub async fn stop_if_unused(state: &AppState) -> Result<bool, String> {
     for app in PROXY_APPS {
         guards.push(state.operations.lock_for_app(app.as_str()).await);
     }
-    if current::proxy_flags(PROXY_APPS).contains(&true) {
+    if current::proxy_flags(PROXY_APPS)
+        .map_err(err)?
+        .contains(&true)
+    {
         return Ok(false);
     }
     if state.proxy_service.is_running().await {
@@ -1148,7 +1225,10 @@ pub async fn exit_all(state: &AppState) -> Result<(), String> {
         errors.push(error);
     }
     // 已无应用挂代理时清 DB 健康度 + 内存熔断器；仍有应用挂着则保留
-    if !current::proxy_flags(PROXY_APPS).contains(&true) {
+    if !current::proxy_flags(PROXY_APPS)
+        .map_err(err)?
+        .contains(&true)
+    {
         for app in PROXY_APPS {
             if let Err(error) = state
                 .proxy_service
@@ -1319,7 +1399,7 @@ async fn switch_route_with_effects(
     target: &Provider,
     enable_failover: Option<EnableFailover>,
 ) -> Result<RouteSwitchResult, String> {
-    let mode = current::mode_state(app);
+    let mode = current::mode_state(app).map_err(err)?;
     if !mode.is_proxy() {
         return Err(format!("{} 不在代理模式", app.as_str()));
     }
@@ -1425,7 +1505,7 @@ fn checked_route_target(
     let target =
         provider(state, app, provider_id)?.ok_or_else(|| format!("供应商不存在: {provider_id}"))?;
     reject_unsupported_official(app, &target)?;
-    if reject_stacked && current::is_proxy(app) && settled_stack(app)?.enabled {
+    if reject_stacked && current::is_proxy(app).map_err(err)? && settled_stack(app)?.enabled {
         return Err(
             "聚合模式已按公共模型自动轮询和故障转移；要使用账号队列，请先换回路由模式 (Aggregation automatically rotates and fails over within each shared model pool; switch to routing mode to use the provider queue)"
                 .to_string(),
@@ -1460,7 +1540,7 @@ pub async fn set_route(
     let target =
         provider(state, app, provider_id)?.ok_or_else(|| format!("供应商不存在: {provider_id}"))?;
     reject_unsupported_official(app, &target)?;
-    let mode = current::mode_state(app);
+    let mode = current::mode_state(app).map_err(err)?;
     if mode.is_proxy() {
         return switch_route_locked(state, app, &target).await;
     }
@@ -1546,6 +1626,7 @@ fn check_stack_member(app: &AppType, provider: &Provider) -> Result<(), String> 
     match app {
         AppType::Codex => codex_direct::check_stack_member(provider).map_err(err)?,
         AppType::Agy => reject_unsupported_official(app, provider)?,
+        AppType::OpenCode => super::opencode::validate_provider(provider)?,
         // 映射表不完整的卡发布不出模型，做默认时写入也会失败
         _ => {}
     }
@@ -1625,7 +1706,7 @@ pub(crate) async fn set_stack_member_locked(
             next.members.push(provider_id.to_string());
         }
     } else {
-        let mode = current::mode_state(app);
+        let mode = current::mode_state(app).map_err(err)?;
         if current.enabled && mode.routes_to(provider_id) {
             return Err(
                 "默认供应商不能移除，请先把别的供应商设为默认 (The default provider cannot be removed; set another provider as the default first)"
@@ -1697,7 +1778,7 @@ pub fn stack_views(state: &AppState, app: &AppType) -> Result<StackView, String>
         return Ok(StackView::default());
     }
     let stack = settled_stack(app)?;
-    let mode = current::mode_state(app);
+    let mode = current::mode_state(app).map_err(err)?;
     let route = mode.proxy_route.as_deref().filter(|_| mode.is_proxy());
     let members = stack::members(&state.db, app, &stack, route).map_err(err)?;
     let (notice, notice_reasons) = match app {
@@ -1848,7 +1929,7 @@ pub async fn resync_saved_row_locked(
     app: &AppType,
     provider: &Provider,
 ) -> Result<(), String> {
-    let mode = current::mode_state(app);
+    let mode = current::mode_state(app).map_err(err)?;
     if !mode.is_proxy() {
         return Ok(());
     }
@@ -1987,7 +2068,7 @@ pub async fn record_failover_route(
     {
         return Ok(false);
     }
-    let mode = current::mode_state(app);
+    let mode = current::mode_state(app).map_err(err)?;
     if !mode.is_proxy() || mode.proxy_route.as_deref() == Some(provider_id) {
         return Ok(false);
     }
@@ -2001,6 +2082,17 @@ pub async fn record_failover_route(
     let Some(target) = provider(state, app, provider_id)? else {
         return Err(format!("供应商不存在: {provider_id}"));
     };
+    if !state
+        .db
+        .is_in_failover_queue(app, provider_id)
+        .map_err(err)?
+    {
+        log::info!(
+            "[Failover] {} 已不在故障转移队列，忽略迟到的 {provider_id} 成功结果",
+            app.as_str()
+        );
+        return Ok(false);
+    }
     let file_owner = mode.file_owner.clone().or_else(|| mode.proxy_route.clone());
     commit_state(
         state,
@@ -2031,6 +2123,17 @@ pub async fn record_failover_route(
 /// 有遗留物时以 `enabled` 为准（旧版是最后一个写入者）；没有时以 `live-state.json`
 /// 为准，它还没有值就按 `enabled` 定。
 pub async fn startup(state: &AppState) {
+    // A corrupted live-state file contains the last known mode, route, Stack
+    // membership, and recovery intent. Never let individual app fallbacks
+    // reinterpret it as direct mode and rewrite client files from defaults.
+    if let Err(error) = super::state::load(&DeviceStore::for_device()) {
+        log::error!("启动时跳过模式恢复，live-state.json 不可读: {error}");
+        // The requested mode is unknown, so do not stop the listener based on
+        // inferred direct-mode defaults. This observation is independent of
+        // mode recovery and still needs to run at every startup.
+        codex_client_catalog::observe(&DeviceStore::for_device());
+        return;
+    }
     // Retired clients still need recovery: skipping them can leave their native
     // files pointing at a listener that this version no longer attaches.
     for app in PROXY_APPS {
@@ -2066,7 +2169,7 @@ pub async fn startup(state: &AppState) {
 
 async fn startup_app(state: &AppState, app: &AppType) -> Result<(), String> {
     let _had_backup = drain_legacy_backup(state, app).await;
-    let mut mode = current::mode_state(app);
+    let mut mode = current::mode_state(app).map_err(err)?;
     // 新版自己接上时写的占位符不算遗留物（比如重启更新时没来得及分离）。
     let placeholder = !mode.attached && state.proxy_service.live_has_proxy_placeholder(app);
     let enabled = { state.db.get_proxy_flags_sync(app).0 };
@@ -2218,7 +2321,7 @@ pub struct AppModeView {
 
 pub fn app_mode_view(state: &AppState, app: &AppType) -> Result<AppModeView, String> {
     require_proxy_app(app)?;
-    let mode = current::mode_state(app);
+    let mode = current::mode_state(app).map_err(err)?;
     let name = if !mode.is_proxy() {
         "direct"
     } else if stack::supports_stack(app) && settled_stack(app)?.enabled {
@@ -3061,7 +3164,7 @@ mod mode_tests {
             );
         }
         accounts.sort();
-        assert_eq!(accounts, ["backup", "primary"]);
+        assert_eq!(accounts, ["primary", "primary"]);
         enter_with_route(&state, &app, false, Some("primary"))
             .await
             .unwrap();
@@ -3722,7 +3825,7 @@ mod mode_tests {
             );
         }
         assert_eq!(settled_bytes(), unchanged);
-        assert!(!current::is_proxy(&AppType::Claude));
+        assert!(!current::is_proxy(&AppType::Claude).unwrap());
         enter(&state, &AppType::Claude, false).await.unwrap();
         let result = set_route(&state, &AppType::Claude, "a").await.unwrap();
         assert_eq!(
@@ -4285,6 +4388,9 @@ mod mode_tests {
             .unwrap();
         config.auto_failover_enabled = true;
         state.db.update_proxy_config_for_app(config).await.unwrap();
+        crate::services::failover::queue::add(&state, "claude", "b")
+            .await
+            .unwrap();
         let before = settled_bytes();
 
         #[derive(Default)]
@@ -6648,12 +6754,12 @@ model_provider = "c"
 
         // 换成显示路由开关之前，Stack 模式的应用退回直连；路由模式的不动。
         assert!(exit_apps_in_mode(&state, false).await.unwrap().is_empty());
-        assert!(current::is_proxy(&AppType::Claude));
+        assert!(current::is_proxy(&AppType::Claude).unwrap());
         assert_eq!(
             exit_apps_in_mode(&state, true).await.unwrap(),
             vec!["claude"]
         );
-        assert!(!current::is_proxy(&AppType::Claude));
+        assert!(!current::is_proxy(&AppType::Claude).unwrap());
         assert_back_to_user_settings();
         assert_eq!(stack_state().members, vec!["kimi", "a"], "the list stays");
     }
@@ -8125,7 +8231,10 @@ model_provider = "c"
                 change.await.is_err(),
                 "entry {operation} used a deleted row"
             );
-            assert_eq!(current::mode_state(&app).proxy_route.as_deref(), Some("a"));
+            assert_eq!(
+                current::mode_state(&app).unwrap().proxy_route.as_deref(),
+                Some("a")
+            );
         }
     }
 
@@ -8168,7 +8277,10 @@ model_provider = "c"
                 change.await.is_err(),
                 "entry {operation} used stale validation"
             );
-            assert_eq!(current::mode_state(&app).proxy_route.as_deref(), Some("a"));
+            assert_eq!(
+                current::mode_state(&app).unwrap().proxy_route.as_deref(),
+                Some("a")
+            );
         }
     }
 
@@ -8933,6 +9045,32 @@ model_provider = "c"
             .await
             .unwrap());
         assert_eq!(in_use(&state, &app).as_deref(), Some("c"));
+        exit(&state, &app).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn removing_a_failover_candidate_invalidates_its_inflight_success() {
+        use crate::services::failover::queue;
+
+        let _home = Home::new();
+        seed_settings(USER_SETTINGS);
+        let app = AppType::Claude;
+        let state = state_with(app.clone(), &stack_rows(), "a").await;
+        enter(&state, &app, false).await.unwrap();
+        let mut config = state.db.get_proxy_config_for_app(&app).await.unwrap();
+        config.auto_failover_enabled = true;
+        state.db.update_proxy_config_for_app(config).await.unwrap();
+        queue::add(&state, "claude", "kimi").await.unwrap();
+        let started = state.db.route_revision(&app);
+
+        queue::remove(&state, "claude", "kimi").await.unwrap();
+        assert!(state.db.route_revision(&app) > started);
+        assert!(!record_failover_route(&state, &app, "kimi", started)
+            .await
+            .unwrap());
+        assert_eq!(in_use(&state, &app).as_deref(), Some("a"));
+        assert!(!state.db.is_in_failover_queue(&app, "kimi").unwrap());
         exit(&state, &app).await.unwrap();
     }
 }

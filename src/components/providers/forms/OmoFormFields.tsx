@@ -1026,16 +1026,17 @@ export function OmoFormFields({
     badge?: React.ReactNode | string;
     action?: React.ReactNode;
   }) => (
-    <button
-      type="button"
-      className="flex items-center justify-between w-full py-2 px-3 text-left"
-      onClick={onToggle}
-    >
-      <div className="flex items-center gap-2">
+    <div className="flex items-center justify-between w-full py-2 px-3">
+      <button
+        type="button"
+        className="flex min-w-0 flex-1 items-center gap-2 text-left"
+        onClick={onToggle}
+        aria-expanded={isOpen}
+      >
         {isOpen ? (
-          <ChevronDown className="h-4 w-4 text-fg-2" />
+          <ChevronDown className="h-4 w-4 shrink-0 text-fg-2" />
         ) : (
-          <ChevronRight className="h-4 w-4 text-fg-2" />
+          <ChevronRight className="h-4 w-4 shrink-0 text-fg-2" />
         )}
         <Label className="text-sm font-semibold cursor-pointer">{title}</Label>
         {typeof badge === "string" ? (
@@ -1045,9 +1046,9 @@ export function OmoFormFields({
         ) : (
           badge
         )}
-      </div>
-      {action && <div onClick={(e) => e.stopPropagation()}>{action}</div>}
-    </button>
+      </button>
+      {action && <div className="ml-2 shrink-0">{action}</div>}
+    </div>
   );
   const renderModelSection = ({
     title,

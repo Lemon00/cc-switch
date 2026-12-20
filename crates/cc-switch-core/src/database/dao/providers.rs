@@ -365,6 +365,49 @@ impl Database {
         if providers.is_empty() && current.is_none() {
             return Ok(());
         }
+        let normalized_providers;
+        let providers = if *app_type == AppType::OpenCode {
+            normalized_providers = providers
+                .iter()
+                .map(|provider| {
+                    if matches!(provider.category.as_deref(), Some("omo") | Some("omo-slim")) {
+                        return Ok(provider.clone());
+                    }
+                    let (fragment, format) = crate::opencode_config::provider_fragment(
+                        &provider.id,
+                        &provider.settings_config,
+                        provider.opencode_config_format(),
+                    )?;
+                    let mut normalized = provider.clone();
+                    normalized.settings_config = fragment.clone();
+                    match format {
+                        crate::provider::OpenCodeConfigFormat::V1 => {
+                            crate::opencode_config::validate_legacy_provider(
+                                &provider.id,
+                                &normalized.settings_config,
+                            )?;
+                        }
+                        crate::provider::OpenCodeConfigFormat::V2 => {
+                            crate::opencode_config::normalize_native_provider_packages(
+                                &mut normalized.settings_config,
+                            );
+                            crate::opencode_config::validate_native_provider(
+                                &provider.id,
+                                &normalized.settings_config,
+                            )?;
+                        }
+                    }
+                    normalized
+                        .meta
+                        .get_or_insert_with(Default::default)
+                        .opencode_config_format = Some(format);
+                    Ok(normalized)
+                })
+                .collect::<Result<Vec<_>, AppError>>()?;
+            normalized_providers.as_slice()
+        } else {
+            providers
+        };
         for provider in providers {
             provider.validate_service_support()?;
         }

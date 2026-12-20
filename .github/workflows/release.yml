@@ -321,6 +321,14 @@ jobs:
         with:
           node-version-file: ".node-version"
 
+      - name: Prepare release body fallback
+        id: release-body
+        shell: bash
+        run: |
+          version=$(node -p "require('./package.json').version")
+          printf 'body=CC Switch %s build for application version %s.\n' \
+            "$GITHUB_REF_NAME" "$version" >> "$GITHUB_OUTPUT"
+
       - name: Download built release artifacts
         uses: actions/download-artifact@v8
         with:
@@ -365,6 +373,7 @@ jobs:
           name: CC Switch ${{ github.ref_name }}
           prerelease: false
           body_path: docs/release-notes/${{ github.ref_name }}-zh.md
+          body: ${{ steps.release-body.outputs.body }}
           files: release-assets/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

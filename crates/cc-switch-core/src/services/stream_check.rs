@@ -19,6 +19,7 @@
 use reqwest::header::HeaderValue;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::time::Instant;
 
 use crate::app_config::AppType;
@@ -293,45 +294,41 @@ impl StreamCheckService {
             .and_then(|meta| meta.custom_user_agent_header().ok().flatten())
     }
 
-    /// OpenCode V1: `{ npm, options: { baseURL, apiKey }, ... }`；
-    /// V2（原生）: `{ package, settings: { baseURL, apiKey }, ... }`（#8969）。
-    ///
-    /// 按 `meta.opencodeConfigFormat`（缺省按内容推断）先读本格式的字段，取不到再读
-    /// 另一种格式的同名字段。用户未显式填地址时，按 SDK 包回退到包自带默认端点；
-    /// openai-compatible 这类包没有默认端点，必须显式填。
+    /// OpenCode's native V2 declaration uses `package` and `settings`.
+    /// If no URL is specified, use a known SDK endpoint when available.
     fn resolve_opencode_base_url(provider: &Provider) -> Result<String, AppError> {
-        use crate::provider::OpenCodeConfigFormat;
-
-        let settings = &provider.settings_config;
-        let format =
-            crate::opencode_config::provider_format(settings, provider.opencode_config_format());
-        let (url_pointers, package_pointers) = match format {
-            OpenCodeConfigFormat::V2 => (
-                ["/settings/baseURL", "/options/baseURL"],
-                ["/package", "/npm"],
-            ),
-            OpenCodeConfigFormat::V1 => (
-                ["/options/baseURL", "/settings/baseURL"],
-                ["/npm", "/package"],
-            ),
+        let (settings, format) = crate::opencode_config::provider_fragment(
+            &provider.id,
+            &provider.settings_config,
+            provider.opencode_config_format(),
+        )?;
+        let options_path = if format == crate::provider::OpenCodeConfigFormat::V1 {
+            "/options"
+        } else {
+            "/settings"
         };
-        let first_str = |pointers: [&str; 2]| {
-            pointers.into_iter().find_map(|pointer| {
-                settings
-                    .pointer(pointer)
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-        };
-
-        if let Some(explicit) = first_str(url_pointers) {
+        if let Some(explicit) = settings
+            .pointer(&format!("{options_path}/baseURL"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return Ok(explicit.to_string());
         }
 
-        let fallback = match first_str(package_pointers) {
+        let package_key = if format == crate::provider::OpenCodeConfigFormat::V1 {
+            "npm"
+        } else {
+            "package"
+        };
+        let package = settings
+            .get(package_key)
+            .and_then(Value::as_str)
+            .map(|package| package.strip_prefix("aisdk:").unwrap_or(package));
+        let fallback = match package {
             Some(
                 "@ai-sdk/openai"
+                | "@ai-sdk/openai-compatible"
                 | "@opencode/ai/providers/openai"
                 | "@opencode/ai/providers/openai/chat"
                 | "@opencode/ai/providers/openai/responses",
@@ -348,8 +345,8 @@ impl StreamCheckService {
         fallback.map(|s| s.to_string()).ok_or_else(|| {
             AppError::localized(
                 "opencode_base_url_missing",
-                "OpenCode 供应商缺少 baseURL（V1 为 options.baseURL，V2 为 settings.baseURL），且当前 SDK 包没有默认端点",
-                "OpenCode provider is missing a base URL (`options.baseURL` in V1, `settings.baseURL` in V2) and the SDK package has no default endpoint",
+                "OpenCode 供应商缺少 settings.baseURL，且当前 SDK 包没有默认端点",
+                "OpenCode provider is missing settings.baseURL and the SDK package has no default endpoint",
             )
         })
     }
@@ -438,8 +435,8 @@ mod tests {
     #[test]
     fn test_resolve_opencode_base_url_explicit_wins() {
         let p = make_provider(serde_json::json!({
-            "npm": "@ai-sdk/openai",
-            "options": { "baseURL": "https://proxy.local/v1", "apiKey": "k" },
+            "package": "@opencode/ai/providers/openai",
+            "settings": { "baseURL": "https://proxy.local/v1", "apiKey": "k" },
             "models": {},
         }));
         let resolved = StreamCheckService::resolve_opencode_base_url(&p).unwrap();
@@ -447,10 +444,10 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_opencode_base_url_falls_back_for_known_npm() {
+    fn test_resolve_opencode_base_url_falls_back_for_known_package() {
         let p = make_provider(serde_json::json!({
-            "npm": "@ai-sdk/anthropic",
-            "options": { "apiKey": "k" },
+            "package": "@opencode/ai/providers/anthropic",
+            "settings": { "apiKey": "k" },
             "models": {},
         }));
         let resolved = StreamCheckService::resolve_opencode_base_url(&p).unwrap();
@@ -460,8 +457,8 @@ mod tests {
     #[test]
     fn test_resolve_opencode_base_url_errors_for_openai_compatible_without_url() {
         let p = make_provider(serde_json::json!({
-            "npm": "@ai-sdk/openai-compatible",
-            "options": { "apiKey": "k" },
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": { "apiKey": "k" },
             "models": {},
         }));
         let result = StreamCheckService::resolve_opencode_base_url(&p);
@@ -469,12 +466,7 @@ mod tests {
     }
 
     fn make_v2_provider(settings_config: serde_json::Value) -> Provider {
-        let mut p = make_provider(settings_config);
-        p.meta = Some(crate::provider::ProviderMeta {
-            opencode_config_format: Some(crate::provider::OpenCodeConfigFormat::V2),
-            ..Default::default()
-        });
-        p
+        make_provider(settings_config)
     }
 
     #[test]
@@ -491,11 +483,25 @@ mod tests {
             "http://10.0.0.1/v1"
         );
 
-        // 未标注格式时按内容推断为 V2
         let inferred = make_provider(p.settings_config.clone());
         assert_eq!(
             StreamCheckService::resolve_opencode_base_url(&inferred).unwrap(),
             "http://10.0.0.1/v1"
+        );
+
+        let full = make_provider(serde_json::json!({
+            "$schema": "https://opencode.ai/config.json",
+            "providers": {
+                "test": {
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "settings": {"baseURL": "https://full.example/v1"},
+                    "models": {"m": {"modelID": "m"}}
+                }
+            }
+        }));
+        assert_eq!(
+            StreamCheckService::resolve_opencode_base_url(&full).unwrap(),
+            "https://full.example/v1"
         );
     }
 
@@ -523,18 +529,6 @@ mod tests {
             "settings": { "apiKey": "k" },
         }));
         assert!(StreamCheckService::resolve_opencode_base_url(&p).is_err());
-    }
-
-    #[test]
-    fn test_resolve_opencode_base_url_v2_falls_back_to_v1_options() {
-        let p = make_v2_provider(serde_json::json!({
-            "package": "@opencode/ai/providers/openai-compatible",
-            "options": { "baseURL": "https://legacy.example/v1" },
-        }));
-        assert_eq!(
-            StreamCheckService::resolve_opencode_base_url(&p).unwrap(),
-            "https://legacy.example/v1"
-        );
     }
 
     #[test]

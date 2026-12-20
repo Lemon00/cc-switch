@@ -1,5 +1,6 @@
 // 供应商配置处理工具函数
 import type { CodexApiFormat } from "@/types";
+import { getOpencodeProviderOptions } from "@/lib/providerConfig";
 import { normalizeTomlText } from "@/utils/textNormalization";
 import { parse as parseToml } from "smol-toml";
 import type { TemplateValueConfig } from "../config/claudeProviderPresets";
@@ -984,31 +985,45 @@ export const updateCodexExperimentalBearerToken = (
   }
   return finalizeTomlText(lines);
 };
-// 从任一应用的 settingsConfig 中取出请求地址：各应用存法不同（env 变量 / baseUrl /
-// base_url / options.baseURL / models[].baseUrl / Codex 风格 TOML），按已知形态依次找
+// 从 settingsConfig 中取出请求地址。OpenCode 与 DSH 使用不同的原生字段。
 export const extractProviderBaseUrl = (
   settingsConfig: unknown,
+  appId?: string,
+  providerId?: string,
 ): string | undefined => {
   if (!settingsConfig || typeof settingsConfig !== "object") return undefined;
   const object = settingsConfig as Record<string, any>;
   const envBase =
-    object.env?.ANTHROPIC_BASE_URL || object.env?.GOOGLE_GEMINI_BASE_URL;
+    appId === "opencode" || appId === "dsh"
+      ? undefined
+      : appId === "claude"
+        ? object.env?.ANTHROPIC_BASE_URL
+        : appId === "agy"
+          ? object.env?.GOOGLE_GEMINI_BASE_URL
+          : object.env?.ANTHROPIC_BASE_URL ||
+            object.env?.GOOGLE_GEMINI_BASE_URL;
   if (typeof envBase === "string" && envBase.trim()) {
     return envBase;
   }
   const directBaseUrl =
-    (isPlainObject(object.provider) ? object.provider.base_url : undefined) ||
-    object.baseUrl ||
-    object.base_url ||
-    object.options?.baseURL ||
-    (Array.isArray(object.models)
-      ? object.models.find(
-          (model: unknown) =>
-            model &&
-            typeof model === "object" &&
-            typeof (model as Record<string, unknown>).baseUrl === "string",
-        )?.baseUrl
-      : undefined);
+    appId === "opencode"
+      ? getOpencodeProviderOptions(settingsConfig, providerId)?.baseURL
+      : appId === "dsh"
+        ? object.options?.baseURL || object.baseUrl || object.base_url
+        : (isPlainObject(object.provider)
+            ? object.provider.base_url
+            : undefined) ||
+          object.baseUrl ||
+          object.base_url ||
+          (Array.isArray(object.models)
+            ? object.models.find(
+                (model: unknown) =>
+                  model &&
+                  typeof model === "object" &&
+                  typeof (model as Record<string, unknown>).baseUrl ===
+                    "string",
+              )?.baseUrl
+            : undefined);
   if (typeof directBaseUrl === "string" && directBaseUrl.trim()) {
     return directBaseUrl;
   }

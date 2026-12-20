@@ -20,7 +20,16 @@ pub(crate) fn emit_profile_apply_events(
 ) {
     for app_type in scope.apps().iter() {
         let (_, auto_failover_enabled) = state.db.get_proxy_flags_sync(app_type);
-        let proxy_enabled = crate::mode::current::is_proxy(app_type);
+        let proxy_enabled = match crate::mode::current::is_proxy(app_type) {
+            Ok(proxy_enabled) => proxy_enabled,
+            Err(error) => {
+                log::warn!(
+                    "读取 {} 模式失败，跳过供应商切换事件: {error}",
+                    app_type.as_str()
+                );
+                continue;
+            }
+        };
         let provider_id = crate::mode::current::provider_for(
             &state.db,
             app_type,

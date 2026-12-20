@@ -938,9 +938,6 @@ mod tests {
 
     #[test]
     fn sqlite_ref_is_scoped_to_whitelist_and_session() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let dir = tempdir().unwrap();
         let db = dir.path().join("opencode.db");
         let conn = Connection::open(&db).unwrap();
@@ -1061,9 +1058,6 @@ mod tests {
 
     #[test]
     fn opencode_session_part_refs_resolve_by_message_and_ordinal() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         use super::super::model::SessionBlock;
 
         let dir = tempdir().unwrap();

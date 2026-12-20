@@ -445,12 +445,10 @@
         "missing": "Account not on this computer",
         "manage": "Add or manage Claude accounts",
         "helpTerminal": "The Claude config folder is overridden in Settings, so switching to this card doesn't change Claude Code's sign-in. Use Open Terminal on the card to use the selected account.",
-        "helpWsl": "The Claude config folder is in WSL, where Claude accounts aren't supported yet. Switching to this card doesn't change Claude Code's sign-in.",
         "help": "Switching to this card changes Claude Code's sign-in to the selected account right away, including sessions already running. To use several accounts at once, use Open Terminal on the card.",
         "claudeAccount": "Claude account",
         "reauthBadge": "Re-login required",
         "terminalHint": "Use via Open Terminal",
-        "wslHint": "Not supported in WSL",
         "plan": {
           "pro": "Pro",
           "max": "Max",
@@ -1100,7 +1098,7 @@
         }
       }
     },
-    "configDirectoryDescription": "When using Claude Code or Codex in environments like WSL, you can manually specify the configuration directory to the one in WSL to keep provider data consistent with the main environment.",
+    "configDirectoryDescription": "You can manually set the configuration directory used by Claude Code, Codex, or OpenCode. Clients that share a directory can use the same provider configuration.",
     "appConfigDir": "CC Switch Configuration Directory",
     "appConfigDirDescription": "Customize the storage location for CC Switch configuration (point to cloud sync folder to enable config sync)",
     "browsePlaceholderApp": "e.g., C:\\Users\\Administrator\\.cc-switch",
@@ -1137,7 +1135,7 @@
     "manualUninstallHint": "Each app’s environment is detected automatically by default, and you can select a different environment manually. Select the original installation method, then copy the command for the app you want to remove and run it in a terminal. Click “Check for updates” afterwards to refresh its status.",
     "manualUninstallMethod": "Installation method",
     "manualUninstallEnvironment": "Environment",
-    "manualUninstallEnvironmentHint": "Use the same Node environment and package manager as the original installation. Only add --prefix for a verified global npm prefix. Run commands for WSL apps inside the corresponding distribution.",
+    "manualUninstallEnvironmentHint": "Use the same Node environment and package manager as the original installation. Only add --prefix for a verified global npm prefix, and run the command in the corresponding operating system environment.",
     "manualUninstallOtherMethods": "Only methods verified against official installation instructions are listed. Commands retain configuration and session data. For script-managed installations, downloads or other methods, use the original installer’s instructions; do not substitute a global npm command.",
     "copyToolUninstallCommand": "Copy the uninstall command for {{tool}}",
     "uninstallCommandCopied": "Uninstall command copied",
@@ -1192,13 +1190,10 @@
     "toolUpgradeUnmanagedTitle": "Skipped upgrading these tools",
     "toolUpgradeUnmanagedDetail": "{{tool}} ({{path}}) wasn't installed by npm or a recognized installer, so CC Switch can't tell how to upgrade it. Upgrade it the way you installed it (e.g. winget, Scoop, or re-running the official install script).",
     "envBadge": {
-      "wsl": "WSL",
       "windows": "Win",
       "macos": "macOS",
       "linux": "Linux"
     },
-    "wslShell": "Shell",
-    "wslShellFlag": "Flag",
     "installCommandsCopied": "Install commands copied",
     "installCommandsCopyFailed": "Copy failed, please copy manually.",
     "importFailedError": "Import config failed: {{message}}",
@@ -1973,12 +1968,15 @@
     "toolModeHint": "Code Mode requires upstream support for custom tools."
   },
   "opencode": {
-    "npmPackage": "API Format",
+    "package": "Provider package",
+    "v2RecordRequired": "This record is not an OpenCode V2 provider. Replace it below with a package, settings and models declaration before saving.",
+    "v2Required": "Provide a valid OpenCode provider declaration. V1 configurations stay in their original format, and proxy mode requires V2.",
+    "legacyConfigHint": "This record uses OpenCode V1. The JSON editor preserves its V1 shape. Proxy and aggregation modes require V2 providers.",
     "nativeConfigHint": "Edit native OpenCode V2 configuration as JSON below. Provider and model fields are preserved when saving.",
     "selectPackage": "Select API format",
     "builtinDefaults": "Use OpenCode built-in provider defaults",
-    "customProviderRequired": "A new provider ID requires an npm package and at least one model. Only an existing ID in the live config may inherit defaults.",
-    "duplicateRequiresDefinition": "This provider is missing an npm package or model definitions and cannot be duplicated directly. Specify an npm package and at least one model before copying it as a custom provider.",
+    "customProviderRequired": "A new provider ID requires a package and at least one model. Only an existing ID in the live config may inherit defaults.",
+    "duplicateRequiresDefinition": "This provider is missing a package or model definitions and cannot be duplicated directly. Specify a package and at least one model before copying it as a custom provider.",
     "duplicateRequiresNativeDefinition": "This native V2 provider is missing a package or model definitions and cannot be duplicated directly. Add a package and at least one model before copying it under a new ID.",
     "nativeCustomProviderRequired": "A new provider ID requires a package and at least one model. Only an existing ID in the live config may inherit defaults.",
     "baseUrl": "Base URL",
@@ -3991,7 +3989,6 @@
     "updateNeedsNode": "{{version}} requires Node {{required}}, but this installation runs on Node {{current}}. Upgrade Node first.",
     "otherInstalls": "{{count}} more install(s)",
     "installsFound": "{{count}} installs found",
-    "wslFlag": "Flag",
     "installHint": {
       "claude": "Installs with the official script, falls back to npm",
       "codex": "Installs with npm",
@@ -4073,6 +4070,8 @@
       },
       "startService": "Start service",
       "backToDirect": "Back to direct",
+      "stateUnavailable": "Can't read {{app}} mode",
+      "stateUnavailableDetail": "The mode state file is unavailable. Repair or restore it, then retry.",
       "attachFailed": "{{mode}} couldn't reconnect last time, so {{app}} went back to direct."
     },
     "toast": {
@@ -4226,7 +4225,7 @@
     "clientHost": "Connection address",
     "clientHostHint": "Where clients connect. Empty: the listen address",
     "clientHostInvalid": "Enter an IP address or hostname that clients can reach",
-    "clientHostHelp": "The host CC Switch writes into client configs. Leave it empty to derive it from the listen address. Set it when clients can't reach this machine through loopback, e.g. clients inside WSL2 (NAT mode): set the listen address to 0.0.0.0 and enter a Windows IP that WSL can reach (such as the vEthernet (WSL) adapter address), and allow the port through the firewall.",
+    "clientHostHelp": "The host CC Switch writes into client configs. Leave it empty to derive it from the listen address. Set it when clients can't reach this machine through loopback, such as clients in a virtual machine, container, or another device. Set the listen address to 0.0.0.0, enter a host IP or name reachable by the client, and allow the port through the firewall.",
     "logging": "Record request usage",
     "loggingHelp": "When off, Usage has no per-request details for routed requests.",
     "usingApps": "Apps using routing · {{count}}",
@@ -4682,7 +4681,6 @@
       "chatgptHelp": "Used by ChatGPT presets in Claude Code, and by Codex's official-login binding. Providers without a chosen account use the Default one.",
       "agyHelp": "The shared official sign-in for Antigravity Desktop and CLI (agy). Only one account can be signed in at a time. Switch writes the selected account and clears stale desktop scope state so reopening Antigravity uses it. Add account fetches a sign-in link via agy for you to authorize in your browser (older agy versions fall back to a terminal; if agy isn't installed but the Desktop app is, it opens the Desktop for you to sign in there). Quota is queried via agy's own /usage only when manually refreshed, so only the currently signed-in account can be checked; other accounts show the last cached quota.",
       "claudeHelpTerminal": "Official Claude Code subscription accounts (Pro / Max / Team). The Claude config folder is overridden in Settings, so switching cards doesn't change Claude Code's sign-in. Pick an account on an official card and use Open Terminal on the card.",
-      "claudeHelpWsl": "Official Claude Code subscription accounts (Pro / Max / Team). Not supported yet while the Claude config folder is in WSL.",
       "claudeHelp": "Official Claude Code subscription accounts (Pro / Max / Team). Pick an account on a Claude official card: after switching to the card, Claude Code's sign-in changes to it right away. To use several accounts at once, use Open Terminal on the card. Sign-in tokens stay on this computer and are never uploaded, refreshed or signed out. The first switch saves the account Claude Code is signed in to now; switching ends Remote Control and rebuilds the prompt cache."
     },
     "addAccount": "Add account",
@@ -4778,8 +4776,7 @@
       "loginMaybeExpired": "Sign-in may have expired. Sign in again before switching to it.",
       "statusLoadFailed": "Couldn't read Claude accounts. Try again.",
       "empty": "No Claude accounts yet. Sign in here to switch between multiple subscription accounts.",
-      "removeNote": "Only removes the local sign-in copy; it does not revoke the cloud session (tokens may still work until they expire). Claude Code's current sign-in (~/.claude) is untouched. Cards bound to it switch to Claude Code's current sign-in.",
-      "wslUnsupported": "The Claude config folder is in WSL. Adding and switching Claude accounts isn't supported there yet."
+      "removeNote": "Only removes the local sign-in copy; it does not revoke the cloud session (tokens may still work until they expire). Claude Code's current sign-in (~/.claude) is untouched. Cards bound to it switch to Claude Code's current sign-in."
     },
     "openBrowser": {
       "title": "Open the browser when signing in",

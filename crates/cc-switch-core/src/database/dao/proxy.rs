@@ -336,9 +336,9 @@ impl Database {
         let (retries, fb_timeout, idle_timeout, cb_fail, cb_succ, cb_timeout, cb_rate, cb_min) =
             match app_type {
                 AppType::Claude => (6, 90, 180, 8, 3, 90, 0.7, 15),
-                AppType::Codex | AppType::Dsh | AppType::Agy => (3, 60, 120, 4, 2, 60, 0.6, 10),
-
-                _ => unreachable!("validated above"),
+                AppType::Codex | AppType::OpenCode | AppType::Dsh | AppType::Agy => {
+                    (3, 60, 120, 4, 2, 60, 0.6, 10)
+                }
             };
 
         conn.execute(
@@ -835,8 +835,15 @@ impl Database {
                 .query_row(
                     "SELECT listen_address, listen_port FROM proxy_config WHERE app_type = 'claude'",
                     [],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)? as u16)),
+                    |row| {
+                        let address = row.get::<_, String>(0)?;
+                        let port = row.get::<_, i32>(1)?;
+                        Ok((address, u16::try_from(port).ok()))
+                    },
                 )
+                .map(|(address, port)| {
+                    port.map(|port| (address, port)).unwrap_or_else(fallback)
+                })
                 .unwrap_or_else(|_| fallback()),
             Err(_) => fallback(),
         };
@@ -1043,7 +1050,7 @@ mod tests {
                 .unwrap();
             rows
         };
-        assert_eq!(apps(), ["agy", "claude", "codex", "dsh"]);
+        assert_eq!(apps(), ["agy", "claude", "codex", "dsh", "opencode"]);
         db.conn
             .lock()
             .unwrap()
@@ -1052,7 +1059,7 @@ mod tests {
         let agy = db.get_proxy_config_for_app(&AppType::Agy).await.unwrap();
         assert!(!agy.enabled && !agy.auto_failover_enabled);
         assert_eq!(agy.max_retries, 3);
-        assert_eq!(apps(), ["agy", "claude", "codex", "dsh"]);
+        assert_eq!(apps(), ["agy", "claude", "codex", "dsh", "opencode"]);
         {
             let conn = db.conn.lock().unwrap();
             conn.execute(
@@ -1079,7 +1086,10 @@ mod tests {
                 .max_retries,
             7
         );
-        assert_eq!(apps(), ["agy", "claude", "codex", "dsh", "grokbuild"]);
+        assert_eq!(
+            apps(),
+            ["agy", "claude", "codex", "dsh", "grokbuild", "opencode"]
+        );
         let retries: i64 = db
             .conn
             .lock()
@@ -1118,6 +1128,39 @@ mod tests {
         let saved = db.get_proxy_config_for_app(&AppType::Claude).await.unwrap();
         assert_eq!(saved.max_retries, 0);
         assert_eq!(saved.streaming_first_byte_timeout, u32::MAX);
+    }
+
+    #[test]
+    fn sync_client_endpoint_falls_back_for_out_of_range_ports_without_wrapping() {
+        let db = Database::memory().unwrap();
+        let default_port = crate::proxy_config::ProxyConfig::default().listen_port;
+        for (stored, expected) in [(-1, default_port), (0, 0), (u16::MAX as i32, u16::MAX)] {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE proxy_config SET listen_port = ?1 WHERE app_type = 'claude'",
+                    [stored],
+                )
+                .unwrap();
+            assert_eq!(db.get_proxy_client_endpoint_sync().1, expected, "{stored}");
+        }
+
+        for stored in [u16::MAX as i32 + 1, 70_000] {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE proxy_config SET listen_port = ?1 WHERE app_type = 'claude'",
+                    [stored],
+                )
+                .unwrap();
+            assert_eq!(
+                db.get_proxy_client_endpoint_sync().1,
+                default_port,
+                "{stored}"
+            );
+        }
     }
 
     #[tokio::test]

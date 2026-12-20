@@ -249,60 +249,33 @@ export const settingsApi = {
   async setAutoLaunch(enabled: boolean): Promise<boolean> {
     return await invoke("set_auto_launch", { enabled });
   },
-  async getToolVersions(
-    tools?: string[],
-    wslShellByTool?: Record<
-      string,
-      {
-        wslShell?: string | null;
-        wslShellFlag?: string | null;
-      }
-    >,
-  ): Promise<
+  async getToolVersions(tools?: string[]): Promise<
     Array<{
       name: string;
       version: string | null;
       latest_version: string | null;
       error: string | null;
       installed_but_broken: boolean;
-      env_type: "windows" | "wsl" | "macos" | "linux" | "unknown";
-      wsl_distro: string | null;
+      env_type: "windows" | "macos" | "linux" | "unknown";
       update_blocked_by_node: NodeRequirementGap | null;
     }>
   > {
-    return await invoke("get_tool_versions", { tools, wslShellByTool });
+    return await invoke("get_tool_versions", { tools });
   },
   async runToolLifecycleAction(
     tools: string[],
     action: "install" | "update" | "uninstall",
-    wslShellByTool?: Record<
-      string,
-      {
-        wslShell?: string | null;
-        wslShellFlag?: string | null;
-      }
-    >,
     uninstallPlan?: ToolUninstallPlan,
   ): Promise<void> {
     await invoke("run_tool_lifecycle_action", {
       tools,
       action,
-      wslShellByTool,
       uninstallPlan,
     });
   },
   /** List every installation with its read-only uninstall preview; execution checks the chosen one is still current. */
-  async prepareToolUninstall(
-    tool: string,
-    wslShellByTool?: Record<
-      string,
-      {
-        wslShell?: string | null;
-        wslShellFlag?: string | null;
-      }
-    >,
-  ): Promise<ToolUninstallCandidate[]> {
-    return await invoke("prepare_tool_uninstall", { tool, wslShellByTool });
+  async prepareToolUninstall(tool: string): Promise<ToolUninstallCandidate[]> {
+    return await invoke("prepare_tool_uninstall", { tool });
   },
   /** 探测各工具安装分布：枚举所有安装、标记冲突、生成锚定升级命令。
    *  诊断按钮、升级前确认、升级后补诊共用此命令，各取所需字段。 */
@@ -342,7 +315,6 @@ export interface ToolUninstallPlan {
   real_path: string;
   command: string;
   native: boolean;
-  wsl_distro: string | null;
 }
 /** 单处工具安装的诊断信息（多处安装冲突检测）。字段对应后端 ToolInstallation。 */
 export interface ToolInstallation {

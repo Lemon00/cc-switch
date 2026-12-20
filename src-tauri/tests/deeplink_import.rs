@@ -41,7 +41,7 @@ fn deeplink_import_opencode_generates_editable_ids_and_preserves_display_names()
                 &std::fs::read(_home.join(".config/opencode/opencode.json")).unwrap(),
             )
             .unwrap();
-            assert_eq!(live["provider"][&id], provider.settings_config);
+            assert_eq!(live["providers"][&id], provider.settings_config);
         }
     }
     assert_eq!(

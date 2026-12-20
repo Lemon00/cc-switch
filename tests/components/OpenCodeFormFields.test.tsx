@@ -30,8 +30,8 @@ const renderOpenCodeForm = (
   overrides: Partial<OpenCodeFormFieldsProps> = {},
 ) => {
   const props: OpenCodeFormFieldsProps = {
-    npm: "@ai-sdk/openai-compatible",
-    onNpmChange: vi.fn(),
+    packageName: "@ai-sdk/openai-compatible",
+    onPackageChange: vi.fn(),
     apiKey: "sk-test",
     onApiKeyChange: vi.fn(),
     category: "custom",
@@ -764,8 +764,12 @@ describe("OpenCodeFormFields", () => {
       models: {
         "kimi-k2": {
           name: "Kimi K2",
-          reasoning: true,
-          modalities: { input: ["text"], output: ["text"] },
+          capabilities: {
+            tools: true,
+            input: ["text"],
+            output: ["text"],
+            reasoning: { supported: true },
+          },
         },
       },
     });
@@ -782,16 +786,25 @@ describe("OpenCodeFormFields", () => {
     expect(onModelsChange).toHaveBeenLastCalledWith({
       "kimi-k2": {
         name: "Kimi K2",
-        reasoning: true,
-        modalities: { input: ["text", "image"], output: ["text"] },
+        capabilities: {
+          tools: true,
+          input: ["text", "image"],
+          output: ["text"],
+          reasoning: { supported: true },
+        },
       },
     });
-    // OpenCode 关掉思考是去掉字段，不写 false 盖住 models.dev
+    // OpenCode V2 expresses a disabled reasoning capability explicitly.
     fireEvent.click(screen.getByLabelText("opencode.modelFields.reasoning"));
     expect(onModelsChange).toHaveBeenLastCalledWith({
       "kimi-k2": {
         name: "Kimi K2",
-        modalities: { input: ["text"], output: ["text"] },
+        capabilities: {
+          tools: true,
+          input: ["text"],
+          output: ["text"],
+          reasoning: { supported: false },
+        },
       },
     });
   });

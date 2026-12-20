@@ -39,16 +39,22 @@ pub(crate) struct Summary {
 
 impl Summary {
     pub fn new(provider: &Provider, app: &AppType) -> Self {
-        let settings = if *app == AppType::OpenCode {
+        let (settings, opencode_format) = if *app == AppType::OpenCode {
             cc_switch_core::opencode_config::provider_fragment(
                 &provider.id,
                 &provider.settings_config,
                 provider.opencode_config_format(),
             )
-            .map(|(settings, _)| settings)
-            .unwrap_or(&provider.settings_config)
+            .ok()
+            .unwrap_or((
+                &provider.settings_config,
+                cc_switch_core::provider::OpenCodeConfigFormat::V2,
+            ))
         } else {
-            &provider.settings_config
+            (
+                &provider.settings_config,
+                cc_switch_core::provider::OpenCodeConfigFormat::V2,
+            )
         };
         let (endpoint, model) = if *app == AppType::Codex {
             let config = settings
@@ -93,18 +99,19 @@ impl Summary {
                     .to_owned(),
             )
         } else if app.is_additive_mode() {
-            let native = *app == AppType::OpenCode
-                && cc_switch_core::opencode_config::provider_format(
-                    settings,
-                    provider.opencode_config_format(),
-                ) == cc_switch_core::provider::OpenCodeConfigFormat::V2;
             (
                 settings
-                    .pointer(if native {
-                        "/settings/baseURL"
-                    } else {
-                        "/options/baseURL"
-                    })
+                    .pointer(
+                        if *app == AppType::OpenCode
+                            && opencode_format == cc_switch_core::provider::OpenCodeConfigFormat::V1
+                        {
+                            "/options/baseURL"
+                        } else if *app == AppType::OpenCode {
+                            "/settings/baseURL"
+                        } else {
+                            "/options/baseURL"
+                        },
+                    )
                     .and_then(|value| value.as_str())
                     .unwrap_or_default()
                     .to_owned(),

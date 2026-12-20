@@ -310,38 +310,6 @@ describe("ClaudeOfficialSection", () => {
       await screen.findByText(/请从卡片「打开终端」使用选中的账号/),
     ).toBeInTheDocument();
   });
-  it("greys out sign-in when the Claude config dir is in WSL", async () => {
-    mocks.getLoginSwitch.mockResolvedValue(loginSwitch({ blocked: "wsl" }));
-    const auth = baseAuth();
-    auth.accounts = [
-      {
-        ...account("old:org", "old@example.com"),
-        requires_reauth: true,
-      },
-    ];
-    mocks.useManagedAuth.mockReturnValue(auth);
-    renderSection();
-    expect(
-      await screen.findByText(
-        "Claude 配置目录在 WSL 里，暂不支持添加和切换 Claude 账号。",
-      ),
-    ).toBeInTheDocument();
-    const add = screen.getByRole("button", { name: "添加账号" });
-    expect(add).toHaveAttribute("aria-disabled", "true");
-    await userEvent.click(add);
-    const reauth = screen.getByRole("button", { name: "重新登录" });
-    expect(reauth).toHaveAttribute("aria-disabled", "true");
-    await userEvent.click(reauth);
-    expect(auth.addAccount).not.toHaveBeenCalled();
-  });
-  it("says WSL isn't supported on the card form", async () => {
-    mocks.getLoginSwitch.mockResolvedValue(loginSwitch({ blocked: "wsl" }));
-    mocks.useManagedAuth.mockReturnValue(baseAuth());
-    renderSelect();
-    expect(
-      await screen.findByText(/Claude 配置目录在 WSL 里，暂不支持 Claude 账号/),
-    ).toBeInTheDocument();
-  });
   it("words the card subtitle like the Codex card", async () => {
     const day = 24 * 60 * 60 * 1000;
     mocks.getStatus.mockResolvedValue({

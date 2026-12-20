@@ -165,14 +165,21 @@ function extractAgyModel(provider: Provider): string | null {
     ? envModel.trim()
     : null;
 }
-const extractApiUrl = (provider: Provider, fallbackText: string) => {
+const extractApiUrl = (
+  provider: Provider,
+  fallbackText: string,
+  appId: AppId,
+) => {
   if (provider.notes?.trim()) {
     return provider.notes.trim();
   }
   if (provider.websiteUrl) {
     return provider.websiteUrl;
   }
-  return extractProviderBaseUrl(provider.settingsConfig) ?? fallbackText;
+  return (
+    extractProviderBaseUrl(provider.settingsConfig, appId, provider.id) ??
+    fallbackText
+  );
 };
 export function ProviderCard({
   health,
@@ -228,7 +235,7 @@ export function ProviderCard({
     defaultValue: "未配置接口地址",
   });
   const displayUrl = useMemo(() => {
-    return extractApiUrl(provider, fallbackUrlText);
+    return extractApiUrl(provider, fallbackUrlText, appId);
   }, [provider, fallbackUrlText]);
   const agyModel = useMemo(
     () => (appId === "agy" ? extractAgyModel(provider) : null),

@@ -316,8 +316,8 @@ fn state_lock() -> &'static Mutex<()> {
     &LOCK
 }
 
-/// 读状态文件。不存在时是空状态；内容坏了就挪到一旁（`live-state.json.corrupt-<时间>`）
-/// 从空状态开始：这是 CC Switch 自己的文件，里面只有未完成操作的意图。
+/// 读状态文件。不存在时是空状态。内容损坏时保留原文件并复制一份带时间戳的副本，
+/// 然后返回错误，禁止调用方把它当作空状态继续写入。
 pub fn load(store: &DeviceStore) -> Result<LiveState, AppError> {
     let path = store.state_path();
     let bytes = match fs::read(&path) {
@@ -330,12 +330,12 @@ pub fn load(store: &DeviceStore) -> Result<LiveState, AppError> {
         Err(err) => {
             let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
             let aside = path.with_file_name(format!("live-state.json.corrupt-{stamp}"));
-            log::warn!(
-                "live-state.json 无法解析（{err}），已移到 {} 并从空状态开始",
+            log::error!(
+                "live-state.json 无法解析（{err}），原文件保留，副本写入 {}；已停止使用该状态文件",
                 aside.display()
             );
-            fs::rename(&path, &aside).map_err(|source| AppError::io(&path, source))?;
-            Ok(LiveState::default())
+            fs::copy(&path, &aside).map_err(|source| AppError::io(&path, source))?;
+            Err(AppError::json(&path, err))
         }
     }
 }
@@ -509,12 +509,16 @@ mod tests {
     }
 
     #[test]
-    fn a_corrupt_state_file_is_moved_aside() {
+    fn a_corrupt_state_file_is_preserved_and_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let store = DeviceStore::at(dir.path());
         fs::write(store.state_path(), "{ not json").unwrap();
 
-        assert_eq!(load(&store).unwrap(), LiveState::default());
+        assert!(load(&store).is_err());
+        assert_eq!(
+            fs::read_to_string(store.state_path()).unwrap(),
+            "{ not json"
+        );
         let names: Vec<String> = fs::read_dir(dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -524,6 +528,19 @@ mod tests {
                 .iter()
                 .any(|name| name.starts_with("live-state.json.corrupt-")),
             "{names:?}"
+        );
+    }
+
+    #[test]
+    fn update_does_not_replace_a_corrupt_state_with_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DeviceStore::at(dir.path());
+        fs::write(store.state_path(), "{ not json").unwrap();
+
+        assert!(set_pending(&store, "claude", Some(sample_pending())).is_err());
+        assert_eq!(
+            fs::read_to_string(store.state_path()).unwrap(),
+            "{ not json"
         );
     }
 

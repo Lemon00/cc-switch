@@ -4,7 +4,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config::{atomic_write_private, get_claude_mcp_path, is_wsl_path};
+use crate::config::{atomic_write_private, get_claude_mcp_path};
 use crate::error::AppError;
 use crate::mcp::validation::validate_server_spec;
 
@@ -308,12 +308,7 @@ pub fn set_mcp_servers_map(
         serde_json::json!({})
     };
 
-    // 构建 mcpServers 对象：移除 UI 辅助字段（enabled/source），仅保留实际 MCP 规范
-    // 检测目标路径是否为 WSL，若是则跳过 cmd /c 包装
-    let is_wsl_target = is_wsl_path(&path);
-    if is_wsl_target {
-        log::info!("检测到 WSL 路径，跳过 cmd /c 包装: {}", path.display());
-    }
+    // 构建 mcpServers 对象：移除 UI 辅助字段（enabled/source），仅保留实际 MCP 规范。
     let mut out: Map<String, Value> = Map::new();
     for (id, spec) in servers.iter() {
         let mut obj = if let Some(map) = spec.as_object() {
@@ -340,10 +335,8 @@ pub fn set_mcp_servers_map(
         obj.remove("homepage");
         obj.remove("docs");
 
-        // Windows 平台自动包装 npx/npm 等命令为 cmd /c 格式（WSL 路径除外）
-        if !is_wsl_target {
-            wrap_command_for_windows(&mut obj);
-        }
+        // Windows wraps npx/npm so their command shims can be launched directly.
+        wrap_command_for_windows(&mut obj);
 
         out.insert(id.clone(), Value::Object(obj));
     }
@@ -500,70 +493,6 @@ mod tests {
         {
             assert_eq!(obj["command"], "cmd");
             assert_eq!(obj["args"], json!(["/c", "NPX", "-y", "foo"]));
-        }
-    }
-
-    /// 测试 WSL 路径检测功能
-    #[test]
-    fn test_is_wsl_path_wsl_dollar() {
-        // wsl$ 格式 - 各种发行版
-        #[cfg(windows)]
-        {
-            assert!(is_wsl_path(Path::new(r"\\wsl$\Ubuntu\home\user\.claude")));
-            assert!(is_wsl_path(Path::new(r"\\wsl$\Debian\home\user\.claude")));
-            assert!(is_wsl_path(Path::new(
-                r"\\wsl$\openSUSE-Leap-15.2\home\user"
-            )));
-            assert!(is_wsl_path(Path::new(r"\\wsl$\kali-linux\home\user")));
-            assert!(is_wsl_path(Path::new(r"\\wsl$\Arch\home\user")));
-            assert!(is_wsl_path(Path::new(r"\\wsl$\Alpine\home\user")));
-            assert!(is_wsl_path(Path::new(r"\\wsl$\Fedora\home\user")));
-        }
-
-        #[cfg(not(windows))]
-        {
-            // 非 Windows 平台始终返回 false
-            assert!(!is_wsl_path(Path::new(r"\\wsl$\Ubuntu\home\user\.claude")));
-        }
-    }
-
-    #[test]
-    fn test_is_wsl_path_wsl_localhost() {
-        // wsl.localhost 格式
-        #[cfg(windows)]
-        {
-            assert!(is_wsl_path(Path::new(
-                r"\\wsl.localhost\Ubuntu\home\user\.claude"
-            )));
-            assert!(is_wsl_path(Path::new(r"\\wsl.localhost\Debian\home\user")));
-            assert!(is_wsl_path(Path::new(
-                r"\\wsl.localhost\openSUSE-Leap-15.2\home\user"
-            )));
-        }
-    }
-
-    #[test]
-    fn test_is_wsl_path_case_insensitive() {
-        // 大小写不敏感
-        #[cfg(windows)]
-        {
-            assert!(is_wsl_path(Path::new(r"\\WSL$\Ubuntu\home\user")));
-            assert!(is_wsl_path(Path::new(r"\\Wsl$\Ubuntu\home\user")));
-            assert!(is_wsl_path(Path::new(r"\\WSL.LOCALHOST\Ubuntu\home\user")));
-            assert!(is_wsl_path(Path::new(r"\\Wsl.Localhost\Ubuntu\home\user")));
-        }
-    }
-
-    #[test]
-    fn test_is_wsl_path_non_wsl() {
-        // 非 WSL 路径
-        assert!(!is_wsl_path(Path::new(r"C:\Users\user\.claude")));
-        assert!(!is_wsl_path(Path::new(r"D:\Workspace\project")));
-        #[cfg(windows)]
-        {
-            assert!(!is_wsl_path(Path::new(r"\\server\share\path")));
-            assert!(!is_wsl_path(Path::new(r"\\localhost\c$\Users")));
-            assert!(!is_wsl_path(Path::new(r"\\192.168.1.1\share")));
         }
     }
 }

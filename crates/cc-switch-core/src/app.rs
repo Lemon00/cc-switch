@@ -56,6 +56,7 @@ impl AppType {
                 ..native
             },
             Self::OpenCode => AppCapabilities {
+                local_proxy: true,
                 additive: true,
                 ..native
             },

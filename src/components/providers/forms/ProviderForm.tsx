@@ -112,6 +112,7 @@ import {
   AGY_DEFAULT_CONFIG,
   hasNativeOpencodeDefinition,
   isNativeOpencodeConfig,
+  getOpencodeProviderDeclaration,
   OPENCODE_DEFAULT_CONFIG,
 } from "./helpers/opencodeFormUtils";
 import {
@@ -981,19 +982,9 @@ function ProviderFormFull({
     onSettingsConfigChange: handleSettingsConfigChange,
     getSettingsConfig,
   });
-  const isNativeOpencode =
-    appId === "opencode" &&
-    !isAnyOmoCategory &&
-    isNativeOpencodeConfig(
-      form.watch("settingsConfig"),
-      initialData?.meta?.opencodeConfigFormat,
-    );
-  const isExistingNativeOpencodeKey =
-    isNativeOpencode && providerId === opencodeForm.opencodeProviderKey;
-  // Keep existing IDs, including legacy V1 deep-link IDs, without renaming live references.
+  // Preserve an existing provider ID so live references remain valid.
   const isOpencodeProviderKeyInvalid =
     opencodeForm.opencodeProviderKey.trim() !== "" &&
-    !isExistingNativeOpencodeKey &&
     !(isEditMode && providerId === opencodeForm.opencodeProviderKey) &&
     !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(opencodeForm.opencodeProviderKey);
   const keepsOpencodeProviderId =
@@ -1004,13 +995,21 @@ function ProviderFormFull({
     keepsOpencodeProviderId &&
     isOpencodeLiveProviderIdsSuccess &&
     opencodeLiveProviderIds.includes(opencodeForm.opencodeProviderKey);
-  // Unlike V1, no older version copied native rows without their definition
-  // (copies now require one), so a stored native row keeping its ID may stay
-  // package-less after removal from the live config.
   const canInheritOpencodeDefinition =
     canKeepExistingOpencodeOverride ||
-    (keepsOpencodeProviderId &&
-      initialData?.meta?.opencodeConfigFormat === "v2");
+    (isEditMode &&
+      providerId === opencodeForm.opencodeProviderKey &&
+      getOpencodeProviderDeclaration(
+        form.getValues("settingsConfig"),
+        providerId,
+      ) !== undefined);
+  const isNativeOpencode =
+    appId === "opencode" &&
+    isNativeOpencodeConfig(
+      form.watch("settingsConfig"),
+      opencodeForm.opencodeProviderKey,
+      initialData?.meta?.opencodeConfigFormat,
+    );
   const initialOmoSettings =
     appId === "opencode" &&
     (initialData?.category === "omo" || initialData?.category === "omo-slim")
@@ -1163,24 +1162,25 @@ function ProviderFormFull({
         toast.error(t("opencode.providerKeyDuplicate"));
         return;
       }
+      if (
+        !getOpencodeProviderDeclaration(
+          JSON.parse(values.settingsConfig),
+          opencodeForm.opencodeProviderKey,
+        )
+      ) {
+        toast.error(t("opencode.v2Required"));
+        return;
+      }
       // Only an existing override keeping its ID may inherit defaults.
-      // Native V2 declarations name their package in `package`, not `npm`.
+      // A custom provider needs a package and at least one declared model.
       if (!canInheritOpencodeDefinition) {
-        const hasDefinition = isNativeOpencode
-          ? hasNativeOpencodeDefinition(
-              form.getValues("settingsConfig"),
-              opencodeForm.opencodeProviderKey,
-            )
-          : !!opencodeForm.opencodeNpm.trim() &&
-            Object.keys(opencodeForm.opencodeModels).length > 0;
-        if (!hasDefinition) {
-          toast.error(
-            t(
-              isNativeOpencode
-                ? "opencode.nativeCustomProviderRequired"
-                : "opencode.customProviderRequired",
-            ),
-          );
+        if (
+          !hasNativeOpencodeDefinition(
+            form.getValues("settingsConfig"),
+            opencodeForm.opencodeProviderKey,
+          )
+        ) {
+          toast.error(t("opencode.customProviderRequired"));
           return;
         }
       }
@@ -1565,7 +1565,7 @@ function ProviderFormFull({
         : undefined;
     const nextMeta: ProviderMeta = {
       ...(baseMeta ?? {}),
-      opencodeConfigFormat: isNativeOpencode ? "v2" : undefined,
+
       // Claude Code、Codex、Agy CLI 的通用配置片段已冻结：沿用行里原有的标记，新增时
       // 由后端写 true（兼容旧版）。
       commonConfigEnabled:
@@ -2190,13 +2190,13 @@ function ProviderFormFull({
               />
             )}
 
-          {appId === "opencode" && !isAnyOmoCategory && !isNativeOpencode && (
+          {appId === "opencode" && !isAnyOmoCategory && isNativeOpencode && (
             <OpenCodeFormFields
               key={selectedPresetId}
               onModelIdPendingChange={setModelIdPending}
               allowBuiltinDefaults={canKeepExistingOpencodeOverride}
-              npm={opencodeForm.opencodeNpm}
-              onNpmChange={opencodeForm.handleOpencodeNpmChange}
+              packageName={opencodeForm.opencodePackage}
+              onPackageChange={opencodeForm.handleOpencodePackageChange}
               apiKey={opencodeForm.opencodeApiKey}
               onApiKeyChange={opencodeForm.handleOpencodeApiKeyChange}
               category={category}
@@ -2304,26 +2304,27 @@ function ProviderFormFull({
                 <Label htmlFor="settingsConfig">
                   {t("provider.configJson")}
                 </Label>
-                {isNativeOpencode && (
+                {isNativeOpencode ? (
                   <p className="text-sm text-fg-2">
                     {t("opencode.nativeConfigHint")}
+                  </p>
+                ) : initialData?.meta?.opencodeConfigFormat === "v1" ? (
+                  <p className="text-sm text-fg-2">
+                    {t("opencode.legacyConfigHint")}
+                  </p>
+                ) : (
+                  <p className="text-sm text-destructive">
+                    {t("opencode.v2RecordRequired")}
                   </p>
                 )}
                 <JsonEditor
                   value={form.getValues("settingsConfig")}
                   onChange={handleSettingsConfigChange}
-                  placeholder={
-                    isNativeOpencode
-                      ? "{}"
-                      : `{
-  "npm": "@ai-sdk/openai-compatible",
-  "options": {
-    "baseURL": "https://your-api-endpoint.com",
-    "apiKey": "your-api-key-here"
-  },
+                  placeholder={`{
+  "package": "@ai-sdk/openai-compatible",
+  "settings": { "baseURL": "https://your-api-endpoint.com", "apiKey": "your-api-key-here" },
   "models": {}
-}`
-                  }
+}`}
                   rows={3}
                   showValidation={true}
                   language="json"

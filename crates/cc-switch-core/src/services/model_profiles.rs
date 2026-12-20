@@ -66,7 +66,7 @@ fn protocol(app: &AppType, provider: &Provider) -> String {
             .as_str()
             .unwrap_or("unknown")
             .into(),
-        AppType::OpenCode => provider.settings_config["npm"]
+        AppType::OpenCode => provider.settings_config["package"]
             .as_str()
             .unwrap_or("client_native")
             .into(),
@@ -673,7 +673,7 @@ mod tests {
             Provider::with_id(
                 id.into(),
                 id.into(),
-                json!({"npm":"@ai-sdk/openai-compatible","options":{"baseURL":"https://example.test/v1","apiKey":"private-key"},"models":{"same-model":{"limit":context.map(|context| json!({"context":context})).unwrap_or(json!({}))}}}),
+                json!({"package":"aisdk:@ai-sdk/openai-compatible","settings":{"baseURL":"https://example.test/v1","apiKey":"private-key"},"models":{"same-model":{"limit":context.map(|context| json!({"context":context})).unwrap_or(json!({}))}}}),
                 None,
             )
         };
@@ -741,7 +741,7 @@ mod tests {
     #[tokio::test]
     async fn text_probe_is_pinned_and_saved_evidence_expires_after_account_edits() {
         use axum::{routing::post, Json, Router};
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));

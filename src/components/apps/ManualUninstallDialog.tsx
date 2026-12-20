@@ -48,7 +48,6 @@ export function ManualUninstallDialog({
   const [environmentChoice, setEnvironmentChoice] = useState<
     UninstallEnvironment | "auto"
   >("auto");
-  // Reuse the app page's per-tool detection, including the configured WSL distro.
   // Until a result is available, the host platform supplies the native fallback.
   const hostEnvironment: UninstallEnvironment | undefined = isWindows()
     ? "windows"
@@ -62,14 +61,9 @@ export function ManualUninstallDialog({
   ): UninstallEnvironment | undefined => {
     if (environmentChoice !== "auto") return environmentChoice;
     const detected = toolVersionByName.get(tool)?.env_type;
-    if (detected === "wsl") return "linux";
     return detected && detected !== "unknown" ? detected : hostEnvironment;
   };
   const environmentLabelForTool = (tool: ToolName) => {
-    const info = toolVersionByName.get(tool);
-    if (environmentChoice === "auto" && info?.env_type === "wsl") {
-      return info.wsl_distro ? `WSL · ${info.wsl_distro}` : "WSL";
-    }
     const environment = environmentForTool(tool);
     return environment
       ? { windows: "Windows", macos: "macOS", linux: "Linux" }[environment]
@@ -81,7 +75,7 @@ export function ManualUninstallDialog({
   const methods = (Object.keys(UNINSTALL_METHODS) as UninstallMethod[]).filter(
     (value) => uninstallCommandsFor(value, environmentForTool).length > 0,
   );
-  // A refreshed detection can remove the selected method (e.g. WSL -> Windows).
+  // A refreshed detection can remove the selected method.
   const selectedMethod = methods.includes(method) ? method : "npm";
   const copyCommand = async (command: string) => {
     try {
@@ -129,7 +123,7 @@ export function ManualUninstallDialog({
               <SelectContent>
                 <SelectItem value="windows">Windows</SelectItem>
                 <SelectItem value="macos">macOS</SelectItem>
-                <SelectItem value="linux">Linux / WSL</SelectItem>
+                <SelectItem value="linux">Linux</SelectItem>
               </SelectContent>
             </Select>
           </div>

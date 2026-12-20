@@ -51,6 +51,14 @@ describe("preset model metadata sources", () => {
       inputModalities: ["text", "image"],
     });
   });
+  it("uses V2 capabilities when filling model metadata", () => {
+    const source = opencodePresetModelSources().find(
+      ({ baseUrl }) => baseUrl === "https://api.deepseek.com/v1",
+    );
+    expect(source?.models.get("deepseek-flash")).toMatchObject({
+      inputModalities: ["text", "image"],
+    });
+  });
   it("caps GPT windows at the subscription window except on API-billed platforms", () => {
     // 这几家按 API 计费，GPT 窗口就是 OpenAI API 的 1.05M；其余（中转多走订阅）一律封顶。
     const apiBilledHosts = new Set(["openrouter.ai", "api.cloudflare.com"]);

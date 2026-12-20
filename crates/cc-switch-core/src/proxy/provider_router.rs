@@ -63,9 +63,9 @@ impl ProviderRouter {
         }
     }
 
-    /// Magpie Rotate: each request starts one place further along its pool,
-    /// then tries the remaining accounts in circular order. Open circuits do
-    /// not take turns; the forwarder acquires any half-open permit at send time.
+    /// Successful requests keep the current pool account. Retryable upstream
+    /// failures advance the next request, while the current request still tries
+    /// the remaining accounts in circular order. Open circuits are skipped.
     pub async fn select_model_pool(
         &self,
         app: &AppType,
@@ -1172,7 +1172,7 @@ mod tests {
         );
     }
     #[tokio::test]
-    async fn model_pools_rotate_independently_and_skip_open_circuits() {
+    async fn model_pools_stay_on_the_current_account_until_failure_and_skip_open_circuits() {
         let db = Arc::new(Database::memory().unwrap());
         let mut config = db.get_proxy_config_for_app(&AppType::Claude).await.unwrap();
         config.circuit_failure_threshold = 1;
@@ -1186,19 +1186,14 @@ mod tests {
             db.save_provider(&AppType::Claude, p).unwrap();
         }
         let router = ProviderRouter::new(db);
-        for expected in [
-            ["a", "b", "c"],
-            ["b", "c", "a"],
-            ["c", "a", "b"],
-            ["a", "b", "c"],
-        ] {
+        for _ in 0..4 {
             let picked = router
                 .select_model_pool(&AppType::Claude, "group/shared", pool.clone())
                 .await
                 .unwrap();
             assert_eq!(
                 picked.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
-                expected
+                ["a", "b", "c"]
             );
         }
         assert_eq!(
@@ -1209,6 +1204,11 @@ mod tests {
                 .id,
             "a"
         );
+        let selection = router
+            .select_model_pool_explained(&AppType::Claude, "group/shared", pool.clone(), None)
+            .await
+            .unwrap();
+        selection.progress.unwrap().retryable_failure("a");
         router
             .record_result(
                 "b",
@@ -1254,7 +1254,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_model_requests_share_one_round() {
+    async fn concurrent_successful_model_requests_keep_the_same_account() {
         let db = Arc::new(Database::memory().unwrap());
         let router = Arc::new(ProviderRouter::new(db));
         let mut tasks = Vec::new();
@@ -1277,9 +1277,7 @@ mod tests {
         for task in tasks {
             *counts.entry(task.await.unwrap()).or_insert(0) += 1;
         }
-        for id in ["a", "b", "c"] {
-            assert_eq!(counts[id], 20);
-        }
+        assert_eq!(counts["a"], 60);
     }
 
     #[tokio::test]

@@ -21,6 +21,7 @@ import { useDarkMode } from "@/hooks/useDarkMode";
 import { settingsApi, usageApi, type AppId } from "@/lib/api";
 
 import { resolveManagedAccountId } from "@/lib/authBinding";
+import { getOpencodeProviderOptions } from "@/lib/providerConfig";
 import { useSettingsQuery } from "@/lib/query";
 import { usageKeys } from "@/lib/query/usage";
 import { toast } from "@/lib/toast";
@@ -267,10 +268,19 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
             baseUrl: env.GOOGLE_GEMINI_BASE_URL,
           };
         } else if (appId === "opencode" || appId === "dsh") {
-          const options = (config as any).options || {};
+          const options =
+            (appId === "opencode"
+              ? getOpencodeProviderOptions(
+                  config,
+                  provider.id,
+                  provider.meta?.opencodeConfigFormat,
+                )
+              : config.options) || {};
           return {
-            apiKey: options.apiKey,
-            baseUrl: options.baseURL,
+            apiKey:
+              typeof options.apiKey === "string" ? options.apiKey : undefined,
+            baseUrl:
+              typeof options.baseURL === "string" ? options.baseURL : undefined,
           };
         }
         return { apiKey: undefined, baseUrl: undefined };

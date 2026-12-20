@@ -72,7 +72,7 @@ pub fn terminal_launch(
             ),
         ));
     }
-    let proxy = current::is_proxy(&AppType::Codex);
+    let proxy = current::is_proxy(&AppType::Codex)?;
     let purpose = if proxy {
         Purpose::InUse
     } else {

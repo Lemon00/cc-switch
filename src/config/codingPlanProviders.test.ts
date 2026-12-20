@@ -95,13 +95,18 @@ describe("extractBaseUrlForUsageDetection", () => {
       }),
     ).toBe("https://opencode.ai/zen/go/v1");
   });
-  it.each(["opencode", "dsh"])("reads options.baseURL for %s", (app) => {
-    expect(
-      extractBaseUrlForUsageDetection(app, {
-        options: { baseURL: "https://opencode.ai/zen/go/v1" },
-      }),
-    ).toBe("https://opencode.ai/zen/go/v1");
-  });
+  it.each(["opencode", "dsh"])(
+    "reads each application credential field for %s",
+    (app) => {
+      expect(
+        extractBaseUrlForUsageDetection(app, {
+          [app === "opencode" ? "settings" : "options"]: {
+            baseURL: "https://opencode.ai/zen/go/v1",
+          },
+        }),
+      ).toBe("https://opencode.ai/zen/go/v1");
+    },
+  );
   it("reads Antigravity's Google base URL field", () => {
     const relay = "https://relay.example.com/v1";
     expect(
@@ -109,6 +114,47 @@ describe("extractBaseUrlForUsageDetection", () => {
         env: { GOOGLE_GEMINI_BASE_URL: relay },
       }),
     ).toBe(relay);
+  });
+  it("reads full OpenCode provider configs when detecting a coding plan", () => {
+    expect(
+      extractBaseUrlForUsageDetection(
+        "opencode",
+        {
+          providers: {
+            custom: {
+              package: "aisdk:@ai-sdk/openai-compatible",
+              settings: {
+                baseURL: "https://ark.cn-beijing.volces.com/api/plan/v3",
+              },
+              models: { model: { name: "Model" } },
+            },
+          },
+        },
+        "custom",
+      ),
+    ).toBe("https://ark.cn-beijing.volces.com/api/plan/v3");
+    const provider: {
+      id: string;
+      meta: Record<string, any>;
+      settingsConfig: Record<string, any>;
+    } = {
+      id: "custom",
+      meta: {},
+      settingsConfig: {
+        providers: {
+          custom: {
+            package: "aisdk:@ai-sdk/openai-compatible",
+            settings: {
+              baseURL: "https://ark.cn-beijing.volces.com/api/plan/v3",
+            },
+            models: { model: { name: "Model" } },
+          },
+        },
+      },
+    };
+    expect(
+      injectCodingPlanUsageScript("opencode", provider).meta?.usage_script,
+    ).toBeDefined();
   });
   it("returns null for unknown apps", () => {
     expect(
@@ -189,7 +235,7 @@ describe("injectCodingPlanUsageScript", () => {
     expectInjected(
       inject("opencode", {
         settingsConfig: {
-          options: { baseURL: "https://opencode.ai/zen/go/v1" },
+          settings: { baseURL: "https://opencode.ai/zen/go/v1" },
         },
       }),
     );
@@ -213,7 +259,7 @@ describe("injectCodingPlanUsageScript", () => {
     expect(
       inject("opencode", {
         settingsConfig: {
-          options: { baseURL: "https://open.bigmodel.cn/api/anthropic" },
+          settings: { baseURL: "https://open.bigmodel.cn/api/anthropic" },
         },
       }).meta?.usage_script,
     ).toMatchObject({ enabled: true, codingPlanProvider: "zhipu" });
@@ -226,7 +272,9 @@ describe("injectCodingPlanUsageScript", () => {
     ).toMatchObject({ enabled: true, codingPlanProvider: "zhipu" });
   });
   it("keeps ZenMux claude-only", () => {
-    const settingsConfig = { options: { baseURL: "https://zenmux.ai/api/v1" } };
+    const settingsConfig = {
+      settings: { baseURL: "https://zenmux.ai/api/v1" },
+    };
     expect(
       inject("opencode", { settingsConfig }).meta?.usage_script,
     ).toBeUndefined();
@@ -235,7 +283,9 @@ describe("injectCodingPlanUsageScript", () => {
     expect(
       inject("opencode", {
         settingsConfig: {
-          options: { baseURL: "https://ark.cn-beijing.volces.com/api/plan/v3" },
+          settings: {
+            baseURL: "https://ark.cn-beijing.volces.com/api/plan/v3",
+          },
         },
       }).meta?.usage_script,
     ).toMatchObject({

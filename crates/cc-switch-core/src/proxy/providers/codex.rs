@@ -937,10 +937,21 @@ impl CodexAdapter {
         Self
     }
 
+    fn provider_settings<'a>(&self, provider: &'a Provider) -> &'a JsonValue {
+        crate::opencode_config::provider_fragment(
+            &provider.id,
+            &provider.settings_config,
+            provider.opencode_config_format(),
+        )
+        .map(|(settings, _)| settings)
+        .unwrap_or(&provider.settings_config)
+    }
+
     /// 从 Provider 配置中提取 API Key
     fn extract_key(&self, provider: &Provider) -> Option<String> {
+        let settings = self.provider_settings(provider);
         // 1. 尝试从 env 中获取
-        if let Some(env) = provider.settings_config.get("env") {
+        if let Some(env) = settings.get("env") {
             if let Some(key) = env
                 .get("OPENAI_API_KEY")
                 .and_then(|v| v.as_str())
@@ -952,17 +963,16 @@ impl CodexAdapter {
         }
 
         // 2. 尝试从 auth 中获取 (Codex CLI 格式)
-        if let Some(auth) = provider.settings_config.get("auth") {
+        if let Some(auth) = settings.get("auth") {
             if let Some(key) = crate::codex_config::extract_codex_auth_api_key(auth) {
                 return Some(key.to_string());
             }
         }
 
         // 3. 尝试直接获取
-        if let Some(key) = provider
-            .settings_config
+        if let Some(key) = settings
             .get("apiKey")
-            .or_else(|| provider.settings_config.get("api_key"))
+            .or_else(|| settings.get("api_key"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|key| !key.is_empty())
@@ -970,8 +980,19 @@ impl CodexAdapter {
             return Some(key.to_string());
         }
 
+        // OpenCode V2 stores provider credentials in `settings`.
+        if let Some(key) = settings
+            .pointer("/settings/apiKey")
+            .or_else(|| settings.pointer("/options/apiKey"))
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        {
+            return Some(key.to_string());
+        }
+
         // 4. 尝试从 config 对象中获取
-        if let Some(config) = provider.settings_config.get("config") {
+        if let Some(config) = settings.get("config") {
             if let Some(key) = config
                 .get("api_key")
                 .or_else(|| config.get("apiKey"))
@@ -1011,31 +1032,34 @@ impl ProviderAdapter for CodexAdapter {
             return Ok(super::CHATGPT_CODEX_BASE_URL.to_string());
         }
 
+        let settings = self.provider_settings(provider);
+
         {}
 
         // API origin associated with the managed token.
         {}
 
         // 1. 尝试直接获取 base_url 字段
-        if let Some(url) = provider
-            .settings_config
-            .get("base_url")
-            .and_then(|v| v.as_str())
-        {
+        if let Some(url) = settings.get("base_url").and_then(|v| v.as_str()) {
             return Ok(url.trim_end_matches('/').to_string());
         }
 
         // 2. 尝试 baseURL
-        if let Some(url) = provider
-            .settings_config
-            .get("baseURL")
-            .and_then(|v| v.as_str())
+        if let Some(url) = settings.get("baseURL").and_then(|v| v.as_str()) {
+            return Ok(url.trim_end_matches('/').to_string());
+        }
+
+        // OpenCode V2 keeps the upstream endpoint under `settings.baseURL`.
+        if let Some(url) = settings
+            .pointer("/settings/baseURL")
+            .or_else(|| settings.pointer("/options/baseURL"))
+            .and_then(|value| value.as_str())
         {
             return Ok(url.trim_end_matches('/').to_string());
         }
 
         // 3. 尝试从 config 对象中获取
-        if let Some(config) = provider.settings_config.get("config") {
+        if let Some(config) = settings.get("config") {
             if let Some(url) = config.get("base_url").and_then(|v| v.as_str()) {
                 return Ok(url.trim_end_matches('/').to_string());
             }
@@ -1396,6 +1420,48 @@ wire_api = "responses"
 
         let url = adapter.extract_base_url(&provider).unwrap();
         assert_eq!(url, "https://api.openai.com/v1");
+    }
+
+    #[test]
+    fn opencode_v2_endpoint_and_key_are_read_from_settings() {
+        let adapter = CodexAdapter::new();
+        let provider = create_provider(json!({
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {
+                "baseURL": "https://relay.example/v1",
+                "apiKey": "sk-opencode-v2"
+            },
+            "models": {"alias": {"modelID": "upstream-model"}}
+        }));
+        assert_eq!(
+            adapter.extract_base_url(&provider).unwrap(),
+            "https://relay.example/v1"
+        );
+        let auth = adapter.extract_auth(&provider).unwrap();
+        assert_eq!(auth.api_key, "sk-opencode-v2");
+        assert_eq!(auth.strategy, AuthStrategy::Bearer);
+
+        let full_config = create_provider(json!({
+            "$schema": "https://opencode.ai/config.json",
+            "providers": {
+                "test": {
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "settings": {
+                        "baseURL": "https://full.example/v1",
+                        "apiKey": "sk-full-config"
+                    },
+                    "models": {"alias": {"modelID": "upstream-model"}}
+                }
+            }
+        }));
+        assert_eq!(
+            adapter.extract_base_url(&full_config).unwrap(),
+            "https://full.example/v1"
+        );
+        assert_eq!(
+            adapter.extract_auth(&full_config).unwrap().api_key,
+            "sk-full-config"
+        );
     }
 
     #[test]

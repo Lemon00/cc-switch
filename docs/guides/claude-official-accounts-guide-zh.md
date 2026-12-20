@@ -11,7 +11,7 @@
 
 每张绑了账号的卡片还会显示这个号的套餐和剩余额度。
 
-> ⚠️ **只支持 Claude Code CLI 和 IDE 插件（VS Code、JetBrains 等），不支持 Claude Desktop，不支持 WSL 环境（后续会做）。** Claude Desktop 的聊天和 Code 标签页用的是它自己的登录，不读 Claude Code 的凭据。在 CC Switch 里切卡、打开终端，都不会改变 Claude Desktop 登录的账号。后续如果 Anthropic 放松相关限制，CC Switch 会跟进。
+> ⚠️ **只支持 Claude Code CLI 和 IDE 插件（VS Code、JetBrains 等），不支持 Claude Desktop。** Claude Desktop 的聊天和 Code 标签页用的是它自己的登录，不读 Claude Code 的凭据。在 CC Switch 里切卡、打开终端，都不会改变 Claude Desktop 登录的账号。
 
 ## 大家最关心的合规问题
 
@@ -76,7 +76,7 @@ Claude Code 里现在登着的号不用专门添加，第一次切换时会自�
 注意：
 
 - 正在运行的会话也会跟着换号，所以切号后正在使用的 Remote Control 会断开，下一条消息要重建提示缓存（会慢一点、多用一点额度）。
-- 仅直连模式；在设置里覆盖了 Claude 配置目录时，切卡不会换号，请用「打开终端」。WSL 环境下两种用法都不支持。
+- 仅直连模式；在设置里覆盖了 Claude 配置目录时，切卡不会换号，请用「打开终端」。
 
 ### 4. 几个号同时用：「打开终端」
 

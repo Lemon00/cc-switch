@@ -72,7 +72,7 @@ impl ProviderDraft {
             }
             AppType::Claude => json!({"env": {}}),
             AppType::OpenCode => {
-                json!({"package": "@ai-sdk/openai-compatible", "settings": {}, "models": {}})
+                json!({"package": "aisdk:@ai-sdk/openai-compatible", "settings": {}, "models": {}})
             }
             AppType::Dsh => json!({"api": "openai-responses", "options": {}, "models": {}}),
             AppType::Agy => json!({"env": {}, "config": {}}),
@@ -165,14 +165,7 @@ impl ProviderDraft {
             AppType::OpenCode | AppType::Dsh => {
                 let mut path = Vec::new();
                 let native = if self.app == AppType::OpenCode {
-                    let (_, format) = cc_switch_core::opencode_config::provider_fragment(
-                        &self.original.id,
-                        settings,
-                        self.provider.opencode_config_format(),
-                    )
-                    .unwrap_or((settings, cc_switch_core::provider::OpenCodeConfigFormat::V1));
-                    let native = format == cc_switch_core::provider::OpenCodeConfigFormat::V2;
-                    let root = if native { "providers" } else { "provider" };
+                    let root = "providers";
                     if settings
                         .get(root)
                         .and_then(|value| value.get(&self.original.id))
@@ -180,7 +173,7 @@ impl ProviderDraft {
                     {
                         path.extend([root, self.original.id.as_str()]);
                     }
-                    native
+                    true
                 } else {
                     false
                 };
@@ -554,15 +547,17 @@ fn validate_settings(app: &AppType, settings: &Value) -> Result<(), String> {
         }
         config_doc(settings)?;
     } else if app.is_additive_mode() {
-        for key in ["options", "settings", "models"] {
+        let fields: &[&str] = if *app == AppType::OpenCode {
+            &["settings", "models"]
+        } else {
+            &["options", "models"]
+        };
+        for key in fields {
             if settings.get(key).is_some_and(|value| !value.is_object()) {
                 return Err(format!("{key} 必须是 JSON 对象"));
             }
         }
-        if *app == AppType::OpenCode
-            && cc_switch_core::opencode_config::provider_format(settings, None)
-                == cc_switch_core::provider::OpenCodeConfigFormat::V2
-        {
+        if *app == AppType::OpenCode {
             cc_switch_core::opencode_config::validate_native_provider("草稿", settings)
                 .map_err(|error| error.to_string())?;
         }

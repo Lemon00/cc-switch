@@ -17,10 +17,6 @@ pub(super) async fn update_node_gap(
 ) -> Option<NodeRequirementGap> {
     let package = npm_package_for_version(tool, Some(target))?.name;
 
-    #[cfg(target_os = "windows")]
-    if wsl_distro_for_tool(tool).is_some() {
-        return None;
-    }
     let owned = tool.to_string();
     let current = tokio::task::spawn_blocking(move || update_node_version(&owned))
         .await
@@ -35,7 +31,7 @@ pub(super) async fn update_node_gap(
 /// 执行升级前的检查：目标是 `latest`（`npm i -g <pkg>@latest` 与各家 self-update 的稳定通道）。
 pub(super) async fn ensure_update_node(tool: &str) -> Result<(), String> {
     // Only OpenCode uses its installed major version to choose between npm packages.
-    // Do not launch a CLI (or a WSL login shell) for a fixed package or a non-npm tool.
+    // Do not launch a CLI for a fixed package or a non-npm tool.
     let local = if tool == "opencode" {
         tokio::task::spawn_blocking(|| local_tool_version("opencode"))
             .await

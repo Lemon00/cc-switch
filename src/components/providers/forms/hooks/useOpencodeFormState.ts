@@ -1,8 +1,9 @@
+import { getOpencodeProviderDeclaration } from "@/lib/providerConfig";
 import type { OpenCodeModel, OpenCodeProviderConfig } from "@/types";
 import { useCallback, useState } from "react";
 import {
   OPENCODE_DEFAULT_CONFIG,
-  OPENCODE_DEFAULT_NPM,
+  OPENCODE_DEFAULT_PACKAGE,
   OPENCODE_HEADER_DRAFT_PREFIX,
   mergeOpencodeExtraOptionRows,
   parseOpencodeConfig,
@@ -20,13 +21,13 @@ interface UseOpencodeFormStateParams {
 export interface OpencodeFormState {
   opencodeProviderKey: string;
   setOpencodeProviderKey: (key: string) => void;
-  opencodeNpm: string;
+  opencodePackage: string;
   opencodeApiKey: string;
   opencodeBaseUrl: string;
   opencodeHeaders: Record<string, string>;
   opencodeModels: Record<string, OpenCodeModel>;
   opencodeExtraOptions: Record<string, string>;
-  handleOpencodeNpmChange: (npm: string) => void;
+  handleOpencodePackageChange: (packageName: string) => void;
   handleOpencodeApiKeyChange: (apiKey: string) => void;
   handleOpencodeBaseUrlChange: (baseUrl: string) => void;
   handleOpencodeHeadersChange: (headers: Record<string, string>) => void;
@@ -43,16 +44,16 @@ export function useOpencodeFormState({
 }: UseOpencodeFormStateParams): OpencodeFormState {
   const initialOpencodeConfig =
     appId === "opencode"
-      ? parseOpencodeConfig(initialData?.settingsConfig)
+      ? parseOpencodeConfig(initialData?.settingsConfig, providerId)
       : null;
-  const initialOpencodeOptions = initialOpencodeConfig?.options || {};
+  const initialOpencodeOptions = initialOpencodeConfig?.settings || {};
   const [opencodeProviderKey, setOpencodeProviderKey] = useState<string>(() => {
     if (appId !== "opencode") return "";
     return providerId || "";
   });
-  const [opencodeNpm, setOpencodeNpm] = useState<string>(() => {
-    if (appId !== "opencode") return OPENCODE_DEFAULT_NPM;
-    return initialOpencodeConfig?.npm ?? OPENCODE_DEFAULT_NPM;
+  const [opencodePackage, setOpencodePackage] = useState<string>(() => {
+    if (appId !== "opencode") return OPENCODE_DEFAULT_PACKAGE;
+    return initialOpencodeConfig?.package ?? OPENCODE_DEFAULT_PACKAGE;
   });
   const [opencodeApiKey, setOpencodeApiKey] = useState<string>(() => {
     if (appId !== "opencode") return "";
@@ -91,17 +92,22 @@ export function useOpencodeFormState({
         const config = JSON.parse(
           getSettingsConfig() || OPENCODE_DEFAULT_CONFIG,
         ) as Record<string, any>;
-        updater(config);
+        const declaration = getOpencodeProviderDeclaration(
+          config,
+          opencodeProviderKey,
+        );
+        if (!declaration) return;
+        updater(declaration);
         onSettingsConfigChange(JSON.stringify(config, null, 2));
       } catch {}
     },
-    [getSettingsConfig, onSettingsConfigChange],
+    [getSettingsConfig, onSettingsConfigChange, opencodeProviderKey],
   );
-  const handleOpencodeNpmChange = useCallback(
-    (npm: string) => {
-      setOpencodeNpm(npm);
+  const handleOpencodePackageChange = useCallback(
+    (packageName: string) => {
+      setOpencodePackage(packageName);
       updateOpencodeSettings((config) => {
-        config.npm = npm;
+        config.package = packageName;
       });
     },
     [updateOpencodeSettings],
@@ -110,8 +116,8 @@ export function useOpencodeFormState({
     (apiKey: string) => {
       setOpencodeApiKey(apiKey);
       updateOpencodeSettings((config) => {
-        if (!config.options) config.options = {};
-        config.options.apiKey = apiKey;
+        if (!config.settings) config.settings = {};
+        config.settings.apiKey = apiKey;
       });
     },
     [updateOpencodeSettings],
@@ -120,8 +126,8 @@ export function useOpencodeFormState({
     (baseUrl: string) => {
       setOpencodeBaseUrl(baseUrl);
       updateOpencodeSettings((config) => {
-        if (!config.options) config.options = {};
-        config.options.baseURL = baseUrl.trim().replace(/\/+$/, "");
+        if (!config.settings) config.settings = {};
+        config.settings.baseURL = baseUrl.trim().replace(/\/+$/, "");
       });
     },
     [updateOpencodeSettings],
@@ -130,7 +136,7 @@ export function useOpencodeFormState({
     (headers: Record<string, string>) => {
       setOpencodeHeaders(headers);
       updateOpencodeSettings((config) => {
-        if (!config.options) config.options = {};
+        if (!config.settings) config.settings = {};
         const nextHeaders: Record<string, string> = {};
         for (const [key, value] of Object.entries(headers)) {
           const trimmedKey = key.trim();
@@ -139,9 +145,9 @@ export function useOpencodeFormState({
           }
         }
         if (Object.keys(nextHeaders).length > 0) {
-          config.options.headers = nextHeaders;
+          config.settings.headers = nextHeaders;
         } else {
-          delete config.options.headers;
+          delete config.settings.headers;
         }
       });
     },
@@ -160,31 +166,31 @@ export function useOpencodeFormState({
     (options: Record<string, string>) => {
       setOpencodeExtraOptions(options);
       updateOpencodeSettings((config) => {
-        if (!config.options) config.options = {};
-        mergeOpencodeExtraOptionRows(config.options, options);
+        if (!config.settings) config.settings = {};
+        mergeOpencodeExtraOptionRows(config.settings, options);
       });
     },
     [updateOpencodeSettings],
   );
   const resetOpencodeState = useCallback((config?: OpenCodeProviderConfig) => {
     setOpencodeProviderKey("");
-    setOpencodeNpm(config?.npm ?? OPENCODE_DEFAULT_NPM);
-    setOpencodeBaseUrl(config?.options?.baseURL || "");
-    setOpencodeApiKey(config?.options?.apiKey || "");
-    setOpencodeHeaders(config?.options?.headers || {});
+    setOpencodePackage(config?.package ?? OPENCODE_DEFAULT_PACKAGE);
+    setOpencodeBaseUrl(config?.settings?.baseURL || "");
+    setOpencodeApiKey(config?.settings?.apiKey || "");
+    setOpencodeHeaders(config?.settings?.headers || {});
     setOpencodeModels(config?.models || {});
-    setOpencodeExtraOptions(toOpencodeExtraOptions(config?.options || {}));
+    setOpencodeExtraOptions(toOpencodeExtraOptions(config?.settings || {}));
   }, []);
   return {
     opencodeProviderKey,
     setOpencodeProviderKey,
-    opencodeNpm,
+    opencodePackage,
     opencodeApiKey,
     opencodeBaseUrl,
     opencodeHeaders,
     opencodeModels,
     opencodeExtraOptions,
-    handleOpencodeNpmChange,
+    handleOpencodePackageChange,
     handleOpencodeApiKeyChange,
     handleOpencodeBaseUrlChange,
     handleOpencodeHeadersChange,

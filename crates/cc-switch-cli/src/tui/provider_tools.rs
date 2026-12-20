@@ -1,4 +1,4 @@
-use cc_switch_core::provider::Provider;
+use cc_switch_core::provider::{OpenCodeConfigFormat, Provider};
 use cc_switch_core::proxy::providers::{ClaudeAdapter, CodexAdapter, ProviderAdapter};
 use cc_switch_core::services::model_fetch::{self, FetchedModel};
 use cc_switch_core::services::stream_check::{HealthStatus, StreamCheckConfig, StreamCheckService};
@@ -22,7 +22,7 @@ fn redact_credentials(provider: &Provider, error: &str) -> String {
         .map(|a| a.api_key.as_str())
         .into_iter()
         .collect();
-    let settings = provider_settings(provider);
+    let (settings, _) = provider_settings(provider);
     secrets.extend(
         [
             "/env/GEMINI_API_KEY",
@@ -68,6 +68,7 @@ pub(super) fn check(provider: &Provider, app: &AppType) -> Result<String, String
         &StreamCheckConfig::default(),
         if *app == AppType::Dsh {
             provider_settings(provider)
+                .0
                 .pointer("/options/baseURL")
                 .and_then(|value| value.as_str())
                 .map(str::to_owned)
@@ -92,14 +93,18 @@ pub(super) fn check(provider: &Provider, app: &AppType) -> Result<String, String
     }
 }
 
-fn provider_settings(provider: &Provider) -> &serde_json::Value {
+fn provider_settings(provider: &Provider) -> (&serde_json::Value, OpenCodeConfigFormat) {
     cc_switch_core::opencode_config::provider_fragment(
         &provider.id,
         &provider.settings_config,
         provider.opencode_config_format(),
     )
-    .map(|(settings, _)| settings)
-    .unwrap_or(&provider.settings_config)
+    .unwrap_or((
+        &provider.settings_config,
+        provider
+            .opencode_config_format()
+            .unwrap_or(OpenCodeConfigFormat::V2),
+    ))
 }
 
 async fn fetch(provider: &Provider, app: &AppType) -> Result<Vec<FetchedModel>, String> {
@@ -127,18 +132,17 @@ async fn fetch(provider: &Provider, app: &AppType) -> Result<Vec<FetchedModel>, 
             }
         ));
     }
-    let settings = provider_settings(provider);
-    let native_opencode = *app == AppType::OpenCode
-        && cc_switch_core::opencode_config::provider_format(
-            settings,
-            provider.opencode_config_format(),
-        ) == cc_switch_core::provider::OpenCodeConfigFormat::V2;
+    let (settings, opencode_format) = provider_settings(provider);
     let (base_url, api_key) = if app.is_additive_mode() {
-        let options = settings.get(if native_opencode {
-            "settings"
-        } else {
-            "options"
-        });
+        let options = settings.get(
+            if *app == AppType::OpenCode && opencode_format == OpenCodeConfigFormat::V1 {
+                "options"
+            } else if *app == AppType::OpenCode {
+                "settings"
+            } else {
+                "options"
+            },
+        );
         let field = |key| {
             options
                 .and_then(|options| options.get(key))
@@ -176,20 +180,25 @@ async fn fetch(provider: &Provider, app: &AppType) -> Result<Vec<FetchedModel>, 
         ))
     } else {
         meta.and_then(|m| m.api_format.as_deref()).or_else(|| {
-            settings
-                .get("package")
-                .or_else(|| settings.get("npm"))
-                .or_else(|| settings.get("api"))
-                .and_then(|value| value.as_str())
+            let package = match app {
+                AppType::OpenCode => settings.get(if opencode_format == OpenCodeConfigFormat::V1 {
+                    "npm"
+                } else {
+                    "package"
+                }),
+                AppType::Dsh => settings.get("api"),
+                _ => None,
+            };
+            package.and_then(|value| value.as_str())
         })
     };
     let format = match declared_format {
-        Some("gemini_native" | "@ai-sdk/google" | "google-generative-ai") => {
-            Some("google-generative-ai")
-        }
-        Some("anthropic" | "anthropic-messages" | "@ai-sdk/anthropic") => {
-            Some("anthropic-messages")
-        }
+        Some(
+            "gemini_native" | "@ai-sdk/google" | "aisdk:@ai-sdk/google" | "google-generative-ai",
+        ) => Some("google-generative-ai"),
+        Some(
+            "anthropic" | "anthropic-messages" | "@ai-sdk/anthropic" | "aisdk:@ai-sdk/anthropic",
+        ) => Some("anthropic-messages"),
         None if *app == AppType::Claude => Some("anthropic-messages"),
         _ => None,
     };
@@ -215,7 +224,7 @@ async fn fetch(provider: &Provider, app: &AppType) -> Result<Vec<FetchedModel>, 
         }
     }
     if app.is_additive_mode() {
-        let path = if native_opencode {
+        let path = if *app == AppType::OpenCode {
             "/headers"
         } else {
             "/options/headers"
@@ -410,7 +419,7 @@ mod tests {
                     json!({"env":{"ANTHROPIC_BASE_URL":base,"ANTHROPIC_API_KEY":"native-secret"}})
                 }
                 AppType::OpenCode => {
-                    json!({"package":"@ai-sdk/openai-compatible","settings":{"baseURL":base,"apiKey":"native-secret"}})
+                    json!({"package":"@opencode/ai/providers/openai-compatible","settings":{"baseURL":base,"apiKey":"native-secret"}})
                 }
                 _ => {
                     json!({"api":"openai-responses","options":{"baseURL":base,"apiKey":"native-secret"}})
@@ -450,11 +459,7 @@ mod tests {
 
     #[test]
     fn additive_model_discovery_preserves_native_headers_overrides_and_redaction() {
-        for (app, native) in [
-            (AppType::OpenCode, true),
-            (AppType::OpenCode, false),
-            (AppType::Dsh, false),
-        ] {
+        for app in [AppType::OpenCode, AppType::Dsh] {
             for overridden in [false, true] {
                 let make_provider = |base: &str| {
                     let headers = json!({
@@ -466,16 +471,12 @@ mod tests {
                         "baseURL":base,
                         "apiKey":if overridden { "unused-api-key" } else { "" }
                     });
-                    let settings = if native {
-                        json!({"package":"@ai-sdk/openai-compatible","settings":options,"headers":headers})
+                    let settings = if app == AppType::OpenCode {
+                        json!({"package":"@opencode/ai/providers/openai-compatible","settings":options,"headers":headers})
                     } else {
                         let mut options = options;
                         options["headers"] = headers;
-                        if app == AppType::OpenCode {
-                            json!({"npm":"@ai-sdk/openai-compatible","options":options})
-                        } else {
-                            json!({"api":"openai-responses","options":options})
-                        }
+                        json!({"api":"openai-responses","options":options})
                     };
                     let mut provider =
                         Provider::with_id("native".into(), "Native".into(), settings, None);

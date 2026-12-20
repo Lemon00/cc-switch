@@ -33,9 +33,9 @@ export const APP_CAPABILITIES = {
     nativeCatalog: false,
   },
   opencode: {
-    proxy: false,
-    mode: false,
-    stack: false,
+    proxy: true,
+    mode: true,
+    stack: true,
     additive: true,
     editorView: false,
     mcp: true,

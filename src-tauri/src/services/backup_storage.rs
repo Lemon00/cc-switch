@@ -127,6 +127,7 @@ impl Usage {
 }
 
 /// 递归累加目录大小；不跟随符号链接，避免把链接目标算进来。
+#[cfg(any(feature = "session-monitor", test))]
 fn walk(path: &Path, usage: &mut Usage) -> Result<(), AppError> {
     walk_with_budget(path, usage, &mut 0, std::time::Instant::now(), 0)
 }
@@ -157,6 +158,7 @@ fn walk_with_budget(
 }
 
 /// 目录（或文件）的总字节数，口径同各备份位置的统计。
+#[cfg(any(feature = "session-monitor", test))]
 pub(crate) fn path_size(path: &Path) -> Result<u64, AppError> {
     let mut usage = Usage::default();
     match fs::symlink_metadata(path) {

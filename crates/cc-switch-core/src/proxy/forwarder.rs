@@ -448,6 +448,9 @@ impl RequestForwarder {
         };
 
         if is_provider_error {
+            if let Some(trace) = &self.trace {
+                trace.retryable_provider_failure(&provider.id);
+            }
             self.record_provider_failure(
                 provider,
                 app_type,
@@ -1234,6 +1237,9 @@ impl RequestForwarder {
 
                     match category {
                         ErrorCategory::Retryable => {
+                            if let Some(trace) = &self.trace {
+                                trace.retryable_provider_failure(&provider.id);
+                            }
                             // 可重试：真正的 provider 故障 → 记录失败并更新熔断器/DB 健康度
                             self.record_provider_failure(
                                 provider,
@@ -3631,7 +3637,7 @@ mod tests {
 
     #[tokio::test]
     async fn raw_streaming_request_uses_the_first_byte_header_deadline() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let app = axum::Router::new().fallback(|| async {
             futures::future::pending::<()>().await;
             "never"
@@ -5034,7 +5040,7 @@ mod tests {
         }
 
         fn forwarder(stack: bool) -> RequestForwarder {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             test_forwarder(Duration::from_secs(5), Duration::from_secs(5)).stack_request(stack)
         }
 
@@ -6272,7 +6278,7 @@ mod tests {
                 base_url: serve_upstream(app).await,
                 seen: Arc::new(Mutex::new(Vec::new())),
             };
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             let forwarder = test_forwarder(Duration::from_secs(5), Duration::from_millis(100))
                 .stack_request(true);
 
@@ -6381,7 +6387,7 @@ mod tests {
 
         fn forwarder(max_attempts: usize, provider_at_start: &str) -> RequestForwarder {
             // 真正发请求要用 HTTP 客户端；应用启动时装的 rustls 后端测试里没有（同 lib.rs）。
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             let mut forwarder = test_forwarder(Duration::from_secs(5), Duration::from_secs(5));
             forwarder.max_attempts = max_attempts;
             forwarder.failover_chain = max_attempts > 1;
@@ -7371,7 +7377,7 @@ mod tests {
                     .await
                     .unwrap();
                 let trace = crate::proxy::request_trace::RequestTrace::new(db.clone(), true);
-                trace.set_routing(selection.decision, selection.binding);
+                trace.set_routing(selection.decision, selection.binding, selection.progress);
                 let mut fwd = forwarder(2, "a")
                     .stack_request(true)
                     .failover_chain(true)
@@ -7437,12 +7443,37 @@ mod tests {
             let mut b = provider("b", &second);
             a.settings_config["env"]["ANTHROPIC_MODEL"] = json!("other-a");
             b.settings_config["env"]["ANTHROPIC_MODEL"] = json!("other-b");
-            let fwd = forwarder(2, "a").stack_request(true).failover_chain(true);
-            let result = send(&fwd, vec![a, b], plain_body())
+            let db = Arc::new(Database::memory().unwrap());
+            let router = Arc::new(ProviderRouter::new(db.clone()));
+            let selection = router
+                .select_model_pool_explained(
+                    &AppType::Claude,
+                    "group/shared",
+                    vec![a.clone(), b.clone()],
+                    None,
+                )
+                .await
+                .unwrap();
+            let trace = crate::proxy::request_trace::RequestTrace::new(db, false);
+            trace.set_routing(selection.decision, selection.binding, selection.progress);
+            let mut fwd = forwarder(2, "a")
+                .stack_request(true)
+                .failover_chain(true)
+                .with_trace(trace);
+            fwd.router = router.clone();
+            let result = send(&fwd, selection.providers, plain_body())
                 .await
                 .map_err(|e| e.error)
                 .unwrap();
             assert_eq!(result.provider.id, "b");
+            assert_eq!(
+                router
+                    .select_model_pool(&AppType::Claude, "group/shared", vec![a.clone(), b.clone()])
+                    .await
+                    .unwrap()[0]
+                    .id,
+                "b"
+            );
             for up in [&first, &second] {
                 let requests = up.requests.lock().await;
                 assert_eq!(requests.len(), 1);

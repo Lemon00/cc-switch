@@ -200,7 +200,11 @@ mod tests {
             let config = match app {
                 "claude" => serde_json::json!({"env": {"ANTHROPIC_BASE_URL": "file:///private"}}),
 
-                _ => serde_json::json!({"baseUrl": "file://private"}),
+                "opencode" => serde_json::json!({
+                    "settings": {"baseURL": "file://private"}
+                }),
+                "dsh" => serde_json::json!({"options": {"baseURL": "file://private"}}),
+                _ => unreachable!(),
             };
             let request = DeepLinkImportRequest {
                 resource: "provider".into(),

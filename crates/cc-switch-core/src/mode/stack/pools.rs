@@ -3,7 +3,7 @@
 //! decide whether two accounts can answer the same request.
 
 use super::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug)]
 pub struct ModelPool {
@@ -28,7 +28,7 @@ pub fn model_pools(app: &AppType, members: &[Member]) -> Vec<ModelPool> {
     let mut pools: Vec<ModelPool> = Vec::new();
     let mut by_model = HashMap::new();
     for (index, member) in members.iter().enumerate() {
-        let models: Vec<(String, bool, u64)> = match app {
+        let models: Vec<(String, bool, u64, Option<String>)> = match app {
             AppType::Claude => claude_models(&member.key, &member.provider)
                 .into_iter()
                 .map(|m| {
@@ -38,6 +38,7 @@ pub fn model_pools(app: &AppType, members: &[Member]) -> Vec<ModelPool> {
                             .to_string(),
                         m.one_m,
                         if m.one_m { 1_000_000 } else { m.window },
+                        None,
                     )
                 })
                 .collect(),
@@ -53,7 +54,7 @@ pub fn model_pools(app: &AppType, members: &[Member]) -> Vec<ModelPool> {
                 codex_model_ids(&member.key, &member.provider)
                     .iter()
                     .filter_map(|id| match decode(app, id) {
-                        Decoded::Stack { model, .. } => Some((model.to_string(), false, 0)),
+                        Decoded::Stack { model, .. } => Some((model.to_string(), false, 0, None)),
                         _ => None,
                     })
                     .collect()
@@ -61,12 +62,51 @@ pub fn model_pools(app: &AppType, members: &[Member]) -> Vec<ModelPool> {
             AppType::Dsh => member
                 .model_ids
                 .iter()
-                .map(|id| (id.clone(), false, 0))
+                .map(|id| (id.clone(), false, 0, None))
                 .collect(),
+            AppType::OpenCode => {
+                let settings = crate::opencode_config::provider_fragment(
+                    &member.provider.id,
+                    &member.provider.settings_config,
+                    member.provider.opencode_config_format(),
+                )
+                .ok()
+                .filter(|(_, format)| *format == crate::provider::OpenCodeConfigFormat::V2)
+                .map(|(settings, _)| settings);
+                let Some(settings) = settings else {
+                    continue;
+                };
+                let declarations = crate::opencode_config::published_model_declarations(settings);
+                let package = settings.get("package").cloned().unwrap_or(Value::Null);
+                member
+                    .model_ids
+                    .iter()
+                    .filter_map(|id| {
+                        let model = declarations
+                            .iter()
+                            .find(|(model_id, _)| model_id == id)?
+                            .1
+                            .clone();
+                        let model_package = model
+                            .get("package")
+                            .cloned()
+                            .unwrap_or_else(|| package.clone());
+                        let mut comparable = model.as_object()?.clone();
+                        comparable.remove("disabled");
+                        comparable.remove("modelID");
+                        comparable.remove("package");
+                        let fingerprint =
+                            serde_json::to_string(&(model_package, Value::Object(comparable)))
+                                .ok()?;
+                        Some((id.clone(), false, 0, Some(fingerprint)))
+                    })
+                    .collect()
+            }
             _ => continue,
         };
-        for (model, one_m, window) in models {
-            if let Some(&at) = by_model.get(&model) {
+        for (model, one_m, window, metadata) in models {
+            let pool_key = (model.clone(), metadata);
+            if let Some(&at) = by_model.get(&pool_key) {
                 let pool: &mut ModelPool = &mut pools[at];
                 if !pool.members.contains(&index) {
                     pool.members.push(index);
@@ -74,7 +114,7 @@ pub fn model_pools(app: &AppType, members: &[Member]) -> Vec<ModelPool> {
                     pool.window = pool.window.min(window);
                 }
             } else {
-                by_model.insert(model.clone(), pools.len());
+                by_model.insert(pool_key, pools.len());
                 pools.push(ModelPool {
                     model,
                     id: String::new(),
@@ -84,6 +124,35 @@ pub fn model_pools(app: &AppType, members: &[Member]) -> Vec<ModelPool> {
                 });
             }
         }
+    }
+    if *app == AppType::OpenCode {
+        let mut seen = HashSet::new();
+        let conflicts: HashSet<_> = pools
+            .iter()
+            .filter(|pool| !seen.insert(pool.model.clone()))
+            .map(|pool| pool.model.clone())
+            .collect();
+        // A model with incompatible declarations stays account-specific even
+        // when some accounts agree, so two pools cannot publish the same ID.
+        pools = pools
+            .into_iter()
+            .flat_map(|pool| {
+                if conflicts.contains(&pool.model) {
+                    pool.members
+                        .iter()
+                        .map(|&member| ModelPool {
+                            model: pool.model.clone(),
+                            id: String::new(),
+                            members: vec![member],
+                            one_m: pool.one_m,
+                            window: pool.window,
+                        })
+                        .collect()
+                } else {
+                    vec![pool]
+                }
+            })
+            .collect();
     }
     for pool in &mut pools {
         let namespace = if pool.members.len() > 1 {

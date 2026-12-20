@@ -410,6 +410,10 @@ impl ProxyServer {
             .route("/claude/v1/messages", post(handlers::handle_messages))
             .route("/chat/completions", post(handlers::handle_chat_completions))
             .route(
+                "/opencode/v1/chat/completions",
+                post(handlers::handle_opencode_chat_completions),
+            )
+            .route(
                 "/v1/chat/completions",
                 post(handlers::handle_chat_completions),
             )
@@ -585,6 +589,97 @@ mod tests {
         );
         proxy.apply_runtime_config(&ProxyConfig::default()).await;
         assert_eq!(proxy.state.config.read().await.listen_address, "0.0.0.0");
+    }
+
+    #[tokio::test]
+    async fn opencode_v2_chat_requests_use_the_opencode_pool_and_reach_the_upstream() {
+        let captured = Arc::new(Mutex::new(None::<CapturedRequest>));
+        let capture = {
+            let captured = captured.clone();
+            move |request: axum::extract::Request| {
+                let captured = captured.clone();
+                async move {
+                    let (parts, body) = request.into_parts();
+                    let body = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+                    *captured.lock().await = Some(CapturedRequest {
+                        path_and_query: parts.uri.path_and_query().unwrap().as_str().to_owned(),
+                        authorization: parts
+                            .headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            .map(ToOwned::to_owned),
+                        body: serde_json::from_slice(&body).unwrap(),
+                    });
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"id":"chatcmpl-test","object":"chat.completion","model":"upstream-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
+                    )
+                }
+            }
+        };
+        let upstream = Router::new().route("/v1/chat/completions", post(capture));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        let upstream_task =
+            tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let db = Arc::new(Database::memory().unwrap());
+        let provider = Provider::with_id(
+            "opencode-v2".into(),
+            "OpenCode V2".into(),
+            json!({
+                "package": "@opencode/ai/providers/openai-compatible",
+                "settings": {"baseURL": format!("http://{upstream_addr}/v1"), "apiKey": "upstream-key"},
+                "models": {"alias": {"modelID": "upstream-model", "name": "Upstream model"}}
+            }),
+            None,
+        );
+        db.save_provider(&AppType::OpenCode, &provider).unwrap();
+        db.set_current_provider(&AppType::OpenCode, &provider.id)
+            .unwrap();
+
+        let proxy = ProxyServer::new(
+            ProxyConfig {
+                listen_port: 0,
+                non_streaming_timeout: 10,
+                ..ProxyConfig::default()
+            },
+            db,
+            crate::runtime_hooks::FrontendHooks::default(),
+        );
+        let proxy_info = proxy.start().await.unwrap();
+        let response = reqwest::Client::new()
+            .post(format!(
+                "http://127.0.0.1:{}/opencode/v1/chat/completions",
+                proxy_info.port
+            ))
+            .bearer_auth("client-key")
+            .json(&json!({"model":"upstream-model","messages":[{"role":"user","content":"hello"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["choices"][0]["message"]["content"],
+            "ok"
+        );
+
+        let request = captured
+            .lock()
+            .await
+            .take()
+            .expect("OpenCode request reaches upstream");
+        assert_eq!(request.path_and_query, "/v1/chat/completions");
+        assert_eq!(
+            request.authorization.as_deref(),
+            Some("Bearer upstream-key")
+        );
+        assert_eq!(request.body["model"], "upstream-model");
+        proxy.stop().await.unwrap();
+        upstream_task.abort();
     }
 
     /// Windows 上监听 socket 不能被子进程继承：从 CC Switch 拉起的终端、CLI 一旦继承它，

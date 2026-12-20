@@ -445,12 +445,10 @@
         "missing": "不在这台电脑上的账号",
         "manage": "添加或管理 Claude 账号",
         "helpTerminal": "设置里覆盖了 Claude 配置目录，切到这张卡不会切换 Claude Code 的登录，请从卡片「打开终端」使用选中的账号。",
-        "helpWsl": "Claude 配置目录在 WSL 里，暂不支持 Claude 账号，切到这张卡不会切换 Claude Code 的登录。",
         "help": "切到这张卡后，Claude Code 的登录会实时换成选中的账号，正在运行的会话也一样。想同时用几个号，从卡片「打开终端」。",
         "claudeAccount": "Claude 账号",
         "reauthBadge": "需要重新登录",
         "terminalHint": "从卡片打开终端使用",
-        "wslHint": "WSL 暂不支持",
         "plan": {
           "pro": "Pro",
           "max": "Max",
@@ -1100,7 +1098,7 @@
         }
       }
     },
-    "configDirectoryDescription": "在 WSL 等环境使用 Claude Code 或 Codex 的时候，可手动指定为 WSL 里的配置目录，供应商数据与主环境保持一致。",
+    "configDirectoryDescription": "可手动指定 Claude Code、Codex 或 OpenCode 使用的配置目录。多个客户端共用同一目录时，供应商配置可以保持一致。",
     "appConfigDir": "CC Switch 配置目录",
     "appConfigDirDescription": "自定义 CC Switch 的配置存储位置（指定到云同步文件夹即可云同步配置）",
     "browsePlaceholderApp": "例如：C:\\Users\\Administrator\\.cc-switch",
@@ -1137,7 +1135,7 @@
     "manualUninstallHint": "默认自动侦测各应用的运行环境，也可手动切换。请选择安装时使用的方式，再复制所需应用的命令到终端执行。完成后点击“检查更新”刷新安装状态。",
     "manualUninstallMethod": "安装方式",
     "manualUninstallEnvironment": "运行环境",
-    "manualUninstallEnvironmentHint": "请使用安装时的 Node 环境和包管理器，仅在确认全局 npm 安装前缀后添加 --prefix。WSL 应用请在对应发行版内执行。",
+    "manualUninstallEnvironmentHint": "请使用安装时的 Node 环境和包管理器，仅在确认全局 npm 安装前缀后添加 --prefix，并在对应的操作系统环境中执行。",
     "manualUninstallOtherMethods": "仅列出已按官方安装说明核实的方式。以上命令保留配置和会话数据。脚本管理的安装、手动下载或其他方式请按原安装器说明卸载，不要套用全局 npm 命令。",
     "copyToolUninstallCommand": "复制 {{tool}} 的卸载命令",
     "uninstallCommandCopied": "卸载命令已复制",
@@ -1192,13 +1190,10 @@
     "toolUpgradeUnmanagedTitle": "以下工具已跳过升级",
     "toolUpgradeUnmanagedDetail": "{{tool}}（{{path}}）不是通过 npm 或可识别的安装器安装的，CC Switch 无法判断如何升级它。请用你原来的安装方式升级（例如 winget、Scoop 或重新运行官方安装脚本）。",
     "envBadge": {
-      "wsl": "WSL",
       "windows": "Win",
       "macos": "macOS",
       "linux": "Linux"
     },
-    "wslShell": "Shell",
-    "wslShellFlag": "标志",
     "installCommandsCopied": "安装命令已复制",
     "installCommandsCopyFailed": "复制失败，请手动复制。",
     "importFailedError": "导入配置失败：{{message}}",
@@ -1973,12 +1968,15 @@
     "toolModeHint": "Code Mode 需要上游支持 custom 工具。"
   },
   "opencode": {
-    "npmPackage": "接口格式",
+    "package": "供应商包",
+    "v2RecordRequired": "此记录不是 OpenCode V2 供应商。请在下方 JSON 中改为 package、settings 和 models 结构后保存。",
+    "v2Required": "请提供有效的 OpenCode 供应商配置。V1 配置会保留原格式，代理模式仅接受 V2。",
+    "legacyConfigHint": "此记录使用 OpenCode V1 格式。JSON 编辑器会保留 V1 结构，代理和聚合模式不接受 V1 供应商。",
     "nativeConfigHint": "请在下方以 JSON 编辑 OpenCode V2 原生配置。保存时保留供应商和模型字段。",
     "selectPackage": "选择接口格式",
     "builtinDefaults": "使用 OpenCode 内置供应商默认值",
-    "customProviderRequired": "新的供应商标识需要填写 npm 包和至少一个模型；只有配置中已有的同名供应商可以沿用默认定义",
-    "duplicateRequiresDefinition": "此供应商缺少 npm 包或模型定义，无法直接复制。请先补全 npm 包和至少一个模型，再复制为自定义供应商。",
+    "customProviderRequired": "新的供应商标识需要填写 package和至少一个模型；只有配置中已有的同名供应商可以沿用默认定义",
+    "duplicateRequiresDefinition": "此供应商缺少 package 或模型定义，无法直接复制。请先补全 package 和至少一个模型，再复制为自定义供应商。",
     "duplicateRequiresNativeDefinition": "此 V2 原生供应商缺少 package 或模型定义，无法直接复制。请先补全 package 和至少一个模型，再以新的标识复制。",
     "nativeCustomProviderRequired": "新的供应商标识需要填写 package 和至少一个模型；只有配置中已有的同名供应商可以沿用默认定义",
     "baseUrl": "Base URL",
@@ -3991,7 +3989,6 @@
     "updateNeedsNode": "新版本 {{version}} 要求 Node {{required}}，这处安装用的是 Node {{current}}，需要先升级 Node。",
     "otherInstalls": "另有 {{count}} 处安装",
     "installsFound": "检测到 {{count}} 处安装",
-    "wslFlag": "标志",
     "installHint": {
       "claude": "安装时运行官方安装脚本，失败时改用 npm",
       "codex": "通过 npm 安装",
@@ -4073,6 +4070,8 @@
       },
       "startService": "启动服务",
       "backToDirect": "回到直连",
+      "stateUnavailable": "无法读取 {{app}} 的模式状态",
+      "stateUnavailableDetail": "状态文件不可用。修复或恢复该文件后重试。",
       "attachFailed": "上次的{{mode}}模式没能接上，{{app}} 已回到直连。"
     },
     "toast": {
@@ -4226,7 +4225,7 @@
     "clientHost": "连接地址",
     "clientHostHint": "客户端连路由用的地址；留空按监听地址",
     "clientHostInvalid": "请输入客户端能访问到的 IP 地址或主机名",
-    "clientHostHelp": "CC Switch 写进客户端配置的代理主机。留空时按监听地址推导。客户端无法通过本机回环访问时填写，例如 WSL2（NAT 模式）里的客户端：把监听地址设为 0.0.0.0，在这里填 WSL 能访问到的 Windows IP（如 vEthernet (WSL) 网卡的地址），并在防火墙中放行端口。",
+    "clientHostHelp": "CC Switch 写进客户端配置的代理主机。留空时按监听地址推导。客户端无法通过本机回环访问时填写，例如客户端运行在虚拟机、容器或其他设备上：把监听地址设为 0.0.0.0，在这里填客户端能访问到的主机 IP 或名称，并在防火墙中放行端口。",
     "logging": "记录请求用量",
     "loggingHelp": "关闭后，用量统计里没有经路由的请求明细。",
     "usingApps": "正在使用路由的应用 · {{count}}",
@@ -4682,7 +4681,6 @@
       "chatgptHelp": "用于 Claude Code 的 ChatGPT 预设，以及 Codex 官方登录绑定。没指定账号的供应商用「默认」账号。",
       "agyHelp": "Antigravity 桌面端与 CLI（agy）共用的官方登录。同时只能登录一个号，「切换」会把选中的账号写进去并清理桌面端状态，重新打开后即生效。「添加账号」会通过 agy 在应用内获取登录链接并由你在浏览器完成授权（旧版 agy 会打开终端；没装 agy 但装了桌面端时，会打开桌面端让你在里面登录）。额度仅在手动刷新时用 agy 自己的 /usage 查，只查得到当前登着的号，其他号显示切走前最后一次查到的。",
       "claudeHelpTerminal": "Claude Code 的官方订阅账号（Pro / Max / Team）。设置里覆盖了 Claude 配置目录，切卡不会切换 Claude Code 的登录；在官方卡上选一个账号，再从卡片「打开终端」使用。",
-      "claudeHelpWsl": "Claude Code 的官方订阅账号（Pro / Max / Team）。Claude 配置目录在 WSL 里时暂不支持，后续会跟进。",
       "claudeHelp": "Claude Code 的官方订阅账号（Pro / Max / Team）。在 Claude 官方卡上选一个账号，切到这张卡后，Claude Code 的登录会实时换成这个号；想同时用几个号，从卡片「打开终端」。登录令牌只留在本机，不上传、不刷新、不登出。第一次切换会自动收进 Claude Code 现在登录的号；切号后 Remote Control 会断开，提示缓存要重建。"
     },
     "addAccount": "添加账号",
@@ -4778,8 +4776,7 @@
       "loginMaybeExpired": "登录可能已过期，切换前请重新登录",
       "statusLoadFailed": "无法读取 Claude 账号，请重试。",
       "empty": "还没有添加 Claude 账号。要在多个订阅账号之间切换时在这里登录。",
-      "removeNote": "只删除本机保存的登录副本，不会吊销云端会话（令牌在过期前仍可能可用）。Claude Code 现在的登录（~/.claude）不受影响；绑定它的卡片会改用 Claude Code 现在的登录。",
-      "wslUnsupported": "Claude 配置目录在 WSL 里，暂不支持添加和切换 Claude 账号。"
+      "removeNote": "只删除本机保存的登录副本，不会吊销云端会话（令牌在过期前仍可能可用）。Claude Code 现在的登录（~/.claude）不受影响；绑定它的卡片会改用 Claude Code 现在的登录。"
     },
     "openBrowser": {
       "title": "登录时自动打开浏览器",

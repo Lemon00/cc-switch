@@ -1,6 +1,4 @@
 use crate::app_config::AppType;
-#[cfg(windows)]
-use crate::config::derive_wsl_home_dir;
 use crate::config::{atomic_write, get_home_dir, write_json_file_with_contents};
 use crate::error::AppError;
 use crate::jsonc_document::JsoncDocument;
@@ -201,27 +199,6 @@ impl OmoService {
         Ok(None)
     }
 
-    /// Home-directory candidates for unified-config detection, most specific
-    /// first.
-    ///
-    /// `get_home_dir()` is always the OS home of this (Windows) process. When
-    /// the effective OpenCode config directory points into WSL
-    /// (`\\wsl$\<distro>\home\<user>\...`), the WSL-resident OMO keeps its
-    /// unified config in the *WSL* home, so derive that home and probe it
-    /// first — otherwise detection never sees it and silently falls back to
-    /// the legacy per-plugin file that OMO >= 4.19.3 no longer reads (#7363).
-    fn unified_home_candidates(home_dir: &Path, _opencode_dir: &Path) -> Vec<PathBuf> {
-        #[cfg(windows)]
-        let wsl_home = derive_wsl_home_dir(_opencode_dir).filter(|wsl_home| wsl_home != home_dir);
-        #[cfg(not(windows))]
-        let wsl_home: Option<PathBuf> = None;
-
-        wsl_home
-            .into_iter()
-            .chain(std::iter::once(home_dir.to_path_buf()))
-            .collect()
-    }
-
     fn find_config_location(
         v: &OmoVariant,
         home_dirs: &[PathBuf],
@@ -245,7 +222,7 @@ impl OmoService {
 
     fn resolve_local_config_location(v: &OmoVariant) -> Result<OmoConfigLocation, AppError> {
         let opencode_dir = get_opencode_dir();
-        let home_dirs = Self::unified_home_candidates(&get_home_dir(), &opencode_dir);
+        let home_dirs = [get_home_dir()];
         Self::find_config_location(v, &home_dirs, &opencode_dir)?.ok_or(AppError::OmoConfigNotFound)
     }
 
@@ -378,7 +355,7 @@ impl OmoService {
         let legacy_dir = plugin_config_path.parent().ok_or_else(|| {
             AppError::Config("OpenCode config path has no parent directory".to_string())
         })?;
-        let home_dirs = Self::unified_home_candidates(&get_home_dir(), legacy_dir);
+        let home_dirs = [get_home_dir()];
         let merged = Self::build_config(v, profile_data);
         let location = Self::config_location(v, &home_dirs, legacy_dir)?;
         let config_path = location.path().to_path_buf();
@@ -467,7 +444,7 @@ impl OmoService {
                 AppError::Config("OpenCode config path has no parent directory".to_string())
             })?
             .to_path_buf();
-        let home_dirs = Self::unified_home_candidates(&get_home_dir(), &base_dir);
+        let home_dirs = [get_home_dir()];
         let unified_path = Self::find_unified_config_path(v, &home_dirs)?;
         let mut legacy_paths = Vec::new();
         for path in Self::config_candidates(v, &base_dir) {
@@ -941,65 +918,6 @@ mod tests {
                 .unwrap();
 
         assert_eq!(found, Some(OmoConfigLocation::Unified(unified_path)));
-    }
-
-    #[test]
-    fn test_find_config_location_probes_wsl_side_home_candidate() {
-        // #7363: with the OpenCode config dir inside WSL, the OMO unified
-        // config lives in the WSL-side home, not the Windows home. Detection
-        // must probe the derived WSL home candidate, otherwise it misses the
-        // unified file and falls back to the legacy path OMO ignores.
-        let windows_home = tempfile::tempdir().unwrap();
-        let wsl_home = tempfile::tempdir().unwrap();
-        let legacy_dir = windows_home.path().join(".config").join("opencode");
-        std::fs::create_dir_all(&legacy_dir).unwrap();
-
-        // The unified config exists only on the WSL side.
-        let unified_path = wsl_home.path().join(".omo").join("omo.jsonc");
-        std::fs::create_dir_all(unified_path.parent().unwrap()).unwrap();
-        std::fs::write(&unified_path, r#"{"[opencode]":{"agents":{}}}"#).unwrap();
-        std::fs::write(
-            legacy_dir.join(STANDARD.preferred_filename),
-            r#"{"agents":{}}"#,
-        )
-        .unwrap();
-
-        let candidates = vec![
-            wsl_home.path().to_path_buf(),
-            windows_home.path().to_path_buf(),
-        ];
-        let found = OmoService::find_config_location(&STANDARD, &candidates, &legacy_dir).unwrap();
-
-        assert_eq!(found, Some(OmoConfigLocation::Unified(unified_path)));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn test_unified_home_candidates_prefers_wsl_side_home() {
-        let os_home = PathBuf::from(r"C:\Users\travis");
-        let opencode_dir =
-            PathBuf::from(r"\\wsl.localhost\Ubuntu-26.04\home\travis\.config\opencode");
-
-        let candidates = OmoService::unified_home_candidates(&os_home, &opencode_dir);
-
-        assert_eq!(
-            candidates,
-            vec![
-                PathBuf::from(r"\\wsl.localhost\Ubuntu-26.04\home\travis"),
-                os_home
-            ]
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn test_unified_home_candidates_keeps_os_home_for_local_dirs() {
-        let os_home = PathBuf::from(r"C:\Users\travis");
-        let opencode_dir = PathBuf::from(r"C:\Users\travis\.config\opencode");
-
-        let candidates = OmoService::unified_home_candidates(&os_home, &opencode_dir);
-
-        assert_eq!(candidates, vec![os_home]);
     }
 
     #[test]

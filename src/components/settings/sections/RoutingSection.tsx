@@ -132,6 +132,7 @@ export function RoutingSection({ onOpenApp }: RoutingSectionProps) {
   const providerQueries = {
     claude: useProvidersQuery("claude").data,
     codex: useProvidersQuery("codex").data,
+    opencode: useProvidersQuery("opencode").data,
     dsh: useProvidersQuery("dsh").data,
     agy: useProvidersQuery("agy").data,
   };

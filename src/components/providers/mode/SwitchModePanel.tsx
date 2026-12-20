@@ -119,7 +119,12 @@ export function SwitchModePanel({
   const queryClient = useQueryClient();
   const appName = APP_DISPLAY_NAME[app];
   const modes = modesFor(app);
-  const { data: modeView } = useAppMode(app);
+  const {
+    data: modeView,
+    isError: modeReadError,
+    error: modeReadErrorDetails,
+    refetch: refetchMode,
+  } = useAppMode(app);
   const active: AppMode =
     modeView && modes.includes(modeView.mode) ? modeView.mode : "direct";
   const directId = modeView?.directProviderId ?? null;
@@ -131,8 +136,9 @@ export function SwitchModePanel({
     setView(active);
   }, [app, active]);
   useEffect(() => {
+    if (modeReadError) return;
     onViewChange?.(app, view);
-  }, [app, view, onViewChange]);
+  }, [app, modeReadError, view, onViewChange]);
   const { data: proxyStatus } = useProxyStatusQuery(selectProxyRunningStatus);
   const serviceRunning = proxyStatus?.running ?? false;
   const { data: settings } = useSettingsQuery();
@@ -583,6 +589,28 @@ export function SwitchModePanel({
           </Button>
         }
       />,
+    );
+  }
+  if (modeReadError) {
+    return (
+      <div className="px-6 pt-3" role="status">
+        <Notice
+          tone="danger"
+          title={t("mode.notice.stateUnavailable", { app: appName })}
+          actions={
+            <Button
+              variant="neutral"
+              size="compact"
+              onClick={() => void refetchMode()}
+            >
+              {t("common.retry")}
+            </Button>
+          }
+        >
+          {extractErrorMessage(modeReadErrorDetails) ||
+            t("mode.notice.stateUnavailableDetail")}
+        </Notice>
+      </div>
     );
   }
   return (

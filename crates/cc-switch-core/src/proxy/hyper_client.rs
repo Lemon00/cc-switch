@@ -10,7 +10,7 @@ use futures::{stream::Stream, StreamExt};
 use http_body_util::BodyExt;
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// Our own header case map: maps lowercase header name → original wire-casing bytes.
 ///
@@ -791,9 +791,13 @@ fn shared_tls_config() -> rustls::ClientConfig {
     let native = rustls_native_certs::load_native_certs();
     let (added, _errors) = root_store.add_parsable_certificates(native.certs);
     log::debug!("[HyperClient] TLS root store: webpki + {added} native certs");
-    rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth()
+    rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("AWS-LC supports rustls safe protocol versions")
+    .with_root_certificates(root_store)
+    .with_no_client_auth()
 }
 
 fn global_tls_connector() -> &'static tokio_rustls::TlsConnector {

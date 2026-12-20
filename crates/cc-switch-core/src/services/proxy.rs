@@ -138,7 +138,7 @@ impl ProxyService {
             .await
             .map_err(|error| error.to_string())?;
         config.app_type = app.as_str().to_owned();
-        config.enabled = crate::mode::current::is_proxy(&app);
+        config.enabled = crate::mode::current::is_proxy(&app).map_err(|e| e.to_string())?;
         config.auto_failover_enabled = state
             .db
             .get_proxy_config_for_app(&app)
@@ -302,15 +302,15 @@ impl ProxyService {
     /// 各应用是否处于代理模式（读设备本地的模式状态，不读会随云同步的
     /// `proxy_config.enabled`）。
     pub async fn get_takeover_status(&self) -> Result<ProxyTakeoverStatus, String> {
-        let [claude, codex, dsh, agy] =
-            crate::mode::current::proxy_flags(crate::mode::controller::PROXY_APPS);
+        let [claude, codex, opencode, dsh, agy] =
+            crate::mode::current::proxy_flags(crate::mode::controller::PROXY_APPS)
+                .map_err(|error| error.to_string())?;
         Ok(ProxyTakeoverStatus {
             claude,
             codex,
             dsh,
             agy,
-            // OpenCode does not support proxy features
-            opencode: false,
+            opencode,
         })
     }
 

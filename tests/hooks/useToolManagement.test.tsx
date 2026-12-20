@@ -48,7 +48,6 @@ const versions = (tools: string[]) =>
     error: null,
     installed_but_broken: false,
     env_type: "windows",
-    wsl_distro: null,
     update_blocked_by_node: null,
   }));
 describe("tool management request ownership", () => {
@@ -149,33 +148,6 @@ describe("tool management request ownership", () => {
       ).toBe("2.0.0"),
     );
     expect(second.result.current.lastCheckedAt).not.toBeNull();
-  });
-  it("retains WSL preferences when the page remounts", async () => {
-    const { useToolManagement } = await import(
-      "@/components/apps/useToolManagement"
-    );
-    const first = renderHook(useToolManagement);
-    await waitFor(() =>
-      expect(first.result.current.isLoadingTools).toBe(false),
-    );
-    await act(async () => {
-      await first.result.current.handleToolShellChange("codex", "bash");
-    });
-    first.unmount();
-    const second = renderHook(useToolManagement);
-    expect(second.result.current.wslShellByTool.codex.wslShell).toBe("bash");
-    await act(async () => {
-      await second.result.current.handleRunToolAction(
-        ["codex", "codex"],
-        "install",
-      );
-    });
-    expect(mocks.runToolLifecycleAction).toHaveBeenCalledTimes(1);
-    expect(mocks.runToolLifecycleAction).toHaveBeenCalledWith(
-      ["codex"],
-      "install",
-      { codex: { wslShell: "bash" } },
-    );
   });
   it("shares a pending page scan with background checks and remounts", async () => {
     const pending = deferred<ReturnType<typeof versions>>();
@@ -341,7 +313,7 @@ describe("tool management request ownership", () => {
     expect(mocks.getToolVersions).toHaveBeenCalledTimes(10);
   });
 
-  it("does not freshen a full scan after an already completed tool request is superseded", async () => {
+  it("does not freshen a full scan after a tool action supersedes one result", async () => {
     const slowAgy = deferred<ReturnType<typeof versions>>();
     mocks.getToolVersions.mockImplementation(async (tools: string[]) =>
       tools[0] === "agy" ? slowAgy.promise : versions(tools),
@@ -353,9 +325,8 @@ describe("tool management request ownership", () => {
     await waitFor(() =>
       expect(result.current.toolVersionByName.has("codex")).toBe(true),
     );
-    mocks.getToolVersions.mockRejectedValueOnce(new Error("new shell failed"));
     await act(async () => {
-      await result.current.handleToolShellChange("codex", "bash");
+      await result.current.handleRunToolAction(["codex"], "install");
     });
     await act(async () => {
       slowAgy.resolve(versions(["agy"]));

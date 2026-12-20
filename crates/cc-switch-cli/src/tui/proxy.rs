@@ -191,7 +191,10 @@ pub(super) fn save(form: &Form, state: &AppState) -> Result<String, String> {
                 return Err("请先停止代理再修改监听地址：Esc 返回后按 x 停止 CLI 代理；桌面端代理请在桌面端停止。草稿已保留".into());
             }
             for app in cc_switch_core::mode::controller::PROXY_APPS {
-                if cc_switch_core::mode::current::mode_state(&app).attached {
+                if cc_switch_core::mode::current::mode_state(&app)
+                    .map_err(|error| error.to_string())?
+                    .attached
+                {
                     return Err(format!(
                         "{} 客户端仍连接代理，请先停止并分离客户端，再保存监听地址",
                         app.as_str()

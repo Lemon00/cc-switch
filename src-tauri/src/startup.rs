@@ -441,8 +441,8 @@ fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> 
     });
     log::info!("✓ Deep-link URL handler registered");
 
-    // 冷启动补取：Windows/Linux 上插件在自身初始化时就解析了启动参数并发出事件，
-    // macOS 的 Opened 也可能早于这里，都赶在上面的回调注册之前，只能从 get_current 取。
+    // 冷启动补取：Windows/Linux 上插件在初始化时会先解析启动参数并发出事件，
+    // macOS 的 Opened 也可能早于这里，只能从 get_current 取。
     // 万一两边都处理了同一条链接也无妨：暂存区只留最新一条，前端处理完就清除。
     match app.deep_link().get_current() {
         Ok(Some(urls)) => {
@@ -575,8 +575,7 @@ fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> 
         tray_builder = tray_builder.icon(icon).icon_as_template(template);
     }
 
-    // Linux 托盘需要把图标写入磁盘。WSL 的 XDG_RUNTIME_DIR 可能指向
-    // 不存在或不可写的目录，使用应用缓存目录避免因此中止启动。
+    // Linux 托盘需要把图标写入磁盘，使用应用缓存目录避免运行时目录不可写。
     #[cfg(target_os = "linux")]
     {
         tray_builder = tray_builder.temp_dir_path(app.path().app_cache_dir()?.join("tray-icon"));

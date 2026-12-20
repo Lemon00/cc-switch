@@ -160,7 +160,10 @@ mod tests {
         )
         .unwrap();
         assert!(get(&db, &AppType::Codex).is_err());
-        assert!(get(&db, &AppType::OpenCode).is_err());
+        assert_eq!(
+            get(&db, &AppType::OpenCode).unwrap(),
+            RoutingPolicy::default()
+        );
         assert!(validate(&RoutingPolicy {
             priority: vec!["a".into(), "a".into()],
             ..Default::default()

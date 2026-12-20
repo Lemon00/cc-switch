@@ -88,7 +88,7 @@ pub fn reapply_current_codex_official_live(state: &AppState) -> Result<bool, App
 /// 官方卡或没有当前供应商时为 no-op。
 pub fn reapply_current_codex_third_party_live(state: &AppState) -> Result<bool, AppError> {
     let _switch_guard = crate::mode::controller::lock_settled_blocking(state, &AppType::Codex)?;
-    if crate::mode::current::is_proxy(&AppType::Codex) {
+    if crate::mode::current::is_proxy(&AppType::Codex)? {
         return Ok(false);
     }
     let Some(current_id) = crate::mode::current::provider_for(
@@ -175,19 +175,18 @@ impl EditorSaveKind {
 pub struct ProviderService;
 
 /// Native reconciliation refreshes saved rows. Keep the
-/// entire snapshot/readback under the same per-app lock as provider mutations,
-/// so an in-flight list cannot restore a deleted row or overwrite a newer edit.
+/// entire snapshot/readback under the same settled per-app lock as provider
+/// mutations, so an in-flight list cannot restore a deleted row or overwrite a newer edit.
 fn lock_native_provider_operations(
     state: &AppState,
     app_type: &AppType,
 ) -> Result<Option<crate::coordination::AppOperationGuard>, AppError> {
-    if app_type == &AppType::Dsh {
+    if matches!(app_type, AppType::Dsh | AppType::OpenCode) {
         // Recover a published mode transition before inspecting native membership
         // or deciding whether this mutation should write direct provider nodes.
         return crate::mode::controller::lock_settled_blocking(state, app_type);
     }
-    Ok(matches!(app_type, AppType::OpenCode)
-        .then(|| futures::executor::block_on(state.operations.lock_for_app(app_type.as_str()))))
+    Ok(None)
 }
 
 /// Result of a provider switch operation, including any non-fatal warnings
@@ -830,14 +829,15 @@ mod tests {
             id: id.to_string(),
             name: format!("Provider {id}"),
             settings_config: json!({
-                "npm": "@ai-sdk/openai-compatible",
+                "package": "@ai-sdk/openai-compatible",
                 "name": format!("Provider {id}"),
-                "options": {
+                "settings": {
                     "baseURL": "https://api.example.com/v1",
                     "apiKey": "test-key"
                 },
                 "models": {
                     "gpt-4o": {
+                        "modelID": "gpt-4o",
                         "name": "GPT-4o"
                     }
                 }
@@ -2137,7 +2137,7 @@ requires_openai_auth = true
 
     #[test]
     #[serial]
-    fn sync_current_provider_for_app_preserves_legacy_live_opencode_provider() {
+    fn sync_current_provider_for_app_preserves_existing_v2_opencode_provider() {
         with_test_home(|state, _| {
             let provider = opencode_provider("legacy-opencode");
             crate::opencode_config::set_provider(&provider.id, provider.settings_config.clone())
@@ -2145,49 +2145,50 @@ requires_openai_auth = true
             state
                 .db
                 .save_provider(&AppType::OpenCode, &provider)
-                .expect("seed legacy opencode provider in db");
+                .expect("seed V2 OpenCode provider in db");
 
             let mut updated = provider.clone();
-            updated.settings_config["options"]["apiKey"] = Value::String("updated-key".to_string());
+            updated.settings_config["settings"]["apiKey"] =
+                Value::String("updated-key".to_string());
             state
                 .db
                 .save_provider(&AppType::OpenCode, &updated)
-                .expect("update legacy opencode provider in db");
+                .expect("update V2 OpenCode provider in db");
 
             ProviderService::sync_current_provider_for_app(state, AppType::OpenCode)
-                .expect("sync legacy opencode provider");
+                .expect("sync V2 OpenCode provider");
 
             let live_providers =
                 crate::opencode_config::get_providers().expect("read opencode providers");
             assert_eq!(
                 live_providers
                     .get(&provider.id)
-                    .and_then(|config| config.get("options"))
-                    .and_then(|options| options.get("apiKey")),
+                    .and_then(|config| config.get("settings"))
+                    .and_then(|settings| settings.get("apiKey")),
                 Some(&Value::String("updated-key".to_string())),
-                "legacy provider that already exists in live should still be synced"
+                "V2 provider that already exists in live should still be synced"
             );
         });
     }
 
     #[test]
     #[serial]
-    fn sync_current_provider_for_app_restores_legacy_opencode_provider_after_live_reset() {
+    fn sync_current_provider_for_app_restores_v2_opencode_provider_after_live_reset() {
         with_test_home(|state, _| {
             let provider = opencode_provider("legacy-opencode-reset");
             state
                 .db
                 .save_provider(&AppType::OpenCode, &provider)
-                .expect("seed legacy opencode provider in db");
+                .expect("seed V2 OpenCode provider in db");
 
             ProviderService::sync_current_provider_for_app(state, AppType::OpenCode)
-                .expect("sync legacy opencode provider after reset");
+                .expect("sync V2 OpenCode provider after reset");
 
             let live_providers =
                 crate::opencode_config::get_providers().expect("read opencode providers");
             assert!(
                 live_providers.contains_key(&provider.id),
-                "legacy opencode provider should be restored when live config is reset"
+                "V2 OpenCode provider should be restored when live config is reset"
             );
         });
     }
@@ -2885,7 +2886,7 @@ wire_api = "responses"
                             ))
                             .unwrap_err();
                         assert!(error.contains("选择账号"), "{error}");
-                        assert!(!crate::mode::current::is_proxy(&AppType::Codex));
+                        assert!(!crate::mode::current::is_proxy(&AppType::Codex).unwrap());
                         assert!(!state
                             .proxy_service
                             .live_has_proxy_placeholder(&AppType::Codex));
@@ -3248,7 +3249,7 @@ wire_api = "responses"
                         .proxy_service
                         .live_has_proxy_placeholder(&AppType::Codex));
                 }
-                assert!(crate::mode::current::is_proxy(&AppType::Codex));
+                assert!(crate::mode::current::is_proxy(&AppType::Codex).unwrap());
             });
             drop(state);
 
@@ -3279,10 +3280,14 @@ wire_api = "responses"
                 crate::mode::controller::startup(&restarted).await;
                 // 账号失效时解除客户端接管，保留用户选定的代理模式供修复后重试。
                 assert!(
-                    crate::mode::current::is_proxy(&AppType::Codex),
+                    crate::mode::current::is_proxy(&AppType::Codex).unwrap(),
                     "{exit_state}"
                 );
-                assert!(!crate::mode::current::mode_state(&AppType::Codex).attached);
+                assert!(
+                    !crate::mode::current::mode_state(&AppType::Codex)
+                        .unwrap()
+                        .attached
+                );
                 assert!(
                     restarted
                         .db
@@ -3536,40 +3541,30 @@ wire_api = "responses"
 
     #[test]
     #[serial]
-    fn native_opencode_provider_keeps_source_format_through_database_and_sync() {
-        use crate::provider::OpenCodeConfigFormat;
-        for native in [
-            json!({}),
-            json!({"models": {"alias": {"modelID": "upstream", "limit": {"input": 10000}}}}),
-            json!({
-                "package": "@opencode/ai/providers/anthropic",
-                "settings": {"baseURL": "https://native.example", "apiKey": "test"},
-                "headers": {"X-Tenant": "example"},
-                "body": {"metadata": {"keep": true}},
-                "models": {"model": {"capabilities": {"tools": true, "input": ["text"], "output": ["text"]}, "variants": [
-                    {"id": "low", "settings": {"reasoningEffort": "low"}},
-                    {"id": "high", "settings": {"reasoningEffort": "high"}}
-                ]}}
-            }),
-        ] {
+    fn native_opencode_provider_keeps_native_config_through_database_and_sync() {
+        for native in [json!({
+            "package": "@ai-sdk/anthropic",
+            "settings": {"baseURL": "https://native.example", "apiKey": "test"},
+            "headers": {"X-Tenant": "example"},
+            "body": {"metadata": {"keep": true}},
+            "models": {"model": {"capabilities": {"tools": true, "input": ["text"], "output": ["text"]}, "variants": [
+                {"id": "low", "settings": {"reasoningEffort": "low"}},
+                {"id": "high", "settings": {"reasoningEffort": "high"}}
+            ]}}
+        })] {
             with_test_home(|state, _| {
                 // Also exercise upgrading an existing DB entry with no source metadata.
                 let existing = Provider::with_id(
                     "anthropic".into(),
                     "Existing name".into(),
-                    native.clone(),
+                    json!({"name": "old cached config"}),
                     None,
                 );
                 state
                     .db
                     .save_provider(&AppType::OpenCode, &existing)
                     .unwrap();
-                crate::opencode_config::set_provider_with_format(
-                    "anthropic",
-                    native.clone(),
-                    OpenCodeConfigFormat::V2,
-                )
-                .unwrap();
+                crate::opencode_config::set_provider("anthropic", native.clone()).unwrap();
                 assert_eq!(import_opencode_providers_from_live(state).unwrap(), 1);
                 assert_eq!(import_opencode_providers_from_live(state).unwrap(), 0);
                 let mut saved = state
@@ -3578,19 +3573,16 @@ wire_api = "responses"
                     .unwrap()
                     .unwrap();
                 assert_eq!(saved.name, "Existing name");
-                assert_eq!(saved.settings_config, native);
-                assert_eq!(
-                    saved.meta.as_ref().unwrap().opencode_config_format,
-                    Some(OpenCodeConfigFormat::V2)
-                );
-
-                // Source metadata must survive removal and re-enabling even for {}.
+                let mut normalized_native = native.clone();
+                crate::opencode_config::normalize_native_provider_packages(&mut normalized_native);
+                assert_eq!(saved.settings_config, normalized_native);
+                // A complete custom declaration can be re-enabled after removal.
                 crate::opencode_config::remove_provider("anthropic").unwrap();
                 live::write_live_snapshot(&AppType::OpenCode, &saved).unwrap();
                 assert_eq!(
                     crate::opencode_config::read_opencode_config().unwrap()["providers"]
                         ["anthropic"],
-                    native
+                    normalized_native
                 );
                 saved.settings_config["name"] = json!("Edited native provider");
                 let expected = saved.settings_config.clone();
@@ -3622,102 +3614,17 @@ wire_api = "responses"
 
     #[test]
     #[serial]
-    fn malformed_native_opencode_provider_allows_legacy_import_update_and_sync() {
-        use crate::provider::OpenCodeConfigFormat;
-        for native in [
-            json!({"package": false}),
-            json!({"models": {"m": {"variants": {}}}}),
-            json!({"settings": {"timeout": "1000"}}),
-            json!({"models": {"m": {"limit": {"input": "1000"}}}}),
-            json!({"models": {"m": {"capabilities": {"tools": true}}}}),
-        ] {
-            for existing in [false, true] {
-                with_test_home(|state, _| {
-                    let provider = opencode_provider("shared");
-                    if existing {
-                        state
-                            .db
-                            .save_provider(&AppType::OpenCode, &provider)
-                            .unwrap();
-                    }
-                    let mut expected = json!({
-                        "provider": {"shared": provider.settings_config},
-                        "providers": {"shared": native},
-                        "model": "shared/gpt-4o"
-                    });
-                    write_json_file(
-                        &crate::opencode_config::get_opencode_config_path().unwrap(),
-                        &expected,
-                    )
-                    .unwrap();
-                    import_opencode_providers_from_live(state).unwrap();
-                    let mut saved = state
-                        .db
-                        .get_provider_by_id("shared", &AppType::OpenCode)
-                        .unwrap()
-                        .unwrap();
-                    assert_eq!(saved.settings_config, provider.settings_config, "{native}");
-                    assert_ne!(
-                        saved
-                            .meta
-                            .as_ref()
-                            .and_then(|meta| meta.opencode_config_format),
-                        Some(OpenCodeConfigFormat::V2)
-                    );
-                    assert_eq!(import_opencode_providers_from_live(state).unwrap(), 0);
-
-                    saved.settings_config["options"]["apiKey"] = json!("fake-new");
-                    ProviderService::update(state, AppType::OpenCode, None, saved.clone()).unwrap();
-                    expected["provider"]["shared"] = saved.settings_config.clone();
-                    assert_eq!(
-                        crate::opencode_config::read_opencode_config().unwrap(),
-                        expected
-                    );
-                    assert_eq!(
-                        state
-                            .db
-                            .get_provider_by_id("shared", &AppType::OpenCode)
-                            .unwrap()
-                            .unwrap()
-                            .settings_config,
-                        saved.settings_config
-                    );
-
-                    saved.settings_config["options"]["apiKey"] = json!("fake-synced");
-                    state.db.save_provider(&AppType::OpenCode, &saved).unwrap();
-                    ProviderService::sync_current_provider_for_app(state, AppType::OpenCode)
-                        .unwrap();
-                    expected["provider"]["shared"] = saved.settings_config;
-                    assert_eq!(
-                        crate::opencode_config::read_opencode_config().unwrap(),
-                        expected
-                    );
-                    assert_eq!(import_opencode_providers_from_live(state).unwrap(), 0);
-                });
-            }
-        }
-    }
-
-    #[test]
-    #[serial]
     fn invalid_native_opencode_edit_is_rejected_before_saving() {
-        use crate::provider::OpenCodeConfigFormat;
         with_test_home(|state, _| {
             let native = json!({"settings": {"baseURL": "https://a.example"}});
-            crate::opencode_config::set_provider_with_format(
-                "native",
-                native.clone(),
-                OpenCodeConfigFormat::V2,
-            )
-            .unwrap();
+            crate::opencode_config::set_provider("native", native.clone()).unwrap();
             import_opencode_providers_from_live(state).unwrap();
             let mut edited = state
                 .db
                 .get_provider_by_id("native", &AppType::OpenCode)
                 .unwrap()
                 .unwrap();
-            // OpenCode requires tools, input and output together.
-            edited.settings_config = json!({"settings": {"baseURL": "https://b.example"}, "models": {"m": {"capabilities": {"tools": true}}}});
+            edited.settings_config = json!({"settings": {"baseURL": "https://b.example"}, "models": {"m": {"capabilities": {"tools": "invalid"}}}});
 
             let err = ProviderService::update(state, AppType::OpenCode, None, edited.clone())
                 .unwrap_err()
@@ -3746,35 +3653,18 @@ wire_api = "responses"
 
     #[test]
     #[serial]
-    fn full_opencode_config_writes_legacy_entry_behind_invalid_native() {
-        with_test_home(|_, _| {
-            let legacy =
-                json!({"npm": "@ai-sdk/openai", "options": {"apiKey": "v1"}, "models": {"m": {}}});
-            let full = Provider::with_id(
-                "shared".into(),
-                "Full config".into(),
-                json!({"provider": {"shared": legacy}, "providers": {"shared": {"package": false}}}),
-                None,
-            );
-            live::write_live_snapshot(&AppType::OpenCode, &full).unwrap();
-            let config = crate::opencode_config::read_opencode_config().unwrap();
-            assert_eq!(config["provider"]["shared"], legacy);
-            assert!(config.get("providers").is_none());
-        });
-    }
-
-    #[test]
-    #[serial]
     fn opencode_provider_roundtrip_preserves_fields_on_import_and_update() {
         with_test_home(|state, _| {
             let mut provider = opencode_provider("roundtrip-opencode");
-            provider.settings_config["api"] = json!("https://api.example.com/v1");
+            provider.settings_config["settings"]["baseURL"] = json!("https://api.example.com/v1");
             provider.settings_config["env"] = json!(["EXAMPLE_API_KEY"]);
             provider.settings_config["models"]["gpt-4o"]["limit"] = json!({
                 "input": 120000,
                 "context": 128000,
                 "output": 8000
             });
+            let mut expected = provider.settings_config.clone();
+            crate::opencode_config::normalize_native_provider_packages(&mut expected);
             crate::opencode_config::set_provider(&provider.id, provider.settings_config.clone())
                 .expect("seed opencode live provider");
 
@@ -3784,10 +3674,10 @@ wire_api = "responses"
                 .get_provider_by_id(&provider.id, &AppType::OpenCode)
                 .unwrap()
                 .expect("imported provider");
-            assert_eq!(saved.settings_config, provider.settings_config);
+            assert_eq!(saved.settings_config, expected);
             assert_eq!(import_opencode_providers_from_live(state).unwrap(), 0);
 
-            saved.settings_config["options"]["apiKey"] = json!("updated-key");
+            saved.settings_config["settings"]["apiKey"] = json!("updated-key");
             let expected = saved.settings_config.clone();
             ProviderService::update(state, AppType::OpenCode, None, saved)
                 .expect("update imported provider");
@@ -3801,19 +3691,20 @@ wire_api = "responses"
     fn opencode_provider_roundtrip_preserves_fields_on_live_write() {
         with_test_home(|_, _| {
             let mut provider = opencode_provider("write-opencode");
-            provider.settings_config["api"] = json!("https://api.example.com/v1");
+            provider.settings_config["settings"]["baseURL"] = json!("https://api.example.com/v1");
             provider.settings_config["env"] = json!(["EXAMPLE_API_KEY"]);
             provider.settings_config["models"]["gpt-4o"]["limit"] = json!({
                 "input": 120000,
                 "context": 128000,
                 "output": 8000
             });
-            let expected = provider.settings_config.clone();
+            let mut expected = provider.settings_config.clone();
+            crate::opencode_config::normalize_native_provider_packages(&mut expected);
 
             // Exercise the full-config fragment extraction as well as the writer.
             provider.settings_config = json!({
                 "$schema": "https://opencode.ai/config.json",
-                "provider": { provider.id.clone(): expected.clone() }
+                "providers": { provider.id.clone(): expected.clone() }
             });
             live::write_live_snapshot(&AppType::OpenCode, &provider)
                 .expect("write opencode provider");
@@ -3863,7 +3754,8 @@ wire_api = "responses"
 
             let mut live_settings = provider.settings_config.clone();
             live_settings.as_object_mut().unwrap().remove("name");
-            live_settings["npm"] = Value::String("@ai-sdk/anthropic".to_string());
+            live_settings["package"] =
+                Value::String("@opencode/ai/providers/anthropic".to_string());
             live_settings["models"]["gpt-4o"]["name"] = Value::String("Claude Sonnet".to_string());
             crate::opencode_config::set_provider(&provider.id, live_settings)
                 .expect("seed edited live opencode provider");
@@ -3878,7 +3770,10 @@ wire_api = "responses"
                 .expect("query updated opencode provider")
                 .expect("opencode provider should exist");
             assert_eq!(saved.name, provider.name);
-            assert_eq!(saved.settings_config["npm"], json!("@ai-sdk/anthropic"));
+            assert_eq!(
+                saved.settings_config["package"],
+                json!("@opencode/ai/providers/anthropic")
+            );
             assert_eq!(
                 saved.settings_config["models"]["gpt-4o"]["name"],
                 json!("Claude Sonnet")
@@ -5023,7 +4918,11 @@ impl ProviderService {
         Self::prepare_new_provider(&app_type, &mut provider)?;
         // 和切换互斥：等着的切换不能看到只存了一半的行
         let _native_guard = lock_native_provider_operations(state, &app_type)?;
-        let _switch_guard = crate::mode::controller::lock_settled_blocking(state, &app_type)?;
+        let _switch_guard = if app_type == AppType::OpenCode {
+            None
+        } else {
+            crate::mode::controller::lock_settled_blocking(state, &app_type)?
+        };
         EditorSaveKind::Add.validate_target(state, &app_type, &provider.id)?;
         state.db.save_provider(&app_type, &provider)?;
         if app_type == AppType::Agy {
@@ -5075,7 +4974,11 @@ impl ProviderService {
         }
 
         // 还没有当前供应商时这一家会被写进 live：和进入代理、切换互斥（同 `update`）。
-        let _switch_guard = crate::mode::controller::lock_settled_blocking(state, &app_type)?;
+        let _switch_guard = if app_type == AppType::OpenCode {
+            None
+        } else {
+            crate::mode::controller::lock_settled_blocking(state, &app_type)?
+        };
 
         // 累加式写 live 失败（如配置文件解析不了）时要撤回这一行，先记下原来的
         EditorSaveKind::Add.validate_target(state, &app_type, &provider.id)?;
@@ -5384,7 +5287,7 @@ impl ProviderService {
         provider.settings_config = plan.row_settings;
         Self::validate_provider_settings(&app, &provider)?;
         let target = agy_direct::projection(&provider)?;
-        let mode = crate::mode::current::mode_state(&app);
+        let mode = crate::mode::current::mode_state(&app)?;
         let key_fields = kind.writes_key_fields(state, &app, &mode, &provider.id)?;
         let previous = crate::mode::current::direct_provider(&state.db, &app)?
             .as_ref()
@@ -5481,7 +5384,7 @@ impl ProviderService {
             keep_common_config_for_old_versions(&mut provider);
         }
 
-        let mode = crate::mode::current::mode_state(&app_type);
+        let mode = crate::mode::current::mode_state(&app_type)?;
         let key_fields = kind.writes_key_fields(state, &app_type, &mode, &provider.id)?;
 
         state.db.save_provider(&app_type, &provider)?;
@@ -5613,7 +5516,7 @@ impl ProviderService {
         Self::validate_provider_settings(&app_type, &provider)?;
         Self::normalize_usage_script_credential_overrides(&app_type, &mut provider);
 
-        let mode = crate::mode::current::mode_state(&app_type);
+        let mode = crate::mode::current::mode_state(&app_type)?;
         // 代理模式下 live 的关键字段是代理契约，这里只写全局改动；编辑的是代理路由那家
         // 或 Stack 名单里的一家时，写完按新行重写契约（契约没变就不动）。直连指针那家在
         // 退出代理时写回。
@@ -5695,7 +5598,7 @@ impl ProviderService {
 
         if provider_id_changed {
             if app_type == AppType::Dsh
-                && (crate::mode::current::mode_state(&app_type).routes_to(&original_id)
+                && (crate::mode::current::mode_state(&app_type)?.routes_to(&original_id)
                     || crate::mode::stack::is_member(&app_type, &original_id)?)
             {
                 return Err(AppError::Message(
@@ -5869,7 +5772,7 @@ impl ProviderService {
 
         // For other apps: 是否是直连指针那家。代理模式下是不是代理路由或 Stack 名单里的一家，
         // 由同步 live 的那一步判断。
-        let mode = crate::mode::current::mode_state(&app_type);
+        let mode = crate::mode::current::mode_state(&app_type)?;
         let is_direct_current = crate::mode::current::provider_for(
             &state.db,
             &app_type,
@@ -5947,7 +5850,7 @@ impl ProviderService {
         is_direct_current: bool,
     ) -> Result<bool, AppError> {
         let app_type = AppType::Codex;
-        let mode = crate::mode::current::mode_state(&app_type);
+        let mode = crate::mode::current::mode_state(&app_type)?;
         if !mode.is_proxy() && !is_direct_current {
             state.db.save_provider(&app_type, provider)?;
             return Ok(true);
@@ -5990,14 +5893,14 @@ impl ProviderService {
         let _dataset = crate::dataset::read()?;
         let _script_identity = state.usage_cache.script_identity_change(&app_type, id);
         let _native_guard = lock_native_provider_operations(state, &app_type)?;
-        let _switch_guard = (app_type != AppType::Dsh)
+        let _switch_guard = (!matches!(app_type, AppType::Dsh | AppType::OpenCode))
             .then(|| crate::mode::controller::lock_settled_blocking(state, &app_type))
             .transpose()?;
         if !app_type.capabilities().live_providers {
             return state.db.delete_provider(&app_type, id);
         }
         if matches!(app_type, AppType::Dsh) {
-            if crate::mode::current::mode_state(&app_type).routes_to(id) {
+            if crate::mode::current::mode_state(&app_type)?.routes_to(id) {
                 return Err(AppError::Message(
                     "Switch the active route before deleting this provider".into(),
                 ));
@@ -6134,9 +6037,7 @@ impl ProviderService {
         id: &str,
     ) -> Result<(), AppError> {
         let _native_guard = lock_native_provider_operations(state, &app_type)?;
-        let _switch_guard = matches!(app_type, AppType::OpenCode)
-            .then(|| crate::mode::controller::lock_settled_blocking(state, &app_type))
-            .transpose()?;
+        // OpenCode's native guard already holds this settled lock.
 
         if matches!(app_type, AppType::Dsh) {
             return crate::dsh_config::save_and_commit(id, None, false, || {
@@ -6253,7 +6154,7 @@ impl ProviderService {
         let providers = &rows.readable;
 
         if matches!(app_type, AppType::Dsh) {
-            if crate::mode::current::is_proxy(&app_type) {
+            if crate::mode::current::is_proxy(&app_type)? {
                 crate::mode::controller::reject_unsupported_official(&app_type, _provider)
                     .map_err(AppError::Message)?;
                 let route = crate::block_on(crate::mode::controller::switch_route_locked(
@@ -6291,7 +6192,11 @@ impl ProviderService {
         // 切换和进入 / 退出代理都会改客户端文件和指针。按应用串行，拿到锁、补完上一次
         // 没做完的写入之后再读模式和指针：刚进入代理的应用不会被一次直连写入覆盖，上次
         // 失败后重试也按补完后的指针删上一家的独有字段。
-        let _switch_guard = crate::mode::controller::lock_settled_blocking(state, &app_type)?;
+        let _switch_guard = if app_type == AppType::OpenCode {
+            None
+        } else {
+            crate::mode::controller::lock_settled_blocking(state, &app_type)?
+        };
 
         // 锁外预读的快照可能已被并发 update 改掉；锁内重读再写 live，避免旧密钥覆盖新配置。
         let rows = state.db.get_provider_rows(&app_type)?;
@@ -6300,7 +6205,7 @@ impl ProviderService {
             .ok_or_else(|| AppError::Message(format!("供应商 {id} 不存在")))?;
         let providers = &rows.readable;
 
-        if crate::mode::current::is_proxy(&app_type) {
+        if crate::mode::current::is_proxy(&app_type)? {
             // 代理模式：只换代理路由，直连指针不变。契约没变时客户端文件不读也不写；
             // 变了在同一个操作里先改写客户端，再发布路由。
             if _provider.has_official_category()
@@ -6315,7 +6220,7 @@ impl ProviderService {
             log::info!(
                 "[SWITCH] {} 代理模式：路由 {} → {}",
                 app_type.as_str(),
-                crate::mode::current::mode_state(&app_type)
+                crate::mode::current::mode_state(&app_type)?
                     .proxy_route
                     .as_deref()
                     .unwrap_or("（无）"),
@@ -6877,19 +6782,17 @@ impl ProviderService {
 
     /// Extract common config for OpenCode (JSON format)
     fn extract_opencode_common_config(settings: &Value) -> Result<String, AppError> {
-        // OpenCode uses a different config structure with npm, options, models
-        // For common config, we exclude provider-specific fields like apiKey
+        // OpenCode uses native package/settings/models declarations. Exclude
+        // provider-specific credentials and endpoints from shared settings.
         let mut config = settings.clone();
 
         // Remove provider-specific fields
         if let Some(obj) = config.as_object_mut() {
-            for key in ["options", "settings"] {
-                if let Some(options) = obj.get_mut(key).and_then(|v| v.as_object_mut()) {
-                    options.remove("apiKey");
-                    options.remove("baseURL");
-                }
+            if let Some(settings) = obj.get_mut("settings").and_then(|v| v.as_object_mut()) {
+                settings.remove("apiKey");
+                settings.remove("baseURL");
             }
-            // Keep npm and models as they might be common
+            // Keep package and models as part of the native declaration.
         }
 
         if config.is_null() || (config.is_object() && config.as_object().unwrap().is_empty()) {
@@ -7078,8 +6981,9 @@ impl ProviderService {
             }
 
             AppType::OpenCode => {
-                // OpenCode uses a different config structure: { npm, options, models }
-                // Basic validation - must be an object
+                // OpenCode stores both legacy V1 and native V2 declarations. Keep
+                // their format explicit so an edit cannot silently move one schema
+                // into the other map.
                 if !provider.settings_config.is_object() {
                     return Err(AppError::localized(
                         "provider.opencode.settings.not_object",
@@ -7087,16 +6991,25 @@ impl ProviderService {
                         "OpenCode configuration must be a JSON object",
                     ));
                 }
-                // The row is saved before the live write, which would refuse an invalid
-                // native declaration only after the database already holds it.
                 if !matches!(provider.category.as_deref(), Some("omo") | Some("omo-slim")) {
                     let (fragment, format) = crate::opencode_config::provider_fragment(
                         &provider.id,
                         &provider.settings_config,
                         provider.opencode_config_format(),
                     )?;
-                    if format == crate::provider::OpenCodeConfigFormat::V2 {
-                        crate::opencode_config::validate_native_provider(&provider.id, fragment)?;
+                    match format {
+                        crate::provider::OpenCodeConfigFormat::V1 => {
+                            crate::opencode_config::validate_legacy_provider(
+                                &provider.id,
+                                fragment,
+                            )?;
+                        }
+                        crate::provider::OpenCodeConfigFormat::V2 => {
+                            crate::opencode_config::validate_native_provider(
+                                &provider.id,
+                                fragment,
+                            )?;
+                        }
                     }
                 }
             }

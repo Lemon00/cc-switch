@@ -799,3 +799,28 @@ describe("SwitchModePanel — tray needs-route request", () => {
     expect(onHandled).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("SwitchModePanel — unreadable mode state", () => {
+  it("shows a retryable error instead of presenting direct mode as active", async () => {
+    let attempts = 0;
+    server.use(
+      http.post(`${TAURI_ENDPOINT}/get_app_mode`, () => {
+        attempts += 1;
+        return HttpResponse.json(
+          { message: "state file is corrupt" },
+          { status: 500 },
+        );
+      }),
+    );
+    renderPanel("claude", { a: provider("a") });
+    expect(
+      await screen.findByText("mode.notice.stateUnavailable"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "state file is corrupt",
+    );
+    expect(screen.queryByTestId("card-a")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "common.retry" }));
+    await waitFor(() => expect(attempts).toBeGreaterThan(1));
+  });
+});

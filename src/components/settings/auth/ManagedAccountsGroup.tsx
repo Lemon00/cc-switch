@@ -78,7 +78,7 @@ interface ManagedAccountsGroupProps {
   onRetryStatus: () => void;
 
   notice?: React.ReactNode;
-  /** 不能登录的原因（Claude 官方账号：配置目录在 WSL 里）：「添加账号」「重新登录」置灰，原因显示在标题行下面 */
+  /** 不能登录的原因：「添加账号」「重新登录」置灰，原因显示在标题行下面 */
   loginDisabledReason?: string;
   emptyText: string;
 

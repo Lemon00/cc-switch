@@ -1290,19 +1290,24 @@ fn provider_entry(
     }
 }
 
-fn tray_mode(app_state: &AppState, app: &AppType) -> TrayMode {
-    if !crate::mode::current::is_proxy(app) {
-        return TrayMode::Direct;
+fn tray_mode(app_state: &AppState, app: &AppType) -> Result<TrayMode, AppError> {
+    if !crate::mode::current::is_proxy(app)? {
+        return Ok(TrayMode::Direct);
     }
-    if crate::mode::stack::stack_mode_now(app) {
-        return TrayMode::Stack;
+    if crate::mode::state::stack(
+        &crate::live::engine::DeviceStore::for_device(),
+        app.as_str(),
+    )?
+    .enabled
+    {
+        return Ok(TrayMode::Stack);
     }
     let (_, auto_failover) = app_state.db.get_proxy_flags_sync(app);
-    if auto_failover {
+    Ok(if auto_failover {
         TrayMode::Failover
     } else {
         TrayMode::Route
-    }
+    })
 }
 
 fn collect_app_snapshot(
@@ -1334,7 +1339,7 @@ fn collect_app_snapshot(
         crate::mode::current::Purpose::InUse,
     )?
     .filter(|id| rows.contains_key(id));
-    let mode = tray_mode(app_state, app);
+    let mode = tray_mode(app_state, app)?;
 
     let queue = if mode == TrayMode::Failover {
         app_state
@@ -2086,7 +2091,7 @@ fn collect_status(
     let status = MenuStatus {
         problems,
         feedback: current_feedback(),
-        routing_in_use: routing_in_use(app_state),
+        routing_in_use: routing_in_use(app_state)?,
     };
     Ok((snapshots, status))
 }
@@ -2103,9 +2108,9 @@ fn collect_model(app_state: &AppState, texts: &TrayTexts) -> Result<TrayModel, A
     Ok(TrayModel { entries, status })
 }
 
-fn routing_in_use(app_state: &AppState) -> bool {
-    app_state.proxy_service.running_now() == Some(true)
-        && crate::mode::current::proxy_flags(crate::mode::controller::PROXY_APPS).contains(&true)
+fn routing_in_use(app_state: &AppState) -> Result<bool, AppError> {
+    Ok(app_state.proxy_service.running_now() == Some(true)
+        && crate::mode::current::proxy_flags(crate::mode::controller::PROXY_APPS)?.contains(&true))
 }
 
 // ─── 模型 → 托盘面板 ───────────────────────────────────────────────────────────
@@ -3181,7 +3186,7 @@ fn handle_provider_click(
     if current.as_deref() == Some(provider_id) {
         return Ok(ClickOutcome::Unchanged);
     }
-    let mode = tray_mode(state, app_type);
+    let mode = tray_mode(state, app_type)?;
     if mode == TrayMode::Failover {
         log::info!(
             "{} 的故障转移开着，托盘只读，不切换",
@@ -3204,7 +3209,16 @@ fn handle_provider_click(
 }
 
 fn emit_switched(app: &tauri::AppHandle, app_type: &AppType, provider_id: &str) {
-    let proxy_enabled = crate::mode::current::is_proxy(app_type);
+    let proxy_enabled = match crate::mode::current::is_proxy(app_type) {
+        Ok(proxy_enabled) => proxy_enabled,
+        Err(error) => {
+            log::warn!(
+                "读取 {} 模式失败，跳过托盘供应商切换事件: {error}",
+                app_type.as_str()
+            );
+            return;
+        }
+    };
     let auto_failover = app
         .try_state::<AppState>()
         .map(|state| state.db.get_proxy_flags_sync(app_type).1)

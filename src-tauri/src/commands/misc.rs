@@ -22,7 +22,9 @@ mod tool_lifecycle_command;
 mod tool_node_requirement;
 #[path = "tool_process.rs"]
 pub(super) mod tool_process;
-use crate::login_shell::{default_flag_for_shell, is_valid_shell, INSTALL_PROBE_TIMEOUT};
+#[cfg(not(target_os = "windows"))]
+use crate::login_shell::default_flag_for_shell;
+use crate::login_shell::{is_valid_shell, INSTALL_PROBE_TIMEOUT};
 #[path = "tool_uninstall.rs"]
 mod tool_uninstall;
 #[cfg(not(target_os = "windows"))]
@@ -177,18 +179,28 @@ pub struct ToolVersion {
     version: Option<String>,
     latest_version: Option<String>, // 新增字段：最新版本
     error: Option<String>,
+    /// 工具运行环境: "windows", "macos", "linux" 或 "unknown"。
+    env_type: String,
     /// 已定位到可执行文件、但 `--version` 报错退出（装了却跑不起来，如 Node 版本不达标）。
     /// 供前端区分"未安装"与"已安装·无法运行"，无需匹配 error 文案反推语义。
     installed_but_broken: bool,
-    /// 工具运行环境: "windows", "wsl", "macos", "linux", "unknown"
-    env_type: String,
-    /// 当 env_type 为 "wsl" 时，返回该工具绑定的 WSL distro（用于按 distro 探测 shells）
-    wsl_distro: Option<String>,
     /// 有新版本、但新版本要求的 Node 比这处安装用的新：前端不给升级按钮，提示先升级 Node。
     update_blocked_by_node: Option<tool_node_requirement::NodeRequirementGap>,
 }
 
 const VALID_TOOLS: [&str; 5] = ["claude", "codex", "opencode", "dsh", "agy"];
+
+fn native_tool_environment() -> String {
+    if cfg!(target_os = "windows") {
+        "windows".to_string()
+    } else if cfg!(target_os = "macos") {
+        "macos".to_string()
+    } else if cfg!(target_os = "linux") {
+        "linux".to_string()
+    } else {
+        "unknown".to_string()
+    }
+}
 
 /// 一处安装归属的 npm 包，以及 `npm i -g` 它时要追加的参数（前导空格已含）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,45 +271,8 @@ fn windows_shim_mentions_opencode_v2(_bin_path: &str) -> bool {
     false
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WslShellPreferenceInput {
-    #[serde(default)]
-    pub wsl_shell: Option<String>,
-    #[serde(default)]
-    pub wsl_shell_flag: Option<String>,
-}
-
-// Keep platform-specific env detection in one place to avoid repeating cfg blocks.
-#[cfg(target_os = "windows")]
-fn tool_env_type_and_wsl_distro(tool: &str) -> (String, Option<String>) {
-    if let Some(distro) = wsl_distro_for_tool(tool) {
-        ("wsl".to_string(), Some(distro))
-    } else {
-        ("windows".to_string(), None)
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn tool_env_type_and_wsl_distro(_tool: &str) -> (String, Option<String>) {
-    ("macos".to_string(), None)
-}
-
-#[cfg(target_os = "linux")]
-fn tool_env_type_and_wsl_distro(_tool: &str) -> (String, Option<String>) {
-    ("linux".to_string(), None)
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-fn tool_env_type_and_wsl_distro(_tool: &str) -> (String, Option<String>) {
-    ("unknown".to_string(), None)
-}
-
 #[tauri::command]
-pub async fn get_tool_versions(
-    tools: Option<Vec<String>>,
-    wsl_shell_by_tool: Option<HashMap<String, WslShellPreferenceInput>>,
-) -> Result<Vec<ToolVersion>, String> {
+pub async fn get_tool_versions(tools: Option<Vec<String>>) -> Result<Vec<ToolVersion>, String> {
     let requested = tools
         .as_deref()
         .map(normalize_requested_tools)
@@ -305,13 +280,7 @@ pub async fn get_tool_versions(
     use futures::StreamExt;
     let requests: Vec<_> = requested
         .into_iter()
-        .map(|tool: &str| {
-            let pref = wsl_shell_by_tool.as_ref().and_then(|m| m.get(tool));
-            let tool_wsl_shell = pref.and_then(|p| p.wsl_shell.as_deref());
-            let tool_wsl_shell_flag = pref.and_then(|p| p.wsl_shell_flag.as_deref());
-
-            get_single_tool_version_impl(tool, tool_wsl_shell, tool_wsl_shell_flag)
-        })
+        .map(|tool: &str| get_single_tool_version_impl(tool))
         .collect();
     Ok(futures::stream::iter(requests).buffered(4).collect().await)
 }
@@ -408,7 +377,6 @@ pub struct ToolUninstallPlan {
     real_path: String,
     command: String,
     native: bool,
-    wsl_distro: Option<String>,
 }
 
 /// One installation offered in the uninstall dialog: a plan, or why it must be removed manually.
@@ -421,28 +389,19 @@ pub struct ToolUninstallCandidate {
 }
 
 #[tauri::command]
-pub async fn prepare_tool_uninstall(
-    tool: String,
-    wsl_shell_by_tool: Option<HashMap<String, WslShellPreferenceInput>>,
-) -> Result<Vec<ToolUninstallCandidate>, String> {
+pub async fn prepare_tool_uninstall(tool: String) -> Result<Vec<ToolUninstallCandidate>, String> {
     if !VALID_TOOLS.contains(&tool.as_str()) {
         return Err(format!("Unsupported tool action target: {tool}"));
     }
-    tokio::task::spawn_blocking(move || {
-        let pref = wsl_shell_by_tool
-            .as_ref()
-            .and_then(|prefs| prefs.get(&tool));
-        tool_uninstall::candidates(&tool, pref)
-    })
-    .await
-    .map_err(|e| format!("uninstall plan task join error: {e}"))?
+    tokio::task::spawn_blocking(move || tool_uninstall::candidates(&tool))
+        .await
+        .map_err(|e| format!("uninstall plan task join error: {e}"))?
 }
 
 #[tauri::command]
 pub async fn run_tool_lifecycle_action(
     tools: Vec<String>,
     action: String,
-    wsl_shell_by_tool: Option<HashMap<String, WslShellPreferenceInput>>,
     uninstall_plan: Option<ToolUninstallPlan>,
 ) -> Result<(), String> {
     let requested = normalize_requested_tools(&tools);
@@ -458,10 +417,7 @@ pub async fn run_tool_lifecycle_action(
         return TOOL_LIFECYCLE
             .run(requested, move |tools| {
                 for tool in tools {
-                    let pref = wsl_shell_by_tool
-                        .as_ref()
-                        .and_then(|prefs| prefs.get(*tool));
-                    tool_uninstall::uninstall(tool, pref, &plan)?;
+                    tool_uninstall::uninstall(tool, &plan)?;
                 }
                 Ok(())
             })
@@ -485,8 +441,7 @@ pub async fn run_tool_lifecycle_action(
     // 排队结束后再探测安装目标，与执行一起持锁，避免读到另一升级的中间状态。
     reservation
         .execute(move |tools| {
-            let command_line =
-                build_tool_lifecycle_command(tools, action, wsl_shell_by_tool.as_ref())?;
+            let command_line = build_tool_lifecycle_command(tools, action)?;
             run_tool_lifecycle_silently(&command_line, label)
         })
         .await
@@ -514,7 +469,7 @@ fn run_tool_lifecycle_silently(command_line: &str, _label: &str) -> Result<(), S
     finish_lifecycle_output(&output)
 }
 
-/// Windows 静默执行：command_line 是 .bat 内容（chcp 65001 + @echo off + call/wsl 行，CRLF 分隔），
+/// Windows 静默执行：command_line 是 .bat 内容（chcp 65001 + @echo off + call 行，CRLF 分隔），
 /// 写临时 .bat 后用 `cmd /C` 执行，`CREATE_NO_WINDOW` 抑制 console 窗口。
 #[cfg(target_os = "windows")]
 fn run_tool_lifecycle_silently(command_line: &str, label: &str) -> Result<(), String> {
@@ -751,8 +706,8 @@ fn official_update_args(tool: &str) -> Option<&'static str> {
 }
 
 /// Windows 双引号包裹基础原语:无条件加引号 + 内部 `"` 转义为 `\"`。
-/// `windows_cmd_double_quote_arg`(给 wsl.exe 传 bash 命令字符串用)与
-/// `win_quote_path_for_batch`(给锚定路径用)都基于它,避免两份 quoter 各自演化、
+/// `windows_cmd_double_quote_arg` 与 `win_quote_path_for_batch` 都基于它，
+/// 避免两份 quoter 各自演化、
 /// 未来对同一路径产生不一致引用形态。镜像 POSIX 侧 `shell_single_quote` 与
 /// `quote_shell_word` 的"重量基础 + 轻量条件包装"两层结构。
 #[cfg(target_os = "windows")]
@@ -772,47 +727,7 @@ fn npm_prerelease_tags(tool: &str) -> &'static [&'static str] {
     }
 }
 
-/// WSL 未指定 shell 时依次尝试的 flag：交互式初始化（nvm 等写在 rc 里）优先。
-/// 卸载探测（`tool_uninstall`）按同一顺序选 flag，否则两边可能命中不同的安装。
-#[cfg(any(target_os = "windows", test))]
-const WSL_AUTO_SHELL_FLAGS: [&str; 3] = ["-lic", "-lc", "-c"];
-
-/// WSL 未指定 shell 时的版本检测命令（由外层 `sh -c` 执行）：在 `$SHELL` 里按
-/// `WSL_AUTO_SHELL_FLAGS` 依次重试，或只用调用方已校验过的 `flag`。
-#[cfg(any(target_os = "windows", test))]
-fn wsl_auto_shell_command(payload: &str, flag: Option<&str>) -> String {
-    let flags = flag.map_or(WSL_AUTO_SHELL_FLAGS.to_vec(), |flag| vec![flag]);
-    let last = flags.len() - 1;
-    flags
-        .iter()
-        .enumerate()
-        .map(|(i, flag)| {
-            // 只有最后一次尝试保留 stderr，供报错展示
-            let quiet = if i < last { " 2>/dev/null" } else { "" };
-            format!("\"${{SHELL:-sh}}\" {flag} '{payload}'{quiet}")
-        })
-        .collect::<Vec<_>>()
-        .join(" || ")
-}
-
-/// 校验 WSL 发行版名称是否合法
-/// WSL 发行版名称只允许字母、数字、连字符、下划线和点（如 `Ubuntu-22.04`）
-#[cfg(target_os = "windows")]
-fn is_valid_wsl_distro_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-}
-
-/// Validate that the given shell flag is one of the allowed flags.
-#[cfg(target_os = "windows")]
-fn is_valid_shell_flag(flag: &str) -> bool {
-    matches!(flag, "-c" | "-lc" | "-lic")
-}
-
-// 以下 shell 解析辅助函数仅被 macOS/Linux 的终端启动逻辑使用；Windows 非 test 编译下为死代码。
+// 以下 shell 解析辅助函数被 macOS/Linux 的终端启动逻辑使用；Windows 非 test 编译下为死代码。
 #[cfg_attr(windows, allow(dead_code))]
 fn fallback_user_shell() -> &'static str {
     if cfg!(target_os = "macos") {
@@ -1118,46 +1033,6 @@ pub async fn list_tool_installations(
     tools: Vec<String>,
 ) -> Result<Vec<ToolInstallationReport>, String> {
     probe_tool_installations(tools).await
-}
-
-#[cfg(target_os = "windows")]
-fn wsl_distro_for_tool(tool: &str) -> Option<String> {
-    let app = match tool {
-        "claude" => AppType::Claude,
-        "codex" => AppType::Codex,
-
-        "opencode" => AppType::OpenCode,
-
-        _ => return None,
-    };
-    let override_dir = crate::settings::get_override_dir(&app)?;
-
-    wsl_distro_from_path(&override_dir)
-}
-
-/// 从 UNC 路径中提取 WSL 发行版名称
-/// 支持 `\\wsl$\Ubuntu\...` 和 `\\wsl.localhost\Ubuntu\...` 两种格式
-#[cfg(target_os = "windows")]
-fn wsl_distro_from_path(path: &Path) -> Option<String> {
-    use std::path::{Component, Prefix};
-    let Some(Component::Prefix(prefix)) = path.components().next() else {
-        return None;
-    };
-    match prefix.kind() {
-        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
-            let server_name = server.to_string_lossy();
-            if server_name.eq_ignore_ascii_case("wsl$")
-                || server_name.eq_ignore_ascii_case("wsl.localhost")
-            {
-                let distro = share.to_string_lossy().to_string();
-                if !distro.is_empty() {
-                    return Some(distro);
-                }
-            }
-            None
-        }
-        _ => None,
-    }
 }
 
 /// 打开指定提供商的终端
@@ -1783,6 +1658,7 @@ fn card_env_keys(provider: &crate::provider::Provider) -> impl Iterator<Item = &
 
 /// 恢复 Antigravity 第三方 Key 模式的会话：和「打开终端」同样带私有目录和 Key，再接上
 /// `--conversation`。卡上已经没有 Key 时私有目录对不上，直接报错，不退回官方登录。
+#[cfg(any(feature = "session-monitor", test))]
 pub(crate) fn open_agy_resume_terminal(
     provider: &crate::provider::Provider,
     conversation: &str,
@@ -2880,30 +2756,6 @@ pub async fn set_window_theme(window: tauri::Window, theme: String) -> Result<()
 #[cfg(test)]
 mod tests {
 
-    #[test]
-    fn shell_command_missing_matches_shell_formats_only() {
-        assert!(is_shell_command_missing(
-            "bash: line 1: claude: command not found",
-            "claude"
-        ));
-        assert!(is_shell_command_missing(
-            "zsh:1: command not found: claude",
-            "claude"
-        ));
-        assert!(is_shell_command_missing(
-            "sh: 1: claude: not found",
-            "claude"
-        ));
-        assert!(is_shell_command_missing(
-            "fish: Unknown command: claude",
-            "claude"
-        ));
-        assert!(!is_shell_command_missing(
-            "Error: Cannot find module 'x'\nmodule not found",
-            "claude"
-        ));
-        assert!(!is_shell_command_missing("config file not found", "claude"));
-    }
     use super::*;
 
     #[test]
@@ -3352,8 +3204,7 @@ mod tests {
         let effective =
             merge_path_segments_win(&[preferred.to_str().unwrap(), fallback.to_str().unwrap()]);
 
-        // 断言整段 stderr：临时目录在 \\wsl.localhost 下时（WSL2 nightly）以它为工作目录，
-        // cmd 会先往 stderr 打一段「UNC paths are not supported」，所以换成系统目录
+        // 使用系统目录作工作目录，避免测试环境的 UNC 工作目录影响 stderr 断言。
         let output = windows_lifecycle_command(&script, &effective)
             .current_dir(std::env::var_os("SystemRoot").unwrap())
             .output()
@@ -3460,43 +3311,6 @@ mod tests {
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "kill should return promptly instead of waiting out the sleep"
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn wsl_env_allows_spaces_in_unc_config_path() {
-        let extra_env = [
-            (
-                "OPENCODE_CONFIG_DIR",
-                r"\\wsl$\Ubuntu\home\Jane Doe\.config\opencode".to_string(),
-            ),
-            ("OPENCODE_DISABLE_PROJECT_CONFIG", "true".to_string()),
-        ];
-
-        assert_eq!(
-            build_wsl_env_argv(&extra_env).unwrap(),
-            vec![
-                "OPENCODE_CONFIG_DIR=/home/Jane Doe/.config/opencode".to_string(),
-                "OPENCODE_DISABLE_PROJECT_CONFIG=true".to_string(),
-            ]
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn wsl_env_skips_host_config_path() {
-        let extra_env = [
-            (
-                "OPENCODE_CONFIG_DIR",
-                r"C:\Users\Jane Doe\.config\opencode".to_string(),
-            ),
-            ("OPENCODE_DISABLE_PROJECT_CONFIG", "true".to_string()),
-        ];
-
-        assert_eq!(
-            build_wsl_env_argv(&extra_env).unwrap(),
-            vec!["OPENCODE_DISABLE_PROJECT_CONFIG=true".to_string()]
         );
     }
 
@@ -4214,7 +4028,7 @@ mod tests {
 
         // Ubuntu 的 update-motd 在当天第一个交互式 login shell 里打印 MOTD，
         // 整段取第一个版本号会拿到 24.04.4（#7347）
-        let motd = "Welcome to Ubuntu 24.04.4 LTS (GNU/Linux 6.6.87.2-microsoft-standard-WSL2 x86_64)\n\n * Documentation:  https://help.ubuntu.com\n__CCSWITCH_VERSION__\n2.1.270 (Claude Code)";
+        let motd = "Welcome to Linux\n\nUser shell startup output\n__CCSWITCH_VERSION__\n2.1.270 (Claude Code)";
         assert_eq!(after_version_sentinel(motd), "2.1.270 (Claude Code)");
 
         // 兜底链 `-lic || -lc || -c` 会多次打印哨兵：取最后一次之后
@@ -4575,15 +4389,6 @@ mod tests {
             };
             assert!(command.contains("install @opencode/cli"), "{command}");
             assert!(!command.contains("opencode-ai"), "{command}");
-        }
-
-        #[cfg(target_os = "windows")]
-        #[test]
-        fn opencode_wsl_update_has_no_v1_package_fallback() {
-            assert_eq!(
-                wsl_tool_action_shell_command("opencode", ToolLifecycleAction::Update).as_deref(),
-                Some("opencode upgrade")
-            );
         }
 
         #[test]
@@ -4999,43 +4804,6 @@ mod tests {
         fn sibling_bin_returns_none_when_no_parent() {
             // bin_path 没有目录部分(纯文件名) → parent_dir 空串 → 返 None。
             assert!(sibling_bin_with_ext("codex.cmd", "npm", &["cmd"]).is_none());
-        }
-
-        #[test]
-        fn wsl_install_uses_posix_install_priority() {
-            let claude =
-                wsl_tool_action_shell_command("claude", ToolLifecycleAction::Install).unwrap();
-            assert!(
-                claude.starts_with("bash -c 'tmp=$(mktemp) && curl -fsSL https://claude.ai/install.sh ")
-                    && claude.ends_with(" || npm i -g @anthropic-ai/claude-code@latest --ignore-scripts=false --include=optional --allow-scripts=@anthropic-ai/claude-code"),
-                "WSL claude install should prefer native POSIX installer with npm fallback: {claude}"
-            );
-            assert!(!claude.contains("| bash"));
-
-            let opencode =
-                wsl_tool_action_shell_command("opencode", ToolLifecycleAction::Install).unwrap();
-            assert!(
-                opencode.starts_with(
-                    "bash -c 'tmp=$(mktemp) && curl -fsSL https://opencode.ai/install "
-                ) && opencode.contains(" || npm i -g opencode-ai@latest"),
-                "WSL opencode install should prefer native POSIX installer with npm fallback: {opencode}"
-            );
-            assert!(!opencode.contains("| bash"));
-
-            let codex =
-                wsl_tool_action_shell_command("codex", ToolLifecycleAction::Install).unwrap();
-            assert_eq!(codex, "npm i -g @openai/codex@latest");
-        }
-
-        #[test]
-        fn wsl_npm_tools_use_posix_update_chain_without_batch_call() {
-            // WSL 内跑的是 POSIX shell,不能带 Windows batch 的 `call`。同时 update
-            // fallback 仍应先尝试官方 CLI 自升级。
-            let cmd = wsl_tool_action_shell_command("claude", ToolLifecycleAction::Update).unwrap();
-            assert_eq!(
-                cmd,
-                "claude update || npm i -g @anthropic-ai/claude-code@latest --ignore-scripts=false --include=optional --allow-scripts=@anthropic-ai/claude-code"
-            );
         }
     }
 
@@ -6161,56 +5929,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "windows")]
-    mod wsl_helpers {
-        use super::super::*;
-
-        #[test]
-        fn test_is_valid_shell() {
-            assert!(is_valid_shell("bash"));
-            assert!(is_valid_shell("zsh"));
-            assert!(is_valid_shell("sh"));
-            assert!(is_valid_shell("fish"));
-            assert!(is_valid_shell("dash"));
-            assert!(is_valid_shell("/usr/bin/bash"));
-            assert!(is_valid_shell("/bin/zsh"));
-            assert!(!is_valid_shell("powershell"));
-            assert!(!is_valid_shell("cmd"));
-            assert!(!is_valid_shell(""));
-        }
-
-        #[test]
-        fn test_is_valid_shell_flag() {
-            assert!(is_valid_shell_flag("-c"));
-            assert!(is_valid_shell_flag("-lc"));
-            assert!(is_valid_shell_flag("-lic"));
-            assert!(!is_valid_shell_flag("-x"));
-            assert!(!is_valid_shell_flag(""));
-            assert!(!is_valid_shell_flag("--login"));
-        }
-
-        #[test]
-        fn test_default_flag_for_shell() {
-            assert_eq!(default_flag_for_shell("sh"), "-c");
-            assert_eq!(default_flag_for_shell("dash"), "-c");
-            assert_eq!(default_flag_for_shell("/bin/dash"), "-c");
-            assert_eq!(default_flag_for_shell("fish"), "-lc");
-            assert_eq!(default_flag_for_shell("bash"), "-lic");
-            assert_eq!(default_flag_for_shell("zsh"), "-lic");
-            assert_eq!(default_flag_for_shell("/usr/bin/zsh"), "-lic");
-        }
-
-        #[test]
-        fn test_is_valid_wsl_distro_name() {
-            assert!(is_valid_wsl_distro_name("Ubuntu"));
-            assert!(is_valid_wsl_distro_name("Ubuntu-22.04"));
-            assert!(is_valid_wsl_distro_name("my_distro"));
-            assert!(!is_valid_wsl_distro_name(""));
-            assert!(!is_valid_wsl_distro_name("distro with spaces"));
-            assert!(!is_valid_wsl_distro_name(&"a".repeat(65)));
-        }
-    }
-
     #[test]
     fn opencode_extra_search_paths_includes_install_and_fallback_dirs() {
         let home = PathBuf::from("/home/tester");
@@ -7134,11 +6852,11 @@ mod tests {
 
     #[test]
     fn build_windows_cwd_command_str_uses_pushd_for_unc_paths() {
-        let (command, _) = build_windows_cwd_command_str(r"\\wsl$\Ubuntu\home\coder\repo");
+        let (command, _) = build_windows_cwd_command_str(r"\\server\share\coder\repo");
 
         assert_eq!(
             command,
-            "pushd \"\\\\wsl$\\Ubuntu\\home\\coder\\repo\" || exit /b 1\r\n"
+            "pushd \"\\\\server\\share\\coder\\repo\" || exit /b 1\r\n"
         );
     }
 

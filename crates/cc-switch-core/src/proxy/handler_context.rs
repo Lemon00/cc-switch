@@ -161,7 +161,7 @@ impl RequestContext {
                             }
                             _ => ProxyError::DatabaseError(e.to_string()),
                         })?;
-                    trace.set_routing(selection.decision, selection.binding);
+                    trace.set_routing(selection.decision, selection.binding, selection.progress);
                     selection.providers
                 };
                 let provider = providers.first().cloned().unwrap_or(fallback);

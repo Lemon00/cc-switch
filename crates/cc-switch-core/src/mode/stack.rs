@@ -371,6 +371,15 @@ fn model_ids_of(app: &AppType, key: &str, provider: &Provider) -> Vec<String> {
             .into_iter()
             .flat_map(|models| models.keys().cloned())
             .collect(),
+        AppType::OpenCode => crate::opencode_config::provider_fragment(
+            &provider.id,
+            &provider.settings_config,
+            provider.opencode_config_format(),
+        )
+        .ok()
+        .filter(|(_, format)| *format == crate::provider::OpenCodeConfigFormat::V2)
+        .map(|(settings, _)| crate::opencode_config::published_model_ids(settings))
+        .unwrap_or_default(),
         AppType::Claude => claude_models(key, provider)
             .into_iter()
             .map(|model| model.id)
@@ -658,6 +667,44 @@ fn resolve_public(
         return Ok(Resolved::Plain);
     };
     let view = state::stack_view(store, app.as_str())?;
+    if *app == AppType::OpenCode {
+        // OpenCode model IDs may contain arbitrary slash-separated provider
+        // paths. Resolve only the exact public IDs emitted by the active Stack
+        // catalog, and leave every other ID to the normal route provider.
+        if !view.enabled {
+            return Ok(Resolved::Plain);
+        }
+        let members = members(db, app, &view.stack, view.mode_state.proxy_route.as_deref())?;
+        let Some(pool) = model_pools(app, &members)
+            .into_iter()
+            .find(|pool| pool.id == model)
+        else {
+            return Ok(Resolved::Plain);
+        };
+        let Some(&first_member) = pool.members.first() else {
+            return Err(AppError::Config(
+                "OpenCode Stack model has no provider".into(),
+            ));
+        };
+        let candidates: Vec<_> = if pool.members.len() > 1 {
+            pool.members
+                .iter()
+                .map(|&index| members[index].provider.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let provider = candidates
+            .first()
+            .cloned()
+            .unwrap_or_else(|| members[first_member].provider.clone());
+        return Ok(Resolved::Hit(Box::new(StackTarget {
+            provider,
+            upstream_model: pool.model,
+            original_model: model.to_string(),
+            candidates,
+        })));
+    }
     let group = namespace == "group";
     let account = view
         .stack
@@ -1442,6 +1489,61 @@ mod tests {
             resolve_in(&fx, AppType::Codex, "vendor/deepseek-v4-pro"),
             Resolved::Plain
         ));
+    }
+
+    #[test]
+    fn opencode_only_resolves_exact_published_stack_ids() {
+        let fx = fixture();
+        let provider = Provider::with_id(
+            "alpha".into(),
+            "Alpha".into(),
+            json!({
+                "package": "aisdk:@ai-sdk/openai-compatible",
+                "settings": {"baseURL": "https://alpha.example/v1", "apiKey": "key"},
+                "models": {
+                    "nested": {"modelID": "group/vendor/model", "name": "Nested model"},
+                    "other": {"modelID": "vendor/model", "name": "Vendor model"}
+                }
+            }),
+            None,
+        );
+        fx.db.save_provider(&AppType::OpenCode, &provider).unwrap();
+        state::update(&fx.store, |live| {
+            let open_code = live.apps.entry("opencode".to_string()).or_default();
+            open_code.mode = Some(state::Mode::Proxy);
+            open_code.proxy_route = Some("alpha".to_string());
+            open_code
+                .stack
+                .keys
+                .insert("alpha".to_string(), "alpha".to_string());
+            open_code.stack.members = vec!["alpha".to_string()];
+        })
+        .unwrap();
+
+        assert!(matches!(
+            resolve_in(&fx, AppType::OpenCode, "group/vendor/model"),
+            Resolved::Plain
+        ));
+        state::update(&fx.store, |live| {
+            live.apps.get_mut("opencode").unwrap().stack.enabled = true;
+        })
+        .unwrap();
+        assert!(matches!(
+            resolve_in(&fx, AppType::OpenCode, "group/vendor/model"),
+            Resolved::Plain
+        ));
+        assert_eq!(
+            hit(resolve_in(
+                &fx,
+                AppType::OpenCode,
+                "alpha/group/vendor/model"
+            )),
+            (
+                "alpha".to_string(),
+                "group/vendor/model".to_string(),
+                "alpha/group/vendor/model".to_string()
+            )
+        );
     }
 }
 

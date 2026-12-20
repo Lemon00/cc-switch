@@ -308,7 +308,18 @@ impl ProviderService {
                 return;
             }
         };
-        if !is_current && !crate::mode::current::is_proxy(&app_type) {
+        let proxy_mode = match crate::mode::current::is_proxy(&app_type) {
+            Ok(proxy_mode) => proxy_mode,
+            Err(error) => {
+                log::warn!(
+                    "读取 {} 模式失败，跳过统一供应商的 live 重投影: {error}",
+                    app_type.as_str()
+                );
+                failures.push(app_type.as_str().to_string());
+                return;
+            }
+        };
+        if !is_current && !proxy_mode {
             return;
         }
 

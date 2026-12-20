@@ -98,7 +98,6 @@ function uninstallPlan(tool: string): ToolUninstallPlan {
     real_path: `C:/tools/${tool}.cmd`,
     command: `npm uninstall -g --prefix C:/tools ${tool}`,
     native: false,
-    wsl_distro: null,
   };
 }
 function candidate(
@@ -236,7 +235,6 @@ describe("AppsPage concurrent CLI upgrades", { timeout: 10000 }, () => {
           error: null,
           installed_but_broken: false,
           env_type: "windows",
-          wsl_distro: null,
         })),
       );
     mocks.probeToolInstallations
@@ -460,7 +458,10 @@ describe("AppsPage concurrent CLI upgrades", { timeout: 10000 }, () => {
     }
   });
   it.each([
-    ["updates the detected environments and per-client WSL commands", false],
+    [
+      "updates the detected environment and keeps macOS uninstall commands",
+      false,
+    ],
     ["preserves a manual environment selection during detection", true],
   ] as const)("%s", async (_name, manualOverride) => {
     const platform = vi
@@ -489,68 +490,29 @@ describe("AppsPage concurrent CLI upgrades", { timeout: 10000 }, () => {
         name: "settings.manualUninstallEnvironment",
       });
       expect(environmentSelect).toHaveTextContent("Windows");
-      await user.click(
-        dialog.getByRole("combobox", {
-          name: "settings.manualUninstallMethod",
-        }),
-      );
-      await user.click(await screen.findByRole("option", { name: "pnpm" }));
-      expect(
-        dialog.queryByText("pnpm remove -g opencode-ai"),
-      ).toBeInTheDocument();
       const chooseEnvironment = async (name: string) => {
         await user.click(environmentSelect);
         expect(
           (await screen.findAllByRole("option")).map(
             (option) => option.textContent,
           ),
-        ).toEqual(["Windows", "macOS", "Linux / WSL"]);
+        ).toEqual(["Windows", "macOS", "Linux"]);
         await user.click(await screen.findByRole("option", { name }));
       };
-      // Selecting the currently detected Windows environment explicitly makes
-      // it an override; the pending WSL detection must not replace that choice.
+      // Selecting the current environment explicitly makes it an override.
       if (manualOverride) await chooseEnvironment("Windows");
       await act(async () =>
         pending.resolve(
           opencode.map((tool) => ({
             ...tool,
-            env_type: "wsl",
-            wsl_distro: "Ubuntu",
+            env_type: "macos",
           })),
         ),
       );
       if (manualOverride) {
         expect(environmentSelect).toHaveTextContent(/^Windows$/);
-        expect(
-          dialog.queryByText("pnpm remove -g opencode-ai"),
-        ).toBeInTheDocument();
       } else {
-        expect(environmentSelect).toHaveTextContent("Windows / WSL · Ubuntu");
-        const opencodeRow = within(
-          dialog.getByText("pnpm remove -g opencode-ai").closest("li")!,
-        );
-        expect(opencodeRow.getByText("WSL · Ubuntu")).toBeInTheDocument();
-        expect(dialog.getAllByRole("combobox")).toHaveLength(2);
-        await user.click(
-          dialog.getByRole("combobox", {
-            name: "settings.manualUninstallMethod",
-          }),
-        );
-        expect(
-          screen.queryByRole("option", { name: "Homebrew (cask)" }),
-        ).not.toBeInTheDocument();
-        await user.click(
-          await screen.findByRole("option", { name: "Homebrew (formula)" }),
-        );
-        expect(
-          dialog.getByText("brew uninstall --formula opencode"),
-        ).toBeInTheDocument();
-        expect(
-          dialog.getByText("brew uninstall --formula anomalyco/tap/opencode"),
-        ).toBeInTheDocument();
-        expect(
-          dialog.queryByText("brew uninstall --formula gemini-cli"),
-        ).not.toBeInTheDocument();
+        expect(environmentSelect).toHaveTextContent("Windows / macOS");
       }
       await chooseEnvironment("macOS");
       await user.click(
@@ -564,8 +526,7 @@ describe("AppsPage concurrent CLI upgrades", { timeout: 10000 }, () => {
       expect(
         dialog.getByText("brew uninstall --cask codex"),
       ).toBeInTheDocument();
-      expect(dialog.queryByText("WSL · Ubuntu")).not.toBeInTheDocument();
-      // A manual switch also drops methods unsupported in the new environment.
+      // Switching environments removes methods unsupported by that platform.
       await chooseEnvironment("Windows");
       expect(
         dialog.getByRole("combobox", {
@@ -575,16 +536,24 @@ describe("AppsPage concurrent CLI upgrades", { timeout: 10000 }, () => {
       expect(
         dialog.queryByText("brew uninstall --cask codex"),
       ).not.toBeInTheDocument();
-      await chooseEnvironment("Linux / WSL");
+      await chooseEnvironment("Linux");
       await user.click(
         dialog.getByRole("combobox", {
           name: "settings.manualUninstallMethod",
         }),
       );
-      await user.click(await screen.findByRole("option", { name: "pnpm" }));
+      await user.click(
+        await screen.findByRole("option", { name: "Homebrew (formula)" }),
+      );
       expect(
-        dialog.getByText("pnpm remove -g opencode-ai"),
+        dialog.getByText("brew uninstall --formula opencode"),
       ).toBeInTheDocument();
+      expect(
+        dialog.getByText("brew uninstall --formula anomalyco/tap/opencode"),
+      ).toBeInTheDocument();
+      expect(
+        dialog.queryByText("brew uninstall --formula gemini-cli"),
+      ).not.toBeInTheDocument();
       expect(mocks.runToolLifecycleAction).not.toHaveBeenCalled();
     } finally {
       platform.mockRestore();
@@ -703,7 +672,7 @@ describe("AppsPage concurrent CLI upgrades", { timeout: 10000 }, () => {
     expect(
       dialog.getByText("settings.toolUninstallNativeHint"),
     ).toBeInTheDocument();
-    expect(mocks.prepareToolUninstall).toHaveBeenCalledWith("claude", {});
+    expect(mocks.prepareToolUninstall).toHaveBeenCalledWith("claude");
     fireEvent.click(
       dialog.getByRole("button", { name: "settings.toolUninstall" }),
     );
@@ -711,7 +680,6 @@ describe("AppsPage concurrent CLI upgrades", { timeout: 10000 }, () => {
       expect(mocks.runToolLifecycleAction).toHaveBeenCalledWith(
         ["claude"],
         "uninstall",
-        {},
         plan,
       ),
     );
@@ -805,7 +773,6 @@ describe("AppsPage concurrent CLI upgrades", { timeout: 10000 }, () => {
       expect(mocks.runToolLifecycleAction).toHaveBeenCalledWith(
         ["codex"],
         "uninstall",
-        {},
         native,
       ),
     );
@@ -896,7 +863,6 @@ describe("AppsPage concurrent CLI upgrades", { timeout: 10000 }, () => {
     expect(mocks.runToolLifecycleAction).toHaveBeenCalledWith(
       ["claude"],
       "uninstall",
-      {},
       uninstallPlan("claude"),
     );
     expect(uninstall()).toBeDisabled();
@@ -932,7 +898,6 @@ describe("AppsPage concurrent CLI upgrades", { timeout: 10000 }, () => {
         error: "cannot run",
         installed_but_broken: true,
         env_type: "windows",
-        wsl_distro: null,
       })),
     );
     await renderApps();
@@ -1288,16 +1253,8 @@ describe("AppsPage concurrent CLI upgrades", { timeout: 10000 }, () => {
     await renderApps();
     expect(isReady("Claude Code")).toBe(true);
   });
-  it("preserves WSL execution and refresh parameters when confirming a mixed batch after remount", async () => {
+  it("preserves a pending batch upgrade across remount", async () => {
     const preflight = deferred<ToolInstallationReport[]>();
-    const getVersions = mocks.getToolVersions.getMockImplementation()!;
-    mocks.getToolVersions.mockImplementation(async (tools: string[]) =>
-      ((await getVersions(tools)) as ToolVersions).map((tool) =>
-        tool.name === "claude"
-          ? { ...tool, env_type: "wsl", wsl_distro: "Ubuntu" }
-          : tool,
-      ),
-    );
     mocks.probeToolInstallations.mockImplementationOnce(
       () => preflight.promise,
     );
@@ -1310,18 +1267,9 @@ describe("AppsPage concurrent CLI upgrades", { timeout: 10000 }, () => {
       value: vi.fn(),
     });
     try {
-      const user = userEvent.setup();
       const view = await renderApps();
-      await user.click(card("Claude Code").getAllByRole("combobox")[0]);
-      await user.click(screen.getByRole("option", { name: "bash" }));
-      await waitFor(() => expect(updateButton("Claude Code")).toBeEnabled());
-      await user.click(card("Claude Code").getAllByRole("combobox")[1]);
-      await user.click(screen.getByRole("option", { name: "-lic" }));
-      await waitFor(() => expect(updateButton("Claude Code")).toBeEnabled());
       fireEvent.click(updateAllButton());
       view.unmount();
-      // WSL tools do not request confirmation themselves; a native tool in
-      // the same batch can hold the whole batch pending confirmation.
       await act(async () =>
         preflight.resolve([
           report("claude"),
@@ -1335,18 +1283,11 @@ describe("AppsPage concurrent CLI upgrades", { timeout: 10000 }, () => {
         screen.getByRole("button", { name: "settings.toolUpgradeConfirmBtn" }),
       );
       await waitFor(() => expect(mocks.success).toHaveBeenCalledTimes(1));
-      const preferences = {
-        claude: { wslShell: "bash", wslShellFlag: "-lic" },
-      };
       expect(mocks.runToolLifecycleAction).toHaveBeenCalledWith(
         ["claude"],
         "update",
-        preferences,
       );
-      expect(mocks.getToolVersions).toHaveBeenCalledWith(
-        ["claude"],
-        preferences,
-      );
+      expect(mocks.getToolVersions).toHaveBeenCalledWith(["claude"]);
     } finally {
       if (scrollIntoView) {
         Object.defineProperty(
@@ -1587,7 +1528,6 @@ describe("AppsPage concurrent CLI upgrades", { timeout: 10000 }, () => {
     expect(mocks.runToolLifecycleAction).toHaveBeenCalledWith(
       ["claude"],
       "update",
-      {},
     );
     fireEvent.click(screen.getByRole("button", { name: "common.cancel" }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
@@ -1625,7 +1565,7 @@ describe("AppsPage concurrent CLI upgrades", { timeout: 10000 }, () => {
         );
       }
       expect(mocks.runToolLifecycleAction.mock.calls).toEqual([
-        [["claude"], "update", {}],
+        [["claude"], "update"],
       ]);
       expect(
         within(screen.getByRole("dialog")).getByText("Codex"),
@@ -1640,8 +1580,8 @@ describe("AppsPage concurrent CLI upgrades", { timeout: 10000 }, () => {
       // 第二项仍可通过一次新的、明确的操作正常确认。
       await user.click(confirm);
       expect(mocks.runToolLifecycleAction.mock.calls).toEqual([
-        [["claude"], "update", {}],
-        [["codex"], "update", {}],
+        [["claude"], "update"],
+        [["codex"], "update"],
       ]);
       await act(async () => run.resolve());
     },
@@ -1694,7 +1634,6 @@ describe("AppsPage concurrent CLI upgrades", { timeout: 10000 }, () => {
     expect(mocks.runToolLifecycleAction).toHaveBeenCalledWith(
       ["codex"],
       "install",
-      {},
     );
     expect(updateButton("Claude Code")).toBeDisabled();
     await act(async () => claudeRun.resolve());
@@ -1761,7 +1700,6 @@ describe("AppsPage concurrent CLI upgrades", { timeout: 10000 }, () => {
           error: null,
           installed_but_broken: false,
           env_type: "windows",
-          wsl_distro: null,
         },
       ]),
     );

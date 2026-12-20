@@ -2124,7 +2124,7 @@ wire_api = "responses"
     }
 
     let state = create_test_state_with_config(&config).expect("create test state");
-    assert!(!cc_switch_lib::mode::current::is_proxy(&AppType::Codex));
+    assert!(!cc_switch_lib::mode::current::is_proxy(&AppType::Codex).unwrap());
 
     ProviderService::switch(&state, AppType::Codex, "new-provider")
         .expect("switch in direct mode writes the new provider");

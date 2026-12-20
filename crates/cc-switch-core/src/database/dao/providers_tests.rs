@@ -445,8 +445,16 @@ fn failover_queue_hides_retired_services_but_keeps_unreadable_rows_removable() {
 #[test]
 fn rename_to_retired_service_keeps_the_original_row_and_endpoints() {
     let db = Database::memory().unwrap();
-    db.save_provider(&AppType::OpenCode, &provider("original"))
-        .unwrap();
+    let original = Provider::with_id(
+        "original".into(),
+        "original".into(),
+        json!({
+            "package": "aisdk:@ai-sdk/openai-compatible",
+            "models": {"model": {"modelID": "model"}}
+        }),
+        None,
+    );
+    db.save_provider(&AppType::OpenCode, &original).unwrap();
     db.add_custom_endpoint(&AppType::OpenCode, "original", "https://relay.example")
         .unwrap();
     let mut retired = provider("renamed");

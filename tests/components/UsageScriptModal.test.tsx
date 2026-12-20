@@ -267,3 +267,54 @@ describe("UsageScriptModal DeepSeek Harness credentials", () => {
     expect(screen.getByText("sk-test-dsh")).toBeInTheDocument();
   });
 });
+
+describe("UsageScriptModal OpenCode credentials", () => {
+  it("reads credentials from the stored provider in a full OpenCode config", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <UsageScriptModal
+          provider={{
+            id: "custom",
+            name: "Custom OpenCode",
+            settingsConfig: {
+              $schema: "https://opencode.ai/config.json",
+              providers: {
+                custom: {
+                  package: "aisdk:@ai-sdk/openai-compatible",
+                  settings: {
+                    baseURL: "https://example.com/v1/",
+                    apiKey: "open-code-key",
+                  },
+                  models: { model: { name: "Model" } },
+                },
+              },
+            },
+            meta: {
+              opencodeConfigFormat: "v2",
+              usage_script: {
+                enabled: true,
+                language: "javascript",
+                code: "",
+              },
+            },
+          }}
+          appId="opencode"
+          isOpen
+          onClose={() => {}}
+          onSave={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+    await userEvent.click(
+      screen.getByRole("button", { name: "usageScript.templateCustom" }),
+    );
+    expect(screen.getByText("https://example.com/v1")).toBeInTheDocument();
+    await userEvent.click(
+      screen.getByRole("button", { name: "apiKeyInput.show" }),
+    );
+    expect(screen.getByText("open-code-key")).toBeInTheDocument();
+  });
+});

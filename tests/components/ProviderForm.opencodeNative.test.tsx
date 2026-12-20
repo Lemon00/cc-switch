@@ -25,7 +25,7 @@ vi.mock("@/components/JsonEditor", () => ({
 }));
 function renderNativeForm(
   config: Record<string, unknown>,
-  native = true,
+  _native = true,
   providerId = "anthropic",
   liveProviderIds = [providerId],
 ) {
@@ -40,7 +40,6 @@ function renderNativeForm(
         initialData={{
           name: "Anthropic override",
           settingsConfig: config,
-          meta: native ? { opencodeConfigFormat: "v2" } : undefined,
         }}
         submitLabel="save-provider"
         onSubmit={onSubmit}
@@ -54,7 +53,7 @@ describe("native OpenCode provider form", () => {
   it("commits the blocked rename when the conflicting row is removed", async () => {
     const view = renderNativeForm(
       {
-        npm: "@ai-sdk/anthropic",
+        package: "@ai-sdk/anthropic",
         models: { a: { name: "Alpha" }, b: { name: "Beta" } },
       },
       false,
@@ -81,9 +80,12 @@ describe("native OpenCode provider form", () => {
       const second = { name: "Beta", limit: { context: 456 } };
       const config = {
         ...(appId === "opencode"
-          ? { npm: "@ai-sdk/anthropic" }
+          ? { package: "@ai-sdk/anthropic" }
           : { kind: "custom", api: "anthropic-messages" }),
-        options: { baseURL: "https://example.com", apiKey: "test" },
+        [appId === "opencode" ? "settings" : "options"]: {
+          baseURL: "https://example.com",
+          apiKey: "test",
+        },
         models: { a: first, b: second },
       };
       for (const [from, to] of [
@@ -138,12 +140,12 @@ describe("native OpenCode provider form", () => {
     },
   );
   it.each([true, false])(
-    "saves a legacy Unicode V1 ID unchanged (live: %s)",
+    "saves a existing Unicode provider ID unchanged (live: %s)",
     async (live) => {
       const providerId = "中文供应商-123";
       const config = {
-        npm: "@ai-sdk/openai-compatible",
-        options: {
+        package: "@ai-sdk/openai-compatible",
+        settings: {
           baseURL: "https://example.com/v1",
           apiKey: "public-test-key",
         },
@@ -167,11 +169,11 @@ describe("native OpenCode provider form", () => {
       );
     },
   );
-  it("still rejects an invalid replacement for a legacy V1 ID", async () => {
+  it("still rejects an invalid replacement for a existing provider ID", async () => {
     const { client, onSubmit } = renderNativeForm(
       {
-        npm: "@ai-sdk/openai-compatible",
-        options: {
+        package: "@ai-sdk/openai-compatible",
+        settings: {
           baseURL: "https://example.com/v1",
           apiKey: "public-test-key",
         },
@@ -204,20 +206,19 @@ describe("native OpenCode provider form", () => {
     );
   });
   it.each([{}, { models: { alias: { modelID: "upstream" } } }])(
-    "saves a package-less built-in override without injecting V1 fields: %j",
+    "saves a package-less built-in override without injecting legacy fields: %j",
     async (config) => {
       const { container, client, onSubmit } = renderNativeForm(config);
-      expect(container.querySelector("#opencode-npm")).toBeNull();
+      expect(container.querySelector("#opencode-package")).toBeInTheDocument();
       expect(screen.getByText("opencode.nativeConfigHint")).toBeInTheDocument();
       await waitFor(() => expect(client.isFetching()).toBe(0));
       fireEvent.click(screen.getByRole("button", { name: "save-provider" }));
       await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
       const submitted = onSubmit.mock.calls[0][0];
       expect(JSON.parse(submitted.settingsConfig)).toEqual(config);
-      expect(submitted.meta.opencodeConfigFormat).toBe("v2");
     },
   );
-  it("edits native JSON without applying the V1 structured editor", async () => {
+  it("edits native JSON without applying the package editor", async () => {
     const config = {
       package: "aisdk:@ai-sdk/anthropic",
       settings: { baseURL: "https://native.example", apiKey: "test" },
@@ -228,7 +229,7 @@ describe("native OpenCode provider form", () => {
       },
     };
     const { container, client, onSubmit } = renderNativeForm(config, false);
-    expect(container.querySelector("#opencode-npm")).toBeNull();
+    expect(container.querySelector("#opencode-package")).toBeInTheDocument();
     const edited = {
       ...config,
       settings: { ...config.settings, baseURL: "https://edited.example" },
@@ -242,21 +243,18 @@ describe("native OpenCode provider form", () => {
     expect(JSON.parse(onSubmit.mock.calls[0][0].settingsConfig)).toEqual(
       edited,
     );
-    expect(onSubmit.mock.calls[0][0].meta.opencodeConfigFormat).toBe("v2");
   });
-  it("continues to expose the structured editor for a V1 provider", () => {
+  it("exposes the structured editor for a custom V2 provider", () => {
     const { container } = renderNativeForm(
       {
-        npm: "@ai-sdk/anthropic",
-        options: {},
+        package: "@ai-sdk/anthropic",
+        settings: {},
         models: { model: { name: "Model" } },
       },
       false,
     );
-    expect(container.querySelector("#opencode-npm")).toBeInTheDocument();
-    expect(
-      screen.queryByText("opencode.nativeConfigHint"),
-    ).not.toBeInTheDocument();
+    expect(container.querySelector("#opencode-package")).toBeInTheDocument();
+    expect(screen.getByText("opencode.nativeConfigHint")).toBeInTheDocument();
   });
   it("keeps an existing native provider ID even when it contains underscores", async () => {
     const { client, onSubmit } = renderNativeForm({}, true, "custom_provider");
@@ -268,8 +266,12 @@ describe("native OpenCode provider form", () => {
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
     expect(onSubmit.mock.calls[0][0].providerKey).toBe("custom_provider");
   });
-  it("keeps a stored native override editable after removal from live", async () => {
-    const config = { settings: { apiKey: "edited" } };
+  it("keeps a stored V2 override editable after removal from live", async () => {
+    const config = {
+      package: "@ai-sdk/openai-compatible",
+      settings: { apiKey: "edited" },
+      models: { model: { modelID: "model" } },
+    };
     const { client, onSubmit } = renderNativeForm(
       config,
       true,
@@ -300,14 +302,14 @@ describe("native OpenCode provider form", () => {
       fireEvent.click(screen.getByRole("button", { name: "save-provider" }));
       await waitFor(() =>
         expect(toastError).toHaveBeenCalledWith(
-          "opencode.nativeCustomProviderRequired",
+          "opencode.customProviderRequired",
         ),
       );
       expect(onSubmit).not.toHaveBeenCalled();
     },
   );
   it("does not exempt a row that only looks native", async () => {
-    // Without stored V2 metadata this may be an old copy missing its definition.
+    // A new ID cannot inherit a built-in definition.
     const { client, onSubmit } = renderNativeForm(
       { settings: { apiKey: "test" } },
       false,
@@ -318,7 +320,7 @@ describe("native OpenCode provider form", () => {
     fireEvent.click(screen.getByRole("button", { name: "save-provider" }));
     await waitFor(() =>
       expect(toastError).toHaveBeenCalledWith(
-        "opencode.nativeCustomProviderRequired",
+        "opencode.customProviderRequired",
       ),
     );
     expect(onSubmit).not.toHaveBeenCalled();
@@ -369,9 +371,7 @@ describe("native OpenCode provider form", () => {
         expect(toastError).not.toHaveBeenCalled();
       } else {
         await waitFor(() =>
-          expect(toastError).toHaveBeenCalledWith(
-            "opencode.nativeCustomProviderRequired",
-          ),
+          expect(toastError).toHaveBeenCalledWith("opencode.v2Required"),
         );
         expect(onSubmit).not.toHaveBeenCalled();
       }

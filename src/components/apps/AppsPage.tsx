@@ -19,13 +19,6 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { HelpTip } from "@/components/ui/help-tip";
 import { HoverTip } from "@/components/ui/hover-tip";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { DEFAULT_VISIBLE_APPS, orderAppIds } from "@/config/appConfig";
 import { useSettings } from "@/hooks/useSettings";
@@ -82,14 +75,11 @@ import { useTranslation } from "react-i18next";
 import { ManualUninstallDialog } from "./ManualUninstallDialog";
 import { ToolUninstallConfirmDialog } from "./ToolUninstallConfirmDialog";
 import {
-  ENV_BADGE_CONFIG,
   ONE_CLICK_INSTALL_COMMANDS,
   TOOL_APP_IDS,
   TOOL_NAMES,
   toolDisplayName,
   useToolManagement,
-  WSL_SHELL_FLAG_OPTIONS,
-  WSL_SHELL_OPTIONS,
   type ToolLifecycleAction,
   type ToolName,
 } from "./useToolManagement";
@@ -561,7 +551,6 @@ export function AppsPage() {
       {pendingUninstall && (
         <ToolUninstallConfirmDialog
           tool={pendingUninstall}
-          wslShellByTool={tools.wslShellByTool}
           onConfirm={(uninstallPlan) => {
             void tools.handleRunToolAction([pendingUninstall], "uninstall", {
               uninstallPlan,
@@ -707,10 +696,6 @@ function ToolRow({
   const sourceLabel = defaultInstall
     ? SOURCE_LABEL[defaultInstall.source]
     : undefined;
-  const envBadge =
-    info?.env_type === "wsl" && ENV_BADGE_CONFIG.wsl
-      ? `${t(ENV_BADGE_CONFIG.wsl.labelKey)}${info.wsl_distro ? ` · ${info.wsl_distro}` : ""}`
-      : null;
   const version = isVersionLoading ? (
     <span
       role="status"
@@ -790,57 +775,6 @@ function ToolRow({
       {installHint}
     </span>
   ) : null;
-  const wslControls =
-    info?.env_type === "wsl" ? (
-      <div className="flex items-center gap-2 text-caption text-fg-2">
-        <span>Shell</span>
-        <Select
-          value={tools.wslShellByTool[tool]?.wslShell || "auto"}
-          onValueChange={(value) =>
-            void tools.handleToolShellChange(tool, value)
-          }
-          disabled={isVersionLoading || isBusy}
-        >
-          <SelectTrigger
-            className="h-7 w-[82px] text-caption"
-            aria-label={t("settings.wslShell")}
-          >
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="auto">{t("common.auto")}</SelectItem>
-            {WSL_SHELL_OPTIONS.map((shell) => (
-              <SelectItem key={shell} value={shell}>
-                {shell}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        <span>{t("appsPage.wslFlag")}</span>
-        <Select
-          value={tools.wslShellByTool[tool]?.wslShellFlag || "auto"}
-          onValueChange={(value) =>
-            void tools.handleToolShellFlagChange(tool, value)
-          }
-          disabled={isVersionLoading || isBusy}
-        >
-          <SelectTrigger
-            className="h-7 w-[82px] text-caption"
-            aria-label={t("appsPage.wslFlag")}
-          >
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="auto">{t("common.auto")}</SelectItem>
-            {WSL_SHELL_FLAG_OPTIONS.map((flag) => (
-              <SelectItem key={flag} value={flag}>
-                {flag}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </div>
-    ) : null;
   const errorLine =
     !isVersionLoading && !info?.version && info?.error ? (
       <ToolErrorMessage message={info.error} />
@@ -872,11 +806,10 @@ function ToolRow({
       </div>
     ) : null;
   const footer =
-    wslControls || errorLine || nodeLine || conflictList ? (
+    errorLine || nodeLine || conflictList ? (
       <div className="space-y-2">
         {errorLine}
         {nodeLine}
-        {wslControls}
         {conflictList}
       </div>
     ) : undefined;
@@ -887,7 +820,6 @@ function ToolRow({
         <>
           <span className="truncate">{toolDisplayName(tool)}</span>
           {sourceLabel && <Pill>{sourceLabel}</Pill>}
-          {envBadge && <Pill>{envBadge}</Pill>}
           {desktop?.installed && (
             <span title={desktop.installPath ?? undefined}>
               <Pill>

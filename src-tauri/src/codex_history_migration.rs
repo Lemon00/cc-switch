@@ -11,7 +11,7 @@ use crate::codex_config::{
     LEGACY_CC_SWITCH_CODEX_MODEL_PROVIDER_ID,
 };
 use crate::codex_rollout_file;
-use crate::codex_state_db::{codex_state_db_is_lockable, codex_state_db_paths};
+use crate::codex_state_db::codex_state_db_paths;
 use crate::config::{atomic_write, copy_file, get_app_config_dir};
 use crate::database::{is_official_seed_id, Database};
 use crate::error::AppError;
@@ -255,7 +255,7 @@ fn codex_config_text_routes_custom(config_text: &str) -> bool {
 /// custom 桶（备份里记为 openai，关开关时可精确还原），所以这里不看开关。
 ///
 /// config.toml 一个字节都不动。当前选路或某个 profile 仍选着这个 id（用户手动修过）时
-/// 不迁；state DB 打不开（WSL 路径）时不迁也不写标记，只改 jsonl 恢复时仍会报错。
+/// 不迁；state DB 路径不可用或权限不足时不迁也不写标记，只改 jsonl 恢复时仍会报错。
 pub fn maybe_migrate_codex_legacy_official_history_to_openai_bucket(
 ) -> Result<CodexHistoryProviderBucketMigrationOutcome, AppError> {
     let _op_guard = lock_codex_official_history_op();
@@ -275,16 +275,6 @@ pub fn maybe_migrate_codex_legacy_official_history_to_openai_bucket(
             ..Default::default()
         });
     }
-    if codex_state_db_paths(&codex_dir, &config_text)
-        .iter()
-        .any(|path| path.exists() && !codex_state_db_is_lockable(path))
-    {
-        return Ok(CodexHistoryProviderBucketMigrationOutcome {
-            skipped_reason: Some("state_db_unlockable".to_string()),
-            ..Default::default()
-        });
-    }
-
     let source_provider_ids: BTreeSet<String> =
         std::iter::once(CC_SWITCH_CODEX_OFFICIAL_PROXY_PROVIDER_ID.to_string()).collect();
     let backup_root = migration_backup_root(MIGRATION_NAME);
@@ -455,9 +445,6 @@ fn restore_codex_official_history_inner(
 
     let mut restored_state_rows = 0;
     for db_path in codex_state_db_paths(codex_dir, config_text) {
-        if !codex_state_db_is_lockable(&db_path) {
-            continue;
-        }
         restored_state_rows += restore_codex_state_db_official_threads(
             &db_path,
             codex_dir,
@@ -1268,9 +1255,6 @@ fn migrate_codex_state_dbs_to(
     let config_text = read_codex_config_text().unwrap_or_default();
     let mut migrated = 0;
     for db_path in codex_state_db_paths(codex_dir, &config_text) {
-        if !codex_state_db_is_lockable(&db_path) {
-            continue;
-        }
         migrated += migrate_codex_state_db_provider_bucket_to(
             &db_path,
             codex_dir,
@@ -1608,9 +1592,6 @@ base_url = "https://aihubmix.example/v1"
 
     #[test]
     fn simulates_local_codex_provider_bucket_migration_end_to_end() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let dir = tempdir().expect("tempdir");
         let codex_dir = dir.path().join(".codex");
         let backup_root = dir.path().join("backup");
@@ -1873,9 +1854,6 @@ base_url = "https://proxy.example/v1"
 
     #[test]
     fn simulates_official_history_unify_migration_end_to_end() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let dir = tempdir().expect("tempdir");
         let codex_dir = dir.path().join(".codex");
         let backup_root = dir.path().join("backup");
@@ -1962,9 +1940,6 @@ base_url = "https://proxy.example/v1"
 
     #[test]
     fn restores_only_ledgered_official_sessions_from_backups() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let dir = tempdir().expect("tempdir");
         let codex_dir = dir.path().join(".codex");
         let ledger_parent = dir.path().join("ledger");
@@ -2356,9 +2331,6 @@ base_url = "https://proxy.example/v1"
 
     #[test]
     fn does_not_update_unknown_state_db_history_without_trusted_source_id() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let dir = tempdir().expect("tempdir");
         let codex_dir = dir.path().join(".codex");
         fs::create_dir_all(&codex_dir).expect("create codex dir");
@@ -2401,9 +2373,6 @@ base_url = "https://proxy.example/v1"
 
     #[test]
     fn updates_codex_state_db_thread_provider_ids() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let dir = tempdir().expect("tempdir");
         let codex_dir = dir.path().join(".codex");
         fs::create_dir_all(&codex_dir).expect("create codex dir");
@@ -3064,9 +3033,6 @@ model_provider = "aihubmix"
     #[test]
     #[serial]
     fn migrates_legacy_official_route_sessions_to_openai_bucket() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let home = IsolatedHome::new();
         let codex_dir = home.codex_dir();
         let session_dir = codex_dir.join("sessions/2026/09/01");
@@ -3148,9 +3114,6 @@ model_provider = "aihubmix"
     #[test]
     #[serial]
     fn skips_legacy_official_migration_while_a_profile_still_selects_it() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let home = IsolatedHome::new();
         let codex_dir = home.codex_dir();
         fs::create_dir_all(&codex_dir).expect("create codex dir");

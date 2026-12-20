@@ -45,7 +45,7 @@ use crate::codex_config::{
     load_codex_bundled_models, normalize_codex_native_rows, read_codex_config_text,
     CodexBundledModelsError,
 };
-use crate::codex_state_db::{codex_state_db_is_lockable, codex_state_db_paths};
+use crate::codex_state_db::codex_state_db_paths;
 use crate::database::Database;
 use crate::live::engine::DeviceStore;
 use crate::services::subscription::{
@@ -301,7 +301,7 @@ fn recent_thread_versions() -> Vec<String> {
     let config_text = read_codex_config_text().unwrap_or_default();
     codex_state_db_paths(&get_codex_config_dir(), &config_text)
         .into_iter()
-        .filter(|path| path.exists() && codex_state_db_is_lockable(path))
+        .filter(|path| path.exists())
         .flat_map(|path| thread_versions(&path))
         .collect()
 }
@@ -1592,9 +1592,6 @@ mod tests {
 
     #[test]
     fn thread_versions_come_from_the_most_recently_created_threads() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let dir = tempfile::TempDir::new().unwrap();
         let db = dir.path().join("state_5.sqlite");
         let conn = rusqlite::Connection::open(&db).unwrap();

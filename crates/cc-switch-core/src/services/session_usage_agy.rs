@@ -649,9 +649,6 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn sync_agy_usage_recovers_completed_steps_missing_from_the_export() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let home = crate::test_support::TestHome::new();
         let root = home.path().join(".gemini/antigravity-cli");
         let conversations = root.join("conversations");
@@ -744,9 +741,6 @@ mod tests {
 
     #[test]
     fn forked_transcript_steps_with_exported_tokens_are_skipped_and_self_healed() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let parent = "21b06a6b-4e97-41ba-8b29-84dbc4ee6880";
         let child = "9e681e68-d071-46cd-9fbb-50bc13a63952";
@@ -846,9 +840,6 @@ mod tests {
 
     #[test]
     fn historical_responses_without_tokens_are_filled_from_their_own_step_counters() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let logs = dir.path().join("brain/history/.system_generated/logs");
         std::fs::create_dir_all(&logs).unwrap();
@@ -923,9 +914,6 @@ mod tests {
 
     #[test]
     fn native_models_backfill_unknown_rows_without_changing_tokens_or_deduplication() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("conversations")).unwrap();
         let source = dir
@@ -1018,9 +1006,6 @@ mod tests {
 
     #[test]
     fn native_models_do_not_replace_explicit_models_or_selection_events() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("conversations")).unwrap();
         let source = dir
@@ -1061,9 +1046,6 @@ mod tests {
 
     #[test]
     fn native_tiered_ids_share_the_model_selection_bucket_and_price() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("conversations")).unwrap();
         let source = dir
@@ -1114,9 +1096,6 @@ mod tests {
 
     #[test]
     fn native_flash_tiered_subagent_generations_are_priced_without_losing_provenance() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("conversations")).unwrap();
         let source = dir
@@ -1168,9 +1147,6 @@ mod tests {
 
     #[test]
     fn native_timing_fills_latency_and_first_token_and_backfills_untimed_rows() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("conversations")).unwrap();
         let source = dir
@@ -1374,9 +1350,6 @@ mod tests {
 
     #[test]
     fn sync_agy_usage_skips_unchanged_transcripts_and_reimports_on_native_or_transcript_update() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let brain = dir.path().join("brain");
         let convs = dir.path().join("conversations");
@@ -1487,9 +1460,6 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn sync_agy_usage_imports_t3_code_acp_sessions_with_native_timing_and_dedup() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let home = crate::test_support::TestHome::new();
         let acp_root = home
             .path()
@@ -1585,9 +1555,6 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn sync_agy_usage_counts_a_conversation_moved_into_an_orca_slot_once() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let home = crate::test_support::TestHome::new();
         let app_data = match std::env::consts::OS {
             "windows" => "AppData/Roaming",

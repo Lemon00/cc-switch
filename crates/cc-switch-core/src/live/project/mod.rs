@@ -7,3 +7,4 @@ pub mod claude;
 pub mod codex;
 
 pub mod agy;
+pub mod opencode;

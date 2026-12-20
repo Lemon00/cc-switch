@@ -20,6 +20,7 @@ export function upstreamModelFetchApiFormat(
 ): string | undefined {
   return apiFormat === "gemini_native" ||
     apiFormat === "@ai-sdk/google" ||
+    apiFormat === "aisdk:@ai-sdk/google" ||
     apiFormat === "google-generative-ai"
     ? "google-generative-ai"
     : undefined;

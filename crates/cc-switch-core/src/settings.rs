@@ -682,7 +682,7 @@ pub struct AppSettings {
 
     // ===== 本地路由（设备级）=====
     /// 写给客户端的代理主机（IP 或主机名），空/未设时按监听地址推（`0.0.0.0` → `127.0.0.1`）。
-    /// 客户端和代理不在同一个网络栈时用，比如 WSL2 NAT 模式里的会话连不到 Windows 的回环。
+    /// 客户端无法通过本机回环访问代理时，设置客户端使用的代理主机。
     /// 只对这台机器有意义，所以不放在会随云同步覆盖的 proxy_config 表里。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_client_host: Option<String>,
@@ -2121,7 +2121,7 @@ mod tests {
     #[test]
     fn lenient_parse_keeps_valid_fields_when_one_is_invalid() {
         let content = serde_json::json!({
-            "claudeConfigDir": r"\\wsl$\Ubuntu\home\me\.claude",
+            "claudeConfigDir": r"\\server\share\me\.claude",
             "visibleApps": { "dsh": true, "opencode": false },
             "backupIntervalHours": -1,
             "language": "zh"
@@ -2132,7 +2132,7 @@ mod tests {
         assert!(lossy);
         assert_eq!(
             settings.claude_config_dir.as_deref(),
-            Some(r"\\wsl$\Ubuntu\home\me\.claude")
+            Some(r"\\server\share\me\.claude")
         );
         let visible = settings.visible_apps.expect("visible apps kept");
         assert!(visible.dsh);

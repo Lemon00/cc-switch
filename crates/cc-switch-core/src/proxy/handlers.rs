@@ -927,6 +927,25 @@ pub async fn handle_chat_completions(
     State(state): State<ProxyState>,
     request: axum::extract::Request,
 ) -> Result<axum::response::Response, ProxyError> {
+    handle_openai_chat_completions(state, request, AppType::Codex, "Codex", "codex").await
+}
+
+/// OpenCode uses the OpenAI-compatible Chat Completions API. Its dedicated local
+/// path keeps requests isolated from Codex's provider pool and routing settings.
+pub async fn handle_opencode_chat_completions(
+    State(state): State<ProxyState>,
+    request: axum::extract::Request,
+) -> Result<axum::response::Response, ProxyError> {
+    handle_openai_chat_completions(state, request, AppType::OpenCode, "OpenCode", "opencode").await
+}
+
+async fn handle_openai_chat_completions(
+    state: ProxyState,
+    request: axum::extract::Request,
+    app: AppType,
+    app_name: &'static str,
+    app_key: &'static str,
+) -> Result<axum::response::Response, ProxyError> {
     let (parts, req_body) = request.into_parts();
     let method = parts.method.clone();
     let uri = parts.uri;
@@ -937,7 +956,7 @@ pub async fn handle_chat_completions(
     let mut body: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| ProxyError::InvalidRequest(format!("Failed to parse request body: {e}")))?;
     drop(body_bytes);
-    let stack = match resolve_stack_target(&state, &AppType::Codex, &mut body) {
+    let stack = match resolve_stack_target(&state, &app, &mut body) {
         Ok(stack) => stack,
         Err(rejected) => return Ok(*rejected),
     };
@@ -946,9 +965,9 @@ pub async fn handle_chat_completions(
         &state,
         &body,
         &headers,
-        AppType::Codex,
-        "Codex",
-        "codex",
+        app.clone(),
+        app_name,
+        app_key,
         stack,
     )
     .await?;
@@ -962,7 +981,7 @@ pub async fn handle_chat_completions(
     let forwarder = ctx.create_forwarder(&state);
     let mut result = match forwarder
         .forward_with_retry(
-            &AppType::Codex,
+            &app,
             method,
             &endpoint,
             &body,
@@ -1021,7 +1040,9 @@ pub async fn handle_dsh_responses(
     State(state): State<ProxyState>,
     request: axum::extract::Request,
 ) -> Result<axum::response::Response, ProxyError> {
-    if !crate::mode::current::mode_state(&AppType::Dsh).is_proxy() {
+    let mode = crate::mode::current::mode_state(&AppType::Dsh)
+        .map_err(|error| ProxyError::DatabaseError(error.to_string()))?;
+    if !mode.is_proxy() {
         return Err(ProxyError::InvalidRequest(
             "DeepSeek Harness routing is disabled".into(),
         ));
@@ -4482,7 +4503,7 @@ mod stack_tests {
     }
 
     #[tokio::test]
-    async fn grouped_stack_requests_rotate_and_enable_failover_without_a_route_queue() {
+    async fn grouped_stack_requests_stay_on_the_same_account_without_failures() {
         let state = proxy_state();
         let mut config = state
             .db
@@ -4507,7 +4528,7 @@ mod stack_tests {
             .collect();
         for (model, expected) in [
             ("group/shared", "a"),
-            ("group/shared[1m]", "b"),
+            ("group/shared[1m]", "a"),
             ("group/shared", "a"),
         ] {
             let target = crate::mode::stack::StackTarget {

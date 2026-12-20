@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { extractCodexBaseUrl } from "@/utils/providerConfigUtils";
 import {
   opencodeProviderPresets,
-  opencodeNpmPackages,
+  opencodePackages,
   OPENCODE_PRESET_MODEL_VARIANTS,
 } from "@/config/opencodeProviderPresets";
 import { codexProviderPresets } from "@/config/codexProviderPresets";
@@ -11,9 +11,9 @@ import {
   presetVersionLayout,
 } from "@/components/providers/forms/presetGroups";
 describe("AWS Bedrock OpenCode Provider Presets", () => {
-  it("should include @ai-sdk/amazon-bedrock in npm packages", () => {
-    const bedrockPkg = opencodeNpmPackages.find(
-      (p) => p.value === "@ai-sdk/amazon-bedrock",
+  it("should include @ai-sdk/amazon-bedrock in provider packages", () => {
+    const bedrockPkg = opencodePackages.find(
+      (p) => p.value === "aisdk:@ai-sdk/amazon-bedrock",
     );
     expect(bedrockPkg).toBeDefined();
     expect(bedrockPkg!.label).toBe("Amazon Bedrock");
@@ -33,11 +33,13 @@ describe("AWS Bedrock OpenCode Provider Presets", () => {
   it("should include AWS Bedrock preset", () => {
     expect(bedrockPreset).toBeDefined();
   });
-  it("Bedrock preset should use @ai-sdk/amazon-bedrock npm package", () => {
-    expect(bedrockPreset!.settingsConfig.npm).toBe("@ai-sdk/amazon-bedrock");
+  it("Bedrock preset should use @ai-sdk/amazon-bedrock provider package", () => {
+    expect(bedrockPreset!.settingsConfig.package).toBe(
+      "aisdk:@ai-sdk/amazon-bedrock",
+    );
   });
-  it("Bedrock preset should have region in options", () => {
-    expect(bedrockPreset!.settingsConfig.options).toHaveProperty("region");
+  it("Bedrock preset should have region in settings", () => {
+    expect(bedrockPreset!.settingsConfig.settings).toHaveProperty("region");
   });
   it("Bedrock preset should have cloud_provider category", () => {
     expect(bedrockPreset!.category).toBe("cloud_provider");
@@ -56,7 +58,9 @@ describe("AWS Bedrock OpenCode Provider Presets", () => {
     expect(modelIds.some((id) => id.includes("anthropic.claude"))).toBe(true);
   });
   it("does not offer retired Kimi presets", () => {
-    expect(opencodeProviderPresets.some(p => /^Kimi(?: |$)/.test(p.name))).toBe(false);
+    expect(
+      opencodeProviderPresets.some((p) => /^Kimi(?: |$)/.test(p.name)),
+    ).toBe(false);
   });
   it("Xiaomi MiMo presets should include official OpenCode model metadata", () => {
     const presets = ["Xiaomi MiMo", "Xiaomi MiMo Token Plan (China)"].map(
@@ -66,11 +70,11 @@ describe("AWS Bedrock OpenCode Provider Presets", () => {
       expect(preset).toBeDefined();
       expect(preset!.settingsConfig.models["mimo-v2.6-pro"]).toMatchObject({
         limit: { context: 1048576, output: 131072 },
-        modalities: { input: ["text", "image"], output: ["text"] },
+        capabilities: { input: ["text", "image"], output: ["text"] },
       });
       expect(preset!.settingsConfig.models["mimo-v2.6-flash"]).toMatchObject({
         limit: { context: 1048576, output: 131072 },
-        modalities: { input: ["text", "image"], output: ["text"] },
+        capabilities: { input: ["text", "image"], output: ["text"] },
       });
     }
   });
@@ -87,7 +91,7 @@ describe("AWS Bedrock OpenCode Provider Presets", () => {
       expect(preset).toBeDefined();
       for (const modelId of ["qwen3.8-max", "qwen3.8-flash"]) {
         expect(preset!.settingsConfig.models[modelId]).toMatchObject({
-          modalities: { input: ["text", "image", "video"], output: ["text"] },
+          capabilities: { input: ["text", "image", "video"], output: ["text"] },
         });
       }
     }
@@ -95,7 +99,7 @@ describe("AWS Bedrock OpenCode Provider Presets", () => {
     for (const name of ["QwenCloud", "QwenCloud Token Plan"]) {
       const preset = opencodeProviderPresets.find((p) => p.name === name);
       expect(
-        preset!.settingsConfig.models["qwen3.7-max"]?.modalities,
+        preset!.settingsConfig.models["qwen3.7-max"]?.capabilities?.input,
       ).toBeUndefined();
     }
     const forCoding = opencodeProviderPresets.find(
@@ -103,7 +107,7 @@ describe("AWS Bedrock OpenCode Provider Presets", () => {
     );
     expect(forCoding).toBeDefined();
     for (const model of Object.values(forCoding!.settingsConfig.models)) {
-      expect(model.modalities).toBeUndefined();
+      expect(model.capabilities?.input).toBeUndefined();
     }
   });
 });
@@ -123,7 +127,9 @@ describe("OpenCode preset reasoning flags", () => {
     );
     expect(expected.length).toBeGreaterThan(0);
     for (const { preset, id, model } of expected) {
-      expect(model.reasoning, `${preset} / ${id}`).toBe(true);
+      expect(model.capabilities?.reasoning, `${preset} / ${id}`).toMatchObject({
+        supported: true,
+      });
     }
   });
   it("never claims reasoning on a model whose thinking is turned off", () => {
@@ -136,7 +142,9 @@ describe("OpenCode preset reasoning flags", () => {
         }
       )?.thinking;
       if (thinking?.type === "disabled") {
-        expect(model.reasoning, `${preset} / ${id}`).not.toBe(true);
+        expect(model.capabilities?.reasoning, `${preset} / ${id}`).not.toMatchObject(
+          { supported: true },
+        );
       }
     }
   });
@@ -144,22 +152,39 @@ describe("OpenCode preset reasoning flags", () => {
     const goFlash = opencodeProviderPresets.find(
       (p) => p.name === "OpenCode Go",
     )?.settingsConfig.models?.["deepseek-v4.1-flash"];
-    expect(goFlash?.variants).toEqual({
-      low: { reasoningEffort: "low" },
-      medium: { disabled: true },
-      high: { reasoningEffort: "high" },
-      max: { reasoningEffort: "max" },
-    });
+    expect(goFlash?.variants).toEqual([
+      { id: "low", reasoningEffort: "low" },
+      { id: "medium", disabled: true },
+      { id: "high", reasoningEffort: "high" },
+      { id: "max", reasoningEffort: "max" },
+    ]);
   });
 });
 describe("OpenCode preset model limits", () => {
-  // 预设走 V1 格式（npm），OpenCode 要求 limit 同时带 context 和 output，
+  // OpenCode V2 要求 limit 同时带 context 和 output，
   // 缺一个整份 opencode.json 报 Configuration is invalid，所有供应商一起不可用。
   it("declares both context and output whenever a limit is set", () => {
     for (const preset of opencodeProviderPresets) {
+      expect(preset.settingsConfig).not.toHaveProperty("npm");
+      expect(preset.settingsConfig).not.toHaveProperty("options");
+      expect(preset.settingsConfig).toHaveProperty("package");
+      expect(preset.settingsConfig).toHaveProperty("settings");
+      if (preset.settingsConfig.package.startsWith("@ai-sdk/")) {
+        throw new Error(`${preset.name} is missing the aisdk: loader prefix`);
+      }
       for (const [id, model] of Object.entries(
         preset.settingsConfig.models ?? {},
       )) {
+        expect(model, `${preset.name} / ${id}`).not.toHaveProperty("reasoning");
+        expect(model, `${preset.name} / ${id}`).not.toHaveProperty("modalities");
+        if (model.variants !== undefined) {
+          expect(Array.isArray(model.variants), `${preset.name} / ${id}`).toBe(
+            true,
+          );
+          expect(model.variants).toEqual(
+            expect.arrayContaining([expect.objectContaining({ id: expect.any(String) })]),
+          );
+        }
         if (model.limit === undefined) continue;
         expect(model.limit.context, `${preset.name} / ${id}`).toBeTypeOf(
           "number",
@@ -181,11 +206,13 @@ describe("SiliconFlow OpenCode provider presets", () => {
       const codex = codexProviderPresets.find((item) => item.name === name)!;
       expect(preset).toBeDefined();
       expect(codex).toBeDefined();
-      expect(preset.settingsConfig.npm).toBe("@ai-sdk/openai-compatible");
-      expect(preset.settingsConfig.options.baseURL).toBe(
+      expect(preset.settingsConfig.package).toBe(
+        "aisdk:@ai-sdk/openai-compatible",
+      );
+      expect(preset.settingsConfig.settings.baseURL).toBe(
         extractCodexBaseUrl(codex.config),
       );
-      expect(preset.settingsConfig.options.apiKey).toBe("");
+      expect(preset.settingsConfig.settings.apiKey).toBe("");
       const codexModels = codex.modelCatalog ?? [];
       expect(codexModels.length).toBeGreaterThan(0);
       expect(Object.keys(preset.settingsConfig.models)).toEqual(
@@ -195,7 +222,9 @@ describe("SiliconFlow OpenCode provider presets", () => {
         expect(preset.settingsConfig.models[model.model].limit?.context).toBe(
           model.contextWindow,
         );
-        expect(preset.settingsConfig.models[model.model].reasoning).toBe(true);
+        expect(
+          preset.settingsConfig.models[model.model].capabilities?.reasoning,
+        ).toMatchObject({ supported: true });
       }
       expect(preset.category).toBe("aggregator");
       expect(preset.partnerPromotionKey).toBe(codex.partnerPromotionKey);

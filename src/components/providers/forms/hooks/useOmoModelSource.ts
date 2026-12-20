@@ -177,7 +177,10 @@ export function useOmoModelSource({
         }
         let parsedConfig: OpenCodeProviderConfig;
         try {
-          parsedConfig = parseOpencodeConfigStrict(provider.settingsConfig);
+          parsedConfig = parseOpencodeConfigStrict(
+            provider.settingsConfig,
+            providerKey,
+          );
         } catch (error) {
           parseFailedProviders.push(providerKey);
           console.warn(
@@ -192,6 +195,7 @@ export function useOmoModelSource({
         for (const [modelId, model] of Object.entries(
           parsedConfig.models || {},
         )) {
+          if (model.disabled === true) continue;
           const modelName =
             typeof model.name === "string" && model.name.trim()
               ? model.name
@@ -218,9 +222,14 @@ export function useOmoModelSource({
           }
         }
         // Preset fallback: for models without config-defined variants,
-        // check if the npm package has preset variant definitions.
+        // check if the provider package has preset variant definitions.
         // Also collect preset metadata (options, limit) for enrichment.
-        const presetModels = OPENCODE_PRESET_MODEL_VARIANTS[parsedConfig.npm];
+        const presetModels =
+          OPENCODE_PRESET_MODEL_VARIANTS[
+            parsedConfig.package.startsWith("aisdk:")
+              ? parsedConfig.package.slice("aisdk:".length)
+              : parsedConfig.package
+          ];
         if (presetModels) {
           for (const modelId of Object.keys(parsedConfig.models || {})) {
             const fullKey = `${providerKey}/${modelId}`;

@@ -213,9 +213,8 @@ export interface ProviderMeta {
   localProxyRequestOverrides?: LocalProxyRequestOverrides;
   // Whether this provider is currently projected into an additive app's live config.
   liveConfigManaged?: boolean;
-  // Source format is needed for package-less OpenCode built-in overrides.
+  // OpenCode declaration format carried across edit and copy operations.
   opencodeConfigFormat?: "v1" | "v2";
-
   providerType?: string;
 
   // Stack 模式下这家 Claude Code 供应商发布的模型；没有时按模型映射发布，空列表什么都不发布
@@ -818,6 +817,21 @@ export type UniversalProvidersMap = Record<string, UniversalProvider>;
 // OpenCode 模型配置
 export interface OpenCodeModel {
   name: string;
+  capabilities?: {
+    tools?: boolean;
+    input?: string[];
+    output?: string[];
+    temperature?: boolean;
+    reasoning?:
+      | false
+      | {
+          supported: boolean;
+          toggle?: boolean;
+          effort?: string[];
+          budget?: { min?: number; max?: number };
+        };
+    [key: string]: unknown;
+  };
   limit?: {
     context?: number;
     output?: number;
@@ -836,9 +850,9 @@ export interface OpenCodeProviderOptions {
 }
 // OpenCode 供应商配置（settings_config 结构）
 export interface OpenCodeProviderConfig {
-  npm: string; // AI SDK 包名，如 "@ai-sdk/openai-compatible"
+  package: string; // AI SDK packages use the `aisdk:` loader prefix.
   name?: string; // 供应商显示名称
-  options: OpenCodeProviderOptions;
+  settings: OpenCodeProviderOptions;
   models: Record<string, OpenCodeModel>;
 }
 // OpenCode MCP 服务器配置（与统一格式不同）

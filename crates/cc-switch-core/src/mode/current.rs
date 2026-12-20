@@ -21,31 +21,25 @@ pub enum Purpose {
     InUse,
 }
 
-/// 这个应用的模式状态；没有路由模式的应用恒为直连。
-pub fn mode_state(app: &AppType) -> ModeState {
+/// 这个应用的模式状态；没有路由模式的应用恒为直连。损坏或不可读的状态必须显式返回错误。
+pub fn mode_state(app: &AppType) -> Result<ModeState, AppError> {
     if !app.has_route_mode() {
-        return ModeState::default();
+        return Ok(ModeState::default());
     }
-    state::mode_state(&DeviceStore::for_device(), app.as_str()).unwrap_or_else(|err| {
-        log::warn!("读取 {} 的模式状态失败，按直连处理: {err}", app.as_str());
-        ModeState::default()
-    })
+    state::mode_state(&DeviceStore::for_device(), app.as_str())
 }
 
-pub fn is_proxy(app: &AppType) -> bool {
-    mode_state(app).is_proxy()
+pub fn is_proxy(app: &AppType) -> Result<bool, AppError> {
+    Ok(mode_state(app)?.is_proxy())
 }
 
 /// 同 [`is_proxy`]，一次看几个应用，状态文件只读一次（状态面板每 2 秒轮询一次）。
-pub fn proxy_flags<const N: usize>(apps: [AppType; N]) -> [bool; N] {
+pub fn proxy_flags<const N: usize>(apps: [AppType; N]) -> Result<[bool; N], AppError> {
     let names = apps.each_ref().map(AppType::as_str);
-    match state::mode_states(&DeviceStore::for_device(), names) {
-        Ok(states) => std::array::from_fn(|i| apps[i].has_route_mode() && states[i].is_proxy()),
-        Err(err) => {
-            log::warn!("读取模式状态失败，按直连处理: {err}");
-            [false; N]
-        }
-    }
+    let states = state::mode_states(&DeviceStore::for_device(), names)?;
+    Ok(std::array::from_fn(|i| {
+        apps[i].has_route_mode() && states[i].is_proxy()
+    }))
 }
 
 pub fn provider_for(
@@ -72,7 +66,7 @@ pub fn provider_in_use(db: &Database, app: &AppType) -> Result<Option<Provider>,
 /// 代理模式下代理路由那一家的 id；不在代理模式、或者路由那家在库里不存在（按直连处理）
 /// 时为 `None`。只看在不在、不解析那一行：它读不出来时指针照样指着它。
 fn proxy_route_id(db: &Database, app: &AppType) -> Result<Option<String>, AppError> {
-    let mode = mode_state(app);
+    let mode = mode_state(app)?;
     if !mode.is_proxy() {
         return Ok(None);
     }
@@ -114,11 +108,12 @@ pub fn is_referenced(db: &Database, app: &AppType, id: &str) -> Result<bool, App
     if provider_for(db, app, Purpose::Direct)?.as_deref() == Some(id) {
         return Ok(true);
     }
-    Ok(mode_state(app).routes_to(id))
+    Ok(mode_state(app)?.routes_to(id))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use std::fs;
     use std::path::Path;
 
@@ -184,5 +179,24 @@ mod tests {
             "读当前供应商要经 mode::current::provider_for 并说明用途（直连指针还是正在用的那家）:\n{}",
             hits.join("\n")
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn unreadable_mode_state_is_returned_as_an_error() {
+        let previous_home = std::env::var_os("CC_SWITCH_TEST_HOME");
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("CC_SWITCH_TEST_HOME", home.path());
+        let store = DeviceStore::for_device();
+        std::fs::create_dir_all(store.state_path().parent().unwrap()).unwrap();
+        std::fs::write(store.state_path(), b"{").unwrap();
+
+        assert!(mode_state(&AppType::Claude).is_err());
+        assert!(proxy_flags([AppType::Claude, AppType::Codex]).is_err());
+
+        match previous_home {
+            Some(value) => std::env::set_var("CC_SWITCH_TEST_HOME", value),
+            None => std::env::remove_var("CC_SWITCH_TEST_HOME"),
+        }
     }
 }

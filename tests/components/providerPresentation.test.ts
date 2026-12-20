@@ -554,7 +554,7 @@ describe("buildAdditiveSections", () => {
     expect(item(other, "relay").buttons.map((b) => b.key)).toEqual(["remove"]);
     expect(item(other, "relay").menuItems).toBeUndefined();
   });
-  it("reads OpenCode models from a stored full config as the backend does", () => {
+  it("reads OpenCode models from a V2 provider declaration or full config", () => {
     const models = {
       "m-1": { name: "Model 1" },
       "": {},
@@ -569,15 +569,8 @@ describe("buildAdditiveSections", () => {
       getOpencodeDeclaredModels("relay", {
         $schema: "https://opencode.ai/config.json",
         providers: { relay: { models: { native: {} } } },
-        provider: { relay: { models: { legacy: {} } } },
       }).map((m) => m.id),
     ).toEqual(["native"]);
-    expect(
-      getOpencodeDeclaredModels("relay", {
-        provider: { relay: { models: { legacy: {} } } },
-      }).map((m) => m.id),
-    ).toEqual(["legacy"]);
-    expect(getOpencodeDeclaredModels("relay", { options: {} })).toEqual([]);
   });
 });
 describe("queueMoveSortUpdates", () => {

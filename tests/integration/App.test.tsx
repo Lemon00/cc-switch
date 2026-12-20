@@ -268,7 +268,9 @@ describe("App integration with MSW", () => {
       ),
     );
     // Script credentials may have changed: clearing the old balance is stronger than invalidation.
-    await waitFor(() => expect(client.getQueryData(childUsage)).toBeUndefined());
+    await waitFor(() =>
+      expect(client.getQueryData(childUsage)).toBeUndefined(),
+    );
     expect(client.getQueryData(unrelated)).toEqual([]);
     expect(client.getQueryState(unrelated)?.isInvalidated).toBe(false);
     unsubscribe();
@@ -639,8 +641,8 @@ describe("App integration with MSW", () => {
     });
   });
   it.each([
-    { options: { apiKey: "test-key" } },
-    { npm: "@ai-sdk/openai-compatible", models: {} },
+    { settings: { apiKey: "test-key" } },
+    { package: "@ai-sdk/openai-compatible", models: {} },
     { models: { "glm-5": { name: "GLM 5" } } },
   ])(
     "blocks incomplete OpenCode copies before saving or sorting: %j",
@@ -670,7 +672,7 @@ describe("App integration with MSW", () => {
         fireEvent.click(screen.getByText("duplicate"));
         await waitFor(() =>
           expect(toastErrorMock).toHaveBeenCalledWith(
-            "opencode.duplicateRequiresDefinition",
+            "opencode.duplicateRequiresNativeDefinition",
           ),
         );
         expect(add).not.toHaveBeenCalled();
@@ -692,7 +694,7 @@ describe("App integration with MSW", () => {
         name: "Custom",
         sortIndex: 0,
         settingsConfig: {
-          npm: "@ai-sdk/openai-compatible",
+          package: "@ai-sdk/openai-compatible",
           models: { "glm-5": { name: "GLM 5" } },
         },
       },
@@ -718,7 +720,7 @@ describe("App integration with MSW", () => {
     { settingsConfig: { settings: { baseURL: "https://native.example" } } },
     {
       settingsConfig: { models: { "glm-5": { name: "GLM 5" } } },
-      meta: { opencodeConfigFormat: "v2" as const },
+      meta: undefined,
     },
   ])(
     "blocks incomplete native OpenCode copies with a V2 message: %j",
@@ -767,7 +769,6 @@ describe("App integration with MSW", () => {
           package: "@opencode/ai/providers/openai",
           models: { "gpt-5": { name: "GPT 5" } },
         },
-        meta: { opencodeConfigFormat: "v2" },
       },
     });
     setCurrentProviderId("opencode", "native");
@@ -906,8 +907,8 @@ describe("App integration with MSW", () => {
         id: "deepseek",
         name: "DeepSeek",
         settingsConfig: {
-          npm: "@ai-sdk/openai-compatible",
-          options: { baseURL: "https://api.deepseek.com", apiKey: "test-key" },
+          package: "@ai-sdk/openai-compatible",
+          settings: { baseURL: "https://api.deepseek.com", apiKey: "test-key" },
           models: { "deepseek-chat": { name: "DeepSeek Chat" } },
         },
         category: "custom",

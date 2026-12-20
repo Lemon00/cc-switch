@@ -240,6 +240,7 @@ impl Database {
                 circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
                 circuit_error_rate_threshold, circuit_min_requests)
                 VALUES ('codex', 3, 60, 120, 600, 4, 2, 60, 0.6, 10),
+                       ('opencode', 3, 60, 120, 600, 4, 2, 60, 0.6, 10),
                        ('dsh', 3, 60, 120, 600, 4, 2, 60, 0.6, 10),
                        ('agy', 3, 60, 120, 600, 4, 2, 60, 0.6, 10)",
                 [],
@@ -945,6 +946,9 @@ impl Database {
                 old_cb.3,
                 old_cb.4,
             ),
+            // OpenCode now uses the shared local proxy and needs its own row
+            // when converting databases from the legacy singleton schema.
+            ("opencode", false, false, 3, 60, 120, 4, 2, 60, 0.6, 10),
             // DSH now supports the local proxy too. A singleton database skips
             // the normal seed above, so seed its new row during conversion.
             ("dsh", false, false, 3, 60, 120, 4, 2, 60, 0.6, 10),

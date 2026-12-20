@@ -18,20 +18,14 @@ import { extractErrorMessage } from "@/utils/errorUtils";
 import { Loader2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import {
-  toolDisplayName,
-  type ToolName,
-  type WslShellPreference,
-} from "./useToolManagement";
+import { toolDisplayName, type ToolName } from "./useToolManagement";
 export function ToolUninstallConfirmDialog({
   tool,
-  wslShellByTool,
   onConfirm,
   onCancel,
   onManualUninstall,
 }: {
   tool: ToolName;
-  wslShellByTool: Record<string, WslShellPreference>;
   onConfirm: (plan: ToolUninstallPlan) => void;
   onCancel: () => void;
   onManualUninstall: () => void;
@@ -47,7 +41,7 @@ export function ToolUninstallConfirmDialog({
     setCandidates(null);
     setError(null);
     setSelectedPath(null);
-    void settingsApi.prepareToolUninstall(tool, wslShellByTool).then(
+    void settingsApi.prepareToolUninstall(tool).then(
       (result) => {
         if (cancelled) return;
         setCandidates(result);
@@ -63,7 +57,7 @@ export function ToolUninstallConfirmDialog({
     return () => {
       cancelled = true;
     };
-  }, [tool, wslShellByTool]);
+  }, [tool]);
   const plan =
     candidates?.find((candidate) => candidate.path === selectedPath)?.plan ??
     null;
@@ -127,9 +121,6 @@ export function ToolUninstallConfirmDialog({
               </fieldset>
               {plan && (
                 <>
-                  {plan.wsl_distro && (
-                    <p className="text-body">WSL: {plan.wsl_distro}</p>
-                  )}
                   <dl className="space-y-2 text-body">
                     <dt className="text-fg-2">
                       {t("settings.toolUpgradeWillRun")}

@@ -19,12 +19,12 @@ export interface OpenCodeProviderPreset extends PresetFamilyFields {
   iconColor?: string;
   isCustomTemplate?: boolean;
 }
-export const opencodeNpmPackages = [
-  { value: "@ai-sdk/openai", label: "OpenAI Responses" },
-  { value: "@ai-sdk/openai-compatible", label: "OpenAI Compatible" },
-  { value: "@ai-sdk/anthropic", label: "Anthropic" },
-  { value: "@ai-sdk/amazon-bedrock", label: "Amazon Bedrock" },
-  { value: "@ai-sdk/google", label: "Google (Gemini)" },
+export const opencodePackages = [
+  { value: "aisdk:@ai-sdk/openai", label: "OpenAI Responses" },
+  { value: "aisdk:@ai-sdk/openai-compatible", label: "OpenAI Compatible" },
+  { value: "aisdk:@ai-sdk/anthropic", label: "Anthropic" },
+  { value: "aisdk:@ai-sdk/amazon-bedrock", label: "Amazon Bedrock" },
+  { value: "aisdk:@ai-sdk/google", label: "Google (Gemini)" },
 ] as const;
 export interface PresetModelVariant {
   id: string;
@@ -388,6 +388,72 @@ const miniMaxModels = (): OpenCodeProviderConfig["models"] => ({
     variants: MINIMAX_M31_VARIANTS,
   },
 });
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalizeAiSdkPackage(value: string): string {
+  return value.startsWith("@ai-sdk/") ? `aisdk:${value}` : value;
+}
+
+function normalizePresetModel(model: OpenCodeProviderConfig["models"][string]) {
+  const { reasoning, modalities, variants, ...rest } =
+    model as OpenCodeProviderConfig["models"][string] & {
+      reasoning?: boolean;
+      modalities?: { input?: string[]; output?: string[] };
+      variants?: Record<string, unknown> | Array<Record<string, unknown>>;
+    };
+  const capabilities: Record<string, unknown> = isRecord(model.capabilities)
+    ? { ...model.capabilities }
+    : {};
+  if (modalities) {
+    if (modalities.input && capabilities.input === undefined) {
+      capabilities.input = modalities.input;
+    }
+    if (modalities.output && capabilities.output === undefined) {
+      capabilities.output = modalities.output;
+    }
+    if (capabilities.tools === undefined) capabilities.tools = true;
+  }
+  if (reasoning === true || reasoning === false) {
+    const current = isRecord(capabilities.reasoning)
+      ? capabilities.reasoning
+      : {};
+    capabilities.reasoning = { ...current, supported: reasoning };
+  }
+  let normalizedVariants = variants;
+  if (isRecord(variants)) {
+    normalizedVariants = Object.entries(variants).map(([id, settings]) => ({
+      id,
+      ...(isRecord(settings) ? settings : {}),
+    }));
+  }
+  return {
+    ...rest,
+    ...(Object.keys(capabilities).length > 0 ? { capabilities } : {}),
+    ...(normalizedVariants === undefined
+      ? {}
+      : { variants: normalizedVariants }),
+  } as OpenCodeProviderConfig["models"][string];
+}
+
+function normalizePreset(preset: OpenCodeProviderPreset & PresetIdentity) {
+  return {
+    ...preset,
+    settingsConfig: {
+      ...preset.settingsConfig,
+      package: normalizeAiSdkPackage(preset.settingsConfig.package),
+      models: Object.fromEntries(
+        Object.entries(preset.settingsConfig.models).map(([id, model]) => [
+          id,
+          normalizePresetModel(model),
+        ]),
+      ),
+    },
+  };
+}
+
 export const opencodeProviderPresets: (OpenCodeProviderPreset &
   PresetIdentity)[] = [
   {
@@ -398,9 +464,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     websiteUrl: "https://www.volcengine.com/activity/agentplan",
     apiKeyUrl: "https://www.volcengine.com/activity/agentplan",
     settingsConfig: {
-      npm: "@ai-sdk/openai-compatible",
+      package: "@ai-sdk/openai-compatible",
       name: "火山 Agent Plan",
-      options: {
+      settings: {
         baseURL: "https://ark.cn-beijing.volces.com/api/plan/v3",
         apiKey: "",
         setCacheKey: true,
@@ -426,9 +492,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     websiteUrl: "https://www.volcengine.com/activity/codingplan",
     apiKeyUrl: "https://www.volcengine.com/activity/codingplan",
     settingsConfig: {
-      npm: "@ai-sdk/openai-compatible",
+      package: "@ai-sdk/openai-compatible",
       name: "火山 Coding Plan",
-      options: {
+      settings: {
         baseURL: "https://ark.cn-beijing.volces.com/api/coding/v3",
         apiKey: "",
         setCacheKey: true,
@@ -457,9 +523,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     apiKeyUrl:
       "https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey?apikey=%7B%7D",
     settingsConfig: {
-      npm: "@ai-sdk/openai-compatible",
+      package: "@ai-sdk/openai-compatible",
       name: "Volcengine Doubao",
-      options: {
+      settings: {
         baseURL: "https://ark.cn-beijing.volces.com/api/v3",
         apiKey: "",
         setCacheKey: true,
@@ -489,9 +555,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     websiteUrl: "https://platform.openai.com",
     apiKeyUrl: "https://platform.openai.com/api-keys",
     settingsConfig: {
-      npm: "@ai-sdk/openai",
+      package: "@ai-sdk/openai",
       name: "OpenAI API",
-      options: {
+      settings: {
         baseURL: "https://api.openai.com/v1",
         apiKey: "",
         setCacheKey: true,
@@ -518,8 +584,8 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     websiteUrl: "https://platform.deepseek.com",
     apiKeyUrl: "https://platform.deepseek.com/api_keys",
     settingsConfig: {
-      npm: "@ai-sdk/openai-compatible",
-      options: {
+      package: "@ai-sdk/openai-compatible",
+      settings: {
         baseURL: "https://api.deepseek.com/v1",
         apiKey: "",
         setCacheKey: true,
@@ -552,9 +618,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     websiteUrl: "https://open.bigmodel.cn",
     apiKeyUrl: "https://www.bigmodel.cn/claude-code",
     settingsConfig: {
-      npm: "@ai-sdk/openai-compatible",
+      package: "@ai-sdk/openai-compatible",
       name: "Zhipu GLM",
-      options: {
+      settings: {
         baseURL: "https://open.bigmodel.cn/api/coding/paas/v4",
         apiKey: "",
         setCacheKey: true,
@@ -586,9 +652,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     websiteUrl: "https://z.ai",
     apiKeyUrl: "https://z.ai/subscribe",
     settingsConfig: {
-      npm: "@ai-sdk/openai-compatible",
+      package: "@ai-sdk/openai-compatible",
       name: "Zhipu GLM en",
-      options: {
+      settings: {
         baseURL: "https://api.z.ai/api/coding/paas/v4",
         apiKey: "",
         setCacheKey: true,
@@ -620,9 +686,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     websiteUrl: "https://platform.qianwenai.com/",
     apiKeyUrl: "https://platform.qianwenai.com/home/api-keys",
     settingsConfig: {
-      npm: "@ai-sdk/openai-compatible",
+      package: "@ai-sdk/openai-compatible",
       name: "千问AI平台",
-      options: {
+      settings: {
         baseURL: "https://maas.qianwenaiapi.com/compatible-mode/v1",
         apiKey: "",
         setCacheKey: true,
@@ -654,9 +720,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     websiteUrl: "https://platform.qianwenai.com/pricing/token-plan",
     apiKeyUrl: "https://platform.qianwenai.com/home/api-keys",
     settingsConfig: {
-      npm: "@ai-sdk/anthropic",
+      package: "@ai-sdk/anthropic",
       name: "千问AI平台 Token Plan",
-      options: {
+      settings: {
         baseURL: "https://token-plan.maas.qianwenaiapi.com/apps/anthropic/v1",
         apiKey: "",
         setCacheKey: true,
@@ -690,9 +756,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     websiteUrl: "https://home.qwencloud.com/",
     apiKeyUrl: "https://home.qwencloud.com/api-keys",
     settingsConfig: {
-      npm: "@ai-sdk/openai-compatible",
+      package: "@ai-sdk/openai-compatible",
       name: "QwenCloud",
-      options: {
+      settings: {
         baseURL:
           "https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1",
         apiKey: "",
@@ -727,9 +793,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     websiteUrl: "https://www.qwencloud.com",
     apiKeyUrl: "https://home.qwencloud.com/api-keys",
     settingsConfig: {
-      npm: "@ai-sdk/anthropic",
+      package: "@ai-sdk/anthropic",
       name: "QwenCloud For Coding",
-      options: {
+      settings: {
         baseURL: "https://coding-intl.dashscope.aliyuncs.com/apps/anthropic/v1",
         apiKey: "",
         setCacheKey: true,
@@ -767,9 +833,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     websiteUrl: "https://www.qwencloud.com/pricing/token-plan",
     apiKeyUrl: "https://home.qwencloud.com/api-keys",
     settingsConfig: {
-      npm: "@ai-sdk/anthropic",
+      package: "@ai-sdk/anthropic",
       name: "QwenCloud Token Plan",
-      options: {
+      settings: {
         baseURL: "https://token-plan.maas.qwencloudapi.com/apps/anthropic/v1",
         apiKey: "",
         setCacheKey: true,
@@ -803,9 +869,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     websiteUrl: "https://platform.stepfun.com/step-plan",
     apiKeyUrl: "https://platform.stepfun.com/interface-key",
     settingsConfig: {
-      npm: "@ai-sdk/openai-compatible",
+      package: "@ai-sdk/openai-compatible",
       name: "StepFun",
-      options: {
+      settings: {
         baseURL: "https://api.stepfun.com/step_plan/v1",
         apiKey: "",
         setCacheKey: true,
@@ -837,9 +903,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     websiteUrl: "https://platform.stepfun.ai/step-plan",
     apiKeyUrl: "https://platform.stepfun.ai/interface-key",
     settingsConfig: {
-      npm: "@ai-sdk/openai-compatible",
+      package: "@ai-sdk/openai-compatible",
       name: "StepFun en",
-      options: {
+      settings: {
         baseURL: "https://api.stepfun.ai/step_plan/v1",
         apiKey: "",
       },
@@ -870,9 +936,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     websiteUrl: "https://platform.minimax.cn",
     apiKeyUrl: "https://platform.minimax.cn/subscribe/token-plan",
     settingsConfig: {
-      npm: "@ai-sdk/openai-compatible",
+      package: "@ai-sdk/openai-compatible",
       name: "MiniMax",
-      options: {
+      settings: {
         baseURL: "https://api.minimax.cn/v1",
         apiKey: "",
         setCacheKey: true,
@@ -902,9 +968,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     websiteUrl: "https://platform.minimax.io",
     apiKeyUrl: "https://platform.minimax.io/subscribe/coding-plan",
     settingsConfig: {
-      npm: "@ai-sdk/openai-compatible",
+      package: "@ai-sdk/openai-compatible",
       name: "MiniMax en",
-      options: {
+      settings: {
         baseURL: "https://api.minimax.io/v1",
         apiKey: "",
         setCacheKey: true,
@@ -934,9 +1000,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     websiteUrl: "https://platform.xiaomimimo.com",
     apiKeyUrl: "https://platform.xiaomimimo.com/#/console/api-keys",
     settingsConfig: {
-      npm: "@ai-sdk/openai-compatible",
+      package: "@ai-sdk/openai-compatible",
       name: "Xiaomi MiMo",
-      options: {
+      settings: {
         baseURL: "https://api.xiaomimimo.com/v1",
         apiKey: "",
         setCacheKey: true,
@@ -981,9 +1047,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     websiteUrl: "https://platform.xiaomimimo.com/#/token-plan",
     apiKeyUrl: "https://platform.xiaomimimo.com/#/console/plan-manage",
     settingsConfig: {
-      npm: "@ai-sdk/openai-compatible",
+      package: "@ai-sdk/openai-compatible",
       name: "Xiaomi MiMo Token Plan (China)",
-      options: {
+      settings: {
         baseURL: "https://token-plan-cn.xiaomimimo.com/v1",
         apiKey: "",
         setCacheKey: true,
@@ -1021,9 +1087,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     apiKeyUrl: "https://opencode.ai/go",
     partnerPromotionKey: "opencode_go",
     settingsConfig: {
-      npm: "@ai-sdk/openai-compatible",
+      package: "@ai-sdk/openai-compatible",
       name: "OpenCode Go",
-      options: {
+      settings: {
         baseURL: "https://opencode.ai/zen/go/v1",
         apiKey: "",
         setCacheKey: true,
@@ -1067,9 +1133,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     websiteUrl: "https://siliconflow.cn",
     apiKeyUrl: "https://cloud.siliconflow.cn/i/YflgU2Ve",
     settingsConfig: {
-      npm: "@ai-sdk/openai-compatible",
+      package: "@ai-sdk/openai-compatible",
       name: "SiliconFlow",
-      options: {
+      settings: {
         baseURL: "https://api.siliconflow.cn/v1",
         apiKey: "",
         setCacheKey: true,
@@ -1101,9 +1167,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     websiteUrl: "https://siliconflow.com",
     apiKeyUrl: "https://cloud.siliconflow.cn/i/YflgU2Ve",
     settingsConfig: {
-      npm: "@ai-sdk/openai-compatible",
+      package: "@ai-sdk/openai-compatible",
       name: "SiliconFlow en",
-      options: {
+      settings: {
         baseURL: "https://api.siliconflow.com/v1",
         apiKey: "",
         setCacheKey: true,
@@ -1158,9 +1224,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     websiteUrl: "https://openrouter.ai",
     apiKeyUrl: "https://openrouter.ai/keys",
     settingsConfig: {
-      npm: "@ai-sdk/anthropic",
+      package: "@ai-sdk/anthropic",
       name: "OpenRouter",
-      options: {
+      settings: {
         baseURL: "https://openrouter.ai/api/v1",
         apiKey: "",
         setCacheKey: true,
@@ -1209,9 +1275,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     websiteUrl: "https://novita.ai",
     apiKeyUrl: "https://novita.ai",
     settingsConfig: {
-      npm: "@ai-sdk/openai-compatible",
+      package: "@ai-sdk/openai-compatible",
       name: "Novita AI",
-      options: {
+      settings: {
         baseURL: "https://api.novita.ai/openai",
         apiKey: "",
         setCacheKey: true,
@@ -1253,9 +1319,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     name: "AWS Bedrock",
     websiteUrl: "https://aws.amazon.com/bedrock/",
     settingsConfig: {
-      npm: "@ai-sdk/amazon-bedrock",
+      package: "@ai-sdk/amazon-bedrock",
       name: "AWS Bedrock",
-      options: {
+      settings: {
         region: "${region}",
         accessKeyId: "${accessKeyId}",
         secretAccessKey: "${secretAccessKey}",
@@ -1314,9 +1380,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     // 不灵时先调大服务端窗口（OLLAMA_CONTEXT_LENGTH）。模型换成自己已下载的；
     // qwen3.5 的 output 取 Qwen 官方建议值，gpt-oss 沿用 Pi 目录口径
     settingsConfig: {
-      npm: "@ai-sdk/openai-compatible",
+      package: "@ai-sdk/openai-compatible",
       name: "Ollama",
-      options: {
+      settings: {
         baseURL: "http://localhost:11434/v1",
         apiKey: "ollama",
         setCacheKey: true,
@@ -1359,9 +1425,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     // 30B A3B（原生窗口 262144、建议输出 65536，取 Qwen 模型卡），换成自己已
     // 下载的；本地实际窗口受 -c / --fit / -np 限制，更小时把 context 一起调小
     settingsConfig: {
-      npm: "@ai-sdk/openai-compatible",
+      package: "@ai-sdk/openai-compatible",
       name: "llama.cpp",
-      options: {
+      settings: {
         baseURL: "http://127.0.0.1:9931/v1",
         apiKey: "no-key",
         setCacheKey: true,
@@ -1399,9 +1465,9 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     // 建议输出 32768，取 Qwen 模型卡），须与 /v1/models 的 id 一致，换成自己
     // 已下载的；本地实际窗口受 --max-model-len 限制，更小时把 context 一起调小
     settingsConfig: {
-      npm: "@ai-sdk/openai-compatible",
+      package: "@ai-sdk/openai-compatible",
       name: "vLLM",
-      options: {
+      settings: {
         baseURL: "http://localhost:8000/v1",
         apiKey: "dummy",
         setCacheKey: true,
@@ -1430,8 +1496,8 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     name: "Oh My OpenCode",
     websiteUrl: "https://github.com/code-yeongyu/oh-my-openagent",
     settingsConfig: {
-      npm: "",
-      options: {},
+      package: "",
+      settings: {},
       models: {},
     },
     category: "omo" as ProviderCategory,
@@ -1444,8 +1510,8 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     name: "Oh My OpenCode Slim",
     websiteUrl: "https://github.com/alvinunreal/oh-my-opencode-slim",
     settingsConfig: {
-      npm: "",
-      options: {},
+      package: "",
+      settings: {},
       models: {},
     },
     category: "omo-slim" as ProviderCategory,
@@ -1453,4 +1519,6 @@ export const opencodeProviderPresets: (OpenCodeProviderPreset &
     iconColor: "#6366F1",
     isCustomTemplate: true,
   },
-];
+].map((preset) =>
+  normalizePreset(preset as OpenCodeProviderPreset & PresetIdentity),
+);

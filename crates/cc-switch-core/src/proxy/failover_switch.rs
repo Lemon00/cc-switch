@@ -143,7 +143,7 @@ impl FailoverSwitchManager {
         let Ok(app_enum) = app_type.parse::<crate::app_config::AppType>() else {
             return Ok(false);
         };
-        if !crate::mode::current::is_proxy(&app_enum) {
+        if !crate::mode::current::is_proxy(&app_enum)? {
             log::debug!("[Failover] {app_type} 不在路由模式，跳过切换");
             return Ok(false);
         }

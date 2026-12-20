@@ -55,16 +55,16 @@ describe("OpenCode built-in provider editing", () => {
     return onSubmit;
   };
   it.each([undefined, "@ai-sdk/openai-compatible"])(
-    "edits an existing key-only override with npm %s without requiring models",
-    async (npm) => {
+    "edits an existing key-only override with package %s without requiring models",
+    async (packageName) => {
       server.use(
         http.post("http://tauri.local/get_opencode_live_provider_ids", () =>
           HttpResponse.json(["opencode-go"]),
         ),
       );
       const settingsConfig = {
-        ...(npm ? { npm } : {}),
-        options: { apiKey: "test-key" },
+        ...(packageName ? { package: packageName } : {}),
+        settings: { apiKey: "test-key" },
       };
       const onSubmit = renderOverride(settingsConfig);
       await screen.findByText("该供应商已添加到应用配置中，供应商标识不可修改");
@@ -75,14 +75,14 @@ describe("OpenCode built-in provider editing", () => {
       await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
       expect(JSON.parse(onSubmit.mock.calls[0][0].settingsConfig)).toEqual({
         ...settingsConfig,
-        options: { apiKey: "edited-test-key" },
+        settings: { apiKey: "edited-test-key" },
       });
       expect(toastError).not.toHaveBeenCalled();
     },
   );
   it.each([
-    { options: { apiKey: "test-key" } },
-    { npm: "@ai-sdk/openai-compatible", models: {} },
+    { settings: { apiKey: "test-key" } },
+    { package: "@ai-sdk/openai-compatible", models: {} },
     { models: { "glm-5": { name: "GLM 5" } } },
   ])(
     "rejects incomplete copies outside the live config: %j",
@@ -110,7 +110,7 @@ describe("OpenCode built-in provider editing", () => {
         HttpResponse.json(["opencode-go"]),
       ),
     );
-    const onSubmit = renderOverride({ options: { apiKey: "test-key" } });
+    const onSubmit = renderOverride({ settings: { apiKey: "test-key" } });
     await screen.findByText("该供应商已添加到应用配置中，供应商标识不可修改");
     // Simulate a stale/programmatic ID change despite the normal input lock.
     fireEvent.change(screen.getByDisplayValue("opencode-go"), {
@@ -130,7 +130,7 @@ describe("OpenCode built-in provider editing", () => {
         HttpResponse.json({ message: "read failed" }, { status: 500 }),
       ),
     );
-    const onSubmit = renderOverride({ options: { apiKey: "test-key" } });
+    const onSubmit = renderOverride({ settings: { apiKey: "test-key" } });
     await waitFor(() =>
       expect(screen.getByDisplayValue("opencode-go")).toBeEnabled(),
     );
@@ -183,7 +183,7 @@ describe("OpenCode built-in provider editing", () => {
       );
       const settingsConfig = {
         name: "OpenCode Go",
-        options: { apiKey: "test-key", baseURL },
+        settings: { apiKey: "test-key", baseURL },
       };
       const onSubmit = vi.fn();
       render(

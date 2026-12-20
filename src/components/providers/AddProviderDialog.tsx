@@ -306,11 +306,11 @@ function AddProviderSession({
             addUrl(env.GOOGLE_GEMINI_BASE_URL);
           }
         } else if (appId === "opencode") {
-          const options = parsedConfig.options as
+          const settings = parsedConfig.settings as
             | Record<string, any>
             | undefined;
-          if (options?.baseURL) {
-            addUrl(options.baseURL);
+          if (settings?.baseURL) {
+            addUrl(settings.baseURL);
           }
         } else;
         const urls = Array.from(urlSet);

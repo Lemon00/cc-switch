@@ -230,10 +230,10 @@ impl ApiFormat {
                 Some("gemini_native")
             }
             (AppType::Codex, Anthropic) => Some("anthropic"),
-            (AppType::OpenCode, Anthropic) => Some("@ai-sdk/anthropic"),
-            (AppType::OpenCode, OpenAiChat) => Some("@ai-sdk/openai-compatible"),
-            (AppType::OpenCode, OpenAiResponses) => Some("@ai-sdk/openai"),
-            (AppType::OpenCode, GeminiNative) => Some("@ai-sdk/google"),
+            (AppType::OpenCode, Anthropic) => Some("aisdk:@ai-sdk/anthropic"),
+            (AppType::OpenCode, OpenAiChat) => Some("aisdk:@ai-sdk/openai-compatible"),
+            (AppType::OpenCode, OpenAiResponses) => Some("aisdk:@ai-sdk/openai"),
+            (AppType::OpenCode, GeminiNative) => Some("aisdk:@ai-sdk/google"),
 
             _ => None,
         }
@@ -721,25 +721,25 @@ fn build_opencode_settings(
 ) -> serde_json::Value {
     let endpoint = get_primary_endpoint(request);
 
-    // Build options object
-    let mut options = serde_json::Map::new();
+    // Build settings object
+    let mut settings = serde_json::Map::new();
     if !endpoint.is_empty() {
-        options.insert("baseURL".to_string(), json!(endpoint));
+        settings.insert("baseURL".to_string(), json!(endpoint));
     }
     if let Some(api_key) = &request.api_key {
-        options.insert("apiKey".to_string(), json!(api_key));
+        settings.insert("apiKey".to_string(), json!(api_key));
     }
 
     // Build models object
     let mut models = serde_json::Map::new();
     if let Some(model) = &request.model {
-        models.insert(model.clone(), json!({ "name": model }));
+        models.insert(model.clone(), json!({ "modelID": model, "name": model }));
     }
 
-    // Default to openai-compatible npm package
+    // Default to OpenCode V2 provider package
     json!({
-        "npm": native_protocol(&AppType::OpenCode, api_format),
-        "options": options,
+        "package": native_protocol(&AppType::OpenCode, api_format),
+        "settings": settings,
         "models": models
     })
 }
@@ -1097,25 +1097,31 @@ fn merge_additive_config(
     request: &mut DeepLinkImportRequest,
     config: &serde_json::Value,
 ) -> Result<(), AppError> {
+    let is_opencode = request.app.as_deref() == Some("opencode");
+
     // Extract api_key from config if not provided in URL
     if request.api_key.as_ref().is_none_or(|s| s.is_empty()) {
-        if let Some(api_key) = config
-            .get("apiKey")
-            .or_else(|| config.get("api_key"))
-            .and_then(|v| v.as_str())
-        {
+        let api_key = match request.app.as_deref() {
+            Some("opencode") => config.pointer("/settings/apiKey"),
+            Some("dsh") => config.pointer("/options/apiKey"),
+            _ => config.get("apiKey").or_else(|| config.get("api_key")),
+        };
+        if let Some(api_key) = api_key.and_then(|v| v.as_str()) {
             request.api_key = Some(api_key.to_string());
         }
     }
 
     // Extract endpoint from config if not provided in URL
     if request.endpoint.as_ref().is_none_or(|s| s.is_empty()) {
-        if let Some(base_url) = config
-            .get("baseUrl")
-            .or_else(|| config.get("base_url"))
-            .or_else(|| config.get("options").and_then(|o| o.get("baseURL")))
-            .and_then(|v| v.as_str())
-        {
+        let base_url = if is_opencode {
+            config.pointer("/settings/baseURL")
+        } else {
+            config
+                .get("baseUrl")
+                .or_else(|| config.get("base_url"))
+                .or_else(|| config.get("options").and_then(|o| o.get("baseURL")))
+        };
+        if let Some(base_url) = base_url.and_then(|v| v.as_str()) {
             request.endpoint = Some(base_url.to_string());
         }
     }
@@ -1146,6 +1152,58 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn opencode_deeplink_reads_credentials_from_v2_settings() {
+        let mut request = DeepLinkImportRequest {
+            resource: "provider".to_string(),
+            app: Some("opencode".to_string()),
+            ..Default::default()
+        };
+        merge_additive_config(
+            &mut request,
+            &serde_json::json!({
+                "package": "@opencode/ai/providers/openai-compatible",
+                "settings": {
+                    "baseURL": "https://api.example.com/v1",
+                    "apiKey": "secret"
+                },
+                "models": {"model": {}}
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            request.endpoint.as_deref(),
+            Some("https://api.example.com/v1")
+        );
+        assert_eq!(request.api_key.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn dsh_deeplink_reads_credentials_from_its_options() {
+        let mut request = DeepLinkImportRequest {
+            resource: "provider".to_string(),
+            app: Some("dsh".to_string()),
+            ..Default::default()
+        };
+        merge_additive_config(
+            &mut request,
+            &serde_json::json!({
+                "api": "openai-responses",
+                "options": {
+                    "baseURL": "https://dsh.example.com/v1",
+                    "apiKey": "secret"
+                },
+                "models": {"model": {}}
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            request.endpoint.as_deref(),
+            Some("https://dsh.example.com/v1")
+        );
+        assert_eq!(request.api_key.as_deref(), Some("secret"));
+    }
 
     #[test]
     fn build_codex_settings_uses_custom_key_and_preserves_display_name() {

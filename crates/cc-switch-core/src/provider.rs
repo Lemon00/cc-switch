@@ -184,9 +184,10 @@ impl Provider {
         self.meta.as_ref().and_then(|m| m.provider_type.as_deref())
     }
 
-    /// The stored OpenCode source format; only native declarations record one.
     pub fn opencode_config_format(&self) -> Option<OpenCodeConfigFormat> {
-        self.meta.as_ref().and_then(|m| m.opencode_config_format)
+        self.meta
+            .as_ref()
+            .and_then(|meta| meta.opencode_config_format)
     }
 
     fn claude_base_url_contains(&self, needle: &str) -> bool {
@@ -225,7 +226,18 @@ impl Provider {
     ) -> (String, String) {
         use crate::app_config::AppType;
 
-        let settings = &self.settings_config;
+        let (settings, opencode_format) = if *app_type == AppType::OpenCode {
+            match crate::opencode_config::provider_fragment(
+                &self.id,
+                &self.settings_config,
+                self.opencode_config_format(),
+            ) {
+                Ok((settings, format)) => (settings, Some(format)),
+                Err(_) => return (String::new(), String::new()),
+            }
+        } else {
+            (&self.settings_config, None)
+        };
         let str_at =
             |value: Option<&Value>| value.and_then(|v| v.as_str()).unwrap_or("").to_string();
 
@@ -273,9 +285,12 @@ impl Provider {
                 str_at(settings.pointer("/options/apiKey")),
             ),
 
-            // OpenCode (OMO) nests credentials under `options` (the SDK options object).
+            // Native OpenCode providers keep credentials in package settings.
             AppType::OpenCode => {
-                let options = settings.get("options");
+                let options = match opencode_format {
+                    Some(OpenCodeConfigFormat::V1) => settings.get("options"),
+                    _ => settings.get("settings"),
+                };
                 (
                     str_at(options.and_then(|o| o.get("baseURL"))),
                     str_at(options.and_then(|o| o.get("apiKey"))),
@@ -579,8 +594,7 @@ pub struct ProviderMeta {
     /// `None` 表示旧数据/未知状态，`Some(false)` 表示明确仅存在于数据库中。
     #[serde(rename = "liveConfigManaged", skip_serializing_if = "Option::is_none")]
     pub live_config_managed: Option<bool>,
-    /// Source format for OpenCode entries whose fields alone are ambiguous
-    /// (for example, a native V2 built-in provider containing only models).
+    /// Preserve whether an OpenCode row originated from the legacy V1 provider map.
     #[serde(
         rename = "opencodeConfigFormat",
         skip_serializing_if = "Option::is_none"
@@ -924,48 +938,6 @@ pub enum OpenCodeConfigFormat {
     V2,
 }
 
-/// OpenCode 供应商的 settings_config 结构
-///
-/// OpenCode 使用 AI SDK 包名来指定供应商类型，与其他应用的配置格式不同。
-/// 配置示例：
-/// ```json
-/// {
-///   "npm": "@ai-sdk/openai-compatible",
-///   "options": { "baseURL": "https://api.example.com/v1", "apiKey": "sk-xxx" },
-///   "models": { "gpt-4o": { "name": "GPT-4o" } }
-/// }
-/// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OpenCodeProviderConfig {
-    /// AI SDK 包名，如 "@ai-sdk/openai-compatible", "@ai-sdk/anthropic"
-    /// 内置供应商可以省略，沿用 OpenCode 的包和模型定义。
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub npm: String,
-
-    /// 供应商名称（可选，用于显示）
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-
-    /// 供应商选项（API 密钥、基础 URL 等）
-    #[serde(default)]
-    pub options: OpenCodeProviderOptions,
-
-    /// 模型定义映射
-    #[serde(default)]
-    pub models: HashMap<String, OpenCodeModel>,
-}
-
-impl Default for OpenCodeProviderConfig {
-    fn default() -> Self {
-        Self {
-            npm: "@ai-sdk/openai-compatible".to_string(),
-            name: None,
-            options: OpenCodeProviderOptions::default(),
-            models: HashMap::new(),
-        }
-    }
-}
-
 /// OpenCode 供应商选项
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct OpenCodeProviderOptions {
@@ -1023,8 +995,8 @@ pub struct OpenCodeModelLimit {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClaudeModelConfig, CodexModelConfig, LocalProxyRequestOverrides, OpenCodeProviderConfig,
-        Provider, ProviderManager, ProviderMeta, UniversalProvider,
+        ClaudeModelConfig, CodexModelConfig, LocalProxyRequestOverrides, Provider, ProviderManager,
+        ProviderMeta, UniversalProvider,
     };
     use serde_json::json;
     use std::collections::HashMap;
@@ -1337,18 +1309,6 @@ mod tests {
     }
 
     #[test]
-    fn opencode_provider_config_defaults() {
-        let config = OpenCodeProviderConfig::default();
-        assert_eq!(config.npm, "@ai-sdk/openai-compatible");
-        assert!(config.name.is_none());
-        assert!(config.models.is_empty());
-        assert!(config.options.base_url.is_none());
-        assert!(config.options.api_key.is_none());
-        assert!(config.options.headers.is_none());
-        assert!(config.options.extra.is_empty());
-    }
-
-    #[test]
     fn universal_codex_provider_origin_base_url_adds_v1() {
         let mut p = UniversalProvider::new(
             "id".to_string(),
@@ -1466,12 +1426,10 @@ mod tests {
     }
 
     #[test]
-    fn resolve_credentials_opencode_options() {
-        // OpenCode (OMO) nests creds under options.{baseURL,apiKey}; useOpencodeFormState
-        // writes config.options.apiKey, so the stored provider keeps them there.
+    fn resolve_credentials_opencode_settings() {
         let p = provider_with(json!({
-            "npm": "@ai-sdk/openai-compatible",
-            "options": {
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {
                 "baseURL": "https://api.deepseek.com/v1",
                 "apiKey": "sk-opencode",
                 "setCacheKey": true,

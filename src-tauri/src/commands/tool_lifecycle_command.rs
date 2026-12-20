@@ -30,7 +30,6 @@ impl FromStr for ToolLifecycleAction {
 pub(super) fn build_tool_lifecycle_command(
     tools: &[&str],
     action: ToolLifecycleAction,
-    wsl_shell_by_tool: Option<&HashMap<String, WslShellPreferenceInput>>,
 ) -> Result<String, String> {
     let mut lines = Vec::new();
 
@@ -57,13 +56,7 @@ pub(super) fn build_tool_lifecycle_command(
         let label = tool_display_name(tool);
         lines.push(format!("echo ========== {label} =========="));
 
-        let pref = wsl_shell_by_tool.and_then(|m| m.get(*tool));
-        let line = build_tool_action_line(
-            tool,
-            action,
-            pref.and_then(|p| p.wsl_shell.as_deref()),
-            pref.and_then(|p| p.wsl_shell_flag.as_deref()),
-        )?;
+        let line = build_tool_action_line(tool, action)?;
         lines.push(line);
 
         #[cfg(target_os = "windows")]
@@ -81,13 +74,13 @@ pub(super) fn build_tool_lifecycle_command(
 }
 
 /// 官方 shell installer 都不用 `curl | bash` 这种 pipe 形式（仍然用 curl 下载，
-/// 只是先落到临时文件再交给 bash 执行）:WSL 分支会在
-/// `wsl.exe ... -- sh -c "<cmd>"` 子 shell 里执行命令,外层脚本的 `set -o pipefail`
-/// 不会继承进去;而 WSL 默认 shell 可能是 dash/ash,也不能假设支持 `set -o pipefail`。
-/// 先下载到 mktemp 文件再交给 bash,能让 curl 失败稳定变成整条命令失败。
+/// 只是先落到临时文件再交给 bash 执行）。先下载到 mktemp 文件再交给 bash，能让 curl
+/// 失败稳定变成整条命令失败。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 const CLAUDE_INSTALL_UNIX: &str =
     "bash -c 'tmp=$(mktemp) && curl -fsSL https://claude.ai/install.sh -o $tmp && bash $tmp; status=$?; rm -f $tmp; exit $status'";
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 const OPENCODE_INSTALL_UNIX: &str =
     "bash -c 'tmp=$(mktemp) && curl -fsSL https://opencode.ai/install -o $tmp && bash $tmp; status=$?; rm -f $tmp; exit $status'";
 
@@ -95,7 +88,7 @@ const OPENCODE_INSTALL_UNIX: &str =
 /// `curl ... | sh` 且没开 pipefail——实测断网时 curl 失败、sh 读到空脚本 exit 0，
 /// `codex update` 仍打印 "Update ran successfully" 并 exit 0。所以不走 `codex update`，
 /// 由这里下载到临时文件再执行，curl 失败会如实变成整条命令失败。
-/// 只用于锚定升级（Windows 用 `CODEX_INSTALL_WINDOWS_SCRIPT`；WSL 不锚定），故按平台 gate。
+/// 只用于锚定升级（Windows 用 `CODEX_INSTALL_WINDOWS_SCRIPT`），故按平台 gate。
 #[cfg(not(target_os = "windows"))]
 pub(super) const CODEX_INSTALL_UNIX: &str =
     "bash -c 'tmp=$(mktemp) && curl -fsSL https://chatgpt.com/codex/install.sh -o $tmp && sh $tmp; status=$?; rm -f $tmp; exit $status'";
@@ -219,6 +212,7 @@ fn codex_installer_update_command(install: &CodexStandaloneInstall) -> String {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum LifecycleCommandShell {
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     Posix,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     WindowsBatch,
@@ -287,43 +281,9 @@ fn tool_action_shell_command(tool: &str, action: ToolLifecycleAction) -> Option<
     tool_action_shell_command_for_shell(tool, action, shell)
 }
 
-#[cfg(target_os = "windows")]
-pub(super) fn wsl_tool_action_shell_command(
-    tool: &str,
-    action: ToolLifecycleAction,
-) -> Option<String> {
-    // WSL 的静态命令不知道安装代际；升级失败不能回退安装 1.x 包。
-    if tool == "opencode" && matches!(action, ToolLifecycleAction::Update) {
-        return bare_official_update_command(tool);
-    }
-    match action {
-        ToolLifecycleAction::Install => {
-            let command = posix_install_command_for(tool);
-            if command.is_empty() {
-                None
-            } else {
-                Some(command)
-            }
-        }
-        ToolLifecycleAction::Update => {
-            tool_action_shell_command_for_shell(tool, action, LifecycleCommandShell::Posix)
-        }
-    }
-}
-
-fn build_tool_action_line(
-    tool: &str,
-    action: ToolLifecycleAction,
-    wsl_shell: Option<&str>,
-    wsl_shell_flag: Option<&str>,
-) -> Result<String, String> {
+fn build_tool_action_line(tool: &str, action: ToolLifecycleAction) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
-        if let Some(distro) = wsl_distro_for_tool(tool) {
-            let command = wsl_tool_action_shell_command(tool, action)
-                .ok_or_else(|| format!("Unsupported tool action target: {tool}"))?;
-            return build_wsl_tool_action_line(&distro, &command, wsl_shell, wsl_shell_flag);
-        }
         // ② Windows 原生 update 锚定;install 走静态(install.sh 是 bash 脚本,Windows
         //    无意义)。**`enumerate_tool_installations` 在这里 per-tool 重做、与前端
         //    probe 阶段算过的结果不共享是 by design**:run_tool_lifecycle_action 是
@@ -356,7 +316,6 @@ fn build_tool_action_line(
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (wsl_shell, wsl_shell_flag);
         let command = match action {
             ToolLifecycleAction::Update => {
                 let installs = enumerate_tool_installations(tool);
@@ -374,39 +333,6 @@ fn build_tool_action_line(
         }
         Ok(command)
     }
-}
-
-#[cfg(target_os = "windows")]
-pub(super) fn build_wsl_tool_action_line(
-    distro: &str,
-    command: &str,
-    force_shell: Option<&str>,
-    force_shell_flag: Option<&str>,
-) -> Result<String, String> {
-    if !is_valid_wsl_distro_name(distro) {
-        return Err(format!("Invalid WSL distro name: {distro}"));
-    }
-
-    let shell = force_shell
-        .map(|s| s.rsplit('/').next().unwrap_or(s))
-        .unwrap_or("sh");
-    if !is_valid_shell(shell) {
-        return Err(format!("Invalid WSL shell: {shell}"));
-    }
-
-    let flag = if let Some(flag) = force_shell_flag {
-        if !is_valid_shell_flag(flag) {
-            return Err(format!("Invalid WSL shell flag: {flag}"));
-        }
-        flag
-    } else {
-        default_flag_for_shell(shell)
-    };
-
-    Ok(format!(
-        "wsl.exe -d {distro} --exec timeout --signal=TERM --kill-after=1s 1798s {shell} {flag} {}",
-        windows_cmd_double_quote_arg(command)
-    ))
 }
 
 /// 取路径的父目录(纯字符串截断,不碰 fs):`/a/b/npm` → `/a/b`、`C:\a\b\npm.cmd`
@@ -430,18 +356,14 @@ pub(super) fn brew_formula_from_path(real: &str) -> Option<String> {
     brew_token_from_path(real, "Cellar")
 }
 
-/// 从 canonicalize 后的真身路径提取 Homebrew cask token：
-/// `/opt/homebrew/Caskroom/codex/0.146.0/bin/codex` → `Some("codex")`。
-/// 非 Caskroom 路径返回 None。Cask 是预编译二进制，不走 node；若误判成 Homebrew
-/// npm 全局包，会用 sibling `npm i -g` 覆盖 `/opt/homebrew/bin/<tool>` 并触发 EEXIST。
+/// 从 Homebrew cask 真身路径提取 token，例如 `/opt/homebrew/Caskroom/codex/1/bin/codex`。
 #[cfg(not(target_os = "windows"))]
 pub(super) fn brew_cask_from_path(real: &str) -> Option<String> {
     brew_token_from_path(real, "Caskroom")
 }
 
 /// Homebrew 安装目录形如 `<prefix>/{Cellar,Caskroom}/<token>/<version>/...`。
-/// 取出 `marker` 后的第一段作为 formula 名或 cask token；大小写不敏感，兼容
-/// `/usr/local/Caskroom`（Intel）与 `/opt/homebrew/Caskroom`（Apple Silicon）。
+/// 取出 marker 后的第一段作为 formula 名或 cask token，兼容 Intel 与 Apple Silicon 前缀。
 #[cfg(not(target_os = "windows"))]
 fn brew_token_from_path(real: &str, marker: &str) -> Option<String> {
     let mut segs = real.split('/');
@@ -453,8 +375,7 @@ fn brew_token_from_path(real: &str, marker: &str) -> Option<String> {
     None
 }
 
-/// Cellar formula 或 Caskroom cask 都由 Homebrew 拥有，升级必须走 brew，
-/// 不能落到 sibling npm。任一命中即视为 brew-managed。
+/// Cellar formula 或 Caskroom cask 由 Homebrew 管理，升级必须走 brew。
 #[cfg(not(target_os = "windows"))]
 pub(super) fn is_brew_managed_path(real: &str) -> bool {
     brew_formula_from_path(real).is_some() || brew_cask_from_path(real).is_some()
@@ -772,7 +693,7 @@ fn prefers_official_update(tool: &str, shell: LifecycleCommandShell) -> bool {
 /// 对各类损坏都是合理且不会更糟的修复。
 #[cfg(not(target_os = "windows"))]
 fn codex_repair_command(bin_path: &str, real: &str) -> Option<String> {
-    // brew formula / cask（real 在 Cellar 或 Caskroom）→ 不归 npm 管，交回 anchored 走 brew upgrade。
+    // Homebrew formula / cask（real 在 Cellar 或 Caskroom）→ 不归 npm 管，交回 anchored 走 brew upgrade。
     // 官方独立安装同理：`CODEX_INSTALL_DIR` 可以指到 Homebrew / nvm 的 bin 目录，入口来源
     // 会被判成 homebrew / nvm，但真身在 standalone 发布包里，交回 anchored 重跑 installer。
     if is_brew_managed_path(real) || codex_standalone_install(bin_path, real).is_some() {
@@ -1123,6 +1044,7 @@ fn unmanaged_update_error(tool: &str, installs: &[ToolInstallation]) -> String {
     )
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn installer_with_npm_fallback(installer: &str, tool: &str) -> String {
     match npm_install_command_for(tool) {
         Some(npm) => chain_update_commands(
@@ -1134,6 +1056,7 @@ fn installer_with_npm_fallback(installer: &str, tool: &str) -> String {
     }
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub(super) fn posix_install_command_for(tool: &str) -> String {
     match tool {
         "claude" => installer_with_npm_fallback(CLAUDE_INSTALL_UNIX, tool),
@@ -1151,14 +1074,6 @@ pub(super) fn install_command_for(tool: &str) -> String {
 }
 
 pub(super) fn plan_command_for(tool: &str, installs: &[ToolInstallation]) -> (UpdateCommand, bool) {
-    #[cfg(target_os = "windows")]
-    {
-        if wsl_distro_for_tool(tool).is_some() {
-            let cmd = wsl_tool_action_shell_command(tool, ToolLifecycleAction::Update)
-                .unwrap_or_default();
-            return (UpdateCommand::Static(cmd), false);
-        }
-    }
     (resolve_update_command(tool, installs), installs.len() >= 2)
 }
 

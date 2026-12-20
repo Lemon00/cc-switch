@@ -27,9 +27,9 @@ fn batch_sync_reports_invalid_provider_while_writing_valid_provider() {
     for (id, config) in [
         (
             "valid",
-            json!({"npm":"@ai-sdk/openai-compatible", "models":{"test-model":{"name":"Test"}}, "options":{"baseURL":"https://example.com/v1","apiKey":"test"}}),
+            json!({"package":"@opencode/ai/providers/openai-compatible", "models":{"test-model":{"modelID":"test-model","name":"Test"}}, "settings":{"baseURL":"https://example.com/v1","apiKey":"test"}}),
         ),
-        ("invalid", json!({"options":{"apiKey":"test"}})),
+        ("invalid", json!({"settings":{"apiKey":"test"}})),
     ] {
         fixture
             .state
@@ -98,8 +98,56 @@ impl Drop for Fixture {
 
 const KEY_ONLY_CONFIG: &str = r#"{
   // Keep this comment and the user's formatting during import.
-  "provider": {"opencode-go": {"options": {"apiKey": "{env:OPENCODE_API_KEY}"}}}
+  "providers": {"opencode-go": {"settings": {"apiKey": "{env:OPENCODE_API_KEY}"}}}
 }"#;
+
+#[test]
+#[serial]
+fn legacy_v1_provider_import_edit_switch_and_delete_preserve_its_format() {
+    let fixture = Fixture::new();
+    let legacy = json!({
+        "provider": {
+            "legacy": {
+                "npm": "@ai-sdk/openai-compatible",
+                "options": {"baseURL": "https://legacy.example/v1", "apiKey": "old"},
+                "models": {"legacy-model": {"name": "Legacy model"}}
+            }
+        }
+    });
+    fs::write(&fixture.config_path, legacy.to_string()).unwrap();
+
+    assert_eq!(
+        import_opencode_providers_from_live(&fixture.state).unwrap(),
+        1
+    );
+    let mut provider = fixture
+        .state
+        .db
+        .get_provider_by_id("legacy", &AppType::OpenCode)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        provider.opencode_config_format(),
+        Some(crate::provider::OpenCodeConfigFormat::V1)
+    );
+    ProviderService::switch(&fixture.state, AppType::OpenCode, "legacy").unwrap();
+
+    provider.settings_config["options"]["apiKey"] = json!("updated");
+    ProviderService::update(&fixture.state, AppType::OpenCode, None, provider).unwrap();
+    let saved = opencode_config::read_opencode_config().unwrap();
+    assert_eq!(saved["provider"]["legacy"]["options"]["apiKey"], "updated");
+    assert!(saved["providers"]["legacy"].is_null());
+
+    ProviderService::delete(&fixture.state, AppType::OpenCode, "legacy").unwrap();
+    let saved = opencode_config::read_opencode_config().unwrap();
+    assert!(saved["provider"]["legacy"].is_null());
+    assert!(fixture
+        .state
+        .db
+        .get_provider_by_id("legacy", &AppType::OpenCode)
+        .unwrap()
+        .is_none());
+}
 
 #[test]
 #[serial]
@@ -124,14 +172,19 @@ fn opencode_builtin_import_is_read_only_and_existing_override_is_editable() {
     );
 
     let mut provider = fixture.imported();
-    assert!(provider.settings_config.get("npm").is_none());
-    assert!(provider.settings_config["options"].get("baseURL").is_none());
-    provider.settings_config["options"]["apiKey"] = json!("edited-test-key");
+    assert!(provider.settings_config.get("package").is_none());
+    assert!(provider.settings_config["settings"]
+        .get("baseURL")
+        .is_none());
+    provider.settings_config["settings"]["apiKey"] = json!("edited-test-key");
     ProviderService::update(&fixture.state, AppType::OpenCode, None, provider).unwrap();
     let saved = opencode_config::get_providers().unwrap();
-    assert_eq!(saved["opencode-go"]["options"]["apiKey"], "edited-test-key");
-    assert!(saved["opencode-go"].get("npm").is_none());
-    assert!(saved["opencode-go"]["options"].get("baseURL").is_none());
+    assert_eq!(
+        saved["opencode-go"]["settings"]["apiKey"],
+        "edited-test-key"
+    );
+    assert!(saved["opencode-go"].get("package").is_none());
+    assert!(saved["opencode-go"]["settings"].get("baseURL").is_none());
 }
 
 #[test]
@@ -140,7 +193,7 @@ fn opencode_builtin_partial_model_override_can_omit_display_name() {
     let fixture = Fixture::new();
     opencode_config::set_provider(
         "opencode-go",
-        json!({"models": {"glm-5": {"limit": {"context": 100000, "output": 10000}}}}),
+        json!({"models": {"glm-5": {"modelID":"glm-5", "limit": {"context": 100000, "output": 10000}}}}),
     )
     .unwrap();
     assert_eq!(
@@ -151,7 +204,7 @@ fn opencode_builtin_partial_model_override_can_omit_display_name() {
     assert!(provider.settings_config["models"]["glm-5"]
         .get("name")
         .is_none());
-    provider.settings_config["options"]["apiKey"] = json!("edited-test-key");
+    provider.settings_config["settings"]["apiKey"] = json!("edited-test-key");
     ProviderService::update(&fixture.state, AppType::OpenCode, None, provider).unwrap();
     let saved = opencode_config::get_providers().unwrap();
     assert!(saved["opencode-go"]["models"]["glm-5"]
@@ -169,10 +222,10 @@ fn opencode_builtin_incomplete_copies_cannot_be_added_to_live() {
     let fixture = Fixture::new();
     fs::write(&fixture.config_path, KEY_ONLY_CONFIG).unwrap();
     for (index, config) in [
-        json!({"options": {"apiKey": "test-key"}}),
-        json!({"npm": "@ai-sdk/openai-compatible", "models": {}}),
-        json!({"models": {"glm-5": {"name": "GLM 5"}}}),
-        json!({"npm": "  ", "models": {"glm-5": {"name": "GLM 5"}}}),
+        json!({"settings": {"apiKey": "test-key"}}),
+        json!({"package": "@ai-sdk/openai-compatible", "models": {}}),
+        json!({"models": {"glm-5": {"modelID":"glm-5", "name": "GLM 5"}}}),
+        json!({"package": "  ", "models": {"glm-5": {"modelID":"glm-5", "name": "GLM 5"}}}),
     ]
     .into_iter()
     .enumerate()
@@ -181,7 +234,7 @@ fn opencode_builtin_incomplete_copies_cannot_be_added_to_live() {
         let provider = Provider::with_id(id.clone(), id.clone(), config, None);
         ProviderService::add(&fixture.state, AppType::OpenCode, provider, false).unwrap();
         let error = ProviderService::switch(&fixture.state, AppType::OpenCode, &id).unwrap_err();
-        assert!(error.to_string().contains("npm"));
+        assert!(error.to_string().contains("package"));
         assert_eq!(
             fs::read_to_string(&fixture.config_path).unwrap(),
             KEY_ONLY_CONFIG
@@ -198,7 +251,7 @@ fn opencode_builtin_incomplete_copies_cannot_be_added_to_live() {
     let complete = Provider::with_id(
         "custom-copy".into(),
         "Complete copy".into(),
-        json!({"npm": "@ai-sdk/openai-compatible", "models": {"glm-5": {"name": "GLM 5"}}}),
+        json!({"package": "@ai-sdk/openai-compatible", "models": {"glm-5": {"modelID":"glm-5", "name": "GLM 5"}}}),
         None,
     );
     ProviderService::add(&fixture.state, AppType::OpenCode, complete, false).unwrap();
@@ -217,7 +270,7 @@ fn additive_add_rolls_back_row_when_live_config_cannot_be_parsed() {
     let provider = Provider::with_id(
         "custom-new".into(),
         "New provider".into(),
-        json!({"npm": "@ai-sdk/openai-compatible", "models": {"glm-5": {"name": "GLM 5"}}}),
+        json!({"package": "@ai-sdk/openai-compatible", "models": {"glm-5": {"modelID":"glm-5", "name": "GLM 5"}}}),
         None,
     );
 
@@ -242,16 +295,13 @@ fn opencode_builtin_removed_override_cannot_reuse_live_membership() {
     let previous = fs::read(&fixture.config_path).unwrap();
     let error =
         ProviderService::switch(&fixture.state, AppType::OpenCode, "opencode-go").unwrap_err();
-    assert!(error.to_string().contains("npm"));
+    assert!(error.to_string().contains("package"));
     assert_eq!(fs::read(&fixture.config_path).unwrap(), previous);
 }
 
 #[test]
 #[serial]
 fn opencode_builtin_credential_only_import_does_not_create_config() {
-    if crate::config::sqlite_unsupported_in_temp_dir() {
-        return;
-    }
     let fixture = Fixture::new();
     let db_path = opencode_config::get_opencode_db_path();
     let db = rusqlite::Connection::open(&db_path).unwrap();
@@ -302,12 +352,12 @@ fn opencode_builtin_import_preserves_symlink() {
 fn opencode_jsonc_provider_and_mcp_workflows_preserve_comments() {
     let fixture = Fixture::new();
     let path = fixture.config_path.with_extension("jsonc");
-    let other = r#"{"provider":{"ignored":{"options":{"apiKey":"json-only"}}},"mcp":{"ignored":{"type":"local","command":["ignored"]}}}"#;
+    let other = r#"{"providers":{"ignored":{"settings":{"apiKey":"json-only"}}},"mcp":{"ignored":{"type":"local","command":["ignored"]}}}"#;
     fs::write(&fixture.config_path, other).unwrap();
     let source = r#"{
   /* 用户配置 */
   "model": "keep-this", // 默认模型
-  "provider": {"opencode-go": {"options": {"apiKey": "old"}}},
+  "providers": {"opencode-go": {"settings": {"apiKey": "old"}}},
   "mcp": {"existing": {"type": "local", "command": ["npx", "old"], "enabled": true}},
 }"#;
     fs::write(&path, source).unwrap();
@@ -317,13 +367,13 @@ fn opencode_jsonc_provider_and_mcp_workflows_preserve_comments() {
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), source);
     let mut provider = fixture.imported();
-    provider.settings_config["options"]["apiKey"] = json!("updated");
+    provider.settings_config["settings"]["apiKey"] = json!("updated");
     ProviderService::update(&fixture.state, AppType::OpenCode, None, provider).unwrap();
     let added = Provider::with_id(
         "custom".into(),
         "Custom".into(),
         json!({
-            "npm":"@ai-sdk/openai-compatible", "models":{"test":{"name":"Test"}}
+            "package":"@opencode/ai/providers/openai-compatible", "models":{"test":{"name":"Test"}}
         }),
         None,
     );
@@ -333,7 +383,7 @@ fn opencode_jsonc_provider_and_mcp_workflows_preserve_comments() {
         .unwrap()
         .contains_key("custom"));
     assert_eq!(
-        opencode_config::get_providers().unwrap()["opencode-go"]["options"]["apiKey"],
+        opencode_config::get_providers().unwrap()["opencode-go"]["settings"]["apiKey"],
         "updated"
     );
     ProviderService::remove_from_live_config(&fixture.state, AppType::OpenCode, "custom").unwrap();
@@ -513,7 +563,7 @@ fn opencode_duplicate_add_cannot_replace_existing_card_or_native_configuration()
     import_opencode_providers_from_live(&fixture.state).unwrap();
     let mut duplicate = fixture.imported();
     duplicate.name = "Replacement".into();
-    duplicate.settings_config["options"]["apiKey"] = json!("replacement");
+    duplicate.settings_config["settings"]["apiKey"] = json!("replacement");
     assert!(ProviderService::add(&fixture.state, AppType::OpenCode, duplicate, true).is_err());
     assert_ne!(fixture.imported().name, "Replacement");
     assert_eq!(

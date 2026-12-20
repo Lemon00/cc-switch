@@ -12,7 +12,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { opencodeNpmPackages } from "@/config/opencodeProviderPresets";
+import { opencodePackages } from "@/config/opencodeProviderPresets";
 import { opencodePresetModelSources } from "@/config/presetModelMetadata";
 import { REASONING_LEVELS } from "@/config/reasoningLevels";
 import { useCommittableRef } from "@/hooks/useLatestRef";
@@ -229,8 +229,8 @@ interface OpenCodeFormFieldsProps {
     label: string;
   }>;
   // NPM Package
-  npm: string;
-  onNpmChange: (value: string) => void;
+  packageName: string;
+  onPackageChange: (value: string) => void;
   // API Key
   apiKey: string;
   onApiKeyChange: (value: string) => void;
@@ -257,9 +257,9 @@ export function OpenCodeFormFields({
   allowBuiltinDefaults = false,
   modelDialect = "opencode",
   presetModelSources = opencodePresetModelSources,
-  apiFormats = opencodeNpmPackages,
-  npm,
-  onNpmChange,
+  apiFormats = opencodePackages,
+  packageName,
+  onPackageChange,
   apiKey,
   onApiKeyChange,
   category,
@@ -289,7 +289,7 @@ export function OpenCodeFormFields({
       // Ignore responses for a previous endpoint/key or an unmounted form.
       modelFetchGeneration.current += 1;
     };
-  }, [baseUrl, apiKey, headersKey, npm]);
+  }, [baseUrl, apiKey, headersKey, packageName]);
   const handleFetchModels = useCallback(() => {
     const requestHeaders = normalizeRequestHeaders(headers);
     const hasCredentials =
@@ -314,7 +314,7 @@ export function OpenCodeFormFields({
       undefined,
       undefined,
       customUserAgent,
-      { apiFormat: upstreamModelFetchApiFormat(npm), requestHeaders },
+      { apiFormat: upstreamModelFetchApiFormat(packageName), requestHeaders },
     )
       .then((result) => {
         if (generation !== modelFetchGeneration.current) return;
@@ -337,7 +337,7 @@ export function OpenCodeFormFields({
           setIsFetchingModels(false);
         }
       });
-  }, [baseUrl, apiKey, headers, npm, t]);
+  }, [baseUrl, apiKey, headers, packageName, t]);
   // Track which models have expanded options panel
   const [expandedModels, setExpandedModels] = useState<Set<string>>(new Set());
   // Toggle model expand state
@@ -682,13 +682,13 @@ export function OpenCodeFormFields({
     <>
       {/* NPM Package Selector */}
       <div className="space-y-2">
-        <FormLabel htmlFor="opencode-npm">
-          {t("opencode.npmPackage", {
+        <FormLabel htmlFor="opencode-package">
+          {t("opencode.package", {
             defaultValue: "接口格式",
           })}
         </FormLabel>
-        <Select value={npm} onValueChange={onNpmChange}>
-          <SelectTrigger id="opencode-npm">
+        <Select value={packageName} onValueChange={onPackageChange}>
+          <SelectTrigger id="opencode-package">
             <SelectValue
               placeholder={
                 allowBuiltinDefaults

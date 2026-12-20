@@ -66,15 +66,20 @@ function openCodeModelMetadata(model: OpenCodeModel): KnownModelMetadata {
     contextWindow: positiveInteger(model.limit?.context),
     maxOutputTokens: positiveInteger(model.limit?.output),
     reasoning:
-      typeof model.reasoning === "boolean" ? model.reasoning : undefined,
-    inputModalities: stringList(modalities?.input),
-    outputModalities: stringList(modalities?.output),
+      model.capabilities?.reasoning === false
+        ? false
+        : (model.capabilities?.reasoning?.supported ??
+          (typeof model.reasoning === "boolean" ? model.reasoning : undefined)),
+    inputModalities: stringList(model.capabilities?.input ?? modalities?.input),
+    outputModalities: stringList(
+      model.capabilities?.output ?? modalities?.output,
+    ),
   };
 }
 export const opencodePresetModelSources = lazy(() =>
   opencodeProviderPresets.flatMap((preset) =>
     buildSources(
-      [preset.settingsConfig.options?.baseURL],
+      [preset.settingsConfig.settings?.baseURL],
       Object.entries(preset.settingsConfig.models ?? {}),
       openCodeModelMetadata,
     ),

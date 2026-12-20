@@ -3,7 +3,7 @@ import {
   fetchModelsForConfig,
   upstreamModelFetchApiFormat,
 } from "@/lib/api/model-fetch";
-import { opencodeNpmPackages } from "@/config/opencodeProviderPresets";
+import { opencodePackages } from "@/config/opencodeProviderPresets";
 const invoke = vi.hoisted(() => vi.fn().mockResolvedValue([]));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 describe("Gemini 上游格式", () => {
@@ -27,12 +27,13 @@ describe("Gemini 上游格式", () => {
     );
   });
   it("OpenCode 提供原生 Google SDK 选项", () => {
-    expect(opencodeNpmPackages).toEqual(
+    const googlePackage = "aisdk:@ai-sdk/google";
+    expect(opencodePackages).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ value: "@ai-sdk/google" }),
+        expect.objectContaining({ value: googlePackage }),
       ]),
     );
-    expect(upstreamModelFetchApiFormat("@ai-sdk/google")).toBe(
+    expect(upstreamModelFetchApiFormat(googlePackage)).toBe(
       "google-generative-ai",
     );
   });

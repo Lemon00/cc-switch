@@ -166,7 +166,7 @@ fn drops_between(live: &Value, settings: &Value) -> SwitchDrops {
 
 /// live 里的独有字段是谁带进来的：接上代理时是代理契约，否则是直连指针指向的供应商。
 fn live_exclusive_owner(state: &AppState) -> Result<Option<ClaudeProjection>, AppError> {
-    let mode = crate::mode::current::mode_state(&AppType::Claude);
+    let mode = crate::mode::current::mode_state(&AppType::Claude)?;
     if mode.attached {
         if let Some(contract) = mode.contract {
             return Ok(Some(ClaudeProjection {

@@ -50,7 +50,7 @@ base_url = "${CODEX_BASE_URL}"`,
   it("injects Command Code into other apps too", () => {
     const provider = injectCodingPlanUsageScript("opencode", {
       settingsConfig: {
-        options: { baseURL: CODEX_BASE_URL },
+        settings: { baseURL: CODEX_BASE_URL },
       },
     }) as {
       meta?: {

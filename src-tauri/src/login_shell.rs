@@ -14,6 +14,7 @@ pub(crate) fn is_valid_shell(shell: &str) -> bool {
 }
 
 /// Return the default invocation flag for the given shell.
+#[cfg(not(target_os = "windows"))]
 pub(crate) fn default_flag_for_shell(shell: &str) -> &'static str {
     match shell.rsplit('/').next().unwrap_or(shell) {
         "dash" | "sh" => "-c",

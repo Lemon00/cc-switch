@@ -32,8 +32,7 @@ export interface ToolVersion {
   // 后端已定位到可执行文件但 --version 报错（装了却跑不起来）。直接读此字段，
   // 不要靠匹配 error 文案反推——避免前端与后端字符串硬耦合。
   installed_but_broken: boolean;
-  env_type: "windows" | "wsl" | "macos" | "linux" | "unknown";
-  wsl_distro: string | null;
+  env_type: "windows" | "macos" | "linux" | "unknown";
   // 有新版本、但这处安装用的 Node 达不到新版本的要求：不给升级，提示先升级 Node。
   update_blocked_by_node: NodeRequirementGap | null;
 }
@@ -45,42 +44,10 @@ export const TOOL_NAMES = [
   "agy",
 ] as const;
 export type ToolName = (typeof TOOL_NAMES)[number];
-export type ToolLifecycleAction = "install" | "update" | "uninstall";
-/**
- * npm 全局安装在链接可执行文件时撞到不归它管的同名文件会以 EEXIST 退出（#9173），
- * 原样输出的结尾却是 npm 建议的 `--force`，照做会覆盖用户另一种安装方式的启动脚本。
- * 认出这类失败并取出冲突路径，交给调用方换成可操作的提示。
- */
-export function npmBinCollisionPath(detail: string): string | null {
-  if (!detail.includes("EEXIST")) return null;
-  const match = detail.match(/File exists:\s*(.+?)\s*$/m);
-  return match?.[1] ?? null;
-}
-interface PendingUpgrade {
-  toolNames: ToolName[];
-  plans: ToolInstallationReport[];
-  fromBatchEntry: boolean;
-  wslShellByTool: Record<string, WslShellPreference>;
-}
-export type WslShellPreference = {
-  wslShell?: string | null;
-  wslShellFlag?: string | null;
-};
-export const WSL_SHELL_OPTIONS = ["sh", "bash", "zsh", "fish", "dash"] as const;
-// UI-friendly order: login shell first.
-export const WSL_SHELL_FLAG_OPTIONS = ["-lic", "-lc", "-c"] as const;
 export const ENV_BADGE_CONFIG: Record<
   string,
-  {
-    labelKey: string;
-    className: string;
-  }
+  { labelKey: string; className: string }
 > = {
-  wsl: {
-    labelKey: "settings.envBadge.wsl",
-    className:
-      "bg-orange-500/10 text-orange-600 dark:text-orange-400 border-orange-500/20",
-  },
   windows: {
     labelKey: "settings.envBadge.windows",
     className:
@@ -97,6 +64,22 @@ export const ENV_BADGE_CONFIG: Record<
       "bg-green-500/10 text-green-600 dark:text-green-400 border-green-500/20",
   },
 };
+export type ToolLifecycleAction = "install" | "update" | "uninstall";
+/**
+ * npm 全局安装在链接可执行文件时撞到不归它管的同名文件会以 EEXIST 退出（#9173），
+ * 原样输出的结尾却是 npm 建议的 `--force`，照做会覆盖用户另一种安装方式的启动脚本。
+ * 认出这类失败并取出冲突路径，交给调用方换成可操作的提示。
+ */
+export function npmBinCollisionPath(detail: string): string | null {
+  if (!detail.includes("EEXIST")) return null;
+  const match = detail.match(/File exists:\s*(.+?)\s*$/m);
+  return match?.[1] ?? null;
+}
+interface PendingUpgrade {
+  toolNames: ToolName[];
+  plans: ToolInstallationReport[];
+  fromBatchEntry: boolean;
+}
 const posixScriptInstallCommand = (url: string) =>
   `bash -c 'tmp=$(mktemp) && curl -fsSL ${url} -o $tmp && bash $tmp; status=$?; rm -f $tmp; exit $status'`;
 const powershellEncodedCommand = (script: string): string => {
@@ -161,7 +144,7 @@ export const TOOL_APP_IDS: Record<ToolName, AppId> = {
 // 工具版本探测包含本地子进程、远程版本请求，以及必要时的 Node 兼容性检查。
 // 「应用」页离开就卸载，每次回来都重挂，若都全量重查纯属浪费。用「模块级」缓存（生命周期 = JS 模块 = 应用会话，不随组件卸载销毁）
 // 跨重挂存活：重挂时若缓存仍新鲜（距上次全量加载 < TTL）直接复用、跳过探测；超期或用户
-// 手动「刷新」才强制重查。at = 最近一次「全量加载」完成时刻；单工具刷新（切 shell / 升级
+// 手动「刷新」才强制重查。at = 最近一次「全量加载」完成时刻；单工具刷新（升级
 // 后）只更新数据、不重置 at，避免一次局部刷新把整体 TTL 续命。
 const TOOL_VERSIONS_CACHE_TTL_MS = 10 * 60 * 1000; // 10 分钟
 const EMPTY_TOOL_VERSIONS: ToolVersion[] = [];
@@ -204,7 +187,6 @@ interface ToolManagementState {
   /** 每个工具的安装分布（路径、来源、多处安装），页面打开时探测一次 */
   installReports: Partial<Record<ToolName, ToolInstallationReport>> | null;
   loadingTools: Record<string, boolean>;
-  wslShellByTool: Record<string, WslShellPreference>;
 }
 // 安装/升级不会随设置页卸载而结束。将任务、确认队列与版本结果一起保留在会话中，
 // 让新挂载的页面立即恢复进度，并收到原任务的完成结果。
@@ -215,7 +197,6 @@ let toolManagementState: ToolManagementState = {
   batchAction: null,
   installReports: null,
   loadingTools: {},
-  wslShellByTool: {},
 };
 const toolManagementListeners = new Set<() => void>();
 const getToolManagementState = () => toolManagementState;
@@ -252,7 +233,6 @@ function mergeToolVersions(
 // 页面、后台及操作后的检查共用请求身份、缓存合并和 loading 清理。
 async function refreshToolVersions(
   toolNames: ToolName[],
-  wslOverrides?: Record<string, WslShellPreference>,
 ): Promise<ToolVersion[]> {
   if (toolNames.length === 0) return [];
   const requestId = ++toolVersionRequestSequence;
@@ -263,7 +243,7 @@ async function refreshToolVersions(
   });
   updateToolManagementState({ loadingTools });
   try {
-    const results = await settingsApi.getToolVersions(toolNames, wslOverrides);
+    const results = await settingsApi.getToolVersions(toolNames);
     const current = results.filter(
       (tool) => latestToolVersionRequests.get(tool.name) === requestId,
     );
@@ -304,10 +284,7 @@ function loadToolVersions(force = false): Promise<void> {
   if (cache) {
     updateToolManagementState({ toolVersionsCache: { ...cache, at: 0 } });
   }
-  const preferences = toolManagementState.wslShellByTool;
-  const results = Promise.all(
-    tools.map((name) => refreshToolVersions([name], preferences)),
-  );
+  const results = Promise.all(tools.map((name) => refreshToolVersions([name])));
   // 全部结束时再次检查身份：一个较早完成的工具也可能已被后续操作作废。
   const requests = tools.map((name) => latestToolVersionRequests.get(name));
   const pending = results.then((versions) => {
@@ -355,7 +332,6 @@ export function useToolManagement() {
     batchAction,
     installReports,
     loadingTools,
-    wslShellByTool,
   } = useSyncExternalStore(subscribeToolManagement, getToolManagementState);
   const toolVersions = toolVersionsCache?.data ?? EMPTY_TOOL_VERSIONS;
   const pendingUpgrade = pendingUpgrades[0] ?? null;
@@ -407,37 +383,6 @@ export function useToolManagement() {
     },
     [],
   );
-  const handleToolShellChange = async (toolName: ToolName, value: string) => {
-    const wslShell = value === "auto" ? null : value;
-    const nextPref: WslShellPreference = {
-      ...(toolManagementState.wslShellByTool[toolName] ?? {}),
-      wslShell,
-    };
-    updateToolManagementState({
-      wslShellByTool: {
-        ...toolManagementState.wslShellByTool,
-        [toolName]: nextPref,
-      },
-    });
-    await refreshToolVersions([toolName], { [toolName]: nextPref });
-  };
-  const handleToolShellFlagChange = async (
-    toolName: ToolName,
-    value: string,
-  ) => {
-    const wslShellFlag = value === "auto" ? null : value;
-    const nextPref: WslShellPreference = {
-      ...(toolManagementState.wslShellByTool[toolName] ?? {}),
-      wslShellFlag,
-    };
-    updateToolManagementState({
-      wslShellByTool: {
-        ...toolManagementState.wslShellByTool,
-        [toolName]: nextPref,
-      },
-    });
-    await refreshToolVersions([toolName], { [toolName]: nextPref });
-  };
   // 安装分布：路径、来源（npm / 原生 / Homebrew…）、有没有多处安装。只在本机探测，不联网。
   const loadInstallations = useCallback(
     async (options?: { force?: boolean }) => {
@@ -576,7 +521,6 @@ export function useToolManagement() {
     async (
       toolNames: ToolName[],
       action: ToolLifecycleAction,
-      wslOverrides: Record<string, WslShellPreference>,
       uninstallPlan?: ToolUninstallPlan,
     ) => {
       const isBatch = toolNames.length > 1;
@@ -603,15 +547,10 @@ export function useToolManagement() {
               await settingsApi.runToolLifecycleAction(
                 [toolName],
                 action,
-                wslOverrides,
                 uninstallPlan,
               );
             } else {
-              await settingsApi.runToolLifecycleAction(
-                [toolName],
-                action,
-                wslOverrides,
-              );
+              await settingsApi.runToolLifecycleAction([toolName], action);
             }
             if (action === "uninstall") {
               const nextReports = { ...toolManagementState.installReports };
@@ -624,10 +563,7 @@ export function useToolManagement() {
               });
             }
             // 静默执行真正结束后刷新该工具版本，卡片立即反映结果。
-            const refreshed = await refreshToolVersions(
-              [toolName],
-              wslOverrides,
-            );
+            const refreshed = await refreshToolVersions([toolName]);
             const tool = refreshed.find((t) => t.name === toolName);
             if (action === "uninstall") {
               const diagnosed = await diagnoseToolSilently(toolName);
@@ -816,12 +752,6 @@ export function useToolManagement() {
         nextLoading[name] = false;
       });
       // 确认可能发生在重新挂载的页面，执行与结果刷新均使用提交时的参数快照。
-      const wslOverrides = Object.fromEntries(
-        Object.entries(wslShellByTool).map(([name, pref]) => [
-          name,
-          { ...pref },
-        ]),
-      );
       updateToolManagementState({
         loadingTools: nextLoading,
         busyTools: new Map([
@@ -839,12 +769,7 @@ export function useToolManagement() {
       try {
         if (action === "install" || action === "uninstall") {
           toolsToRelease = [];
-          await executeRun(
-            toolNames,
-            action,
-            wslOverrides,
-            options?.uninstallPlan,
-          );
+          await executeRun(toolNames, action, options?.uninstallPlan);
           return;
         }
         let reports: ToolInstallationReport[];
@@ -899,7 +824,7 @@ export function useToolManagement() {
           (r) => r.needs_confirmation && !r.unmanaged,
         );
         if (needConfirm.length === 0) {
-          await executeRun(runnableTools, action, wslOverrides);
+          await executeRun(runnableTools, action);
           return;
         }
         // 并发探测的确认按到达顺序排队，切页后也能继续确认或取消。
@@ -910,7 +835,6 @@ export function useToolManagement() {
               toolNames: runnableTools,
               plans: needConfirm,
               fromBatchEntry,
-              wslShellByTool: wslOverrides,
             },
           ],
         });
@@ -921,7 +845,7 @@ export function useToolManagement() {
         releaseTools(toolsToRelease);
       }
     },
-    [executeRun, releaseTools, t, wslShellByTool],
+    [executeRun, releaseTools, t],
   );
   const handleConfirmUpgrade = useCallback(() => {
     if (
@@ -932,15 +856,11 @@ export function useToolManagement() {
     updateToolManagementState({
       pendingUpgrades: toolManagementState.pendingUpgrades.slice(1),
     });
-    const {
-      toolNames,
-      fromBatchEntry,
-      wslShellByTool: wslOverrides,
-    } = pendingUpgrade;
+    const { toolNames, fromBatchEntry } = pendingUpgrade;
     if (fromBatchEntry) {
       updateToolManagementState({ batchAction: "update" });
     }
-    void executeRun(toolNames, "update", wslOverrides).finally(() => {
+    void executeRun(toolNames, "update").finally(() => {
       if (fromBatchEntry) {
         updateToolManagementState({ batchAction: null });
       }
@@ -975,10 +895,7 @@ export function useToolManagement() {
     isDiagnosingAll,
     isAnyBusy,
     lastCheckedAt,
-    wslShellByTool,
     checkForUpdates,
-    handleToolShellChange,
-    handleToolShellFlagChange,
     handleDiagnoseAll,
     handleRunToolAction,
     handleConfirmUpgrade,

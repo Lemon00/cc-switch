@@ -1,4 +1,5 @@
 import { REASONING_LEVELS } from "@/config/reasoningLevels";
+import { getOpencodeProviderDeclaration } from "@/lib/providerConfig";
 import { isPlainObject } from "@/lib/requestOverrides";
 import type { OpenCodeModel, OpenCodeProviderConfig } from "@/types";
 // ── Default configs ──────────────────────────────────────────────────
@@ -19,11 +20,16 @@ export const AGY_DEFAULT_CONFIG = JSON.stringify(
   null,
   2,
 );
-export const OPENCODE_DEFAULT_NPM = "@ai-sdk/openai-compatible";
+export const OPENCODE_DEFAULT_PACKAGE = "aisdk:@ai-sdk/openai-compatible";
+export function normalizeOpencodePackage(packageName: string): string {
+  return packageName.startsWith("@ai-sdk/")
+    ? `aisdk:${packageName}`
+    : packageName;
+}
 export const OPENCODE_DEFAULT_CONFIG = JSON.stringify(
   {
-    npm: OPENCODE_DEFAULT_NPM,
-    options: {
+    package: OPENCODE_DEFAULT_PACKAGE,
+    settings: {
       baseURL: "",
       apiKey: "",
       setCacheKey: true,
@@ -46,8 +52,9 @@ export const OPENCODE_EXTRA_OPTION_DRAFT_PREFIX = "draft-option:";
 export {
   getOpencodeDeclaredModels,
   hasNativeOpencodeDefinition,
-  hasOpencodeDefinition,
   isNativeOpencodeConfig,
+  hasOpencodeDefinition,
+  getOpencodeProviderDeclaration,
 } from "@/lib/providerConfig";
 export { buildOmoProfilePreview } from "@/types/omo";
 export function isKnownOpencodeOptionKey(key: string): boolean {
@@ -57,14 +64,20 @@ export function isKnownOpencodeOptionKey(key: string): boolean {
 }
 export function parseOpencodeConfig(
   settingsConfig?: Record<string, unknown>,
+  providerId?: string,
 ): OpenCodeProviderConfig {
   const normalize = (
     parsed: Partial<OpenCodeProviderConfig>,
   ): OpenCodeProviderConfig => ({
-    npm: parsed.npm ?? (settingsConfig ? "" : OPENCODE_DEFAULT_NPM),
-    options:
-      parsed.options && typeof parsed.options === "object"
-        ? (parsed.options as OpenCodeProviderConfig["options"])
+    package:
+      typeof parsed.package === "string"
+        ? normalizeOpencodePackage(parsed.package)
+        : settingsConfig
+          ? ""
+          : OPENCODE_DEFAULT_PACKAGE,
+    settings:
+      parsed.settings && typeof parsed.settings === "object"
+        ? (parsed.settings as OpenCodeProviderConfig["settings"])
         : {},
     models:
       parsed.models && typeof parsed.models === "object"
@@ -72,29 +85,39 @@ export function parseOpencodeConfig(
         : {},
   });
   try {
-    const parsed = JSON.parse(
-      settingsConfig ? JSON.stringify(settingsConfig) : OPENCODE_DEFAULT_CONFIG,
-    ) as Partial<OpenCodeProviderConfig>;
+    const parsed =
+      getOpencodeProviderDeclaration(
+        settingsConfig ?? JSON.parse(OPENCODE_DEFAULT_CONFIG),
+        providerId,
+      ) ?? {};
     return normalize(parsed);
   } catch {
     return {
-      npm: OPENCODE_DEFAULT_NPM,
-      options: {},
+      package: OPENCODE_DEFAULT_PACKAGE,
+      settings: {},
       models: {},
     };
   }
 }
 export function parseOpencodeConfigStrict(
   settingsConfig?: Record<string, unknown>,
+  providerId?: string,
 ): OpenCodeProviderConfig {
-  const parsed = JSON.parse(
-    settingsConfig ? JSON.stringify(settingsConfig) : OPENCODE_DEFAULT_CONFIG,
-  ) as Partial<OpenCodeProviderConfig>;
+  const parsed = getOpencodeProviderDeclaration(
+    settingsConfig ?? JSON.parse(OPENCODE_DEFAULT_CONFIG),
+    providerId,
+  );
+  if (!parsed) throw new Error("OpenCode requires a V2 provider declaration");
   return {
-    npm: parsed.npm ?? (settingsConfig ? "" : OPENCODE_DEFAULT_NPM),
-    options:
-      parsed.options && typeof parsed.options === "object"
-        ? (parsed.options as OpenCodeProviderConfig["options"])
+    package:
+      typeof parsed.package === "string"
+        ? normalizeOpencodePackage(parsed.package)
+        : settingsConfig
+          ? ""
+          : OPENCODE_DEFAULT_PACKAGE,
+    settings:
+      parsed.settings && typeof parsed.settings === "object"
+        ? (parsed.settings as OpenCodeProviderConfig["settings"])
         : {},
     models:
       parsed.models && typeof parsed.models === "object"
@@ -102,7 +125,12 @@ export function parseOpencodeConfigStrict(
         : {},
   };
 }
-export const OPENCODE_KNOWN_MODEL_KEYS = ["name", "limit", "options"] as const;
+export const OPENCODE_KNOWN_MODEL_KEYS = [
+  "name",
+  "limit",
+  "options",
+  "capabilities",
+] as const;
 export function isKnownModelKey(key: string): boolean {
   return OPENCODE_KNOWN_MODEL_KEYS.includes(
     key as (typeof OPENCODE_KNOWN_MODEL_KEYS)[number],
@@ -165,6 +193,17 @@ export function modelSupportsReasoning(
   model: OpenCodeModel,
   dialect: OpenCodeModelDialect,
 ): boolean {
+  if (dialect === "opencode") {
+    const capabilities = isPlainObject(model.capabilities)
+      ? model.capabilities
+      : undefined;
+    const reasoning = capabilities?.reasoning;
+    if (reasoning === false) return false;
+    if (isPlainObject(reasoning) && typeof reasoning.supported === "boolean") {
+      return reasoning.supported;
+    }
+    return false;
+  }
   if (typeof model.reasoning === "boolean") return model.reasoning;
   return dialect === "dsh" && isReasoningEffortMap(model.reasoningEfforts);
 }
@@ -189,32 +228,52 @@ export function withModelReasoning(
         ? model.reasoningEfforts
         : { ...DSH_DEFAULT_REASONING_EFFORTS }
       : false;
-  } else if (enabled) {
-    next.reasoning = true;
   } else {
-    // 不写 false：OpenCode 里 false 会盖住 models.dev 同名条目
-    delete next.reasoning;
+    const { reasoning: _legacyReasoning, ...rest } = next;
+    const capabilities = isPlainObject(next.capabilities)
+      ? { ...next.capabilities }
+      : {};
+    const current = isPlainObject(capabilities.reasoning)
+      ? capabilities.reasoning
+      : {};
+    capabilities.reasoning = { ...current, supported: enabled };
+    return { ...rest, capabilities };
   }
   return next;
 }
 export function modelSupportsImageInput(model: OpenCodeModel): boolean {
-  return (
-    isModalities(model.modalities) && model.modalities.input.includes("image")
-  );
+  const capabilities = isPlainObject(model.capabilities)
+    ? model.capabilities
+    : undefined;
+  const input = isStringList(capabilities?.input) ? capabilities.input : [];
+  return input.includes("image");
 }
 export function withModelImageInput(
   model: OpenCodeModel,
   enabled: boolean,
 ): OpenCodeModel {
-  const current = isModalities(model.modalities) ? model.modalities : null;
-  const input = (current?.input ?? ["text"]).filter((item) => item !== "image");
+  const { modalities: _legacyModalities, ...rest } = model;
+  const existingCapabilities = isPlainObject(model.capabilities)
+    ? model.capabilities
+    : {};
+  const legacy = isModalities(model.modalities) ? model.modalities : null;
+  const currentInput = isStringList(existingCapabilities.input)
+    ? existingCapabilities.input
+    : (legacy?.input ?? ["text"]);
+  const input = currentInput.filter((item) => item !== "image");
+  const capabilities = {
+    ...existingCapabilities,
+    input: enabled ? [...input, "image"] : input,
+    ...(existingCapabilities.output === undefined && legacy?.output
+      ? { output: legacy.output }
+      : {}),
+    ...(existingCapabilities.tools === undefined && legacy
+      ? { tools: true }
+      : {}),
+  };
   return {
-    ...model,
-    modalities: {
-      ...current,
-      input: enabled ? [...input, "image"] : input,
-      output: current?.output ?? ["text"],
-    },
+    ...rest,
+    capabilities,
   };
 }
 export function getModelExtraFields(
@@ -233,7 +292,7 @@ export function formatOpencodeExtraOptionValue(value: unknown): string {
   return typeof value === "string" ? value : JSON.stringify(value);
 }
 export function toOpencodeExtraOptions(
-  options: OpenCodeProviderConfig["options"],
+  options: OpenCodeProviderConfig["settings"],
 ): Record<string, string> {
   const extra: Record<string, string> = {};
   for (const [k, v] of Object.entries(options || {})) {

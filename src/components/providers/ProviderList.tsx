@@ -232,7 +232,7 @@ export function ProviderList({
           provider.name,
           provider.notes,
           provider.websiteUrl,
-          extractProviderBaseUrl(provider.settingsConfig),
+          extractProviderBaseUrl(provider.settingsConfig, appId, provider.id),
         ]
           .filter(Boolean)
           .join("\n")

@@ -283,8 +283,8 @@ describe("supportsConnectivityCheck", () => {
         "opencode",
         mkProvider({
           settingsConfig: {
-            npm: "@ai-sdk/openai-compatible",
-            options: { baseURL: "http://127.0.0.1:8317/v1" },
+            package: "@ai-sdk/openai-compatible",
+            settings: { baseURL: "http://127.0.0.1:8317/v1" },
           },
         }),
       ),

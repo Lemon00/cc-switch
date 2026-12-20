@@ -1861,7 +1861,7 @@ fn codex_desktop_cli_versions_in(home: &Path) -> Vec<String> {
 }
 
 /// `versions_dir` 下装着 `exe` 的子目录名（桌面版按版本号建目录）。
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn codex_cli_version_dir_names(versions_dir: &Path, exe: &str) -> Vec<String> {
     let Ok(entries) = fs::read_dir(versions_dir) else {
         return Vec::new();
@@ -3550,12 +3550,7 @@ pub fn resolve_cc_switch_catalog_path(config_text: &str, base_dir: &Path) -> Opt
         return None;
     }
 
-    // 注意（有意的行为变更）：Windows 上 `/…` 形式的旧 WSL 风格 Linux 路径也会
-    // 被视为绝对路径，从而在下方的包含性校验中失败——此前这类路径会因无法匹配
-    // 生成文件名而回退为按文件名解析、碰巧能工作。可接受：下一次切换供应商时
-    // 写入侧会重写指针（原生目录写绝对路径、WSL 形态目录写裸文件名），配置自愈。
-    let is_unix_absolute = catalog_path_str.starts_with('/');
-    let resolved = if referenced_path.is_absolute() || is_unix_absolute {
+    let resolved = if referenced_path.is_absolute() {
         referenced_path.to_path_buf()
     } else {
         base_dir.join(referenced_path)
@@ -7812,31 +7807,16 @@ model_catalog_json = "cc-switch-model-catalog.json"
                 );
                 return;
             }
-            // Windows 在 \\wsl.localhost 上建不了符号链接（Incorrect function），夹具无从构造
-            assert!(crate::config::is_wsl_path(temp.path()), "symlink: {err}");
-            eprintln!("cannot create symlinks on WSL share ({err}); skipping");
-            return;
+            panic!("cannot create test symlink: {err}");
         }
 
         let config_text = r#"model_catalog_json = "link/cc-switch-model-catalog.json"
 "#;
         let result = resolve_cc_switch_catalog_path(config_text, &base_dir);
-        let via_link = base_dir
-            .join("link")
-            .join(CC_SWITCH_CODEX_MODEL_CATALOG_FILENAME);
-        if via_link.exists() {
-            assert_eq!(
-                result, None,
-                "symlink escaping the config dir must be rejected after canonicalization"
-            );
-        } else {
-            // 链接穿不过去（Windows 访问 \\wsl.localhost 时不跟随远程符号链接）：
-            // 解析会原样返回词法路径，但经它读不到任何东西，同样不会越界。
-            assert!(
-                result.as_deref().is_none_or(|path| fs::read(path).is_err()),
-                "an untraversable symlink must not lead to the outside file"
-            );
-        }
+        assert_eq!(
+            result, None,
+            "symlink escaping the config dir must be rejected after canonicalization"
+        );
     }
 
     #[test]

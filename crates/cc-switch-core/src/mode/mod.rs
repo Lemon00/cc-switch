@@ -5,6 +5,7 @@ pub mod contract;
 pub mod controller;
 pub mod current;
 mod dsh;
+pub mod opencode;
 pub mod operation;
 pub mod stack;
 pub mod state;

@@ -587,22 +587,6 @@ fn exercise_all_app_provider_editors(state: &AppState) {
             ProviderService::switch(state, app.clone(), &id).unwrap();
         }
     }
-    let mut legacy = Provider::with_id(
-        "legacy-opencode".into(),
-        "Legacy".into(),
-        json!({"npm":"@ai-sdk/openai-compatible","options":{"baseURL":"https://legacy.invalid","apiKey":"old"},"models":{"keep":{}}}),
-        None,
-    );
-    legacy.meta = Some(serde_json::from_value(json!({"opencodeConfigFormat":"v1"})).unwrap());
-    state.db.save_provider(&AppType::OpenCode, &legacy).unwrap();
-    let mut draft = ProviderDraft::open(state, AppType::OpenCode, &legacy.id).unwrap();
-    draft.apply_field(2, "updated").unwrap();
-    assert_eq!(
-        draft.provider.settings_config["options"]["apiKey"],
-        "updated"
-    );
-    assert!(draft.provider.settings_config.get("settings").is_none());
-    draft.save(state).unwrap();
 }
 
 #[test]

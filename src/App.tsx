@@ -10,7 +10,7 @@ import { EditProviderHost } from "@/components/providers/EditProviderHost";
 import { OpenTerminalDialog } from "@/components/providers/OpenTerminalDialog";
 import { ProviderList } from "@/components/providers/ProviderList";
 import { useCreateEditProviderStore } from "@/components/providers/editProviderStore";
-import { hasOpencodeDefinition } from "@/components/providers/forms/helpers/opencodeFormUtils";
+import { hasNativeOpencodeDefinition } from "@/components/providers/forms/helpers/opencodeFormUtils";
 import { SwitchModePanel } from "@/components/providers/mode/SwitchModePanel";
 import { RefreshAllQuotaButton } from "@/components/settings/auth/RefreshAllQuotaButton";
 import { APP_DISPLAY_NAME, AppGlyph } from "@/components/shell/AppGlyph";
@@ -940,12 +940,12 @@ function App() {
     ) {
       const isNative = isNativeOpencodeConfig(
         JSON.stringify(provider.settingsConfig),
-        provider.meta?.opencodeConfigFormat,
+        provider.id,
       );
       if (
-        !hasOpencodeDefinition(
-          provider.settingsConfig,
-          isNative ? "package" : "npm",
+        !hasNativeOpencodeDefinition(
+          JSON.stringify(provider.settingsConfig),
+          provider.id,
         )
       ) {
         toast.error(

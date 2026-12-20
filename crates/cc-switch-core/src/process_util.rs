@@ -3,7 +3,7 @@
 //! 来源：GUI `commands/misc.rs` 里的同名函数。P1 先放一份核心版，
 //! 行为差异（见下）留待 P3 由 GUI 命令层统一调用核心版时消除：
 //! - 工具定位只查 PATH，不做 GUI 那套多安装源枚举 / mise shim 解析；
-//! - Windows 下不走 WSL 分发，直接跑本机命令。
+//! Windows and Linux commands use their native process environment.
 
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -80,7 +80,7 @@ fn decode_windows_command_output(bytes: &[u8]) -> String {
 
 /// 本机工具版本（GUI `commands::local_tool_version` 的核心版简化版）：
 /// 只跑 `tool --version`，取输出里第一个像版本号的 token。
-/// 不做 GUI 版的登录 shell / WSL 探测。
+/// 不做 GUI 版的登录 shell 探测。
 pub fn local_tool_version(tool: &str) -> Option<String> {
     if !VALID_TOOLS.contains(&tool) {
         return None;
@@ -146,21 +146,6 @@ pub fn detected_tool_command(
         crate::process_output::isolate_child_process_group(&mut cmd);
     }
     Ok(cmd)
-}
-
-/// 工具是否跑在 WSL 里（核心版：非 Windows 恒为 false；Windows 下暂不做
-/// 注册表探测，返回 false——GUI 侧仍用 misc 版）。
-pub fn tool_runs_in_wsl(tool: &str) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = tool;
-        false
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = tool;
-        false
-    }
 }
 
 fn find_in_path(tool: &str) -> Option<PathBuf> {

@@ -7,6 +7,7 @@
  * 新建自动注入 + 托盘识别全部复用）。
  */
 import { TEMPLATE_TYPES } from "@/config/constants";
+import { getOpencodeProviderOptions } from "@/lib/providerConfig";
 import { parseUsageProviderUrl } from "@/lib/usageProviderUrl";
 import { createUsageScript } from "@/types";
 import { extractCodexBaseUrl } from "@/utils/providerConfigUtils";
@@ -116,6 +117,7 @@ export function codingPlanEnabledByDefault(
 export function extractBaseUrlForUsageDetection(
   appId: string,
   settingsConfig: Record<string, any> | undefined,
+  providerId?: string,
 ): string | null {
   if (!settingsConfig) return null;
   let raw: unknown;
@@ -131,6 +133,8 @@ export function extractBaseUrlForUsageDetection(
       );
       break;
     case "opencode":
+      raw = getOpencodeProviderOptions(settingsConfig, providerId)?.baseURL;
+      break;
     case "dsh":
       raw = settingsConfig.options?.baseURL;
       break;
@@ -155,6 +159,7 @@ export function extractBaseUrlForUsageDetection(
  */
 export function injectCodingPlanUsageScript<
   T extends {
+    id?: string;
     settingsConfig?: Record<string, any>;
     meta?: Record<string, any>;
   },
@@ -163,6 +168,7 @@ export function injectCodingPlanUsageScript<
   const baseUrl = extractBaseUrlForUsageDetection(
     appId,
     provider.settingsConfig,
+    provider.id,
   );
   const codingPlanProvider = detectCodingPlanProvider(baseUrl);
   if (!codingPlanProvider) return provider;

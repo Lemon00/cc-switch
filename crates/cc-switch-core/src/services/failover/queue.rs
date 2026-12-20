@@ -260,7 +260,7 @@ pub async fn set_enabled(
     let _guard = crate::mode::controller::lock_settled(state, &app_enum)
         .await
         .map_err(|e| e.to_string())?;
-    let proxy_enabled = crate::mode::current::is_proxy(&app_enum);
+    let proxy_enabled = crate::mode::current::is_proxy(&app_enum).map_err(|e| e.to_string())?;
     if !enabled {
         state
             .db

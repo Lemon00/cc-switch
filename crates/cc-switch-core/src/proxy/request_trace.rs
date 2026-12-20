@@ -17,6 +17,7 @@ pub struct RequestTrace {
     usage_identity: Mutex<Option<String>>,
     routing: Mutex<Option<super::routing_decision::RoutingDecision>>,
     binding: Mutex<Option<super::routing_decision::Binding>>,
+    pool_progress: Mutex<Option<super::routing_decision::PoolProgress>>,
 }
 
 /// Covers cancellation before response headers, when the response-body guard
@@ -106,6 +107,7 @@ impl RequestTrace {
             usage_identity: Mutex::new(None),
             routing: Mutex::new(None),
             binding: Mutex::new(None),
+            pool_progress: Mutex::new(None),
         })
     }
     pub fn enabled(&self) -> bool {
@@ -115,9 +117,21 @@ impl RequestTrace {
         &self,
         decision: super::routing_decision::RoutingDecision,
         binding: Option<super::routing_decision::Binding>,
+        pool_progress: Option<super::routing_decision::PoolProgress>,
     ) {
         *self.routing.lock().unwrap_or_else(|e| e.into_inner()) = Some(decision);
         *self.binding.lock().unwrap_or_else(|e| e.into_inner()) = binding;
+        *self.pool_progress.lock().unwrap_or_else(|e| e.into_inner()) = pool_progress;
+    }
+    pub fn retryable_provider_failure(&self, provider: &str) {
+        if let Some(progress) = self
+            .pool_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            progress.retryable_failure(provider);
+        }
     }
     pub fn stop_routing(&self, reason: &str) {
         if let Some(decision) = self
@@ -384,6 +398,7 @@ mod tests {
                 selected_provider: None,
                 stop_reason: None,
             },
+            None,
             None,
         );
         drop(trace.cancellation(trace.next_attempt(), "codex", "p", "m", true));

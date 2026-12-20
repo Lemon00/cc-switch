@@ -237,7 +237,7 @@ fn pointer_account(db: &Database) -> Option<String> {
 /// `settings.json` 里那一家的地址、Key（或本地路由）会盖过这个账号的登录。
 pub fn ensure_default_terminal_is_official(db: &Database) -> Result<(), AppError> {
     let app = AppType::Claude;
-    let in_use = if crate::mode::current::is_proxy(&app) {
+    let in_use = if crate::mode::current::is_proxy(&app)? {
         None
     } else {
         crate::mode::current::provider_for(db, &app, crate::mode::current::Purpose::Direct)?
@@ -279,7 +279,7 @@ pub async fn refresh_live_after_account_change(
     let _guard = crate::mode::controller::lock_settled(state, &app)
         .await
         .map_err(|error| error.to_string())?;
-    if crate::mode::current::is_proxy(&app) {
+    if crate::mode::current::is_proxy(&app).map_err(|error| error.to_string())? {
         return Ok(());
     }
     let current =

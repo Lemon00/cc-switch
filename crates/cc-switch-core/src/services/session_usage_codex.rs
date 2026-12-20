@@ -109,9 +109,9 @@ struct ParentFileStamp {
     device: u64,
     #[cfg(unix)]
     inode: u64,
-    /// 卷序列号 + 文件 ID。`None`：文件系统不提供文件 ID（Windows 访问
-    /// `\\wsl.localhost\...` 的 9P 共享时返回 ERROR_NOT_SUPPORTED），只凭
-    /// 修改时间和大小判断文件变没变，否则 WSL 上的父 rollout 永远验证不了。
+    /// 卷序列号 + 文件 ID。`None`：文件系统不提供文件 ID（Windows 上可能返回
+    /// ERROR_NOT_SUPPORTED），只凭修改时间和大小判断文件是否变化，避免父 rollout
+    /// 缓存因文件身份不可用而失效。
     #[cfg(windows)]
     identity: Option<(u64, [u8; 16])>,
 }
@@ -5347,8 +5347,7 @@ mod tests {
         Ok(())
     }
 
-    /// 文件系统给不出文件身份时（如 Windows 访问 \\wsl.localhost）父时间线按设计不进缓存，
-    /// 这类环境只校验结果、不校验缓存复用。
+    /// 文件系统给不出文件身份时，父时间线按设计不进缓存，只校验结果、不校验缓存复用。
     fn parent_cache_supported(path: &Path) -> bool {
         let supported = ParentFileStamp::from_file(&fs::File::open(path).unwrap()).is_some();
         if !supported {

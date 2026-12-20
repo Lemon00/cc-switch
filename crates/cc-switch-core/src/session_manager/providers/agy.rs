@@ -1693,9 +1693,6 @@ mod tests {
 
     #[test]
     fn agy_binary_only_sessions_keep_index_metadata_without_fabricated_transcripts() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project space");
         let workspace_uris =
@@ -1728,9 +1725,6 @@ mod tests {
     #[test]
     fn agy_filters_empty_deleted_side_question_and_subagent_rows_while_keeping_transcript_files_for_usage(
     ) {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("rea");
         let workspace_uris =
@@ -1903,9 +1897,6 @@ mod tests {
 
     #[test]
     fn agy_index_only_entry_yields_to_a_later_root_with_the_transcript() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let home = tempfile::tempdir().unwrap();
         let cli = home.path().join("antigravity-cli");
         fs::create_dir_all(&cli).unwrap();
@@ -1966,16 +1957,13 @@ mod tests {
         let outside_db = outside.path().join("outside.db");
         fs::write(&outside_db, b"").unwrap();
         std::os::unix::fs::symlink(&outside_db, conv_dir.join("abc-123.db")).unwrap();
-        if !crate::config::sqlite_unsupported_in_temp_dir() {
-            let db =
-                rusqlite::Connection::open(dir.path().join("conversation_summaries.db")).unwrap();
-            db.execute_batch("CREATE TABLE conversation_summaries(conversation_id TEXT,title TEXT,workspace_uris TEXT,preview TEXT,last_modified_time TEXT);").unwrap();
-            db.execute(
-                "INSERT INTO conversation_summaries VALUES ('abc-123','Outside','[]','hi','2026-10-13T17:26:12Z')",
-                [],
-            )
-            .unwrap();
-        }
+        let db = rusqlite::Connection::open(dir.path().join("conversation_summaries.db")).unwrap();
+        db.execute_batch("CREATE TABLE conversation_summaries(conversation_id TEXT,title TEXT,workspace_uris TEXT,preview TEXT,last_modified_time TEXT);").unwrap();
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES ('abc-123','Outside','[]','hi','2026-10-13T17:26:12Z')",
+            [],
+        )
+        .unwrap();
         assert!(scan_root(&root, &ResumeMode::Default).is_empty());
     }
 
@@ -2459,9 +2447,6 @@ mod tests {
 
     #[test]
     fn agy_reads_wal_databases_without_shm_and_handles_busy_summaries_and_image_only_titles() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("antigravity");
         let summaries_db = root.join("conversation_summaries.db");
@@ -2898,9 +2883,6 @@ mod tests {
 
     #[test]
     fn agy_delete_removes_index_entries_and_files_of_one_cli_conversation() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let fixture = AgyFixture::new("antigravity-cli", &["aaa-1", "bbb-2"]);
 
         assert_eq!(fixture.delete("aaa-1"), Ok(true));
@@ -2919,9 +2901,6 @@ mod tests {
 
     #[test]
     fn agy_delete_refuses_open_ide_and_unrecognized_conversations_without_changes() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let fixture = AgyFixture::new("antigravity-cli", &["aaa-1"]);
         let held = fs::File::open(fixture.app.join("presence/aaa-1.lock")).unwrap();
         held.lock().unwrap();
@@ -3008,9 +2987,6 @@ mod tests {
 
     #[test]
     fn agy_trajectory_cache_normalizes_keys_and_evicts_deleted_sessions() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let fixture = AgyFixture::new("antigravity-cli", &["aaa-1", "bbb-2", "ccc-3"]);
         {
             let conn =
@@ -3284,9 +3260,6 @@ mod tests {
 
     #[test]
     fn agy_skips_immutable_fallback_when_nonempty_wal_exists_without_shm() {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let live_dir = dir.path().join("live");
         let crash_dir = dir.path().join("crash");
@@ -3730,9 +3703,6 @@ mod tests {
     #[serial_test::serial]
     fn agy_scans_t3_code_acp_sessions_without_resume_command_unwraps_t3_prompts_and_refuses_delete()
     {
-        if crate::config::sqlite_unsupported_in_temp_dir() {
-            return;
-        }
         let home = crate::test_support::TestHome::new();
         let acp_app = home
             .path()

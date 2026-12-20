@@ -735,7 +735,7 @@ fn profile_switch_in_routing_mode_changes_the_route_only() {
         "switching project should not warn: {warnings:?}"
     );
 
-    assert!(cc_switch_lib::mode::current::is_proxy(&AppType::Claude));
+    assert!(cc_switch_lib::mode::current::is_proxy(&AppType::Claude).unwrap());
     let (proxy_enabled_after, _) = state.db.get_proxy_flags_sync(&AppType::Claude);
     assert!(
         proxy_enabled_after,

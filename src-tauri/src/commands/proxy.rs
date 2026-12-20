@@ -460,7 +460,7 @@ pub async fn reset_circuit_breaker(
 
     // 3. 检查是否应该切回优先级更高的供应商
     // 只有当该应用处于代理模式且开启了自动故障转移时才执行
-    let app_in_proxy = crate::mode::current::is_proxy(&app);
+    let app_in_proxy = crate::mode::current::is_proxy(&app).map_err(|error| error.to_string())?;
     let auto_failover_enabled = match db.get_proxy_config_for_app(&app).await {
         Ok(config) => config.auto_failover_enabled,
         Err(e) => {

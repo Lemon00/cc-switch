@@ -331,8 +331,8 @@ export function DshProviderForm({
             onModelIdPendingChange={setModelIdPending}
             apiFormats={API_FORMATS}
             presetModelSources={dshPresetModelSources}
-            npm={config.api ?? "anthropic-messages"}
-            onNpmChange={(api) => update({ ...config, api })}
+            packageName={config.api ?? "anthropic-messages"}
+            onPackageChange={(api) => update({ ...config, api })}
             apiKey={config.options?.apiKey ?? ""}
             onApiKeyChange={(apiKey) => updateOptions({ apiKey })}
             category={category}

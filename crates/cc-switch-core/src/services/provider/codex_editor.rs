@@ -272,7 +272,7 @@ struct LiveOwner {
 impl LiveOwner {
     fn read(state: &AppState) -> Result<Self, AppError> {
         Ok(Self {
-            mode: crate::mode::current::mode_state(&AppType::Codex),
+            mode: crate::mode::current::mode_state(&AppType::Codex)?,
             direct: crate::mode::current::direct_provider(&state.db, &AppType::Codex)?,
         })
     }

@@ -26,20 +26,20 @@ describe("useOpencodeFormState", () => {
   it("edits an existing built-in override without inventing a package or models", () => {
     const { result, getSettingsConfig } = renderOpencodeFormState({
       name: "OpenCode Go",
-      options: { apiKey: "test-key" },
+      settings: { apiKey: "test-key" },
     });
-    expect(result.current.opencodeNpm).toBe("");
+    expect(result.current.opencodePackage).toBe("");
     expect(result.current.opencodeModels).toEqual({});
     act(() => result.current.handleOpencodeApiKeyChange("edited-test-key"));
     expect(JSON.parse(getSettingsConfig())).toEqual({
       name: "OpenCode Go",
-      options: { apiKey: "edited-test-key" },
+      settings: { apiKey: "edited-test-key" },
     });
   });
-  it("hydrates provider headers from options", () => {
+  it("hydrates provider headers from settings", () => {
     const { result } = renderOpencodeFormState({
-      npm: "@ai-sdk/openai-compatible",
-      options: {
+      package: "@opencode/ai/providers/openai-compatible",
+      settings: {
         headers: {
           "HTTP-Referer": "https://cc-switch.app",
           "X-Title": "CC Switch",
@@ -52,10 +52,10 @@ describe("useOpencodeFormState", () => {
       "X-Title": "CC Switch",
     });
   });
-  it("writes provider headers to options", () => {
+  it("writes provider headers to settings", () => {
     const { result, getSettingsConfig } = renderOpencodeFormState({
-      npm: "@ai-sdk/openai-compatible",
-      options: {},
+      package: "@opencode/ai/providers/openai-compatible",
+      settings: {},
       models: {},
     });
     act(() => {
@@ -63,14 +63,14 @@ describe("useOpencodeFormState", () => {
         "X-Title": "CC Switch",
       });
     });
-    expect(JSON.parse(getSettingsConfig()).options.headers).toEqual({
+    expect(JSON.parse(getSettingsConfig()).settings.headers).toEqual({
       "X-Title": "CC Switch",
     });
   });
-  it("removes options.headers when all provider headers are removed", () => {
+  it("removes settings.headers when all provider headers are removed", () => {
     const { result, getSettingsConfig } = renderOpencodeFormState({
-      npm: "@ai-sdk/openai-compatible",
-      options: {
+      package: "@opencode/ai/providers/openai-compatible",
+      settings: {
         headers: {
           "X-Title": "CC Switch",
         },
@@ -80,12 +80,12 @@ describe("useOpencodeFormState", () => {
     act(() => {
       result.current.handleOpencodeHeadersChange({});
     });
-    expect(JSON.parse(getSettingsConfig()).options.headers).toBeUndefined();
+    expect(JSON.parse(getSettingsConfig()).settings.headers).toBeUndefined();
   });
   it("preserves legitimate headers whose names start with header-", () => {
     const { result, getSettingsConfig } = renderOpencodeFormState({
-      npm: "@ai-sdk/openai-compatible",
-      options: {
+      package: "@opencode/ai/providers/openai-compatible",
+      settings: {
         headers: {
           "header-version": "v1",
           "X-Title": "Old",
@@ -99,15 +99,15 @@ describe("useOpencodeFormState", () => {
         "X-Title": "New",
       });
     });
-    expect(JSON.parse(getSettingsConfig()).options.headers).toEqual({
+    expect(JSON.parse(getSettingsConfig()).settings.headers).toEqual({
       "header-version": "v1",
       "X-Title": "New",
     });
   });
   it("preserves legitimate options whose names start with option-", () => {
     const { result, getSettingsConfig } = renderOpencodeFormState({
-      npm: "@ai-sdk/openai-compatible",
-      options: {
+      package: "@opencode/ai/providers/openai-compatible",
+      settings: {
         "option-mode": "legacy",
         timeout: 100,
       },
@@ -120,15 +120,15 @@ describe("useOpencodeFormState", () => {
         "draft-option:123": "",
       });
     });
-    expect(JSON.parse(getSettingsConfig()).options).toEqual({
+    expect(JSON.parse(getSettingsConfig()).settings).toEqual({
       "option-mode": "legacy",
       timeout: 200,
     });
   });
   it("keeps untouched extra option values verbatim when another option is edited", () => {
     const { result, getSettingsConfig } = renderOpencodeFormState({
-      npm: "@ai-sdk/openai",
-      options: {
+      package: "@ai-sdk/openai",
+      settings: {
         name: "123",
         flag: "false",
         missing: "null",
@@ -144,7 +144,7 @@ describe("useOpencodeFormState", () => {
         timeout: "200",
       });
     });
-    expect(JSON.parse(getSettingsConfig()).options).toEqual({
+    expect(JSON.parse(getSettingsConfig()).settings).toEqual({
       name: "123",
       flag: "false",
       missing: "null",
@@ -155,8 +155,8 @@ describe("useOpencodeFormState", () => {
   });
   it("keeps untouched extra option values verbatim when an option is added", () => {
     const { result, getSettingsConfig } = renderOpencodeFormState({
-      npm: "@ai-sdk/openai",
-      options: { name: "123", timeout: 100 },
+      package: "@ai-sdk/openai",
+      settings: { name: "123", timeout: 100 },
       models: {},
     });
     act(() => {
@@ -166,15 +166,15 @@ describe("useOpencodeFormState", () => {
         "draft-option:123": "",
       });
     });
-    expect(JSON.parse(getSettingsConfig()).options).toEqual({
+    expect(JSON.parse(getSettingsConfig()).settings).toEqual({
       name: "123",
       timeout: 100,
     });
   });
   it("keeps untouched extra option values verbatim when a different option is removed", () => {
     const { result, getSettingsConfig } = renderOpencodeFormState({
-      npm: "@ai-sdk/openai",
-      options: { name: "123", timeout: 100, legacy: "false" },
+      package: "@ai-sdk/openai",
+      settings: { name: "123", timeout: 100, legacy: "false" },
       models: {},
     });
     const rows = { ...result.current.opencodeExtraOptions };
@@ -182,15 +182,15 @@ describe("useOpencodeFormState", () => {
     act(() => {
       result.current.handleOpencodeExtraOptionsChange(rows);
     });
-    expect(JSON.parse(getSettingsConfig()).options).toEqual({
+    expect(JSON.parse(getSettingsConfig()).settings).toEqual({
       name: "123",
       timeout: 100,
     });
   });
   it("removes extra options whose keys collide with Object.prototype properties", () => {
     const { result, getSettingsConfig } = renderOpencodeFormState({
-      npm: "@ai-sdk/openai",
-      options: {
+      package: "@ai-sdk/openai",
+      settings: {
         constructor: "custom-value",
         toString: "false",
         timeout: 100,
@@ -203,14 +203,14 @@ describe("useOpencodeFormState", () => {
     act(() => {
       result.current.handleOpencodeExtraOptionsChange(rows);
     });
-    expect(JSON.parse(getSettingsConfig()).options).toEqual({
+    expect(JSON.parse(getSettingsConfig()).settings).toEqual({
       timeout: 100,
     });
   });
   it("drops the old key when an extra option is renamed away from a prototype-named key", () => {
     const { result, getSettingsConfig } = renderOpencodeFormState({
-      npm: "@ai-sdk/openai",
-      options: { valueOf: "3", timeout: 100 },
+      package: "@ai-sdk/openai",
+      settings: { valueOf: "3", timeout: 100 },
       models: {},
     });
     // Mirrors handleExtraOptionKeyChange: rebuild the row map with the new key.
@@ -221,15 +221,15 @@ describe("useOpencodeFormState", () => {
     act(() => {
       result.current.handleOpencodeExtraOptionsChange(rows);
     });
-    expect(JSON.parse(getSettingsConfig()).options).toEqual({
+    expect(JSON.parse(getSettingsConfig()).settings).toEqual({
       count: "3",
       timeout: 100,
     });
   });
   it("keeps a renamed extra option's stored value type when only the key changes", () => {
     const { result, getSettingsConfig } = renderOpencodeFormState({
-      npm: "@ai-sdk/openai",
-      options: { name: "123", timeout: 100 },
+      package: "@ai-sdk/openai",
+      settings: { name: "123", timeout: 100 },
       models: {},
     });
     // Mirrors handleExtraOptionKeyChange: the row's display text moves to
@@ -241,14 +241,14 @@ describe("useOpencodeFormState", () => {
     act(() => {
       result.current.handleOpencodeExtraOptionsChange(rows);
     });
-    const options = JSON.parse(getSettingsConfig()).options;
+    const options = JSON.parse(getSettingsConfig()).settings;
     expect(options.label).toBe("123");
     expect(options).not.toHaveProperty("name");
   });
   it("does not mistake a kept key with the same display text for a rename source", () => {
     const { result, getSettingsConfig } = renderOpencodeFormState({
-      npm: "@ai-sdk/openai",
-      options: { name: "100", timeout: 100 },
+      package: "@ai-sdk/openai",
+      settings: { name: "100", timeout: 100 },
       models: {},
     });
     // Rename name -> label while timeout (also displayed as "100") stays.
@@ -259,7 +259,7 @@ describe("useOpencodeFormState", () => {
     act(() => {
       result.current.handleOpencodeExtraOptionsChange(rows);
     });
-    expect(JSON.parse(getSettingsConfig()).options).toEqual({
+    expect(JSON.parse(getSettingsConfig()).settings).toEqual({
       label: "100",
       timeout: 100,
     });

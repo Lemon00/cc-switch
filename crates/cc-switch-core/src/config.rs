@@ -30,44 +30,6 @@ pub fn get_home_dir() -> PathBuf {
     })
 }
 
-/// 检测路径是否为 WSL 网络路径（如 \\wsl$\Ubuntu\... 或 \\wsl.localhost\Ubuntu\...）
-/// 注意：仅检测直接 UNC 路径，映射磁盘符（如 Z: -> \\wsl$\...）无法检测
-#[cfg(windows)]
-pub fn is_wsl_path(path: &Path) -> bool {
-    use std::path::Prefix;
-    if let Some(Component::Prefix(prefix)) = path.components().next() {
-        match prefix.kind() {
-            Prefix::UNC(server, _) | Prefix::VerbatimUNC(server, _) => {
-                let s = server.to_string_lossy();
-                s.eq_ignore_ascii_case("wsl$") || s.eq_ignore_ascii_case("wsl.localhost")
-            }
-            _ => false,
-        }
-    } else {
-        false
-    }
-}
-
-#[cfg(not(windows))]
-pub fn is_wsl_path(_path: &Path) -> bool {
-    false
-}
-
-/// 临时目录在 WSL 共享路径上时（WSL2 夜间测试），SQLite 拿不到文件锁，
-/// 在磁盘上建 SQLite 夹具的测试只能跳过。
-#[cfg(any(test, feature = "test-support"))]
-pub fn sqlite_unsupported_in_temp_dir() -> bool {
-    let temp = std::env::temp_dir();
-    let unsupported = is_wsl_path(&temp);
-    if unsupported {
-        eprintln!(
-            "temp dir {} is a WSL share where SQLite cannot lock; skipping",
-            temp.display()
-        );
-    }
-    unsupported
-}
-
 /// `CC_SWITCH_TEST_HOME` 的覆盖值（测试/调试用的 home 覆盖）。
 ///
 /// 返回 `Some` 即表示显式覆盖生效——此时任何基于“库里有没有 db”的启发式回退
@@ -164,115 +126,10 @@ pub fn path_is_within(base: &Path, path: &Path) -> bool {
     path_key.starts_with(&prefix)
 }
 
-#[cfg(windows)]
-fn derive_wsl_default_mcp_path(dir: &Path) -> Option<PathBuf> {
-    use std::path::Prefix;
-
-    let normalized = normalize_path_lexically(dir);
-    let mut components = normalized.components();
-    let prefix = match components.next()? {
-        Component::Prefix(prefix) => prefix,
-        _ => return None,
-    };
-
-    let server = match prefix.kind() {
-        Prefix::UNC(server, _) | Prefix::VerbatimUNC(server, _) => server.to_string_lossy(),
-        _ => return None,
-    };
-
-    if !server.eq_ignore_ascii_case("wsl$") && !server.eq_ignore_ascii_case("wsl.localhost") {
-        return None;
-    }
-
-    let mut parts = Vec::new();
-    for component in components {
-        match component {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(part) => parts.push(part.to_string_lossy().to_string()),
-            Component::ParentDir | Component::Prefix(_) => return None,
-        }
-    }
-
-    let is_wsl_home_default =
-        parts.len() == 3 && parts[0] == "home" && !parts[1].is_empty() && parts[2] == ".claude";
-    let is_wsl_root_default = parts.len() == 2 && parts[0] == "root" && parts[1] == ".claude";
-
-    if is_wsl_home_default || is_wsl_root_default {
-        return normalized
-            .parent()
-            .map(|parent| parent.join(".claude.json"));
-    }
-
-    None
-}
-
-/// Derive the WSL-side home directory from a WSL UNC path inside a user's
-/// home: `\\wsl$\<distro>\home\<user>\...` -> `\\wsl$\<distro>\home\<user>`,
-/// and `\\wsl.localhost\<distro>\root\...` -> `\\wsl.localhost\<distro>\root`.
-/// Returns None for non-WSL paths and for WSL paths outside a home directory
-/// (e.g. `\\wsl$\<distro>\etc`), where no home can be derived safely.
-#[cfg(windows)]
-pub fn derive_wsl_home_dir(dir: &Path) -> Option<PathBuf> {
-    use std::path::Prefix;
-
-    let normalized = normalize_path_lexically(dir);
-    let mut components = normalized.components();
-    let prefix = match components.next()? {
-        Component::Prefix(prefix) => prefix,
-        _ => return None,
-    };
-
-    let server = match prefix.kind() {
-        Prefix::UNC(server, _) | Prefix::VerbatimUNC(server, _) => server.to_string_lossy(),
-        _ => return None,
-    };
-
-    if !server.eq_ignore_ascii_case("wsl$") && !server.eq_ignore_ascii_case("wsl.localhost") {
-        return None;
-    }
-
-    let mut parts = Vec::new();
-    for component in components {
-        match component {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(part) => parts.push(part.to_string_lossy().to_string()),
-            Component::ParentDir | Component::Prefix(_) => return None,
-        }
-    }
-
-    let home_len = match parts.as_slice() {
-        [home, user, ..] if home == "home" && !user.is_empty() => 2,
-        [root, ..] if root == "root" => 1,
-        _ => return None,
-    };
-
-    // Rebuild prefix + root + the first `home_len` components.
-    let mut home_dir = PathBuf::new();
-    let mut normal_seen = 0usize;
-    for component in normalized.components() {
-        match component {
-            Component::Prefix(_) | Component::RootDir => home_dir.push(component.as_os_str()),
-            Component::Normal(_) if normal_seen < home_len => {
-                home_dir.push(component.as_os_str());
-                normal_seen += 1;
-            }
-            _ => break,
-        }
-    }
-    Some(home_dir)
-}
-
 fn default_mcp_path_for_config_dir(dir: &Path) -> Option<PathBuf> {
     let default_config_dir = get_home_dir().join(".claude");
     if path_eq_lexical(dir, &default_config_dir) {
         return Some(get_default_claude_mcp_path());
-    }
-
-    #[cfg(windows)]
-    {
-        if let Some(path) = derive_wsl_default_mcp_path(dir) {
-            return Some(path);
-        }
     }
 
     None
@@ -808,12 +665,6 @@ pub fn commit_staged(tmp: &Path, path: &Path) -> Result<(), AppError> {
             )
         };
 
-        // WSL UNC paths reject ReplaceFileW with ERROR_NOT_SUPPORTED (50) on
-        // every attempt; treat it as failed up front and let the rename
-        // fallback below do the work, instead of burning the syscall (and the
-        // retry loop) on each write.
-        let skip_replace = is_wsl_path(path);
-
         let replaced: Vec<u16> = path
             .as_os_str()
             .encode_wide()
@@ -834,19 +685,15 @@ pub fn commit_staged(tmp: &Path, path: &Path) -> Result<(), AppError> {
             }
             // SAFETY: both path buffers are NUL-terminated UTF-16 and remain alive for the
             // duration of the call. Backup, exclusion, and reserved pointers are intentionally null.
-            let replaced_ok = if skip_replace {
-                0
-            } else {
-                unsafe {
-                    ReplaceFileW(
-                        replaced.as_ptr(),
-                        replacement.as_ptr(),
-                        std::ptr::null(),
-                        0,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                    )
-                }
+            let replaced_ok = unsafe {
+                ReplaceFileW(
+                    replaced.as_ptr(),
+                    replacement.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
             };
             if replaced_ok != 0 {
                 completed = true;
@@ -854,10 +701,8 @@ pub fn commit_staged(tmp: &Path, path: &Path) -> Result<(), AppError> {
             }
 
             let replace_error = std::io::Error::last_os_error();
-            // WSL UNC paths reject ReplaceFileW with ERROR_NOT_SUPPORTED (50).
-            // std::fs::rename uses a different replace-existing API on Windows.
             let replace_not_supported =
-                skip_replace || replace_error.raw_os_error() == Some(ERROR_NOT_SUPPORTED as i32);
+                replace_error.raw_os_error() == Some(ERROR_NOT_SUPPORTED as i32);
             if replace_error.kind() != std::io::ErrorKind::NotFound && !replace_not_supported {
                 let retry = retryable(&replace_error);
                 last_error = Some(replace_error);
@@ -1101,6 +946,18 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn delete_file_removes_a_dangling_symlink_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink("missing.json", &link).unwrap();
+
+        delete_file(&link).unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn atomic_write_refuses_symlink_cycles_without_replacing_links() {
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("first");
@@ -1238,39 +1095,6 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "requires CC_SWITCH_WSL_TEST_DIR to point to a WSL2 UNC directory"]
-    fn atomic_write_replaces_existing_wsl_unc_file() {
-        let root = PathBuf::from(
-            std::env::var_os("CC_SWITCH_WSL_TEST_DIR").expect("CC_SWITCH_WSL_TEST_DIR must be set"),
-        );
-        let home = get_home_dir();
-        let temp = std::env::temp_dir();
-        for (name, path) in [
-            ("test root", root.as_path()),
-            ("test home", home.as_path()),
-            ("temporary directory", temp.as_path()),
-        ] {
-            let unc = path.to_string_lossy();
-            assert!(
-                unc.starts_with(r"\\wsl.localhost\") || unc.starts_with(r"\\wsl$\"),
-                "expected {name} to be a WSL UNC path, got {unc}"
-            );
-            assert!(
-                path.starts_with(&root),
-                "expected {name} to be under {}, got {unc}",
-                root.display()
-            );
-        }
-
-        let dir = tempfile::Builder::new()
-            .prefix("atomic-write-contract-")
-            .tempdir_in(&root)
-            .unwrap();
-        assert_atomic_write_replaces_existing_file(dir.path());
-    }
-
     #[test]
     fn derive_mcp_path_from_override_uses_config_dir_for_custom_path() {
         let override_dir = PathBuf::from("/tmp/profile/.claude");
@@ -1304,73 +1128,6 @@ mod tests {
         let override_dir = PathBuf::from("../../profiles/work/.claude");
         let derived = derive_mcp_path_from_override(&override_dir);
         assert_eq!(derived, override_dir.join(".claude.json"));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn wsl_unc_home_default_uses_split_mcp_path() {
-        let override_dir = PathBuf::from(r"\\wsl$\Ubuntu\home\travis\.claude");
-        let derived = default_mcp_path_for_config_dir(&override_dir)
-            .expect("WSL home default should use split MCP path");
-        assert_eq!(
-            derived,
-            PathBuf::from(r"\\wsl$\Ubuntu\home\travis\.claude.json")
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn wsl_unc_root_default_uses_split_mcp_path() {
-        let override_dir = PathBuf::from(r"\\wsl.localhost\Ubuntu\root\.claude");
-        let derived = default_mcp_path_for_config_dir(&override_dir)
-            .expect("WSL root default should use split MCP path");
-        assert_eq!(
-            derived,
-            PathBuf::from(r"\\wsl.localhost\Ubuntu\root\.claude.json")
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn derive_wsl_home_dir_from_opencode_config_dir() {
-        let dir = PathBuf::from(r"\\wsl.localhost\Ubuntu-26.04\home\travis\.config\opencode");
-        let home = derive_wsl_home_dir(&dir).expect("WSL home should be derived");
-        assert_eq!(
-            home,
-            PathBuf::from(r"\\wsl.localhost\Ubuntu-26.04\home\travis")
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn derive_wsl_home_dir_supports_wsl_dollar_and_root() {
-        let dir = PathBuf::from(r"\\wsl$\Ubuntu\root\.config\opencode");
-        let home = derive_wsl_home_dir(&dir).expect("WSL root home should be derived");
-        assert_eq!(home, PathBuf::from(r"\\wsl$\Ubuntu\root"));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn derive_wsl_home_dir_rejects_non_home_and_non_wsl_paths() {
-        assert_eq!(
-            derive_wsl_home_dir(&PathBuf::from(r"\\wsl$\Ubuntu\etc\opencode")),
-            None
-        );
-        assert_eq!(
-            derive_wsl_home_dir(&PathBuf::from(r"C:\Users\travis\.config\opencode")),
-            None
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn wsl_unc_custom_dir_uses_nested_mcp_path() {
-        let override_dir = PathBuf::from(r"\\wsl$\Ubuntu\opt\claude\.claude");
-        assert!(default_mcp_path_for_config_dir(&override_dir).is_none());
-        assert_eq!(
-            derive_mcp_path_from_override(&override_dir),
-            PathBuf::from(r"\\wsl$\Ubuntu\opt\claude\.claude\.claude.json")
-        );
     }
 
     #[test]
@@ -1527,7 +1284,10 @@ pub fn copy_file(from: &Path, to: &Path) -> Result<(), AppError> {
 
 /// 删除文件
 pub fn delete_file(path: &Path) -> Result<(), AppError> {
-    if path.exists() {
+    // `exists()` follows symlinks, so it returns false for a dangling link.
+    // `symlink_metadata` checks the directory entry itself and lets deletion
+    // remove the link without touching an unrelated target.
+    if path.exists() || fs::symlink_metadata(path).is_ok() {
         fs::remove_file(path).map_err(|e| AppError::io(path, e))?;
     }
     Ok(())

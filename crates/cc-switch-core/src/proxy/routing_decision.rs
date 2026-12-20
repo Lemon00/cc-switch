@@ -36,6 +36,33 @@ pub struct Selection {
     pub providers: Vec<Provider>,
     pub decision: RoutingDecision,
     pub binding: Option<Binding>,
+    pub progress: Option<PoolProgress>,
+}
+
+/// Advances a round-robin pool only after an upstream provider failure.
+#[derive(Clone)]
+pub struct PoolProgress {
+    state: Arc<Mutex<PoolScheduler>>,
+    key: String,
+    order: Arc<Vec<String>>,
+}
+
+impl PoolProgress {
+    pub fn retryable_failure(&self, provider: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.turns.get(&self.key).map(String::as_str) != Some(provider) {
+            return;
+        }
+        let Some(index) = self.order.iter().position(|id| id == provider) else {
+            return;
+        };
+        if !self.order.is_empty() {
+            state.turns.insert(
+                self.key.clone(),
+                self.order[(index + 1) % self.order.len()].clone(),
+            );
+        }
+    }
 }
 
 struct Entry {
@@ -49,7 +76,7 @@ struct Entry {
 
 #[derive(Default)]
 pub struct PoolScheduler {
-    turns: HashMap<String, usize>,
+    turns: HashMap<String, String>,
     bindings: HashMap<String, Entry>,
     epoch: u64,
 }
@@ -149,11 +176,19 @@ impl PoolScheduler {
             if scheduler.turns.len() >= 4096 && !scheduler.turns.contains_key(&pool_key) {
                 scheduler.turns.clear();
             }
-            let turn = scheduler.turns.entry(pool_key).or_default();
-            let start = *turn % ready.len();
-            *turn = turn.wrapping_add(1);
+            let current = scheduler.turns.get(&pool_key).cloned();
+            let start = current
+                .as_ref()
+                .and_then(|id| ready.iter().position(|provider| &provider.id == id))
+                .unwrap_or(0);
             ready.rotate_left(start);
+            // A circuit-open account is already unavailable due to a recorded failure.
+            // Pin to the first eligible account so its next failure can advance the pool.
+            scheduler
+                .turns
+                .insert(pool_key.clone(), ready[0].id.clone());
         }
+        let round_robin_order: Vec<_> = ready.iter().map(|provider| provider.id.clone()).collect();
         let mut affinity = if policy.session_affinity {
             "no_stable_session"
         } else {
@@ -220,6 +255,12 @@ impl PoolScheduler {
                 }
             }
         }
+        let progress =
+            (policy.strategy == Strategy::RoundRobin && !ready.is_empty()).then(|| PoolProgress {
+                state: state.clone(),
+                key: pool_key,
+                order: Arc::new(round_robin_order),
+            });
         Selection {
             decision: RoutingDecision {
                 schema_version: 1,
@@ -237,6 +278,7 @@ impl PoolScheduler {
             },
             providers: ready,
             binding,
+            progress,
         }
     }
 }
@@ -274,13 +316,21 @@ mod tests {
     fn round_robin_priority_and_missing_session_have_distinct_behavior() {
         let state = Arc::new(Mutex::new(PoolScheduler::default()));
         let mut policy = RoutingPolicy::default();
-        for expected in ["a", "b", "a"] {
-            assert_eq!(
-                choose(&state, &policy, "codex", "group/m", "v1", None, providers()).providers[0]
-                    .id,
-                expected
-            );
-        }
+        let first = choose(&state, &policy, "codex", "group/m", "v1", None, providers());
+        let second = choose(&state, &policy, "codex", "group/m", "v1", None, providers());
+        assert_eq!(first.providers[0].id, "a");
+        assert_eq!(second.providers[0].id, "a");
+        let first_progress = first.progress.unwrap();
+        first_progress.clone().retryable_failure("a");
+        // Another in-flight request that also failed A cannot skip B.
+        second.progress.unwrap().retryable_failure("a");
+        let after_failure = choose(&state, &policy, "codex", "group/m", "v1", None, providers());
+        assert_eq!(after_failure.providers[0].id, "b");
+        after_failure.progress.unwrap().retryable_failure("b");
+        assert_eq!(
+            choose(&state, &policy, "codex", "group/m", "v1", None, providers()).providers[0].id,
+            "a"
+        );
         policy.strategy = Strategy::Priority;
         policy.priority = vec!["b".into()];
         policy.session_affinity = true;
@@ -393,6 +443,57 @@ mod tests {
         );
     }
     #[test]
+    fn affinity_retries_follow_session_order_without_skipping_round_robin_head() {
+        let state = Arc::new(Mutex::new(PoolScheduler::default()));
+        let policy = RoutingPolicy {
+            session_affinity: true,
+            ..Default::default()
+        };
+        let initial = choose(
+            &state,
+            &policy,
+            "codex",
+            "group/m",
+            "v1",
+            Some("session"),
+            providers(),
+        );
+        initial.binding.unwrap().result(Some("b"));
+
+        let bound = choose(
+            &state,
+            &policy,
+            "codex",
+            "group/m",
+            "v1",
+            Some("session"),
+            providers(),
+        );
+        assert_eq!(
+            bound
+                .providers
+                .iter()
+                .map(|provider| provider.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "a"]
+        );
+        let progress = bound.progress.unwrap();
+        progress.retryable_failure("b");
+        assert_eq!(
+            choose(&state, &policy, "codex", "group/m", "v1", None, providers()).providers[0].id,
+            "a"
+        );
+
+        // If the remaining round-robin head also fails, advance to the next
+        // account so a later request does not retry the failed head first.
+        progress.retryable_failure("a");
+        assert_eq!(
+            choose(&state, &policy, "codex", "group/m", "v1", None, providers()).providers[0].id,
+            "b"
+        );
+    }
+
+    #[test]
     fn failed_and_expired_bindings_do_not_pin_the_next_request() {
         let state = Arc::new(Mutex::new(PoolScheduler::default()));
         let policy = RoutingPolicy {
@@ -418,7 +519,7 @@ mod tests {
             Some("private-session"),
             providers(),
         );
-        assert_eq!(next.providers[0].id, "b");
+        assert_eq!(next.providers[0].id, "a");
         assert_eq!(next.decision.affinity, "invalidated");
         assert!(!serde_json::to_string(&next.decision)
             .unwrap()

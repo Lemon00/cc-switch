@@ -829,8 +829,7 @@ pub(super) fn infer_install_source(path: &Path) -> &'static str {
         "mise"
     } else if s.contains("/.bun/") {
         "bun"
-    // pnpm 全局包目录: macOS 一般 `~/.local/share/pnpm`(已 normalize 到 `/pnpm/`)
-    // 与 Windows `%LOCALAPPDATA%\pnpm` / `%PNPM_HOME%` 都命中 `/pnpm/`。
+    // pnpm 全局包目录与 Windows `%LOCALAPPDATA%\pnpm` / `%PNPM_HOME%` 都命中 `/pnpm/`。
     } else if s.contains("/pnpm/") {
         "pnpm"
     } else if s.contains("/scoop/") {
@@ -846,9 +845,6 @@ pub(super) fn infer_install_source(path: &Path) -> &'static str {
 }
 
 /// 安装来源：Homebrew 看 canonicalize 真身，node 管理器仍看 launcher。
-///
-/// Intel Cask 入口是 `/usr/local/bin/codex`，不含 `/homebrew/` / `/caskroom/`，
-/// 真身才在 `/usr/local/Caskroom/...`。只看 launcher 会把徽章标成 `system`。
 /// nvm/volta/fnm 的分类在 shim 路径上，必须继续用未解析的入口。
 pub(super) fn infer_install_source_for_install(launcher: &Path, real: &Path) -> &'static str {
     let real_s = real

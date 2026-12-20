@@ -57,7 +57,7 @@ function setModel(model: Record<string, unknown>) {
   mocks.providers = {
     provider: {
       name: "Provider",
-      settingsConfig: { npm: "test-sdk", models: { model } },
+      settingsConfig: { package: "test-sdk", models: { model } },
     },
   };
 }
@@ -212,11 +212,12 @@ describe.each([false, true])("OMO form variants (slim=%s)", (isSlim) => {
         />
       );
     }
-    const { rerender } = render(
+    const { rerender, container } = render(
       <QueryClientProvider client={client}>
         <Form />
       </QueryClientProvider>,
     );
+    expect(container.querySelector("button button")).toBeNull();
     const trigger = await screen.findByTitle("(Default)");
     fireEvent.keyDown(trigger, { key: "Enter" });
     expect(

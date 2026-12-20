@@ -1,67 +1,50 @@
 use super::*;
 
 /// 本机工具的版本（只探测本地，不联网）。
-fn probe_local_version(
-    tool: &str,
-    wsl_distro: Option<&str>,
-    wsl_shell: Option<&str>,
-    wsl_shell_flag: Option<&str>,
-) -> ShellProbe {
-    if let Some(distro) = wsl_distro {
-        try_get_version_wsl(tool, distro, wsl_shell, wsl_shell_flag)
-    } else {
-        #[cfg(target_os = "windows")]
-        {
-            // Probe the PATH-default entry (what `tool` resolves to in a
-            // terminal) first, and only fall back to the directory scan when it
-            // is genuinely absent (NotFound). Two goals:
-            // 1. Keep the displayed "current version" aligned with the version
-            //    the user actually runs — a stale shim in a hardcoded fallback
-            //    dir (e.g. an old `%APPDATA%\npm`) must not override a newer
-            //    PATH install (#4701: "updated but still shows the old version").
-            // 2. Mirror the non-Windows structure (`try_get_version` →
-            //    `scan_cli_version`).
-            // `probe_path_default_version` executes only the real executable
-            //    resolved by `where` (App Execution Aliases filtered out), so
-            //    it never `cmd /C tool` into a protocol handler.
-            match probe_path_default_version(tool) {
-                ShellProbe::NotFound(_) => scan_cli_version(tool),
-                found => found,
-            }
+fn probe_local_version(tool: &str) -> ShellProbe {
+    #[cfg(target_os = "windows")]
+    {
+        // Probe the PATH-default entry (what `tool` resolves to in a
+        // terminal) first, and only fall back to the directory scan when it
+        // is genuinely absent (NotFound). Two goals:
+        // 1. Keep the displayed "current version" aligned with the version
+        //    the user actually runs — a stale shim in a hardcoded fallback
+        //    dir (e.g. an old `%APPDATA%\npm`) must not override a newer
+        //    PATH install (#4701: "updated but still shows the old version").
+        // 2. Mirror the non-Windows structure (`try_get_version` →
+        //    `scan_cli_version`).
+        // `probe_path_default_version` executes only the real executable
+        //    resolved by `where` (App Execution Aliases filtered out), so
+        //    it never `cmd /C tool` into a protocol handler.
+        match probe_path_default_version(tool) {
+            ShellProbe::NotFound(_) => scan_cli_version(tool),
+            found => found,
         }
+    }
 
-        #[cfg(not(target_os = "windows"))]
-        {
-            // PATH 第一个命令优先；只有它确实没装(NotFound)才去常见目录兜底扫描。
-            match try_get_version(tool) {
-                ShellProbe::NotFound(_) => scan_cli_version(tool),
-                found => found,
-            }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // PATH 第一个命令优先；只有它确实没装(NotFound)才去常见目录兜底扫描。
+        match try_get_version(tool) {
+            ShellProbe::NotFound(_) => scan_cli_version(tool),
+            found => found,
         }
     }
 }
 
 /// 本机实际安装的工具版本（和「关于」页探测的是同一个）；拿不到为 `None`。
 pub(crate) fn local_tool_version(tool: &str) -> Option<String> {
-    let (_, wsl_distro) = tool_env_type_and_wsl_distro(tool);
-    match probe_local_version(tool, wsl_distro.as_deref(), None, None) {
+    match probe_local_version(tool) {
         ShellProbe::Found(version) => Some(version),
         _ => None,
     }
 }
 
-pub(super) async fn get_single_tool_version_impl(
-    tool: &str,
-    wsl_shell: Option<&str>,
-    wsl_shell_flag: Option<&str>,
-) -> ToolVersion {
+pub(super) async fn get_single_tool_version_impl(tool: &str) -> ToolVersion {
     debug_assert!(
         VALID_TOOLS.contains(&tool),
         "unexpected tool name in get_single_tool_version_impl: {tool}"
     );
-
-    // 判断该工具的运行环境 & WSL distro（如有）
-    let (env_type, wsl_distro) = tool_env_type_and_wsl_distro(tool);
 
     // 使用全局 HTTP 客户端（已包含代理配置）
     let client = crate::proxy::http_client::get();
@@ -69,18 +52,10 @@ pub(super) async fn get_single_tool_version_impl(
     // 1. 获取本地版本
     // Shell startup and --version are blocking, even when the enclosing IPC is async.
     let probe_tool = tool.to_string();
-    let probe_distro = wsl_distro.clone();
-    let probe_shell = wsl_shell.map(str::to_string);
-    let probe_flag = wsl_shell_flag.map(str::to_string);
     let (probe, update_channel) = tokio::task::spawn_blocking(move || {
-        let probe = probe_local_version(
-            &probe_tool,
-            probe_distro.as_deref(),
-            probe_shell.as_deref(),
-            probe_flag.as_deref(),
-        );
+        let probe = probe_local_version(&probe_tool);
         let channel = (probe_tool == "claude")
-            .then(|| claude_effective_update_channel(probe_distro.is_some()))
+            .then(claude_effective_update_channel)
             .flatten();
         (probe, channel)
     })
@@ -95,7 +70,6 @@ pub(super) async fn get_single_tool_version_impl(
         ShellProbe::Found(v) => (Some(v), None, false),
         ShellProbe::FoundButFailed(e) => (None, Some(e), true),
         // 纯粹没装不带 error：版本列已显示「未安装」，再显示一行英文原因是重复的。
-        // WSL 的 shell 参数非法、执行失败等其它原因仍照常上报。
         ShellProbe::NotFound(e) if e.ends_with(NOT_INSTALLED) => (None, None, false),
         ShellProbe::NotFound(e) => (None, Some(e), false),
     };
@@ -135,9 +109,8 @@ pub(super) async fn get_single_tool_version_impl(
         version: local_version,
         latest_version,
         error: local_error,
+        env_type: native_tool_environment(),
         installed_but_broken,
-        env_type,
-        wsl_distro,
         update_blocked_by_node,
     }
 }
@@ -383,9 +356,9 @@ mod metadata_tests {
 /// Antigravity CLI 的 installer 和自升级共用的发布清单：`manifests/<平台>.json` 的 `version`。
 async fn fetch_agy_latest_version(client: &reqwest::Client) -> Option<String> {
     let os = match std::env::consts::OS {
-        "macos" => "darwin",
         "linux" => "linux",
         "windows" => "windows",
+        "macos" => "darwin",
         _ => return None,
     };
     let arch = match std::env::consts::ARCH {
@@ -414,15 +387,14 @@ pub(super) static VERSION_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\d+\.\d+\.\d+(-[\w.]+)?(\+[\w.-]+)?").expect("Invalid version regex")
 });
 
-/// WSL 版本探测载荷先打印的哨兵。用户 shell 的启动文件（Ubuntu 的 update-motd、
-/// `/etc/bash.bashrc` 的 sudo 提示、nvm 的 `Using Node vX.Y.Z` 等）输出都在它前面，
+/// 版本探测载荷先打印的哨兵。用户 shell 的启动文件输出都在它前面，
 /// 解析时只看它之后的内容（#7347）。
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(windows, allow(dead_code))]
 const VERSION_PROBE_SENTINEL: &str = "__CCSWITCH_VERSION__";
 
 /// 版本探测交给用户 shell 执行的命令：先打哨兵，再跑 `--version`。
 /// 不含单引号，可以直接嵌进外层 `'...'`。
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(windows, allow(dead_code))]
 pub(super) fn version_probe_payload(tool: &str) -> String {
     format!("echo {VERSION_PROBE_SENTINEL}; {tool} --version")
 }
@@ -432,22 +404,12 @@ pub(super) fn version_probe_payload(tool: &str) -> String {
 /// 取最后一次：兜底链 `-lic || -lc || -c` 失败重试时会多次打印哨兵。
 /// 按子串而非整行查找：OSC 序列可能没有换行、直接粘在哨兵前面。
 /// 找不到哨兵（shell 在执行载荷之前就失败）时原样返回，保持原有行为。
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(windows, allow(dead_code))]
 pub(super) fn after_version_sentinel(output: &str) -> &str {
     match output.rfind(VERSION_PROBE_SENTINEL) {
         Some(i) => output[i + VERSION_PROBE_SENTINEL.len()..].trim(),
         None => output,
     }
-}
-
-/// 判断 shell 输出是否表示"找不到该命令"。
-/// 只认各 shell 的固定格式，避免把工具自身的 `module not found` 之类错误当成没装：
-/// bash/zsh `command not found`，dash/sh `<tool>: not found`，fish `Unknown command`。
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(super) fn is_shell_command_missing(err: &str, tool: &str) -> bool {
-    err.contains("command not found")
-        || err.contains(&format!("{tool}: not found"))
-        || err.contains("Unknown command")
 }
 
 /// 从版本输出中提取纯版本号
@@ -458,7 +420,7 @@ pub(super) fn extract_version(raw: &str) -> String {
         .unwrap_or_else(|| raw.to_string())
 }
 
-/// 工具未安装时的统一错误文案；WSL 路径会再拼上 `[WSL:{distro}] ` 前缀。
+/// 工具未安装时的统一错误文案。
 pub(super) const NOT_INSTALLED: &str = "not installed or not executable";
 
 /// 已定位到的可执行文件跑 `--version` 却什么都没输出时的诊断。文件在、拿不到版本，
@@ -477,8 +439,8 @@ pub(super) fn launch_failure_detail(tool_path: &Path, err: &std::io::Error) -> S
     format!("failed to launch {}: {err}", tool_path.display())
 }
 
-/// CLI 版本探测的三态结果，跨平台统一各 probe（`try_get_version` /
-/// `try_get_version_wsl` / `scan_cli_version`）的返回，进而在 `ToolVersion` 上给出
+/// CLI 版本探测的三态结果，统一各 probe（`try_get_version` / `scan_cli_version`）的返回，
+/// 进而在 `ToolVersion` 上给出
 /// 结构化的 `installed_but_broken` 信号——避免前端靠匹配错误文案反推语义。
 ///
 /// 关键区分"没装"与"装了但 `--version` 自身报错退出"（如工具要求更高的 Node 版本）：
@@ -552,122 +514,6 @@ fn try_get_version(tool: &str) -> ShellProbe {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn try_get_version_wsl(
-    tool: &str,
-    distro: &str,
-    force_shell: Option<&str>,
-    force_shell_flag: Option<&str>,
-) -> ShellProbe {
-    use std::process::Command;
-
-    // 防御性断言：tool 只能是预定义的值
-    debug_assert!(VALID_TOOLS.contains(&tool), "unexpected tool name: {tool}");
-
-    // 校验 distro 名称，防止命令注入
-    if !is_valid_wsl_distro_name(distro) {
-        return ShellProbe::NotFound(format!("[WSL:{distro}] invalid distro name"));
-    }
-
-    // 构建 Shell 脚本检测逻辑
-    let (shell, flag, cmd) = if let Some(shell) = force_shell {
-        // Defensive validation: never allow an arbitrary executable name here.
-        if !is_valid_shell(shell) {
-            return ShellProbe::NotFound(format!("[WSL:{distro}] invalid shell: {shell}"));
-        }
-        let shell = shell.rsplit('/').next().unwrap_or(shell);
-        let flag = if let Some(flag) = force_shell_flag {
-            if !is_valid_shell_flag(flag) {
-                return ShellProbe::NotFound(format!("[WSL:{distro}] invalid shell flag: {flag}"));
-            }
-            flag
-        } else {
-            default_flag_for_shell(shell)
-        };
-
-        (shell.to_string(), flag, version_probe_payload(tool))
-    } else {
-        if let Some(flag) = force_shell_flag {
-            if !is_valid_shell_flag(flag) {
-                return ShellProbe::NotFound(format!("[WSL:{distro}] invalid shell flag: {flag}"));
-            }
-        }
-        let cmd = wsl_auto_shell_command(&version_probe_payload(tool), force_shell_flag);
-
-        ("sh".to_string(), "-c", cmd)
-    };
-
-    let output = output_with_timeout(
-        Command::new("wsl.exe").args([
-            "-d",
-            distro,
-            "--exec",
-            "timeout",
-            "--signal=TERM",
-            "--kill-after=1s",
-            "10s",
-            &shell,
-            flag,
-            &cmd,
-        ]),
-        INSTALL_PROBE_TIMEOUT + std::time::Duration::from_secs(2),
-    );
-
-    match output {
-        Ok(out) => {
-            let stdout = decode_command_output(&out.stdout).trim().to_string();
-            let stderr = decode_command_output(&out.stderr).trim().to_string();
-            // 启动文件的输出都在哨兵之前，只看它之后（#7347）
-            let payload_out = after_version_sentinel(&stdout).to_string();
-            if out.status.success() {
-                let raw = if payload_out.is_empty() {
-                    &stderr
-                } else {
-                    &payload_out
-                };
-                if raw.is_empty() {
-                    ShellProbe::NotFound(format!("[WSL:{distro}] {NOT_INSTALLED}"))
-                } else {
-                    ShellProbe::Found(extract_version(raw))
-                }
-            } else {
-                let err = if stderr.is_empty() {
-                    payload_out
-                } else {
-                    stderr
-                };
-                // wsl.exe 透传的退出码不总可靠，故同时用 exit 127 与 shell 的"找不到命令"
-                // 文本兜底判别"没装"；其余非零退出视作"装了但 --version 报错"。
-                let not_found = err.is_empty()
-                    || out.status.code() == Some(127)
-                    || is_shell_command_missing(&err, tool);
-                if not_found {
-                    ShellProbe::NotFound(format!("[WSL:{distro}] {NOT_INSTALLED}"))
-                } else {
-                    ShellProbe::FoundButFailed(format!(
-                        "[WSL:{distro}] {}",
-                        last_lines(err.trim(), 4)
-                    ))
-                }
-            }
-        }
-        Err(e) => ShellProbe::NotFound(format!("[WSL:{distro}] exec failed: {e}")),
-    }
-}
-
-/// 非 Windows 平台的 WSL 版本检测存根
-/// 注意：此函数实际上不会被调用，因为 `wsl_distro_from_path` 在非 Windows 平台总是返回 None。
-/// 保留此函数是为了保持 API 一致性，防止未来重构时遗漏。
-#[cfg(not(target_os = "windows"))]
-fn try_get_version_wsl(
-    _tool: &str,
-    _distro: &str,
-    _force_shell: Option<&str>,
-    _force_shell_flag: Option<&str>,
-) -> ShellProbe {
-    ShellProbe::NotFound("WSL check not supported on this platform".to_string())
-}
-
 /// Claude Code 在 `settings.json` 里选的自动更新通道（`autoUpdatesChannel`）。
 fn claude_update_channel() -> Option<String> {
     let text = std::fs::read_to_string(crate::config::get_claude_settings_path()).ok()?;
@@ -679,10 +525,10 @@ fn claude_update_channel() -> Option<String> {
 }
 
 /// 升级时真正起作用的 Claude 更新通道。Homebrew 装的升级走 `brew upgrade`，不看通道，
-/// 返回 `None` 让它仍按 latest 比。WSL 里的那处不归本机 Homebrew 管，不查。
-fn claude_effective_update_channel(in_wsl: bool) -> Option<String> {
+/// 返回 `None` 让它仍按 latest 比。
+fn claude_effective_update_channel() -> Option<String> {
     let channel = claude_update_channel()?;
-    if channel == "stable" && !in_wsl && claude_is_brew_managed() {
+    if channel == "stable" && claude_is_brew_managed() {
         return None;
     }
     Some(channel)

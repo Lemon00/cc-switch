@@ -181,6 +181,12 @@ fn tui_workers_share_listener_but_keep_routes_separate_and_detach_all_on_stop() 
         )
         .unwrap();
     fixture
+        .command_for(
+            "opencode",
+            &["__tui-action", "proxy", "mode", "route", "native-test"],
+        )
+        .unwrap();
+    fixture
         .command(&["proxy", "mode", "aggregation", "alpha"])
         .unwrap();
     assert_eq!(
@@ -188,23 +194,20 @@ fn tui_workers_share_listener_but_keep_routes_separate_and_detach_all_on_stop() 
         pid
     );
     let modes = read_modes();
-    for app in ["claude", "codex", "dsh"] {
+    for app in ["claude", "codex", "dsh", "opencode"] {
         assert_eq!(modes["apps"][app]["attached"], true, "{app}: {modes}");
     }
     assert_eq!(modes["apps"]["claude"]["proxy_route"], "native-test");
     assert_eq!(modes["apps"]["codex"]["proxy_route"], "alpha");
     assert_eq!(modes["apps"]["dsh"]["proxy_route"], "native-test");
+    assert_eq!(modes["apps"]["opencode"]["proxy_route"], "native-test");
     assert_ne!(modes["apps"]["dsh"]["stack"]["enabled"], true);
-    assert!(fixture
-        .command_for("opencode", &["__tui-action", "proxy", "mode", "route"])
-        .unwrap_err()
-        .contains("不支持本地路由"));
     fixture
         .command_for("dsh", &["__tui-action", "proxy", "disable"])
         .unwrap();
     assert!(!config_dir.join("cli-proxy.pid").exists());
     let modes = read_modes();
-    for app in ["claude", "codex", "dsh"] {
+    for app in ["claude", "codex", "dsh", "opencode"] {
         assert_ne!(modes["apps"][app]["attached"], true, "{app}: {modes}");
     }
     assert_eq!(modes["apps"]["claude"]["stack"]["enabled"], true);

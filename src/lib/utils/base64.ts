@@ -49,7 +49,9 @@ export function decodeBase64Utf8(str: string): string {
       return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
     }
   } catch (e) {
-    console.error("Base64 decode error:", e, "Input:", str);
+    // Deep-link payloads can contain credentials. Keep diagnostics generic and
+    // never echo the encoded input or an exception that may embed it.
+    console.error("Base64 decode error");
     // Last resort fallback using deprecated but sometimes working method
     try {
       return decodeURIComponent(

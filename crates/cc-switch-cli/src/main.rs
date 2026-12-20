@@ -34,6 +34,7 @@ use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(any(windows, all(unix, not(target_os = "linux"))))]
 use cc_switch_core::process_output::output_with_timeout;
 use cc_switch_core::proxy::providers::codex_oauth_auth::CodexOAuthManager;
 use cc_switch_core::services::provider::reasoning::ReasoningPatch;
@@ -214,10 +215,9 @@ fn pid_alive(pid: u32) -> bool {
 /// 免得 `disable` 误杀一个无关进程。
 #[cfg(target_os = "linux")]
 fn process_identity(pid: u32) -> Option<String> {
-    let executable = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-    if executable != env::current_exe().ok()? {
-        return None;
-    }
+    let current = env::current_exe().ok()?;
+    let executable =
+        resolve_linux_proc_executable(fs::read_link(format!("/proc/{pid}/exe")).ok()?, &current)?;
     let command = fs::read_to_string(format!("/proc/{pid}/cmdline")).ok()?;
     if !command
         .split('\0')
@@ -229,6 +229,19 @@ fn process_identity(pid: u32) -> Option<String> {
     let (_, fields) = stat.rsplit_once(')')?;
     let started = fields.split_whitespace().nth(19)?;
     Some(format!("{started}|{}", executable.display()))
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_linux_proc_executable(path: PathBuf, current: &Path) -> Option<PathBuf> {
+    if path == current {
+        return Some(path);
+    }
+
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let bytes = path.as_os_str().as_bytes().strip_suffix(b" (deleted)")?;
+    let normalized = PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec()));
+    (normalized == current).then_some(normalized)
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -1214,10 +1227,14 @@ fn ensure_proxy_ready(
 ///
 /// 客户端一旦指向代理，代理就必须在跑，否则每个请求都打到没人监听的端口，所以先确保代理。
 fn ensure_client_live(state: &AppState, app: &AppType) -> Result<(), String> {
-    if !app.has_route_mode() || !cc_switch_core::mode::current::is_proxy(app) {
+    if !app.has_route_mode()
+        || !cc_switch_core::mode::current::is_proxy(app).map_err(|error| error.to_string())?
+    {
         return Ok(());
     }
-    let attached = cc_switch_core::mode::current::mode_state(app).attached;
+    let attached = cc_switch_core::mode::current::mode_state(app)
+        .map_err(|error| error.to_string())?
+        .attached;
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1667,6 +1684,58 @@ mod tests {
         child.wait().unwrap();
         fs::remove_file(path).unwrap();
         assert_eq!(result.unwrap(), child.id());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_proc_executable_matches_current_path_after_atomic_upgrade() {
+        assert_eq!(
+            resolve_linux_proc_executable(
+                PathBuf::from("/opt/cc-switch-cli (deleted)"),
+                Path::new("/opt/cc-switch-cli")
+            ),
+            Some(PathBuf::from("/opt/cc-switch-cli"))
+        );
+        assert_eq!(
+            resolve_linux_proc_executable(
+                PathBuf::from("/opt/cc-switch-cli"),
+                Path::new("/opt/cc-switch-cli")
+            ),
+            Some(PathBuf::from("/opt/cc-switch-cli"))
+        );
+        let path_with_suffix = PathBuf::from("/opt/cc-switch-cli (deleted)");
+        assert_eq!(
+            resolve_linux_proc_executable(path_with_suffix.clone(), &path_with_suffix),
+            Some(path_with_suffix)
+        );
+        assert_eq!(
+            resolve_linux_proc_executable(
+                PathBuf::from("/opt/cc-switch-cli (deleted) (deleted)"),
+                Path::new("/opt/cc-switch-cli (deleted)")
+            ),
+            Some(PathBuf::from("/opt/cc-switch-cli (deleted)"))
+        );
+        assert_eq!(
+            resolve_linux_proc_executable(
+                PathBuf::from("/opt/other-cli (deleted)"),
+                Path::new("/opt/cc-switch-cli")
+            ),
+            None
+        );
+
+        use std::os::unix::ffi::OsStringExt;
+        let current = PathBuf::from(std::ffi::OsString::from_vec(vec![
+            b'/', b'o', b'p', b't', b'/', b'c', b'l', b'i', b'-', 0xff,
+        ]));
+        let mut deleted = current.as_os_str().as_encoded_bytes().to_vec();
+        deleted.extend_from_slice(b" (deleted)");
+        assert_eq!(
+            resolve_linux_proc_executable(
+                PathBuf::from(std::ffi::OsString::from_vec(deleted)),
+                &current
+            ),
+            Some(current)
+        );
     }
 
     #[cfg(windows)]

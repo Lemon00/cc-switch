@@ -1313,15 +1313,30 @@ fn build_from_link(app: &str, api_format: Option<&str>) -> crate::provider::Prov
 #[test]
 fn test_api_format_maps_to_each_additive_apps_own_protocol_field() {
     let cases = [
-        ("opencode", "npm", "anthropic", "@ai-sdk/anthropic"),
         (
             "opencode",
-            "npm",
-            "openai_chat",
-            "@ai-sdk/openai-compatible",
+            "package",
+            "anthropic",
+            "aisdk:@ai-sdk/anthropic",
         ),
-        ("opencode", "npm", "openai_responses", "@ai-sdk/openai"),
-        ("opencode", "npm", "gemini_native", "@ai-sdk/google"),
+        (
+            "opencode",
+            "package",
+            "openai_chat",
+            "aisdk:@ai-sdk/openai-compatible",
+        ),
+        (
+            "opencode",
+            "package",
+            "openai_responses",
+            "aisdk:@ai-sdk/openai",
+        ),
+        (
+            "opencode",
+            "package",
+            "gemini_native",
+            "aisdk:@ai-sdk/google",
+        ),
     ];
     for (app, field, format, expected) in cases {
         let provider = build_from_link(app, Some(format));
@@ -1334,7 +1349,7 @@ fn test_api_format_maps_to_each_additive_apps_own_protocol_field() {
 
 #[test]
 fn test_links_without_api_format_keep_each_apps_previous_protocol() {
-    let cases = [("opencode", "npm", "@ai-sdk/openai-compatible")];
+    let cases = [("opencode", "package", "aisdk:@ai-sdk/openai-compatible")];
     for (app, field, expected) in cases {
         let provider = build_from_link(app, None);
         assert_eq!(provider.settings_config[field], expected, "{app}");

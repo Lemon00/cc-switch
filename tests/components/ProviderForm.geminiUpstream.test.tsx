@@ -93,9 +93,9 @@ describe("Gemini upstream configuration", () => {
   it("OpenCode reopens and saves the Google SDK and model options", async () => {
     const onSubmit = vi.fn();
     const settingsConfig = {
-      npm: "@ai-sdk/google",
+      package: "@opencode/ai/providers/google",
       name: "Google",
-      options: {
+      settings: {
         baseURL: "https://fixture.example/v1beta",
         apiKey: "fixture-key",
       },
@@ -103,7 +103,7 @@ describe("Gemini upstream configuration", () => {
         "gemini-flash": {
           name: "Gemini Flash",
           limit: { context: 1048576 },
-          options: { thinkingConfig: { thinkingBudget: 1024 } },
+          settings: { thinkingConfig: { thinkingBudget: 1024 } },
         },
       },
     };
