@@ -222,6 +222,35 @@ describe("UsageDashboard (smoke)", () => {
     ).not.toBeInTheDocument();
     client.clear();
   });
+  it("shows reported Codex writes in the expanded token summary", async () => {
+    usageApiMock.getUsageSummaryByApp.mockResolvedValue([
+      {
+        appType: "codex",
+        summary: {
+          ...summary,
+          totalInputTokens: 100,
+          totalCacheReadTokens: 300,
+          totalCacheCreationTokens: 600,
+          totalOutputTokens: 50,
+          realTotalTokens: 1050,
+          cacheHitRate: 0.3,
+        },
+      },
+    ]);
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <UsageDashboard initialAppType="codex" />
+      </QueryClientProvider>,
+    );
+    await userEvent.click(
+      await screen.findByRole("button", { name: "usage.metrics.more" }),
+    );
+    expect(await screen.findByText("600")).toBeVisible();
+    expect(screen.getByText("30.0%")).toBeVisible();
+  });
   it("renders metrics, trend, every tab and pricing with real children", async () => {
     const user = userEvent.setup();
     const client = new QueryClient({

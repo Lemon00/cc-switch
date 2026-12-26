@@ -454,28 +454,39 @@ export function UsageDashboard({
   });
   const isEmpty = usagePresence.isSuccess && !usagePresence.data;
   const providerOptions = useMemo(() => {
-    const counts = new Map<string, number>();
+    const counts = new Map<string, { count: number; providerId: string }>();
     for (const stat of providerOptionsData ?? []) {
-      counts.set(
-        stat.providerName,
-        (counts.get(stat.providerName) ?? 0) + stat.requestCount,
-      );
+      const prev = counts.get(stat.providerName);
+      // 同名的真实卡和会话占位项共用筛选值，合并时保留原名。
+      counts.set(stat.providerName, {
+        count: (prev?.count ?? 0) + stat.requestCount,
+        providerId:
+          prev && prev.providerId !== stat.providerId ? "" : stat.providerId,
+      });
     }
     // 数据刷新后选中项可能掉出列表（如改了时间范围）；补回去保证用户看得见、能清除
-    if (providerName && !counts.has(providerName)) counts.set(providerName, 0);
-    return Array.from(counts, ([name, count]) => ({ name, count })).sort(
+    if (providerName && !counts.has(providerName))
+      counts.set(providerName, { count: 0, providerId: "" });
+    return Array.from(counts, ([name, entry]) => ({ name, ...entry })).sort(
       (a, b) => b.count - a.count,
     );
   }, [providerOptionsData, providerName]);
   const providerTotal = providerOptions.reduce((sum, p) => sum + p.count, 0);
   // 触发器：「供应商 / 模型」，哪一级选了就换成选中的名字
-  const providerText = providerName
-    ? getUsageProviderLabel(providerName, t).label
-    : t("usage.providerFilter.label");
+  const selectedProvider = providerName
+    ? getUsageProviderLabel(
+        providerName,
+        t,
+        providerOptions.find((option) => option.name === providerName)
+          ?.providerId,
+      )
+    : null;
+  const providerText =
+    selectedProvider?.label ?? t("usage.providerFilter.label");
   const scopeLabel = `${providerText} / ${model ?? t("usage.modelFilter.label")}`;
   const scopeTitle = `${
-    providerName
-      ? usageProviderTitle(getUsageProviderLabel(providerName, t))
+    selectedProvider
+      ? usageProviderTitle(selectedProvider)
       : t("usage.providerFilter.all")
   } / ${model ?? t("usage.allModels")}`;
   // ── 页头 ─────────────────────────────────────────────────────────────
@@ -617,7 +628,7 @@ export function UsageDashboard({
               const label =
                 option.name == null
                   ? null
-                  : getUsageProviderLabel(option.name, t);
+                  : getUsageProviderLabel(option.name, t, option.providerId);
               const active = providerName === option.name;
               return (
                 <DropdownMenuSub key={option.name ?? ""}>

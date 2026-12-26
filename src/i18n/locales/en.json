@@ -1969,9 +1969,8 @@
   },
   "opencode": {
     "package": "Provider package",
-    "v2RecordRequired": "This record is not an OpenCode V2 provider. Replace it below with a package, settings and models declaration before saving.",
-    "v2Required": "Provide a valid OpenCode provider declaration. V1 configurations stay in their original format, and proxy mode requires V2.",
-    "legacyConfigHint": "This record uses OpenCode V1. The JSON editor preserves its V1 shape. Proxy and aggregation modes require V2 providers.",
+    "v2RecordRequired": "This record is not a valid native OpenCode provider. Replace it below with a package, settings and models declaration before saving.",
+    "v2Required": "Provide a valid native OpenCode provider declaration.",
     "nativeConfigHint": "Edit native OpenCode V2 configuration as JSON below. Provider and model fields are preserved when saving.",
     "selectPackage": "Select API format",
     "builtinDefaults": "Use OpenCode built-in provider defaults",
@@ -2189,7 +2188,7 @@
     "sessionProvider": {
       "short": "Session logs",
       "label": "{{app}} · Session logs",
-      "hint": "Read from the client's session logs while routing is off, so the provider can't be told apart"
+      "hint": "These session logs are grouped by app. Request details show a provider name when a single proxy record matches."
     },
     "sessionAccountProvider": {
       "short": "DeepSeek account",
@@ -2279,7 +2278,7 @@
     "input": "Input",
     "output": "Output",
     "cacheWrite": "Creation",
-    "cacheWriteNotReported": "OpenAI protocol doesn't distinguish cache creation; only cache hits are reported",
+    "cacheWriteNotReported": "No cache writes recorded. Some providers only report cache hits.",
     "cacheWritePartial": "Some protocols (e.g. OpenAI) don't report cache creation; the value may be incomplete",
     "cacheRead": "Hit",
     "baseCost": "Base",
@@ -4159,6 +4158,7 @@
     },
     "chip": {
       "invalidGateway": "Incomplete gateway",
+      "opencodeProxy": "Direct only",
       "official": "Official",
       "needsRoute": "Needs routing",
       "directWhenDirect": "Used when direct",
@@ -4172,6 +4172,7 @@
       "noRoute": "Official subscriptions don't go through routing; available again in direct mode.",
       "agyCa": "Gateways with a custom CA certificate require direct mode.",
       "invalidGateway": "Check the gateway key and protocol. OpenAI gateways also require an endpoint.",
+      "opencodeProxy": "OpenCode routing requires an OpenAI Chat-compatible package and an HTTP(S) endpoint. Check the model protocols and conflicting aliases.",
       "noStack": "Official subscriptions can't be used in Aggregation.",
       "officialStack": "Official accounts can only be the default; they can't join the aggregation.",
       "defaultWhileRouting": "While routing, the default is the provider you route to. You can pick another one when switching to Aggregation.",

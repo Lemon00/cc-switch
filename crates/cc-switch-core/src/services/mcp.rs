@@ -442,29 +442,22 @@ impl McpService {
         let _projection = MCP_PROJECTION_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let read_live: fn(&mut MultiAppConfig) -> Result<usize, AppError> = match app {
-            AppType::Claude => mcp::import_from_claude,
-            AppType::Codex => mcp::import_from_codex,
-
-            AppType::OpenCode => mcp::import_from_opencode,
-
+        let mut temp_config = MultiAppConfig::default();
+        let (count, mut skipped) = match app {
+            AppType::Claude => (mcp::import_from_claude(&mut temp_config)?, Vec::new()),
+            AppType::Codex => (mcp::import_from_codex(&mut temp_config)?, Vec::new()),
+            AppType::OpenCode => mcp::opencode::read_opencode_servers(&mut temp_config)?,
             AppType::Dsh => return mcp::dsh::import(state),
             AppType::Agy => return mcp::agy::import(state),
         };
-
-        let mut temp_config = MultiAppConfig::default();
-        if read_live(&mut temp_config)? == 0 {
-            return Ok(0);
-        }
-        let Some(servers) = &temp_config.mcp.servers else {
-            return Ok(0);
+        let Some(servers) = temp_config.mcp.servers.as_ref().filter(|_| count > 0) else {
+            return mcp::import_outcome(0, app.as_str(), skipped);
         };
         let (mut existing, unreadable) = state
             .db
             .get_mcp_server_rows()?
             .into_readable_and_unreadable_ids();
         let mut new_count = 0;
-        let mut skipped = Vec::new();
         for server in servers.values() {
             if unreadable.contains(&server.id) {
                 skipped.push(format!(

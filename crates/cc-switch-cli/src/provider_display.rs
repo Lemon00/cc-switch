@@ -37,24 +37,31 @@ pub(crate) struct Summary {
     pub model: String,
 }
 
+pub(crate) fn agy_model(provider: &Provider) -> String {
+    let settings = &provider.settings_config;
+    if cc_switch_core::services::provider::agy_direct::is_official(provider) {
+        ["/config/model/name", "/env/GEMINI_MODEL"]
+            .into_iter()
+            .filter_map(|path| settings.pointer(path)?.as_str())
+            .find(|value| !value.trim().is_empty())
+            .unwrap_or_default()
+            .to_owned()
+    } else {
+        cc_switch_core::live::project::agy::gateway_default_model(settings).unwrap_or_default()
+    }
+}
+
 impl Summary {
     pub fn new(provider: &Provider, app: &AppType) -> Self {
-        let (settings, opencode_format) = if *app == AppType::OpenCode {
+        let settings = if *app == AppType::OpenCode {
             cc_switch_core::opencode_config::provider_fragment(
                 &provider.id,
                 &provider.settings_config,
-                provider.opencode_config_format(),
             )
             .ok()
-            .unwrap_or((
-                &provider.settings_config,
-                cc_switch_core::provider::OpenCodeConfigFormat::V2,
-            ))
+            .unwrap_or(&provider.settings_config)
         } else {
-            (
-                &provider.settings_config,
-                cc_switch_core::provider::OpenCodeConfigFormat::V2,
-            )
+            &provider.settings_config
         };
         let (endpoint, model) = if *app == AppType::Codex {
             let config = settings
@@ -101,17 +108,11 @@ impl Summary {
         } else if app.is_additive_mode() {
             (
                 settings
-                    .pointer(
-                        if *app == AppType::OpenCode
-                            && opencode_format == cc_switch_core::provider::OpenCodeConfigFormat::V1
-                        {
-                            "/options/baseURL"
-                        } else if *app == AppType::OpenCode {
-                            "/settings/baseURL"
-                        } else {
-                            "/options/baseURL"
-                        },
-                    )
+                    .pointer(if *app == AppType::OpenCode {
+                        "/settings/baseURL"
+                    } else {
+                        "/options/baseURL"
+                    })
                     .and_then(|value| value.as_str())
                     .unwrap_or_default()
                     .to_owned(),
@@ -128,17 +129,7 @@ impl Summary {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_owned(),
-                [
-                    "/gateway/defaultModel",
-                    "/gateway/models/0",
-                    "/config/model/name",
-                    "/env/GEMINI_MODEL",
-                ]
-                .into_iter()
-                .filter_map(|path| settings.pointer(path)?.as_str())
-                .find(|value| !value.trim().is_empty())
-                .unwrap_or("")
-                .to_owned(),
+                agy_model(provider),
             )
         };
         let endpoint = if endpoint.trim().is_empty() {
@@ -334,6 +325,7 @@ mod tests {
         }
         provider.settings_config =
             json!({"config":{"model":{"name":""}},"env":{"GEMINI_MODEL":"legacy"}});
+        provider.category = Some("official".into());
         assert_eq!(Summary::new(&provider, &AppType::Agy).model, "legacy");
     }
 

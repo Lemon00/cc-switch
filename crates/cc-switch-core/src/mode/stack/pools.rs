@@ -65,40 +65,22 @@ pub fn model_pools(app: &AppType, members: &[Member]) -> Vec<ModelPool> {
                 .map(|id| (id.clone(), false, 0, None))
                 .collect(),
             AppType::OpenCode => {
-                let settings = crate::opencode_config::provider_fragment(
-                    &member.provider.id,
-                    &member.provider.settings_config,
-                    member.provider.opencode_config_format(),
-                )
-                .ok()
-                .filter(|(_, format)| *format == crate::provider::OpenCodeConfigFormat::V2)
-                .map(|(settings, _)| settings);
-                let Some(settings) = settings else {
+                // Stored members can have been edited or imported after admission.
+                if member.provider.has_official_category() {
+                    continue;
+                }
+                let Ok(mut fingerprints) =
+                    crate::mode::opencode::model_fingerprints(&member.provider)
+                else {
                     continue;
                 };
-                let declarations = crate::opencode_config::published_model_declarations(settings);
-                let package = settings.get("package").cloned().unwrap_or(Value::Null);
                 member
                     .model_ids
                     .iter()
                     .filter_map(|id| {
-                        let model = declarations
-                            .iter()
-                            .find(|(model_id, _)| model_id == id)?
-                            .1
-                            .clone();
-                        let model_package = model
-                            .get("package")
-                            .cloned()
-                            .unwrap_or_else(|| package.clone());
-                        let mut comparable = model.as_object()?.clone();
-                        comparable.remove("disabled");
-                        comparable.remove("modelID");
-                        comparable.remove("package");
-                        let fingerprint =
-                            serde_json::to_string(&(model_package, Value::Object(comparable)))
-                                .ok()?;
-                        Some((id.clone(), false, 0, Some(fingerprint)))
+                        fingerprints
+                            .remove(id)
+                            .map(|fingerprint| (id.clone(), false, 0, Some(fingerprint)))
                     })
                     .collect()
             }
@@ -476,5 +458,26 @@ mod tests {
         assert!(model.get("cc_switch_tool_mode").is_none());
         assert_eq!(model["shell_type"], "shell_command");
         assert_eq!(model["comp_hash"], "cc-switch");
+    }
+
+    #[test]
+    fn opencode_flat_legacy_v1_rows_are_excluded_from_model_ids_and_pools() {
+        let legacy = Member {
+            key: "legacy".into(),
+            provider: Provider::with_id(
+                "legacy".into(),
+                "Legacy".into(),
+                json!({
+                    "npm": "@ai-sdk/openai-compatible",
+                    "options": {"baseURL": "https://example.com/v1"},
+                    "models": {"m": {"name": "Model"}}
+                }),
+                None,
+            ),
+            route: false,
+            model_ids: vec!["m".into()],
+        };
+        assert!(super::model_ids_of(&AppType::OpenCode, "legacy", &legacy.provider).is_empty());
+        assert!(model_pools(&AppType::OpenCode, &[legacy]).is_empty());
     }
 }

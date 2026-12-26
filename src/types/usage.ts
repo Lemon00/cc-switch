@@ -14,6 +14,8 @@ export interface RequestLog {
   requestId: string;
   providerId: string;
   providerName?: string;
+  /** 会话用量在代理请求记录中唯一归因到的供应商名，仅作展示参考；筛选仍用 `providerName` */
+  attributedProviderName?: string;
   appType: string;
   model: string;
   requestModel?: string;
@@ -21,6 +23,8 @@ export interface RequestLog {
   pricingModel?: string;
   costMultiplier: string;
   inputTokens: number;
+  /** 数据库按每条记录的输入语义归一化，旧版本 IPC 可能缺失。 */
+  freshInputTokens?: number;
   outputTokens: number;
   cacheReadTokens: number;
   cacheCreationTokens: number;
@@ -204,44 +208,33 @@ export const KNOWN_APP_TYPES: ReadonlyArray<AppType> = [
   "dsh",
   "agy",
 ];
-/**
- * App types whose proxy uses an OpenAI-style protocol. Two consequences:
- *
- * 1. `inputTokens` already includes the cached portion (must subtract
- *    `cacheReadTokens` to get fresh-input semantics — see
- *    [getFreshInputTokens]).
- * 2. The protocol does not report cache _creation_ separately, only cache
- *    _reads_. So `cacheCreationTokens` is always 0 for these app types and
- *    the UI should label it as N/A rather than 0.
- *
- * Mirror of the Rust `CACHE_INCLUSIVE_APP_TYPES` whitelist.
- */
+/** 用于兼容旧记录和提示可能未报告的缓存写入。 */
 export const CACHE_INCLUSIVE_APP_TYPES: ReadonlySet<string> = new Set([
   "codex",
 ]);
 export type CacheWriteAvailability = "ok" | "partial" | "na";
 export function getCacheWriteAvailability(
   appTypes: readonly string[],
+  cacheCreationTokens: number,
 ): CacheWriteAvailability {
   if (appTypes.length === 0) return "ok";
   const unavailable = appTypes.filter((appType) =>
     CACHE_INCLUSIVE_APP_TYPES.has(appType),
   ).length;
-  if (unavailable === appTypes.length) return "na";
+  if (unavailable === appTypes.length)
+    return cacheCreationTokens > 0 ? "ok" : "na";
   return unavailable === 0 ? "ok" : "partial";
 }
 /** Subset of request-log fields needed to derive cache-normalized input. */
 export interface CacheNormalizableLog {
   appType: string;
   inputTokens: number;
+  freshInputTokens?: number;
   cacheReadTokens: number;
 }
-/**
- * For a single request log, return the input token count with cache reads
- * removed. Anthropic-style providers already report `inputTokens` without
- * cache, so they pass through unchanged.
- */
+/** TOTAL、FRESH 和 LEGACY 的区别由后端记录，不能按应用推断。 */
 export function getFreshInputTokens(log: CacheNormalizableLog): number {
+  if (log.freshInputTokens != null) return log.freshInputTokens;
   if (
     CACHE_INCLUSIVE_APP_TYPES.has(log.appType) &&
     log.inputTokens >= log.cacheReadTokens

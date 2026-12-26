@@ -6,6 +6,11 @@ import { ProviderForm } from "@/components/providers/forms/ProviderForm";
 import { createTestQueryClient } from "../utils/testQueryClient";
 import { server } from "../msw/server";
 import { setLiveProviderIds, setSettings } from "../msw/state";
+const fetchModels = vi.hoisted(() => vi.fn().mockResolvedValue([{ id: "m" }]));
+vi.mock("@/lib/api/model-fetch", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/api/model-fetch")>()),
+  fetchModelsForConfig: fetchModels,
+}));
 const toastError = vi.hoisted(() => vi.fn());
 vi.mock("sonner", () => ({ toast: { error: toastError, success: vi.fn() } }));
 vi.mock("@/components/JsonEditor", () => ({
@@ -50,6 +55,73 @@ function renderNativeForm(
   return { ...view, client, onSubmit };
 }
 describe("native OpenCode provider form", () => {
+  it("keeps a conflicting model draft across a provider rename until corrected", async () => {
+    const { client, container, onSubmit } = renderNativeForm(
+      {
+        package: "aisdk:@ai-sdk/openai-compatible",
+        settings: { baseURL: "https://example.com/v1", apiKey: "test" },
+        models: { a: { name: "Alpha" }, b: { name: "Beta" } },
+      },
+      false,
+      "demo",
+      [],
+    );
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    const input = screen.getByDisplayValue("a");
+    fireEvent.change(input, { target: { value: "b" } });
+    fireEvent.blur(input);
+    const key = container.querySelector("#opencode-key")!;
+    fireEvent.change(key, { target: { value: "renamed" } });
+    fireEvent.blur(key);
+    expect(input).toBeInTheDocument();
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    const save = screen.getByRole("button", { name: "save-provider" });
+    fireEvent.click(save);
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith("opencode.invalidModelId"),
+    );
+    expect(onSubmit).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: "c" } });
+    fireEvent.blur(input);
+    fireEvent.click(save);
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
+    expect(JSON.parse(onSubmit.mock.calls[0][0].settingsConfig).models).toEqual(
+      { c: { name: "Alpha" }, b: { name: "Beta" } },
+    );
+  });
+  it("uses edited native headers for model discovery without moving SDK options", async () => {
+    const config = {
+      package: "aisdk:@ai-sdk/openai-compatible",
+      settings: {
+        baseURL: "https://example.com/v1",
+        apiKey: "test",
+        headers: { "x-tenant": "sdk" },
+      },
+      headers: { "X-Tenant": "example" },
+      models: { m: {} },
+    };
+    const { client, onSubmit } = renderNativeForm(config, false, "demo", []);
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    fireEvent.change(screen.getByDisplayValue("example"), {
+      target: { value: "edited" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: /providerForm.fetchModels/ }),
+    );
+    await waitFor(() => expect(fetchModels).toHaveBeenCalledOnce());
+    expect(fetchModels.mock.calls[0][5].requestHeaders).toEqual({
+      "X-Tenant": "edited",
+    });
+    fireEvent.click(
+      await screen.findByRole("button", { name: "common.cancel" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "save-provider" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
+    expect(JSON.parse(onSubmit.mock.calls[0][0].settingsConfig)).toEqual({
+      ...config,
+      headers: { "X-Tenant": "edited" },
+    });
+  });
   it("commits the blocked rename when the conflicting row is removed", async () => {
     const view = renderNativeForm(
       {
@@ -218,6 +290,57 @@ describe("native OpenCode provider form", () => {
       expect(JSON.parse(submitted.settingsConfig)).toEqual(config);
     },
   );
+  it.each([false, true])(
+    "adds a model to the latest pasted declaration (full config: %s)",
+    async (full) => {
+      const { client, onSubmit } = renderNativeForm({
+        models: { a: { name: "Alpha" } },
+      });
+      const b = {
+        name: "Beta",
+        variants: [{ id: "low" }],
+        extensions: { preserve: true },
+      };
+      const pasted = {
+        package: "aisdk:@ai-sdk/openai",
+        settings: { baseURL: "https://pasted.example" },
+        models: { b },
+      };
+      const wrap = (value: unknown) =>
+        full
+          ? { providers: { anthropic: value, other: { name: "untouched" } } }
+          : value;
+      fireEvent.change(screen.getByRole("textbox", { name: "raw-config" }), {
+        target: { value: JSON.stringify(wrap(pasted)) },
+      });
+      expect(screen.queryByDisplayValue("Alpha")).toBeNull();
+      expect(screen.getByDisplayValue("Beta")).toBeVisible();
+      expect(screen.getByDisplayValue("https://pasted.example")).toBeVisible();
+      fireEvent.click(
+        screen.getByRole("button", { name: /Add manually|opencode.addModel/ }),
+      );
+      const added = screen.getByDisplayValue(/^model-[0-9]+$/);
+      fireEvent.change(added, { target: { value: "c" } });
+      fireEvent.blur(added);
+      await waitFor(() => expect(client.isFetching()).toBe(0));
+      fireEvent.click(screen.getByRole("button", { name: "save-provider" }));
+      await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
+      expect(JSON.parse(onSubmit.mock.calls[0][0].settingsConfig)).toEqual(
+        wrap({ ...pasted, models: { b, c: { name: "" } } }),
+      );
+    },
+  );
+  it("rejects a blank model ID alongside valid models on a live override", async () => {
+    const { client, onSubmit } = renderNativeForm({
+      models: { valid: {}, "  ": {} },
+    });
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    fireEvent.click(screen.getByRole("button", { name: "save-provider" }));
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith("opencode.invalidModelId"),
+    );
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
   it("edits native JSON without applying the package editor", async () => {
     const config = {
       package: "aisdk:@ai-sdk/anthropic",

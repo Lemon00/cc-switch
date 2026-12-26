@@ -79,6 +79,12 @@ pub struct RequestContext {
 }
 
 impl RequestContext {
+    /// A generated routing UUID cannot identify a native session for any app.
+    pub(super) fn usage_session_id(&self) -> Option<String> {
+        self.session_client_provided
+            .then(|| self.session_id.clone())
+    }
+
     /// 创建请求上下文
     ///
     /// # Arguments
@@ -132,6 +138,9 @@ impl RequestContext {
             state.db.clone(),
             super::response_processor::usage_logging_enabled(state),
         );
+        if session_result.client_provided {
+            trace.set_session_id(session_id.clone());
+        }
         let (provider, providers, current_provider_id, request_model) = match stack {
             Some(target) => {
                 let fallback = target.provider.clone();
@@ -317,6 +326,7 @@ impl RequestContext {
             max_retries,
         )
         .stack_request(self.is_stack)
+        .client_model(&self.request_model)
         .failover_chain(self.app_config.auto_failover_enabled)
         .route_revision(self.route_revision)
         .with_trace(self.trace.clone())
@@ -373,6 +383,15 @@ pub fn extract_gemini_model_from_path(endpoint: &str) -> Option<String> {
     (!model.is_empty()).then(|| model.replace("%40", "@"))
 }
 
+pub(super) fn is_stream_request(app: &AppType, endpoint: &str, body: &serde_json::Value) -> bool {
+    body["stream"].as_bool().unwrap_or(false)
+        || (*app == AppType::Agy
+            && endpoint
+                .split('?')
+                .next()
+                .is_some_and(|path| path.ends_with(":streamGenerateContent")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::extract_gemini_model_from_path;
@@ -385,6 +404,16 @@ mod tests {
             Some("vendor/gemini-pro@effort-high")
         );
         let mut body = serde_json::json!({});
+        assert!(super::is_stream_request(
+            &super::AppType::Agy,
+            &format!("{path}?alt=sse"),
+            &body
+        ));
+        assert!(!super::is_stream_request(
+            &super::AppType::Agy,
+            "/v1beta/models/gemini:generateContent",
+            &body
+        ));
         let (upstream, _) =
             crate::proxy::providers::agy::rewrite_effort_variant(path, &mut body).unwrap();
         assert_eq!(

@@ -233,9 +233,17 @@ pub fn remove_server_from_opencode(id: &str) -> Result<(), AppError> {
 ///
 /// Existing servers will have OpenCode app enabled without overwriting other fields.
 pub fn import_from_opencode(config: &mut MultiAppConfig) -> Result<usize, AppError> {
+    let (changed, skipped) = read_opencode_servers(config)?;
+    super::import_outcome(changed, "opencode", skipped)
+}
+
+/// Keep valid rows available for persistence while leaving startup retryable.
+pub(crate) fn read_opencode_servers(
+    config: &mut MultiAppConfig,
+) -> Result<(usize, Vec<String>), AppError> {
     let mcp_map = opencode_config::get_mcp_servers()?;
     if mcp_map.is_empty() {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
 
     // Ensure servers map exists
@@ -249,16 +257,22 @@ pub fn import_from_opencode(config: &mut MultiAppConfig) -> Result<usize, AppErr
         let unified_spec = match convert_from_opencode_format(&spec) {
             Ok(s) => s,
             Err(e) => {
-                log::warn!("Skip invalid OpenCode MCP server '{id}': {e}");
-                errors.push(format!("{id}: {e}"));
+                log::warn!(
+                    "Skip invalid OpenCode MCP server '{id}': {}",
+                    crate::error_for_log(&e.to_string())
+                );
+                errors.push(format!("'{id}': invalid native spec"));
                 continue;
             }
         };
 
         // Validate the converted spec
         if let Err(e) = validate_server_spec(&unified_spec) {
-            log::warn!("Skip invalid MCP server '{id}' after conversion: {e}");
-            errors.push(format!("{id}: {e}"));
+            log::warn!(
+                "Skip invalid MCP server '{id}' after conversion: {}",
+                crate::error_for_log(&e.to_string())
+            );
+            errors.push(format!("'{id}': invalid server spec"));
             continue;
         }
 
@@ -296,15 +310,7 @@ pub fn import_from_opencode(config: &mut MultiAppConfig) -> Result<usize, AppErr
         }
     }
 
-    if !errors.is_empty() {
-        log::warn!(
-            "Import completed with {} failures: {:?}",
-            errors.len(),
-            errors
-        );
-    }
-
-    Ok(changed)
+    Ok((changed, errors))
 }
 
 #[cfg(test)]

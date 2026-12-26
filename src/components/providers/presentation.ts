@@ -97,7 +97,8 @@ function agyCustomCa(app: AppId, provider: Provider): boolean {
 }
 export function blockedFromRouting(app: AppId, provider: Provider): boolean {
   return (
-    (app === "agy" && !supportsFailover(app, provider)) ||
+    ((app === "agy" || app === "opencode") &&
+      !supportsFailover(app, provider)) ||
     (isOfficialAccount(app, provider) &&
       !supportsOfficialProxyTakeover(app, provider))
   );
@@ -241,8 +242,17 @@ function buildSwitchSectionsByView(input: SwitchModeInput): ProviderSection[] {
     return chips;
   };
   const officialOnly = (p: Provider) => (official(p) ? [chip.official()] : []);
-  const agyBlocked = (provider: Provider): CardChip | undefined => {
-    if (app !== "agy" || official(provider)) return;
+  const blockedChip = (provider: Provider): CardChip | undefined => {
+    if (official(provider)) return;
+    if (app === "opencode") {
+      return {
+        key: "opencodeProxy",
+        label: t("providerCard.chip.opencodeProxy"),
+        tone: "outline",
+        title: t("providerCard.reason.opencodeProxy"),
+      };
+    }
+    if (app !== "agy") return;
     if (agyCustomCa(app, provider)) {
       return {
         key: "customCa",
@@ -270,7 +280,7 @@ function buildSwitchSectionsByView(input: SwitchModeInput): ProviderSection[] {
           key: "blocked",
           label,
           onClick: () => undefined,
-          disabledReason: agyBlocked(p)?.title ?? reason,
+          disabledReason: blockedChip(p)?.title ?? reason,
         },
       ],
     } satisfies CardPresentation,
@@ -482,7 +492,7 @@ function buildSwitchSectionsByView(input: SwitchModeInput): ProviderSection[] {
               provider: p,
               presentation: {
                 chips: [
-                  agyBlocked(p) ?? { ...chip.official(), title: noRoute },
+                  blockedChip(p) ?? { ...chip.official(), title: noRoute },
                 ],
                 dim: true,
                 buttons: [],

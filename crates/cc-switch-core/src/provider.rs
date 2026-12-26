@@ -131,8 +131,14 @@ impl Provider {
                 })
         };
         let settings = &self.settings_config;
+        let fragment = settings
+            .get("providers")
+            .and_then(|_| crate::opencode_config::provider_fragment(&self.id, settings).ok());
         [
+            "/env/GOOGLE_GEMINI_BASE_URL",
             "/env/ANTHROPIC_BASE_URL",
+            "/settings/baseURL",
+            "/settings/baseUrl",
             "/options/baseURL",
             "/options/baseUrl",
             "/baseURL",
@@ -141,10 +147,12 @@ impl Provider {
         ]
         .iter()
         .any(|path| {
-            settings
-                .pointer(path)
-                .and_then(Value::as_str)
-                .is_some_and(retired_endpoint)
+            std::iter::once(settings).chain(fragment).any(|source| {
+                source
+                    .pointer(path)
+                    .and_then(Value::as_str)
+                    .is_some_and(retired_endpoint)
+            })
         }) || settings
             .get("config")
             .and_then(Value::as_str)
@@ -184,12 +192,6 @@ impl Provider {
         self.meta.as_ref().and_then(|m| m.provider_type.as_deref())
     }
 
-    pub fn opencode_config_format(&self) -> Option<OpenCodeConfigFormat> {
-        self.meta
-            .as_ref()
-            .and_then(|meta| meta.opencode_config_format)
-    }
-
     fn claude_base_url_contains(&self, needle: &str) -> bool {
         self.settings_config
             .pointer("/env/ANTHROPIC_BASE_URL")
@@ -226,17 +228,13 @@ impl Provider {
     ) -> (String, String) {
         use crate::app_config::AppType;
 
-        let (settings, opencode_format) = if *app_type == AppType::OpenCode {
-            match crate::opencode_config::provider_fragment(
-                &self.id,
-                &self.settings_config,
-                self.opencode_config_format(),
-            ) {
-                Ok((settings, format)) => (settings, Some(format)),
+        let settings = if *app_type == AppType::OpenCode {
+            match crate::opencode_config::provider_fragment(&self.id, &self.settings_config) {
+                Ok(settings) => settings,
                 Err(_) => return (String::new(), String::new()),
             }
         } else {
-            (&self.settings_config, None)
+            &self.settings_config
         };
         let str_at =
             |value: Option<&Value>| value.and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -287,10 +285,7 @@ impl Provider {
 
             // Native OpenCode providers keep credentials in package settings.
             AppType::OpenCode => {
-                let options = match opencode_format {
-                    Some(OpenCodeConfigFormat::V1) => settings.get("options"),
-                    _ => settings.get("settings"),
-                };
+                let options = settings.get("settings");
                 (
                     str_at(options.and_then(|o| o.get("baseURL"))),
                     str_at(options.and_then(|o| o.get("apiKey"))),
@@ -594,12 +589,6 @@ pub struct ProviderMeta {
     /// `None` 表示旧数据/未知状态，`Some(false)` 表示明确仅存在于数据库中。
     #[serde(rename = "liveConfigManaged", skip_serializing_if = "Option::is_none")]
     pub live_config_managed: Option<bool>,
-    /// Preserve whether an OpenCode row originated from the legacy V1 provider map.
-    #[serde(
-        rename = "opencodeConfigFormat",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub opencode_config_format: Option<OpenCodeConfigFormat>,
     #[serde(rename = "providerType", skip_serializing_if = "Option::is_none")]
     pub provider_type: Option<String>,
 
@@ -930,13 +919,6 @@ impl UniversalProvider {
 // ============================================================================
 // OpenCode 供应商配置结构
 // ============================================================================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum OpenCodeConfigFormat {
-    V1,
-    V2,
-}
 
 /// OpenCode 供应商选项
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1484,6 +1466,14 @@ mod retired_service_tests {
                 None,
             );
             assert!(card.is_retired_service());
+            let mut native = card;
+            native.settings_config = serde_json::json!({"settings":{"baseURL":url}});
+            assert!(native.is_retired_service());
+            native.settings_config =
+                serde_json::json!({"providers":{"old":{"settings":{"baseURL":url}}}});
+            assert!(native.is_retired_service());
+            native.settings_config = serde_json::json!({"env":{"GOOGLE_GEMINI_BASE_URL":url}});
+            assert!(native.is_retired_service());
         }
         let card = Provider::with_id(
             "supported".into(),

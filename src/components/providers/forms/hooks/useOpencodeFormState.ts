@@ -1,4 +1,5 @@
 import { getOpencodeProviderDeclaration } from "@/lib/providerConfig";
+import { isPlainObject } from "@/lib/requestOverrides";
 import type { OpenCodeModel, OpenCodeProviderConfig } from "@/types";
 import { useCallback, useState } from "react";
 import {
@@ -9,6 +10,11 @@ import {
   parseOpencodeConfig,
   toOpencodeExtraOptions,
 } from "../helpers/opencodeFormUtils";
+// V2 声明和 SDK 选项各自保留原来的位置。两者并存时编辑原生请求头。
+function providerHeaders(config?: OpenCodeProviderConfig | null) {
+  const headers = config?.headers ?? config?.settings?.headers;
+  return isPlainObject(headers) ? headers : {};
+}
 interface UseOpencodeFormStateParams {
   initialData?: {
     settingsConfig?: Record<string, unknown>;
@@ -21,6 +27,8 @@ interface UseOpencodeFormStateParams {
 export interface OpencodeFormState {
   opencodeProviderKey: string;
   setOpencodeProviderKey: (key: string) => void;
+  handleOpencodeJsonChange: (text: string) => void;
+  rawRevision: number;
   opencodePackage: string;
   opencodeApiKey: string;
   opencodeBaseUrl: string;
@@ -47,7 +55,7 @@ export function useOpencodeFormState({
       ? parseOpencodeConfig(initialData?.settingsConfig, providerId)
       : null;
   const initialOpencodeOptions = initialOpencodeConfig?.settings || {};
-  const [opencodeProviderKey, setOpencodeProviderKey] = useState<string>(() => {
+  const [opencodeProviderKey, setProviderKey] = useState<string>(() => {
     if (appId !== "opencode") return "";
     return providerId || "";
   });
@@ -67,13 +75,7 @@ export function useOpencodeFormState({
   });
   const [opencodeHeaders, setOpencodeHeaders] = useState<
     Record<string, string>
-  >(() => {
-    if (appId !== "opencode") return {};
-    const headers = initialOpencodeOptions.headers;
-    return headers && typeof headers === "object"
-      ? (headers as Record<string, string>)
-      : {};
-  });
+  >(() => providerHeaders(initialOpencodeConfig));
   const [opencodeModels, setOpencodeModels] = useState<
     Record<string, OpenCodeModel>
   >(() => {
@@ -136,7 +138,8 @@ export function useOpencodeFormState({
     (headers: Record<string, string>) => {
       setOpencodeHeaders(headers);
       updateOpencodeSettings((config) => {
-        if (!config.settings) config.settings = {};
+        const native = isPlainObject(config.headers);
+        const owner = native ? config : (config.settings ??= {});
         const nextHeaders: Record<string, string> = {};
         for (const [key, value] of Object.entries(headers)) {
           const trimmedKey = key.trim();
@@ -144,10 +147,10 @@ export function useOpencodeFormState({
             nextHeaders[trimmedKey] = value;
           }
         }
-        if (Object.keys(nextHeaders).length > 0) {
-          config.settings.headers = nextHeaders;
+        if (native || Object.keys(nextHeaders).length > 0) {
+          owner.headers = nextHeaders;
         } else {
-          delete config.settings.headers;
+          delete owner.headers;
         }
       });
     },
@@ -172,18 +175,53 @@ export function useOpencodeFormState({
     },
     [updateOpencodeSettings],
   );
-  const resetOpencodeState = useCallback((config?: OpenCodeProviderConfig) => {
-    setOpencodeProviderKey("");
+  const [rawRevision, setRawRevision] = useState(0);
+  const loadFields = useCallback((config?: OpenCodeProviderConfig) => {
     setOpencodePackage(config?.package ?? OPENCODE_DEFAULT_PACKAGE);
-    setOpencodeBaseUrl(config?.settings?.baseURL || "");
-    setOpencodeApiKey(config?.settings?.apiKey || "");
-    setOpencodeHeaders(config?.settings?.headers || {});
-    setOpencodeModels(config?.models || {});
+    const { baseURL, apiKey } = config?.settings ?? {};
+    setOpencodeBaseUrl(typeof baseURL === "string" ? baseURL : "");
+    setOpencodeApiKey(typeof apiKey === "string" ? apiKey : "");
+    setOpencodeHeaders(providerHeaders(config));
+    setOpencodeModels(isPlainObject(config?.models) ? config.models : {});
     setOpencodeExtraOptions(toOpencodeExtraOptions(config?.settings || {}));
+    setRawRevision((revision) => revision + 1);
   }, []);
+  const resetOpencodeState = (config?: OpenCodeProviderConfig) => {
+    setProviderKey("");
+    loadFields(config);
+  };
+  const loadDeclaration = (text: string, key: string, previousKey?: string) => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return;
+    }
+    const declaration = getOpencodeProviderDeclaration(parsed, key);
+    if (!declaration) return;
+    // 同一个片段改名时保留尚未写入 JSON 的模型草稿。
+    if (
+      previousKey !== undefined &&
+      declaration === getOpencodeProviderDeclaration(parsed, previousKey)
+    )
+      return;
+    loadFields(parseOpencodeConfig(declaration));
+  };
+  const handleOpencodeJsonChange = (text: string) => {
+    if (text === getSettingsConfig()) return;
+    onSettingsConfigChange(text);
+    loadDeclaration(text, opencodeProviderKey);
+  };
+  const setOpencodeProviderKey = (key: string) => {
+    setProviderKey(key);
+    // 整份配置可以先粘贴再填写供应商标识。
+    loadDeclaration(getSettingsConfig(), key, opencodeProviderKey);
+  };
   return {
     opencodeProviderKey,
     setOpencodeProviderKey,
+    handleOpencodeJsonChange,
+    rawRevision,
     opencodePackage,
     opencodeApiKey,
     opencodeBaseUrl,

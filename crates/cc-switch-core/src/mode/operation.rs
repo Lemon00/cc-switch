@@ -126,9 +126,24 @@ pub fn run(
         let mut replans = 0;
         loop {
             failpoint::before_publish(index, &current_planned.file.path);
-            let current = read_current(&current_planned.file.path)?;
+            let current = match read_current(&current_planned.file.path) {
+                Ok(current) => current,
+                Err(err) => {
+                    if !published_any {
+                        drop_unpublished(store, guard, &pending);
+                    }
+                    return Err(err.into());
+                }
+            };
             if digest(current.as_deref()) == current_planned.pre {
-                ensure_first_write_backup(store, &current_planned.file.path, current.as_deref())?;
+                if let Err(err) =
+                    ensure_first_write_backup(store, &current_planned.file.path, current.as_deref())
+                {
+                    if !published_any {
+                        drop_unpublished(store, guard, &pending);
+                    }
+                    return Err(err);
+                }
                 // 换进第一个文件之前先记下「已开始发布」，记不下来就不发布：换进去之后才记的
                 // 话，中间崩溃、这个文件又被客户端改掉（Codex 刷新登录），恢复时就分不出发布
                 // 开始过没有，还没发布的登录暂存会被当成没用的丢掉。
@@ -179,23 +194,41 @@ pub fn run(
             };
             if replanned.is_noop() {
                 // 外部写入的结果恰好就是目标内容。
-                replace_pending_file(
+                if let Err(err) = replace_pending_file(
                     store,
                     guard,
                     &mut pending,
                     index,
                     pending_file(&replanned, None),
-                )?;
+                ) {
+                    if !published_any {
+                        drop_unpublished(store, guard, &pending);
+                    }
+                    return Err(err);
+                }
                 break;
             }
-            let new_staged = stage(&replanned)?.map(|write| write.tmp_path().to_path_buf());
-            replace_pending_file(
+            let new_staged = match stage(&replanned) {
+                Ok(staged) => staged.map(|write| write.tmp_path().to_path_buf()),
+                Err(err) => {
+                    if !published_any {
+                        drop_unpublished(store, guard, &pending);
+                    }
+                    return Err(err);
+                }
+            };
+            if let Err(err) = replace_pending_file(
                 store,
                 guard,
                 &mut pending,
                 index,
                 pending_file(&replanned, new_staged),
-            )?;
+            ) {
+                if !published_any {
+                    drop_unpublished(store, guard, &pending);
+                }
+                return Err(err);
+            }
             current_planned = replanned;
         }
         failpoint::hit(&format!("published:{index}"))?;

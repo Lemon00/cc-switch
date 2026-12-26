@@ -35,6 +35,7 @@ pub fn provider_supports_failover(app_type: &AppType, provider: &Provider) -> bo
     match app_type {
         AppType::Codex => !crate::proxy::providers::is_codex_official_provider(provider),
         AppType::Agy => crate::services::provider::agy_direct::can_route(provider),
+        AppType::OpenCode => crate::mode::opencode::validate_provider(provider).is_ok(),
         _ => true,
     }
 }
@@ -188,6 +189,13 @@ impl ProviderRouter {
             None
         };
 
+        if *app_type == AppType::OpenCode
+            && current_provider
+                .as_ref()
+                .is_some_and(|p| !provider_supports_failover(app_type, p))
+        {
+            return Err(AppError::NoProvidersConfigured);
+        }
         if auto_failover_enabled
             && current_provider
                 .as_ref()

@@ -223,7 +223,13 @@ export function useProviderActions(
           },
         };
         {
-          const updated = await providersApi.update(updatedProvider, activeApp);
+          const updated = await providersApi.update(
+            updatedProvider,
+            activeApp,
+            undefined,
+            undefined,
+            provider,
+          );
           if (!updated) {
             throw new Error(
               t("provider.usageSaveFailed", {
@@ -248,6 +254,7 @@ export function useProviderActions(
           }),
           { closeButton: true },
         );
+        return true;
       } catch (error) {
         const detail =
           extractErrorMessage(error) ||
@@ -255,6 +262,7 @@ export function useProviderActions(
             defaultValue: "用量查询配置保存失败",
           });
         toast.error(detail);
+        return false;
       }
     },
     [activeApp, queryClient, t],

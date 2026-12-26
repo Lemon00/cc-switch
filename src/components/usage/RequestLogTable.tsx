@@ -5,7 +5,7 @@ import type { AppId } from "@/lib/api";
 import { useRequestLogs } from "@/lib/query/usage";
 import { cn } from "@/lib/utils";
 import {
-  CACHE_INCLUSIVE_APP_TYPES,
+  getCacheWriteAvailability,
   getFreshInputTokens,
   isUnpricedUsage,
   type LogFilters,
@@ -32,7 +32,7 @@ import {
   isSessionLogRequest,
   parseFiniteNumber,
 } from "./format";
-import { getUsageProviderLabel, usageProviderTitle } from "./providerLabel";
+import { getRequestProviderLabel, usageProviderTitle } from "./providerLabel";
 import {
   REQUEST_LOG_COLUMN_LABEL_KEYS,
   requestLogGroupBreaks,
@@ -231,6 +231,7 @@ export function RequestLogTable({
     range.preset,
     range.customStartDate,
     range.customEndDate,
+    range.liveEndTime ?? false,
   ]);
   useLayoutEffect(() => {
     // 换筛选时先显示的是上一份数据，不算「新来的」
@@ -307,6 +308,7 @@ export function RequestLogTable({
     statusCode,
     statusClass,
     range.customEndDate,
+    range.liveEndTime ?? false,
     range.customStartDate,
     range.preset,
   ]);
@@ -358,14 +360,17 @@ export function RequestLogTable({
     const isCacheInclusive = log.inputTokens !== freshInput;
     const time = formatLogTime(log.createdAt, now);
     const fullTime = formatLogFullTime(log.createdAt);
-    const providerLabel = getUsageProviderLabel(log.providerName, t);
+    const providerLabel = getRequestProviderLabel(log, t);
     const provider = providerLabel.shortLabel;
     const exactTps = formatOutputTokensPerSecond(log);
     // 会话日志导入的请求没有首字计时，速度是按日志时间戳估的，前面带 ≈
     const estimatedTps =
       exactTps == null ? formatEstimatedTokensPerSecond(log) : null;
     const tps = exactTps ?? estimatedTps;
-    const latency = parseFiniteNumber(log.latencyMs);
+    const latency =
+      log.outcome === "headers_received"
+        ? null
+        : parseFiniteNumber(log.latencyMs);
     const firstToken = parseFiniteNumber(log.firstTokenMs);
     const firstTokenText = formatFirstTokenSeconds(firstToken);
     // 会话日志的耗时和首字都是按时间戳估的，带 ≈
@@ -395,8 +400,9 @@ export function RequestLogTable({
         ? `${log.requestModel} → ${log.model}`
         : log.model;
     const hasCache = log.cacheReadTokens > 0;
-    // OpenAI 协议不单报缓存写入，这几个应用的 0 是「不知道」，不是「没写」
-    const cacheWriteUnknown = CACHE_INCLUSIVE_APP_TYPES.has(log.appType);
+    const cacheWriteUnknown =
+      getCacheWriteAvailability([log.appType], log.cacheCreationTokens) ===
+      "na";
     const hitRate = getRequestCacheHitRate(log);
     const failedOutcome =
       log.outcome && !["completed", "headers_received"].includes(log.outcome);
@@ -490,7 +496,9 @@ export function RequestLogTable({
           className={cn(usageTable.td, !hasCache && usageTable.muted)}
           title={t("usage.cacheTip", {
             read: fmtInt(log.cacheReadTokens, locale),
-            write: fmtInt(log.cacheCreationTokens, locale),
+            write: cacheWriteUnknown
+              ? "—"
+              : fmtInt(log.cacheCreationTokens, locale),
           })}
         >
           {hasCache ? formatTokensCompact(log.cacheReadTokens, locale) : "—"}

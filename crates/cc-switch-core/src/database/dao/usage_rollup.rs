@@ -5,6 +5,7 @@
 use crate::database::sql_helpers::{fresh_input_sql, INPUT_TOKEN_SEMANTICS_FRESH};
 use crate::database::usage::{
     effective_usage_log_filter, DEDUP_SESSION_SOURCES_SQL, LEGACY_DSH_IDS,
+    SESSION_PROXY_DEDUP_WINDOW_SECONDS,
 };
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
@@ -206,7 +207,9 @@ impl Database {
         const BATCH_SIZE: i64 = 256;
         conn.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS usage_prune_batch (id INTEGER PRIMARY KEY);
-                            DELETE FROM temp.usage_prune_batch;",
+             DELETE FROM temp.usage_prune_batch;
+             CREATE TEMP TABLE IF NOT EXISTS usage_prune_visibility (id INTEGER PRIMARY KEY, visible INTEGER NOT NULL);
+             DELETE FROM temp.usage_prune_visibility;",
         )?;
         // A session row can match a proxy row from a different batch. Archive
         // sessions first while their proxy counterparts are still available.
@@ -304,6 +307,29 @@ impl Database {
             [],
         )?;
 
+        // A deleted proxy may be the sole match or one of several matches. A
+        // deleted native can also make another native look unique on the reverse
+        // lookup, up to two windows away. Preserve the pre-delete decision on
+        // surviving details in the same transaction, even across restarts.
+        conn.execute(
+            &format!("INSERT INTO temp.usage_prune_visibility
+              SELECT l.rowid, ({effective_filter}) FROM proxy_request_logs AS l
+              WHERE l.prune_visible IS NULL AND l.rowid NOT IN (SELECT id FROM temp.usage_prune_batch)
+                AND l.rowid IN (
+                  SELECT n.rowid FROM temp.usage_prune_batch b
+                  CROSS JOIN proxy_request_logs removed ON removed.rowid=b.id
+                  CROSS JOIN proxy_request_logs n ON n.app_type=removed.app_type
+                    AND COALESCE(n.data_source,'proxy') IN ({DEDUP_SESSION_SOURCES_SQL})
+                    AND n.input_tokens=removed.input_tokens AND n.output_tokens=removed.output_tokens
+                    AND n.cache_read_tokens=removed.cache_read_tokens
+                    AND n.created_at BETWEEN removed.created_at - ?1 AND removed.created_at + ?1
+                  WHERE removed.status_code BETWEEN 200 AND 299 AND n.status_code BETWEEN 200 AND 299
+                    AND (COALESCE(removed.data_source,'proxy')='proxy'
+                         OR (n.data_source=removed.data_source AND n.provider_id=removed.provider_id
+                             AND (n.app_type='codex' OR n.cache_creation_tokens=removed.cache_creation_tokens))))"),
+            [2 * SESSION_PROXY_DEDUP_WINDOW_SECONDS],
+        )?;
+
         // Keep identities in the same transaction as the rollup and deletion.
         // Mutable session files are reread in full; detail-only deduplication
         // would otherwise count their archived messages again.
@@ -330,6 +356,16 @@ impl Database {
             )
             .map_err(|e| AppError::Database(format!("Pruning old logs failed: {e}")))?;
 
+        // Freeze only decisions that actually changed. A nearby unrelated
+        // native row must still be able to match a later proxy arrival.
+        conn.execute(
+            &format!(
+                "UPDATE proxy_request_logs AS l SET prune_visible = v.visible
+                 FROM temp.usage_prune_visibility v
+                 WHERE l.rowid = v.id AND v.visible <> ({effective_filter})"
+            ),
+            [],
+        )?;
         Ok(deleted as u64)
     }
 }

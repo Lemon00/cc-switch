@@ -39,9 +39,10 @@ use super::{
         transform_responses,
     },
     response_processor::{
-        create_logged_passthrough_stream, create_usage_collector, process_response,
-        read_decoded_body, strip_entity_headers_for_rebuilt_body,
-        strip_hop_by_hop_response_headers, usage_logging_enabled, SseUsageCollector,
+        collect_stream_usage, create_logged_passthrough_stream, create_usage_collector,
+        error_event_message, process_response, read_decoded_body,
+        strip_entity_headers_for_rebuilt_body, strip_hop_by_hop_response_headers,
+        usage_logging_enabled, SseUsageCollector,
     },
     server::ProxyState,
     sse::{strip_sse_field, SseBlocks},
@@ -413,96 +414,70 @@ fn claude_response_needs_transform(
     )
 }
 
-/// Claude 格式转换处理（独有逻辑）
-///
-/// 支持 OpenAI Chat Completions 和 Responses API 两种格式的转换
-struct ClaudeUsageLog {
-    trace: Arc<super::request_trace::RequestTrace>,
-    model: String,
-    request_model: String,
-    outbound_model: String,
-    app_type: &'static str,
-    provider_id: String,
-    session_id: String,
-    usage: TokenUsage,
-    latency_ms: u64,
-    status_code: u16,
-    is_streaming: bool,
-}
-
-fn prepare_claude_usage_log(
-    ctx: &RequestContext,
-    response: &Value,
-    status_code: u16,
-    is_streaming: bool,
-) -> Option<ClaudeUsageLog> {
-    let usage =
-        TokenUsage::from_claude_response(response).filter(TokenUsage::has_billable_tokens)?;
-
-    let model = response
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|model| !model.is_empty())
-        .map(str::to_string)
-        .or_else(|| ctx.outbound_model.clone())
-        .unwrap_or_else(|| ctx.request_model.clone());
-
-    Some(ClaudeUsageLog {
-        trace: ctx.trace.clone(),
-        model,
-        request_model: ctx.request_model.clone(),
-        outbound_model: ctx
-            .outbound_model
-            .clone()
-            .unwrap_or_else(|| ctx.request_model.clone()),
-        app_type: ctx.app_type_str,
-        provider_id: ctx.provider.id.clone(),
-        session_id: ctx.session_id.clone(),
-        usage,
-        latency_ms: ctx.latency_ms(),
-        status_code,
-        is_streaming,
-    })
-}
-
-async fn write_claude_usage_log(state: &ProxyState, log: ClaudeUsageLog) {
-    let trace = log.trace.clone();
-    log_usage(
-        Some(trace.clone()),
-        state,
-        &log.provider_id,
-        false,
-        log.app_type,
-        &log.model,
-        &log.request_model,
-        &log.outbound_model,
-        log.usage,
-        log.latency_ms,
-        None,
-        log.is_streaming,
-        log.status_code,
-        Some(log.session_id),
-    )
-    .await;
-}
-
-fn spawn_claude_usage_log(
+/// One owner for the final attempt and usage of a buffered conversion. Preserve
+/// the upstream HTTP status separately from the client-visible conversion error.
+async fn record_conversion(
     state: &ProxyState,
     ctx: &RequestContext,
-    response: &Value,
-    status_code: u16,
-    is_streaming: bool,
+    status: StatusCode,
+    fast: bool,
+    usage: Option<TokenUsage>,
+    error: Option<&ProxyError>,
 ) {
-    if !usage_logging_enabled(state) {
+    if let Some(error) = error {
+        ctx.trace.fail(
+            "failed",
+            map_proxy_error_to_status(error),
+            &error.to_string(),
+        );
+    }
+    let usage = usage.unwrap_or_default();
+    if !usage_logging_enabled(state)
+        || (!usage.has_billable_tokens() && ctx.trace.status(status.as_u16()) < 400)
+    {
+        ctx.trace.finish_attempt().await;
         return;
     }
-    let Some(log) = prepare_claude_usage_log(ctx, response, status_code, is_streaming) else {
-        return;
-    };
     let state = state.clone();
-    tokio::spawn(async move {
-        write_claude_usage_log(&state, log).await;
-    });
+    let trace = ctx.trace.clone();
+    let provider_id = ctx.provider.id.clone();
+    let app = ctx.app_type_str;
+    let session = ctx.usage_session_id();
+    let request_model = ctx.request_model.clone();
+    let outbound = ctx
+        .outbound_model
+        .clone()
+        .unwrap_or_else(|| request_model.clone());
+    let model = usage
+        .model
+        .clone()
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| outbound.clone());
+    let latency = ctx.latency_ms();
+    let write = async move {
+        log_usage(
+            Some(trace),
+            &state,
+            &provider_id,
+            fast,
+            app,
+            &model,
+            &request_model,
+            &outbound,
+            usage,
+            latency,
+            None,
+            false,
+            status.as_u16(),
+            session,
+        )
+        .await;
+    };
+    if error.is_some() {
+        write.await;
+    } else {
+        tokio::spawn(write);
+    }
 }
 
 async fn handle_claude_transform(
@@ -565,7 +540,7 @@ async fn handle_claude_transform(
         };
 
         // 创建使用量收集器；关闭 usage logging 时不要再解析转换后的 SSE。
-        let usage_collector = if usage_logging_enabled(state) {
+        let usage_collector = if collect_stream_usage(ctx, state) {
             let state = state.clone();
             let provider_id = ctx.provider.id.clone();
             let request_model = ctx.request_model.clone();
@@ -577,7 +552,7 @@ async fn handle_claude_transform(
                 .unwrap_or_else(|| ctx.request_model.clone());
             let status_code = status.as_u16();
             let start_time = ctx.start_time;
-            let session_id = ctx.session_id.clone();
+            let session_id = ctx.usage_session_id();
             let trace = ctx.trace.clone();
             let app_type_str = ctx.app_type_str;
             // Gemini 转换出的 message_delta 是最终 usage 快照，按它记账（见 parser 注释）。
@@ -623,12 +598,16 @@ async fn handle_claude_transform(
                                 first_token_ms,
                                 true,
                                 status_code,
-                                Some(session_id),
+                                session_id,
                             )
                             .await;
                         });
                     } else {
                         log::debug!("[Claude] OpenRouter 流式响应缺少 usage 统计，跳过消费记录");
+                        let trace = trace.clone();
+                        tokio::spawn(async move {
+                            trace.finish_attempt().await;
+                        });
                     }
                 },
             ))
@@ -678,94 +657,112 @@ async fn handle_claude_transform(
         };
     let enforce_codex_web_search_limit_while_aggregating =
         aggregate_responses_sse && hosted_web_search_max_uses.is_some();
-    let (mut response_headers, direct_anthropic_response, upstream_response) =
-        if enforce_codex_web_search_limit_while_aggregating {
-            if let Some(encoding) = get_content_encoding(response.headers()) {
-                // Transformed requests advertise `accept-encoding: identity`.
-                // If an upstream ignores that contract, fail closed rather than
-                // buffering a compressed stream and losing early cancellation.
-                return Err(ProxyError::TransformError(format!(
-                    "Cannot enforce Anthropic WebSearch max_uses on a compressed Codex SSE response ({encoding})"
-                )));
-            }
-            let response_headers = response.headers().clone();
-            let message = responses_sse_stream_to_anthropic_message(
-                response.bytes_stream(),
-                hosted_web_search_name.clone(),
-                hosted_web_search_max_uses,
-                body_timeout,
-            )
-            .await?;
-            (response_headers, Some(message), None)
-        } else {
-            let (response_headers, _status, body_bytes) =
-                read_decoded_body(response, ctx.tag, body_timeout).await?;
-            let body_str = String::from_utf8_lossy(&body_bytes);
-            let upstream_response = if aggregate_responses_sse {
-                // A gateway may aggregate SSE into JSON without updating Content-Type.
-                // Keep JSON on the normal conversion/validation path; real SSE still
-                // requires a terminal event from the existing aggregator.
-                match serde_json::from_slice(&body_bytes) {
-                    Ok(value) => value,
-                    Err(_) => responses_sse_to_response_value(&body_str)?,
+    let decoded = async {
+        let (response_headers, direct_anthropic_response, upstream_response) =
+            if enforce_codex_web_search_limit_while_aggregating {
+                if let Some(encoding) = get_content_encoding(response.headers()) {
+                    // Transformed requests advertise `accept-encoding: identity`.
+                    // If an upstream ignores that contract, fail closed rather than
+                    // buffering a compressed stream and losing early cancellation.
+                    return Err(ProxyError::TransformError(format!(
+                        "Cannot enforce Anthropic WebSearch max_uses on a compressed Codex SSE response ({encoding})"
+                    )));
                 }
+                let response_headers = response.headers().clone();
+                let message = responses_sse_stream_to_anthropic_message(
+                    response.bytes_stream(),
+                    hosted_web_search_name.clone(),
+                    hosted_web_search_max_uses,
+                    body_timeout,
+                )
+                .await?;
+                (response_headers, Some(message), None)
             } else {
-                match serde_json::from_slice(&body_bytes) {
-                    Ok(value) => value,
-                    // 部分网关对 stream:false 强制返回 SSE，Content-Type 也可能错标。
-                    // 按内容嗅探并聚合为 JSON，保持客户端请求的非流语义。
-                    // gemini_native 暂无聚合器，落诊断错误。
-                    Err(_) if body_looks_like_sse(&body_str) && api_format != "gemini_native" => {
-                        log::warn!(
-                            "[Claude] 上游对非流请求返回 SSE 体（api_format={api_format}），聚合为 JSON"
-                        );
-                        let aggregated = if api_format == "openai_responses" {
-                            responses_sse_to_response_value(&body_str)
-                        } else {
-                            chat_sse_to_response_value(&body_str)
-                        };
-                        // 聚合也失败时：服务端日志只记录长度，并给客户端错误附带同款
-                        // 现场诊断（content-type/body 分类），否则命中嗅探臂的用户只拿到
-                        // 裸聚合错误、丢失非嗅探臂已有的诊断增强（C7）
-                        aggregated.map_err(|e| {
+                let (response_headers, _status, body_bytes) =
+                    read_decoded_body(response, ctx.tag, body_timeout).await?;
+                let body_str = String::from_utf8_lossy(&body_bytes);
+                let upstream_response = if aggregate_responses_sse {
+                    // A gateway may aggregate SSE into JSON without updating Content-Type.
+                    // Keep JSON on the normal conversion/validation path; real SSE still
+                    // requires a terminal event from the existing aggregator.
+                    match serde_json::from_slice(&body_bytes) {
+                        Ok(value) => value,
+                        Err(_) => responses_sse_to_response_value(&body_str)?,
+                    }
+                } else {
+                    match serde_json::from_slice(&body_bytes) {
+                        Ok(value) => value,
+                        // 部分网关对 stream:false 强制返回 SSE，Content-Type 也可能错标。
+                        // 按内容嗅探并聚合为 JSON，保持客户端请求的非流语义。
+                        // gemini_native 暂无聚合器，落诊断错误。
+                        Err(_)
+                            if body_looks_like_sse(&body_str) && api_format != "gemini_native" =>
+                        {
+                            log::warn!(
+                                "[Claude] 上游对非流请求返回 SSE 体（api_format={api_format}），聚合为 JSON"
+                            );
+                            let aggregated = if api_format == "openai_responses" {
+                                responses_sse_to_response_value(&body_str)
+                            } else {
+                                chat_sse_to_response_value(&body_str)
+                            };
+                            // 聚合也失败时：服务端日志只记录长度，并给客户端错误附带同款
+                            // 现场诊断（content-type/body 分类），否则命中嗅探臂的用户只拿到
+                            // 裸聚合错误、丢失非嗅探臂已有的诊断增强（C7）
+                            aggregated.map_err(|e| {
+                                log::error!(
+                                    "[Claude] SSE 聚合兜底失败: {e}, body_bytes={}",
+                                    body_bytes.len()
+                                );
+                                aggregate_fallback_error(e, &response_headers, &body_str)
+                            })?
+                        }
+                        Err(e) => {
                             log::error!(
-                                "[Claude] SSE 聚合兜底失败: {e}, body_bytes={}",
+                                "[Claude] 解析上游响应失败: {e}, body_bytes={}",
                                 body_bytes.len()
                             );
-                            aggregate_fallback_error(e, &response_headers, &body_str)
-                        })?
+                            return Err(upstream_body_parse_error(
+                                "Failed to parse upstream response",
+                                &e,
+                                &response_headers,
+                                &body_str,
+                            ));
+                        }
                     }
-                    Err(e) => {
-                        log::error!(
-                            "[Claude] 解析上游响应失败: {e}, body_bytes={}",
-                            body_bytes.len()
-                        );
-                        return Err(upstream_body_parse_error(
-                            "Failed to parse upstream response",
-                            &e,
-                            &response_headers,
-                            &body_str,
-                        ));
-                    }
-                }
+                };
+                (response_headers, None, Some(upstream_response))
             };
-            (response_headers, None, Some(upstream_response))
-        };
+
+        Ok((
+            response_headers,
+            direct_anthropic_response,
+            upstream_response,
+        ))
+    };
+    let (mut response_headers, direct_anthropic_response, upstream_response) =
+        ctx.trace.response_result(decoded).await?;
 
     // Preserve usage so a post-upstream conversion failure still records tokens.
     // The direct Anthropic branch below is already fully transformed and cannot
     // enter the conversion-error path. Snapshot usage only for raw upstream
     // responses that still need conversion; cloning the direct message would
     // duplicate potentially large text and search-result content.
-    let raw_usage_response = upstream_response.as_ref().map(|response| {
+    let raw_usage = upstream_response.as_ref().and_then(|response| {
+        if api_format == "gemini_native" {
+            let mut usage = TokenUsage::from_gemini_response(response)?;
+            // Claude stores fresh input, Gemini includes the cache hit in its prompt.
+            usage.input_tokens = usage.input_tokens.saturating_sub(usage.cache_read_tokens);
+            return Some(usage);
+        }
         let response = transform::chat_completion_body(response);
-        json!({
+        TokenUsage::from_claude_response(&json!({
             "id": response.get("id").cloned().unwrap_or(Value::Null),
             "model": response.get("model").cloned().unwrap_or(Value::Null),
             "usage": transform_responses::build_anthropic_usage_from_responses(
                 response.get("usage")
             )
-        })
+        }))
     });
 
     // 根据 api_format 选择非流式转换器
@@ -792,27 +789,21 @@ async fn handle_claude_transform(
             "Missing upstream response after Claude format conversion".to_string(),
         )),
     };
-    let anthropic_response = match transform_result {
-        Ok(response) => response,
-        Err(error) => {
-            log::error!("[Claude] 转换响应失败: {error}");
-            if usage_logging_enabled(state) {
-                if let Some(log) = raw_usage_response.as_ref().and_then(|response| {
-                    prepare_claude_usage_log(ctx, response, status.as_u16(), false)
-                }) {
-                    // The upstream request already succeeded and consumed tokens. Persist
-                    // usage before returning the terminal transform error to the client.
-                    write_claude_usage_log(state, log).await;
-                }
-            }
-            return Err(error);
-        }
-    };
-
-    // 记录使用量
-    // 全 0 usage 不落账（对齐 Codex 流式收集器的 skip）：SSE 聚合兜底救回的流
-    // 在上游缺 stream_options.include_usage 时没有 usage，写入只会产生无意义空行
-    spawn_claude_usage_log(state, ctx, &anthropic_response, status.as_u16(), false);
+    let usage = transform_result
+        .as_ref()
+        .ok()
+        .and_then(TokenUsage::from_claude_response)
+        .or(raw_usage);
+    record_conversion(
+        state,
+        ctx,
+        status,
+        false,
+        usage,
+        transform_result.as_ref().err(),
+    )
+    .await;
+    let anthropic_response = transform_result?;
 
     // 在 usage 记账之后把响应 model 回写为客户端请求模型，保持与透传路径一致
     let mut anthropic_response = anthropic_response;
@@ -866,14 +857,14 @@ fn endpoint_with_query(uri: &axum::http::Uri, endpoint: &str) -> String {
 /// `serde_json::from_slice` 直接解析失败。这里在解析前解压，并剥掉已失真的实体头
 /// （content-encoding / content-length / transfer-encoding）——转发层会基于解压后的
 /// 明文 JSON 重新生成正确的头。
-fn decode_codex_request_body(
+fn decode_json_request_body(
     headers: &mut axum::http::HeaderMap,
     body_bytes: Bytes,
 ) -> Result<Bytes, ProxyError> {
-    decode_codex_request_body_with_limit(headers, body_bytes, MAX_REQUEST_BODY_BYTES)
+    decode_json_request_body_with_limit(headers, body_bytes, MAX_REQUEST_BODY_BYTES)
 }
 
-fn decode_codex_request_body_with_limit(
+fn decode_json_request_body_with_limit(
     headers: &mut axum::http::HeaderMap,
     body_bytes: Bytes,
     max_decompressed_bytes: usize,
@@ -888,7 +879,7 @@ fn decode_codex_request_body_with_limit(
         )));
     }
 
-    log::debug!("[Codex] 解压请求体: content-encoding={encoding}");
+    log::debug!("解压请求体: content-encoding={encoding}");
     let decompressed =
         match decompress_body_with_limit(&encoding, &body_bytes, max_decompressed_bytes) {
             Ok(Some(decompressed)) => decompressed,
@@ -900,11 +891,11 @@ fn decode_codex_request_body_with_limit(
                 )));
             }
             Err(DecompressError::TooLarge { limit }) => {
-                log::warn!("[Codex] 请求体解压后超过大小上限 ({encoding}, limit={limit})");
+                log::warn!("请求体解压后超过大小上限 ({encoding}, limit={limit})");
                 return Err(ProxyError::RequestBodyTooLarge(limit));
             }
             Err(e) => {
-                log::warn!("[Codex] 请求体解压失败 ({encoding}): {e}");
+                log::warn!("请求体解压失败 ({encoding}): {e}");
                 return Err(ProxyError::InvalidRequest(format!(
                     "Failed to decompress request body ({encoding}): {e}"
                 )));
@@ -952,7 +943,7 @@ async fn handle_openai_chat_completions(
     let mut headers = parts.headers;
     let extensions = parts.extensions;
     let body_bytes = read_request_body_limited(req_body, MAX_REQUEST_BODY_BYTES).await?;
-    let body_bytes = decode_codex_request_body(&mut headers, body_bytes)?;
+    let body_bytes = decode_json_request_body(&mut headers, body_bytes)?;
     let mut body: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| ProxyError::InvalidRequest(format!("Failed to parse request body: {e}")))?;
     drop(body_bytes);
@@ -1103,7 +1094,7 @@ async fn handle_responses_for_app(
     let mut headers = parts.headers;
     let extensions = parts.extensions;
     let body_bytes = read_request_body_limited(req_body, MAX_REQUEST_BODY_BYTES).await?;
-    let body_bytes = decode_codex_request_body(&mut headers, body_bytes)?;
+    let body_bytes = decode_json_request_body(&mut headers, body_bytes)?;
     let mut body: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| ProxyError::InvalidRequest(format!("Failed to parse request body: {e}")))?;
     drop(body_bytes);
@@ -1362,7 +1353,7 @@ async fn handle_codex_standalone_passthrough(
     let mut headers = parts.headers;
     let extensions = parts.extensions;
     let body_bytes = read_request_body_limited(req_body, MAX_REQUEST_BODY_BYTES).await?;
-    let body_bytes = decode_codex_request_body(&mut headers, body_bytes)?;
+    let body_bytes = decode_json_request_body(&mut headers, body_bytes)?;
     let mut body: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| ProxyError::InvalidRequest(format!("Failed to parse request body: {e}")))?;
     drop(body_bytes);
@@ -1499,7 +1490,7 @@ async fn handle_codex_chat_to_responses_transform(
             ctx.session_client_provided.then(|| ctx.session_id.clone()),
         );
 
-        let usage_collector = if usage_logging_enabled(state) {
+        let usage_collector = if collect_stream_usage(ctx, state) {
             let state = state.clone();
             let requested_fast = ctx.requested_fast;
             let provider_id = ctx.provider.id.clone();
@@ -1511,7 +1502,7 @@ async fn handle_codex_chat_to_responses_transform(
                 .unwrap_or_else(|| ctx.request_model.clone());
             let app_type_str = ctx.app_type_str;
             let start_time = ctx.start_time;
-            let session_id = ctx.session_id.clone();
+            let session_id = ctx.usage_session_id();
             let trace = ctx.trace.clone();
 
             Some(SseUsageCollector::new_for_converted_stream(
@@ -1528,6 +1519,10 @@ async fn handle_codex_chat_to_responses_transform(
                     // 请求插入一条无意义空行、虚增请求数。对齐 Claude transform handler 的 skip。
                     if !usage.has_billable_tokens() && trace.status(status.as_u16()) < 400 {
                         log::debug!("[Codex] 流式响应 usage 全 0 或缺失，跳过消费记录");
+                        let trace = trace.clone();
+                        tokio::spawn(async move {
+                            trace.finish_attempt().await;
+                        });
                         return;
                     }
                     let model = usage
@@ -1559,7 +1554,7 @@ async fn handle_codex_chat_to_responses_transform(
                             first_token_ms,
                             true,
                             status.as_u16(),
-                            Some(session_id),
+                            session_id,
                         )
                         .await;
                     });
@@ -1598,37 +1593,42 @@ async fn handle_codex_chat_to_responses_transform(
         } else {
             std::time::Duration::ZERO
         };
-    let (mut response_headers, status, body_bytes) =
-        read_decoded_body(response, ctx.tag, body_timeout).await?;
-    let body_str = String::from_utf8_lossy(&body_bytes);
-    let chat_response: Value = match serde_json::from_slice(&body_bytes) {
-        Ok(value) => value,
-        // 与 Claude 侧 handle_claude_transform 对称的兜底嗅探（#2234）：
-        // 上游对 stream:false 返回未标记 Content-Type 的 SSE 体时按 SSE 聚合。
-        Err(_) if body_looks_like_sse(&body_str) => {
-            log::warn!("[Codex] 上游对非流请求返回未标记的 SSE 体，按 Chat SSE 聚合兜底");
-            // 聚合也失败时：服务端日志只记录长度，并给客户端错误附带现场诊断（C7）
-            chat_sse_to_response_value(&body_str).map_err(|e| {
+    let decoded = async {
+        let (response_headers, status, body_bytes) =
+            read_decoded_body(response, ctx.tag, body_timeout).await?;
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        let chat_response: Value = match serde_json::from_slice(&body_bytes) {
+            Ok(value) => value,
+            // 与 Claude 侧 handle_claude_transform 对称的兜底嗅探（#2234）：
+            // 上游对 stream:false 返回未标记 Content-Type 的 SSE 体时按 SSE 聚合。
+            Err(_) if body_looks_like_sse(&body_str) => {
+                log::warn!("[Codex] 上游对非流请求返回未标记的 SSE 体，按 Chat SSE 聚合兜底");
+                // 聚合也失败时：服务端日志只记录长度，并给客户端错误附带现场诊断（C7）
+                chat_sse_to_response_value(&body_str).map_err(|e| {
+                    log::error!(
+                        "[Codex] SSE 聚合兜底失败: {e}, body_bytes={}",
+                        body_bytes.len()
+                    );
+                    aggregate_fallback_error(e, &response_headers, &body_str)
+                })?
+            }
+            Err(e) => {
                 log::error!(
-                    "[Codex] SSE 聚合兜底失败: {e}, body_bytes={}",
+                    "[Codex] 解析 Chat 上游响应失败: {e}, body_bytes={}",
                     body_bytes.len()
                 );
-                aggregate_fallback_error(e, &response_headers, &body_str)
-            })?
-        }
-        Err(e) => {
-            log::error!(
-                "[Codex] 解析 Chat 上游响应失败: {e}, body_bytes={}",
-                body_bytes.len()
-            );
-            return Err(upstream_body_parse_error(
-                "Failed to parse upstream chat response",
-                &e,
-                &response_headers,
-                &body_str,
-            ));
-        }
+                return Err(upstream_body_parse_error(
+                    "Failed to parse upstream chat response",
+                    &e,
+                    &response_headers,
+                    &body_str,
+                ));
+            }
+        };
+        Ok((response_headers, status, chat_response))
     };
+    let (mut response_headers, status, chat_response) = ctx.trace.response_result(decoded).await?;
+
     // Preserve billed usage even if the upstream produced no usable output.
     let chat_response = transform::unwrap_chat_completion_envelope(chat_response);
     let usage = chat_response.get("usage").and_then(|usage| {
@@ -1645,58 +1645,7 @@ async fn handle_codex_chat_to_responses_transform(
         chat_response,
         &tool_context,
     );
-    if let Err(error) = &converted {
-        ctx.trace.fail(
-            "failed",
-            super::request_trace::RequestTrace::error_status(error),
-            &error.to_string(),
-        );
-    }
-    if let Some(usage) = usage.filter(TokenUsage::has_billable_tokens) {
-        let model = usage
-            .model
-            .clone()
-            .filter(|model| !model.is_empty())
-            .or_else(|| ctx.outbound_model.clone())
-            .unwrap_or_else(|| ctx.request_model.clone());
-        let request_model = ctx.request_model.clone();
-        let outbound_model = ctx
-            .outbound_model
-            .clone()
-            .unwrap_or_else(|| ctx.request_model.clone());
-        let app_type_str = ctx.app_type_str;
-        let write = {
-            let state = state.clone();
-            let provider_id = ctx.provider.id.clone();
-            let session_id = ctx.session_id.clone();
-            let trace = ctx.trace.clone();
-            let latency_ms = ctx.latency_ms();
-            async move {
-                log_usage(
-                    Some(trace.clone()),
-                    &state,
-                    &provider_id,
-                    fast,
-                    app_type_str,
-                    &model,
-                    &request_model,
-                    &outbound_model,
-                    usage,
-                    latency_ms,
-                    None,
-                    false,
-                    status.as_u16(),
-                    Some(session_id),
-                )
-                .await;
-            }
-        };
-        if converted.is_err() {
-            write.await;
-        } else {
-            tokio::spawn(write);
-        }
-    }
+    record_conversion(state, ctx, status, fast, usage, converted.as_ref().err()).await;
     let responses_response = converted.inspect_err(|error| {
         log::error!("[Codex] Chat → Responses 响应转换失败: {error}");
     })?;
@@ -1759,16 +1708,26 @@ async fn handle_codex_gemini_to_responses_transform(
         } else {
             std::time::Duration::ZERO
         };
-        let (mut headers, status, bytes) = read_decoded_body(response, ctx.tag, timeout).await?;
-        let gemini: Value = serde_json::from_slice(&bytes)
-            .map_err(|e| ProxyError::TransformError(format!("Gemini 响应解析失败: {e}")))?;
+        let decoded = async {
+            let (headers, status, bytes) = read_decoded_body(response, ctx.tag, timeout).await?;
+            let gemini: Value = serde_json::from_slice(&bytes)
+                .map_err(|e| ProxyError::TransformError(format!("Gemini 响应解析失败: {e}")))?;
+            Ok((headers, status, gemini))
+        };
+        let (mut headers, status, gemini) = ctx.trace.response_result(decoded).await?;
+        let usage = TokenUsage::from_gemini_response(&gemini);
         let message = transform_gemini::gemini_to_anthropic_with_shadow_and_hints(
             gemini,
             Some(state.gemini_shadow.as_ref()),
             Some(&ctx.provider.id),
             session.as_deref(),
             None,
-        )?;
+        );
+        // Successful messages are billed by the Responses handler below.
+        if let Err(error) = &message {
+            record_conversion(state, ctx, status, false, usage, Some(error)).await;
+        }
+        let message = message?;
         strip_entity_headers_for_rebuilt_body(&mut headers);
         headers.insert(
             http::header::CONTENT_TYPE,
@@ -1854,34 +1813,42 @@ async fn handle_codex_anthropic_to_responses_transform(
         } else {
             std::time::Duration::ZERO
         };
-    let (mut response_headers, status, body_bytes) =
-        read_decoded_body(response, ctx.tag, body_timeout).await?;
-    let body_str = String::from_utf8_lossy(&body_bytes);
-    let anthropic_response: Value = match serde_json::from_slice(&body_bytes) {
-        Ok(value) => value,
-        // Fallback sniffing symmetric to the chat / claude side (#2234): when the
-        // upstream returns an Anthropic SSE body with an unmarked Content-Type,
-        // aggregate it back into a message before continuing the conversion.
-        Err(_) if body_looks_like_sse(&body_str) => {
-            log::warn!("[Codex] Upstream returned an unmarked Anthropic SSE body, falling back to aggregation");
-            transform_codex_anthropic::anthropic_sse_to_message_value(&body_str).map_err(|e| {
-                log::error!("[Codex] Failed to aggregate Anthropic SSE body: {e}");
-                e
-            })?
-        }
-        Err(e) => {
-            log::error!(
-                "[Codex] Failed to parse Anthropic upstream response: {e}, body_bytes={}",
-                body_bytes.len()
-            );
-            return Err(upstream_body_parse_error(
-                "Failed to parse upstream anthropic response",
-                &e,
-                &response_headers,
-                &body_str,
-            ));
-        }
+    let decoded = async {
+        let (response_headers, status, body_bytes) =
+            read_decoded_body(response, ctx.tag, body_timeout).await?;
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        let anthropic_response: Value = match serde_json::from_slice(&body_bytes) {
+            Ok(value) => value,
+            // Fallback sniffing symmetric to the chat / claude side (#2234): when the
+            // upstream returns an Anthropic SSE body with an unmarked Content-Type,
+            // aggregate it back into a message before continuing the conversion.
+            Err(_) if body_looks_like_sse(&body_str) => {
+                log::warn!("[Codex] Upstream returned an unmarked Anthropic SSE body, falling back to aggregation");
+                transform_codex_anthropic::anthropic_sse_to_message_value(&body_str).map_err(
+                    |e| {
+                        log::error!("[Codex] Failed to aggregate Anthropic SSE body: {e}");
+                        e
+                    },
+                )?
+            }
+            Err(e) => {
+                log::error!(
+                    "[Codex] Failed to parse Anthropic upstream response: {e}, body_bytes={}",
+                    body_bytes.len()
+                );
+                return Err(upstream_body_parse_error(
+                    "Failed to parse upstream anthropic response",
+                    &e,
+                    &response_headers,
+                    &body_str,
+                ));
+            }
+        };
+
+        Ok((response_headers, status, anthropic_response))
     };
+    let (mut response_headers, status, anthropic_response) =
+        ctx.trace.response_result(decoded).await?;
 
     if is_stream {
         let events =
@@ -1906,58 +1873,7 @@ async fn handle_codex_anthropic_to_responses_transform(
         anthropic_response,
         &codex_tool_context,
     );
-    if let Err(error) = &converted {
-        ctx.trace.fail(
-            "failed",
-            super::request_trace::RequestTrace::error_status(error),
-            &error.to_string(),
-        );
-    }
-    if let Some(usage) = usage.filter(TokenUsage::has_billable_tokens) {
-        let model = usage
-            .model
-            .clone()
-            .filter(|model| !model.is_empty())
-            .or_else(|| ctx.outbound_model.clone())
-            .unwrap_or_else(|| ctx.request_model.clone());
-        let request_model = ctx.request_model.clone();
-        let outbound_model = ctx
-            .outbound_model
-            .clone()
-            .unwrap_or_else(|| ctx.request_model.clone());
-        let app_type_str = ctx.app_type_str;
-        let write = {
-            let state = state.clone();
-            let provider_id = ctx.provider.id.clone();
-            let session_id = ctx.session_id.clone();
-            let trace = ctx.trace.clone();
-            let latency_ms = ctx.latency_ms();
-            async move {
-                log_usage(
-                    Some(trace.clone()),
-                    &state,
-                    &provider_id,
-                    false,
-                    app_type_str,
-                    &model,
-                    &request_model,
-                    &outbound_model,
-                    usage,
-                    latency_ms,
-                    None,
-                    false,
-                    status.as_u16(),
-                    Some(session_id),
-                )
-                .await;
-            }
-        };
-        if converted.is_err() {
-            write.await;
-        } else {
-            tokio::spawn(write);
-        }
-    }
+    record_conversion(state, ctx, status, false, usage, converted.as_ref().err()).await;
     let responses_response = converted?;
 
     strip_entity_headers_for_rebuilt_body(&mut response_headers);
@@ -1993,7 +1909,7 @@ fn build_codex_anthropic_sse_response(
     status: StatusCode,
     connection_guard: Option<ActiveConnectionGuard>,
 ) -> Result<axum::response::Response, ProxyError> {
-    let usage_collector = if usage_logging_enabled(state) {
+    let usage_collector = if collect_stream_usage(ctx, state) {
         let state = state.clone();
         let provider_id = ctx.provider.id.clone();
         let request_model = ctx.request_model.clone();
@@ -2003,7 +1919,7 @@ fn build_codex_anthropic_sse_response(
             .unwrap_or_else(|| ctx.request_model.clone());
         let app_type_str = ctx.app_type_str;
         let start_time = ctx.start_time;
-        let session_id = ctx.session_id.clone();
+        let session_id = ctx.usage_session_id();
         let trace = ctx.trace.clone();
 
         Some(SseUsageCollector::new_for_converted_stream(
@@ -2013,6 +1929,10 @@ fn build_codex_anthropic_sse_response(
                 let usage = TokenUsage::from_codex_stream_events_auto(&events).unwrap_or_default();
                 if !usage.has_billable_tokens() && trace.status(status.as_u16()) < 400 {
                     log::debug!("[Codex] Anthropic streaming response usage is all-zero or missing, skipping usage recording");
+                    let trace = trace.clone();
+                    tokio::spawn(async move {
+                        trace.finish_attempt().await;
+                    });
                     return;
                 }
                 let model = usage
@@ -2044,7 +1964,7 @@ fn build_codex_anthropic_sse_response(
                         first_token_ms,
                         true,
                         status.as_u16(),
-                        Some(session_id),
+                        session_id,
                     )
                     .await;
                 });
@@ -2095,8 +2015,16 @@ async fn handle_codex_chat_error_response(
         } else {
             std::time::Duration::ZERO
         };
-    let (mut response_headers, _status, body_bytes) =
-        read_decoded_body(response, ctx.tag, body_timeout).await?;
+    let (mut response_headers, _status, body_bytes) = ctx
+        .trace
+        .response_result(read_decoded_body(response, ctx.tag, body_timeout))
+        .await?;
+    ctx.trace.fail(
+        "failed",
+        status.as_u16(),
+        "Upstream returned an error response",
+    );
+    ctx.trace.finish_attempt().await;
 
     // 非 JSON 上游错误体（Cloudflare HTML、纯文本 "Unauthorized" 等）若丢成 None，
     // 客户端就看不到原始诊断信息；包成 Value::String 走转换函数的字符串分支。
@@ -2664,19 +2592,6 @@ fn body_diagnostics_suffix(headers: &axum::http::HeaderMap, body: &str) -> Strin
     )
 }
 
-/// 从 SSE chunk 的 error 字段提取可报告的错误消息。占位形状（空对象、空消息、
-/// false、空字符串等，常见于 OpenAI 兼容网关每 chunk 附带的 error 字段）返回
-/// None——不应据此判定整条流失败（否则会把成功流误杀成 422，C12/C2234 目标人群）。
-fn error_event_message(error: &Value) -> Option<String> {
-    if let Some(msg) = error.get("message").and_then(|m| m.as_str()) {
-        return (!msg.is_empty()).then(|| msg.to_string());
-    }
-    if let Some(s) = error.as_str() {
-        return (!s.is_empty()).then(|| s.to_string());
-    }
-    None
-}
-
 /// 解析单个 SSE 块的 event 名与 data 负载（多行 data 按规范以 \n 连接）。
 /// 行首允许前导空白后再匹配字段名——与 body_looks_like_sse 的 trim 宽容度对齐，
 /// 否则缩进的 `  data:` 行被嗅探接受却在此静默丢失（C4）。返回 None 表示无 data 行。
@@ -3063,7 +2978,7 @@ async fn log_forward_error(
         .outbound_model
         .clone()
         .unwrap_or_else(|| request_model.clone());
-    let session_id = ctx.session_id.clone();
+    let session_id = ctx.usage_session_id();
     let trace = ctx.trace.clone();
     let latency_ms = ctx.latency_ms();
     let trace_request_id = request_id.clone();
@@ -3078,7 +2993,7 @@ async fn log_forward_error(
             error_message,
             latency_ms,
             is_streaming,
-            Some(session_id),
+            session_id,
             None,
         )
     });
@@ -3118,6 +3033,9 @@ async fn log_usage(
     session_id: Option<String>,
 ) {
     if !usage_logging_enabled(state) {
+        if let Some(trace) = trace {
+            trace.finish_attempt_with_status(status_code).await;
+        }
         return;
     }
     super::response_processor::log_usage_internal(
@@ -3733,6 +3651,263 @@ data: [DONE]\n\n";
         assert_eq!(anthropic["content"][0]["type"], "text");
         assert_eq!(anthropic["content"][0]["text"], "Hi");
         assert_eq!(anthropic["stop_reason"], "end_turn");
+    }
+
+    #[tokio::test]
+    async fn agy_model_lookup_closes_invalid_response_and_successful_fallback() {
+        use super::{json, AppType, ProxyState, RequestContext};
+        use crate::{mode::stack::StackTarget, provider::Provider};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let api = axum::Router::new()
+            .route("/v1beta/models", axum::routing::get(|| async { "{}" }))
+            .route(
+                "/v1/models",
+                axum::routing::get(|| async { axum::Json(json!({"data":[{"id":"ok"}]})) }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+        let state = ProxyState::for_test(Arc::new(Database::memory().unwrap()));
+        state.config.write().await.enable_logging = true;
+        let provider = Provider::with_id(
+            "test".into(),
+            "Test".into(),
+            json!({"env":{"GEMINI_API_KEY":"test","GOOGLE_GEMINI_BASE_URL":base},"gateway":{"wireProtocol":"genai"}}),
+            None,
+        );
+        let ctx = RequestContext::new(
+            &state,
+            &json!({}),
+            &HeaderMap::new(),
+            AppType::Agy,
+            "test",
+            "agy",
+            Some(StackTarget {
+                provider,
+                upstream_model: "m".into(),
+                original_model: "m".into(),
+                candidates: Vec::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        let response = super::agy_upstream_model_list_with(
+            &state,
+            ctx,
+            "/v1beta/models",
+            HeaderMap::new(),
+            http::Extensions::new(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let models: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(models["models"][0]["name"], "models/ok");
+        let attempts = state
+            .db
+            .get_request_logs(
+                &crate::database::usage::LogFilters {
+                    attempts: true,
+                    ..Default::default()
+                },
+                0,
+                10,
+            )
+            .unwrap();
+        assert_eq!(attempts.total, 2);
+        for outcome in ["completed", "failed"] {
+            assert!(attempts
+                .data
+                .iter()
+                .any(|r| r.outcome.as_deref() == Some(outcome) && r.http_status == Some(200)));
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_conversions_close_attempts_and_keep_failed_requests_once() {
+        use super::{json, AppType, ProxyState, RequestContext};
+        use crate::{
+            mode::stack::StackTarget, provider::Provider, proxy::hyper_client::ProxyResponse,
+        };
+        for (kind, body, tokens) in [
+            (
+                "chat",
+                json!({"choices":[{"message":{"role":"assistant","reasoning_content":"thinking","content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0}}),
+                Some(0),
+            ),
+            (
+                "anthropic",
+                json!({"type":"error","error":{"message":"upstream failed"}}),
+                Some(0),
+            ),
+            (
+                "claude",
+                json!({"model":"m","choices":[],"usage":{"prompt_tokens":32,"completion_tokens":12,"input_tokens":32,"output_tokens":12}}),
+                Some(32),
+            ),
+            (
+                "claude_gemini",
+                json!({"responseId":"g1","modelVersion":"gemini-test","candidates":[],
+                "usageMetadata":{"promptTokenCount":10,"totalTokenCount":12}}),
+                Some(10),
+            ),
+            (
+                "codex_gemini",
+                json!({"responseId":"g1","modelVersion":"gemini-test","candidates":[],
+                "usageMetadata":{"promptTokenCount":10,"totalTokenCount":12}}),
+                Some(10),
+            ),
+            ("decode", json!(null), None),
+            (
+                "success",
+                json!({"id":"chatcmpl_test","model":"m","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}),
+                None,
+            ),
+        ] {
+            let state = ProxyState::for_test(Arc::new(Database::memory().unwrap()));
+            state.config.write().await.enable_logging = true;
+            let (app, app_name) = match kind {
+                "chat" | "codex_gemini" => (AppType::Codex, "codex"),
+                "anthropic" => (AppType::Dsh, "dsh"),
+                _ => (AppType::Claude, "claude"),
+            };
+            let ctx = RequestContext::new(
+                &state,
+                &json!({"model":"m"}),
+                &HeaderMap::new(),
+                app.clone(),
+                "test",
+                app_name,
+                Some(StackTarget {
+                    provider: Provider::with_id("test".into(), "Test".into(), json!({}), None),
+                    upstream_model: "m".into(),
+                    original_model: "m".into(),
+                    candidates: Vec::new(),
+                }),
+            )
+            .await
+            .unwrap();
+            ctx.trace
+                .attempt(
+                    ctx.trace.next_attempt(),
+                    app.as_str(),
+                    "test",
+                    "m",
+                    "m",
+                    200,
+                    None,
+                    10,
+                    false,
+                )
+                .await;
+            let bytes = if kind == "decode" {
+                Bytes::from_static(b"data: {invalid}\n\n")
+            } else {
+                Bytes::from(body.to_string())
+            };
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", HeaderValue::from_static("application/json"));
+            if kind.ends_with("_gemini") {
+                state.db.conn.lock().unwrap().execute(
+                    "INSERT INTO model_pricing (model_id,display_name,input_cost_per_million,output_cost_per_million)
+                      VALUES ('gemini-test','Gemini test','1','2')", []
+                ).unwrap();
+            }
+            let upstream = ProxyResponse::buffered(StatusCode::OK, headers, bytes);
+            let result = match kind {
+                "codex_gemini" => {
+                    super::handle_codex_gemini_to_responses_transform(
+                        upstream,
+                        &ctx,
+                        &state,
+                        false,
+                        None,
+                        Default::default(),
+                    )
+                    .await
+                }
+                "chat" => {
+                    super::handle_codex_chat_to_responses_transform(
+                        upstream,
+                        &ctx,
+                        &state,
+                        false,
+                        None,
+                        Default::default(),
+                    )
+                    .await
+                }
+                "anthropic" => {
+                    super::handle_codex_anthropic_to_responses_transform(
+                        upstream,
+                        &ctx,
+                        &state,
+                        false,
+                        None,
+                        Default::default(),
+                    )
+                    .await
+                }
+                _ => {
+                    super::handle_claude_transform(
+                        upstream,
+                        &ctx,
+                        &state,
+                        &json!({"model":"m"}),
+                        false,
+                        if kind == "claude_gemini" {
+                            "gemini_native"
+                        } else {
+                            "openai_chat"
+                        },
+                        None,
+                    )
+                    .await
+                }
+            };
+            assert_eq!(result.is_ok(), kind == "success", "{kind}");
+            let attempted = state
+                .db
+                .get_request_logs(
+                    &crate::database::usage::LogFilters {
+                        attempts: true,
+                        ..Default::default()
+                    },
+                    0,
+                    10,
+                )
+                .unwrap();
+            assert_eq!(attempted.total, 1);
+            assert_eq!(
+                attempted.data[0].outcome.as_deref(),
+                Some(if result.is_ok() {
+                    "completed"
+                } else {
+                    "failed"
+                }),
+                "{kind}"
+            );
+            let logs = state
+                .db
+                .get_request_logs(&Default::default(), 0, 10)
+                .unwrap();
+            assert_eq!(logs.total, u32::from(tokens.is_some()), "{kind}");
+            if let Some(input) = tokens {
+                let log = &logs.data[0];
+                assert_eq!(log.http_status, Some(200));
+                assert!(log.status_code >= 400, "{kind}");
+                assert_eq!(log.input_tokens, input, "{kind}");
+                assert_eq!(log.outcome.as_deref(), Some("failed"));
+                if kind.ends_with("_gemini") {
+                    assert_eq!(log.model, "gemini-test");
+                    assert_eq!(log.output_tokens, 2);
+                    assert_eq!(log.total_cost_usd.parse::<f64>().unwrap(), 0.000014);
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -4619,8 +4794,144 @@ mod stack_tests {
         assert_eq!(err.into_response().status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
+    #[tokio::test]
+    async fn agy_forwards_decoded_gzip_as_plain_json() {
+        use std::io::Write;
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let api = axum::Router::new().fallback(
+            |headers: axum::http::HeaderMap, body: Bytes| async move {
+                Json(json!({"encoded":headers.contains_key("content-encoding"),
+                        "payload":serde_json::from_slice::<Value>(&body).unwrap()}))
+            },
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+        let state = proxy_state();
+        let provider = crate::provider::Provider::with_id(
+            "agy-test".into(),
+            "Test".into(),
+            json!({"env":{"GEMINI_API_KEY":"test","GOOGLE_GEMINI_BASE_URL":base},"gateway":{"wireProtocol":"genai"}}),
+            None,
+        );
+        state.db.save_provider(&AppType::Agy, &provider).unwrap();
+        state
+            .db
+            .set_current_provider(&AppType::Agy, &provider.id)
+            .unwrap();
+        let payload = json!({"contents":[{"parts":[{"text":"hello"}]}]});
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(payload.to_string().as_bytes()).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/agy/v1beta/models/gemini-test:generateContent")
+            .header("content-type", "application/json")
+            .header("content-encoding", "gzip")
+            .header("content-length", compressed.len())
+            .body(axum::body::Body::from(compressed))
+            .unwrap();
+        let response = handle_agy(State(state), request.uri().clone(), request)
+            .await
+            .unwrap();
+        let (status, body) = json_of(response).await;
+        server.abort();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["encoded"], false);
+        assert_eq!(body["payload"]["contents"], payload["contents"]);
+    }
+
+    #[tokio::test]
+    async fn agy_model_list_cancel_during_body_read_closes_attempt() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (headers_sent_tx, headers_sent_rx) = tokio::sync::oneshot::channel();
+        let headers_sent = std::sync::Arc::new(tokio::sync::Mutex::new(Some(headers_sent_tx)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let api = axum::Router::new().fallback(move || {
+            let headers_sent = headers_sent.clone();
+            async move {
+                let body = axum::body::Body::from_stream(async_stream::stream! {
+                    if let Some(tx) = headers_sent.lock().await.take() {
+                        let _ = tx.send(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    yield Ok::<_, std::io::Error>(Bytes::from_static(b"{}"));
+                });
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(body)
+                    .unwrap()
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+
+        let state = proxy_state();
+        let provider = crate::provider::Provider::with_id(
+            "agy-list".into(),
+            "List".into(),
+            json!({"env":{"GEMINI_API_KEY":"test","GOOGLE_GEMINI_BASE_URL":base},"gateway":{"wireProtocol":"genai"}}),
+            None,
+        );
+        state.db.save_provider(&AppType::Agy, &provider).unwrap();
+        state
+            .db
+            .set_current_provider(&AppType::Agy, &provider.id)
+            .unwrap();
+
+        let headers = axum::http::HeaderMap::new();
+        let ctx = RequestContext::new(
+            &state,
+            &Value::Null,
+            &headers,
+            AppType::Agy,
+            "AGY",
+            "agy",
+            None,
+        )
+        .await
+        .unwrap();
+        let task = tokio::spawn({
+            let state = state.clone();
+            async move {
+                let _ = agy_upstream_model_list_with(
+                    &state,
+                    ctx,
+                    "/v1beta/models",
+                    headers,
+                    http::Extensions::new(),
+                    vec![],
+                )
+                .await;
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), headers_sent_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+        let _ = task.await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        server.abort();
+
+        let rows = state
+            .db
+            .get_request_logs(
+                &crate::database::usage::LogFilters {
+                    attempts: true,
+                    ..Default::default()
+                },
+                0,
+                10,
+            )
+            .unwrap();
+        assert_eq!(rows.data.len(), 1);
+        assert_eq!(rows.data[0].outcome.as_deref(), Some("cancelled"));
+    }
+
     #[test]
-    fn decode_codex_request_body_rejects_decompression_bomb_with_413() {
+    fn decode_json_request_body_rejects_decompression_bomb_with_413() {
         use std::io::Write;
 
         let mut enc = zstd::stream::Encoder::new(Vec::new(), 3).unwrap();
@@ -4635,7 +4946,7 @@ mod stack_tests {
         );
 
         let err =
-            decode_codex_request_body_with_limit(&mut headers, Bytes::from(compressed), 64 * 1024)
+            decode_json_request_body_with_limit(&mut headers, Bytes::from(compressed), 64 * 1024)
                 .expect_err("decompression bomb must be rejected");
         assert!(matches!(err, ProxyError::RequestBodyTooLarge(65536)));
         assert_eq!(err.into_response().status(), StatusCode::PAYLOAD_TOO_LARGE);
@@ -4657,18 +4968,10 @@ pub async fn handle_agy(
 
     let (parts, req_body) = request.into_parts();
     let method = parts.method.clone();
-    let headers = parts.headers;
+    let mut headers = parts.headers;
     let extensions = parts.extensions;
-    let mut body_bytes = read_request_body_limited(req_body, MAX_REQUEST_BODY_BYTES).await?;
-    if let Some(encoding) = get_content_encoding(&headers) {
-        if let Some(decoded) =
-            decompress_body_with_limit(&encoding, &body_bytes, MAX_REQUEST_BODY_BYTES).map_err(
-                |e| ProxyError::InvalidRequest(format!("Invalid encoded Antigravity request: {e}")),
-            )?
-        {
-            body_bytes = decoded.into();
-        }
-    }
+    let body_bytes = read_request_body_limited(req_body, MAX_REQUEST_BODY_BYTES).await?;
+    let body_bytes = decode_json_request_body(&mut headers, body_bytes)?;
     let body: Value = if body_bytes.is_empty() {
         Value::Null
     } else {
@@ -4757,11 +5060,7 @@ pub async fn handle_agy(
         }
     }
 
-    let is_stream = path.ends_with(":streamGenerateContent")
-        || body
-            .get("stream")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+    let is_stream = super::handler_context::is_stream_request(&AppType::Agy, path, &body);
 
     let forwarder = ctx.create_forwarder(&state);
     let mut result = match forwarder
@@ -4883,55 +5182,79 @@ const AGY_MODEL_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// 拿不到列表会退回自带的 Gemini 3，#10238）。
 async fn agy_upstream_model_list_with(
     state: &ProxyState,
-    ctx: RequestContext,
+    mut ctx: RequestContext,
     endpoint: &str,
     headers: axum::http::HeaderMap,
     extensions: http::Extensions,
     stack_models: Vec<Value>,
 ) -> Result<axum::response::Response, ProxyError> {
-    let fetch = async {
-        for endpoint in [endpoint, "/v1/models"] {
-            let result = ctx
-                .create_forwarder(state)
-                .forward_with_retry(
-                    &AppType::Agy,
-                    http::Method::GET,
-                    endpoint,
-                    &Value::Null,
-                    headers.clone(),
-                    extensions.clone(),
-                    ctx.get_providers(),
-                )
-                .await;
-            let decoded = match result {
-                Ok(result) => {
-                    read_decoded_body(result.response, ctx.tag, std::time::Duration::ZERO).await
-                }
-                Err(err) => {
-                    log_forward_error(state, &ctx, false, &err.error).await;
-                    Err(err.error)
-                }
-            };
-            match decoded {
-                Ok((_, _, bytes)) => {
-                    if let Some(list) = genai_list_from_upstream(&bytes) {
-                        return Some(list);
-                    }
-                    log::warn!("[agy] {endpoint} 返回的不是模型列表");
-                }
-                Err(error) => log::warn!("[agy] 取默认供应商的模型列表失败: {error}"),
+    let deadline = tokio::time::Instant::now() + AGY_MODEL_LIST_TIMEOUT;
+    let mut list = json!({ "models": [] });
+    for (index, endpoint) in [endpoint, "/v1/models"].into_iter().enumerate() {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        // These are separate upstream requests. A failed first lookup must not
+        // set the terminal state of a successful fallback.
+        if index != 0 {
+            ctx.trace = super::request_trace::RequestTrace::new(
+                state.db.clone(),
+                usage_logging_enabled(state),
+            );
+            if ctx.session_client_provided {
+                ctx.trace.set_session_id(ctx.session_id.clone());
             }
         }
-        None
-    };
-    let mut list = tokio::time::timeout(AGY_MODEL_LIST_TIMEOUT, fetch)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| {
-            log::warn!("[agy] 默认供应商的模型列表取不到，只返回聚合成员的模型");
-            json!({ "models": [] })
-        });
+        let forwarder = ctx.create_forwarder(state);
+        let result = tokio::time::timeout_at(
+            deadline,
+            forwarder.forward_with_retry(
+                &AppType::Agy,
+                http::Method::GET,
+                endpoint,
+                &Value::Null,
+                headers.clone(),
+                extensions.clone(),
+                ctx.get_providers(),
+            ),
+        )
+        .await;
+        let response = match result {
+            Ok(Ok(result)) => result,
+            Ok(Err(err)) => {
+                log_forward_error(state, &ctx, false, &err.error).await;
+                continue;
+            }
+            Err(_) => break, // Cancellation before headers is handled by the forwarder.
+        };
+        let decoded = ctx
+            .trace
+            .response_result(async {
+                tokio::time::timeout_at(
+                    deadline,
+                    read_decoded_body(response.response, ctx.tag, std::time::Duration::ZERO),
+                )
+                .await
+                .map_err(|_| ProxyError::Timeout("Model list body timeout".into()))?
+            })
+            .await;
+        match decoded {
+            Ok((_, status, bytes)) => {
+                if let Some(models) =
+                    genai_list_from_upstream(&bytes).filter(|_| status.is_success())
+                {
+                    ctx.trace.finish_attempt().await;
+                    list = models;
+                    break;
+                }
+                ctx.trace.fail("failed", 502, "Invalid upstream model list");
+                ctx.trace.finish_attempt_with_status(502).await;
+            }
+            Err(_) => {
+                // `response_result` already recorded the terminal status/error and finished the attempt.
+            }
+        }
+    }
     append_genai_models(&mut list, stack_models);
     Ok(Json(list).into_response())
 }

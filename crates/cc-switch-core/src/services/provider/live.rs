@@ -468,6 +468,43 @@ pub fn codex_managed_oauth_live_auth(
     )
 }
 
+pub(super) fn write_opencode_provider(provider: &Provider, create: bool) -> Result<(), AppError> {
+    use crate::opencode_config;
+
+    let config_to_write =
+        opencode_config::provider_fragment(&provider.id, &provider.settings_config)?;
+    opencode_config::validate_native_provider(&provider.id, config_to_write)?;
+
+    let package_key = "package";
+    let has_package = config_to_write
+        .get(package_key)
+        .and_then(Value::as_str)
+        .is_some_and(|package| !package.trim().is_empty());
+    let has_models = config_to_write
+        .get("models")
+        .and_then(Value::as_object)
+        .is_some_and(|models| {
+            models
+                .values()
+                .any(|model| model.get("disabled").and_then(Value::as_bool) != Some(true))
+        });
+    if (!has_package || !has_models)
+        && (create || !opencode_config::get_providers()?.contains_key(&provider.id))
+    {
+        return Err(AppError::localized(
+            "provider.opencode.custom_definition_required",
+            format!("新的 OpenCode 供应商标识需要填写 {package_key} 和至少一个模型"),
+            format!("A new OpenCode provider ID requires {package_key} and at least one model"),
+        ));
+    }
+
+    if create {
+        opencode_config::create_provider(&provider.id, config_to_write.clone())
+    } else {
+        opencode_config::set_provider(&provider.id, config_to_write.clone())
+    }
+}
+
 /// Write live configuration snapshot for a provider
 pub fn write_live_snapshot(app_type: &AppType, provider: &Provider) -> Result<(), AppError> {
     match app_type {
@@ -488,58 +525,7 @@ pub fn write_live_snapshot(app_type: &AppType, provider: &Provider) -> Result<()
         }
 
         AppType::OpenCode => {
-            // OpenCode uses additive mode - write provider to config
-            use crate::opencode_config;
-            use crate::provider::OpenCodeConfigFormat;
-
-            let (config_to_write, format) = opencode_config::provider_fragment(
-                &provider.id,
-                &provider.settings_config,
-                provider.opencode_config_format(),
-            )?;
-            match format {
-                OpenCodeConfigFormat::V1 => {
-                    opencode_config::validate_legacy_provider(&provider.id, config_to_write)?;
-                }
-                OpenCodeConfigFormat::V2 => {
-                    opencode_config::validate_native_provider(&provider.id, config_to_write)?;
-                }
-            }
-
-            let package_key = if format == OpenCodeConfigFormat::V1 {
-                "npm"
-            } else {
-                "package"
-            };
-            let has_package = config_to_write
-                .get(package_key)
-                .and_then(Value::as_str)
-                .is_some_and(|package| !package.trim().is_empty());
-            let has_models = config_to_write
-                .get("models")
-                .and_then(Value::as_object)
-                .is_some_and(|models| {
-                    models
-                        .values()
-                        .any(|model| model.get("disabled").and_then(Value::as_bool) != Some(true))
-                });
-            if (!has_package || !has_models)
-                && !opencode_config::get_providers()?.contains_key(&provider.id)
-            {
-                return Err(AppError::localized(
-                    "provider.opencode.custom_definition_required",
-                    format!("新的 OpenCode 供应商标识需要填写 {package_key} 和至少一个模型"),
-                    format!(
-                        "A new OpenCode provider ID requires {package_key} and at least one model"
-                    ),
-                ));
-            }
-
-            opencode_config::set_provider_with_format(
-                &provider.id,
-                config_to_write.clone(),
-                format,
-            )?;
+            write_opencode_provider(provider, false)?;
             log::info!("OpenCode provider '{}' written to live config", provider.id);
         }
 
@@ -566,6 +552,12 @@ fn sync_all_providers_to_live(state: &AppState, app_type: &AppType) -> Result<()
     let mut failures = Vec::new();
 
     for provider in providers.values() {
+        // OMO files have their own active-card and synchronization lifecycle.
+        if *app_type == AppType::OpenCode
+            && matches!(provider.category.as_deref(), Some("omo" | "omo-slim"))
+        {
+            continue;
+        }
         if provider
             .meta
             .as_ref()
@@ -1013,95 +1005,77 @@ fn finish_live_import(
 pub fn import_opencode_providers_from_live(state: &AppState) -> Result<usize, AppError> {
     let _dataset = crate::dataset::read()?;
     use crate::opencode_config;
-    use crate::provider::OpenCodeConfigFormat;
 
-    let providers = opencode_config::get_providers_with_format()?;
-    if providers.is_empty() {
-        return Ok(0);
-    }
-
+    use super::ProviderService;
+    use crate::live::project::opencode::{MANAGED_MARKER, ROUTER_ID};
+    let app = AppType::OpenCode;
+    let _guard = super::lock_native_provider_operations(state, &app)?;
+    let providers = opencode_config::get_native_providers()?;
     let mut imported = 0;
     let mut updated = 0;
-    let mut failures: Vec<String> = Vec::new();
-    let existing_ids = state.db.get_provider_ids(&AppType::OpenCode)?;
-
-    for (id, (settings_config, format)) in providers {
-        if format == OpenCodeConfigFormat::V1 {
-            if let Err(error) = opencode_config::validate_legacy_provider(&id, &settings_config) {
-                log::warn!("Skipping invalid legacy OpenCode provider '{id}': {error}");
-                failures.push(format!("validate {id}: {error}"));
-                continue;
-            }
-        }
-        let name = settings_config
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-
-        if existing_ids.contains(&id) {
-            match state.db.get_provider_by_id(&id, &AppType::OpenCode) {
-                Ok(Some(existing)) => {
-                    // 明确「仅 DB」的条目不被 live 覆盖（密钥/模型表等）
-                    if existing
-                        .meta
-                        .as_ref()
-                        .and_then(|meta| meta.live_config_managed)
-                        == Some(false)
-                    {
-                        continue;
-                    }
-                    let display_name = name.clone().unwrap_or_else(|| existing.name.clone());
-                    if existing.settings_config != settings_config
-                        || existing.name != display_name
-                        || existing.opencode_config_format() != Some(format)
-                    {
-                        let mut provider = existing;
-                        provider.name = display_name;
-                        provider.settings_config = settings_config;
-                        provider
-                            .meta
-                            .get_or_insert_with(Default::default)
-                            .opencode_config_format = Some(format);
-                        if let Err(e) = state.db.save_provider(&AppType::OpenCode, &provider) {
-                            log::warn!(
-                                "Failed to update OpenCode provider '{id}' from live config: {e}"
-                            );
-                            failures.push(format!("update {id}: {e}"));
-                        } else {
-                            updated += 1;
-                            log::info!("Updated OpenCode provider '{id}' from live config");
-                        }
-                    }
-                }
-                Ok(None) => {
-                    log::warn!("OpenCode provider '{id}' disappeared while importing live config")
-                }
-                Err(e) => {
-                    log::warn!("Failed to look up OpenCode provider '{id}': {e}");
-                    failures.push(format!("lookup {id}: {e}"));
-                }
-            }
+    let mut failures = Vec::new();
+    for (id, settings_config) in providers {
+        if id == ROUTER_ID
+            && settings_config.get(MANAGED_MARKER).and_then(Value::as_bool) == Some(true)
+        {
             continue;
         }
-
-        // Create provider
-        let display_name = name.unwrap_or_else(|| id.clone());
-        let mut provider = Provider::with_id(id.clone(), display_name, settings_config, None);
-        provider.meta = Some(crate::provider::ProviderMeta {
-            live_config_managed: Some(true),
-            opencode_config_format: Some(format),
-            ..Default::default()
-        });
-
-        // Save to database
-        if let Err(e) = state.db.save_provider(&AppType::OpenCode, &provider) {
-            log::warn!("Failed to import OpenCode provider '{id}': {e}");
-            failures.push(format!("import {id}: {e}"));
-            continue;
+        let result = (|| -> Result<(), AppError> {
+            // A retired row is hidden by this lookup and may be replaced by a
+            // supported declaration. Decode failures must still block the write.
+            let existing = state.db.get_provider_by_id(&id, &app)?;
+            if existing.as_ref().is_some_and(|p| {
+                ProviderService::provider_live_config_managed(p) == Some(false)
+                    || matches!(p.category.as_deref(), Some("omo" | "omo-slim"))
+            }) {
+                return Ok(());
+            }
+            let mut provider = existing
+                .clone()
+                .unwrap_or_else(|| Provider::with_id(id.clone(), id.clone(), Value::Null, None));
+            if let Some(name) = settings_config.get("name").and_then(Value::as_str) {
+                provider.name = name.to_owned();
+            }
+            provider.settings_config = settings_config;
+            provider = crate::database::Database::normalized_opencode_provider(&provider)?;
+            if existing.as_ref().is_some_and(|old| {
+                old.name == provider.name
+                    && opencode_config::same_provider_settings(
+                        &id,
+                        &old.settings_config,
+                        &provider.settings_config,
+                    )
+            }) {
+                return Ok(());
+            }
+            ProviderService::set_provider_live_config_managed(&mut provider, true);
+            ProviderService::validate_provider_settings(&app, &provider)?;
+            let refresh =
+                ProviderService::validate_opencode_route_edit(&provider, existing.as_ref())?;
+            state
+                .db
+                .save_provider_checked(&app, &provider, existing.as_ref())?;
+            // The source is user-owned. Only publish the managed router catalog.
+            if refresh {
+                let written = ProviderService::resync_proxy_for_saved_row(state, &app, &provider);
+                ProviderService::keep_row_if_written(
+                    state,
+                    &app,
+                    &provider,
+                    existing.as_ref(),
+                    written,
+                )?;
+            }
+            if existing.is_some() {
+                updated += 1;
+            } else {
+                imported += 1;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            failures.push(format!("import {id}: {error}"));
         }
-
-        imported += 1;
-        log::info!("Imported OpenCode provider '{id}' from live config");
     }
 
     finish_live_import("OpenCode", imported, updated, failures)

@@ -44,6 +44,101 @@ const renderWith = (request: RequestLog) => {
   );
 };
 describe("RequestDetailPanel", () => {
+  it("shows the attributed provider name as reference for session logs", () => {
+    renderWith(
+      log({
+        appType: "opencode",
+        providerId: "_opencode_session",
+        providerName: "OpenCode (Session)",
+        attributedProviderName: "OpenCode real",
+        dataSource: "opencode_session",
+      }),
+    );
+    expect(screen.getByText("OpenCode real")).toHaveAttribute(
+      "title",
+      "OpenCode real\nusage.sessionProvider.label",
+    );
+  });
+  it.each(["constructor", "toString", "__proto__"])(
+    "displays a provider named %s literally",
+    (providerName) => {
+      renderWith(log({ providerName }));
+      expect(screen.getByText(providerName)).toHaveAttribute(
+        "title",
+        providerName,
+      );
+    },
+  );
+  it("keeps a real reference name even if it matches a placeholder", () => {
+    renderWith(
+      log({
+        providerId: "_agy_session",
+        appType: "agy",
+        providerName: "Antigravity (Session)",
+        attributedProviderName: "Codex (Session)",
+        dataSource: "agy_session",
+      }),
+    );
+    expect(screen.getByText("Codex (Session)")).toHaveAttribute(
+      "title",
+      "Codex (Session)\nusage.sessionProvider.label",
+    );
+  });
+  it.each([
+    ["proxy", "Codex (Session)"],
+    ["opencode_session", "Codex (Session)"],
+    ["dsh_session", "DeepSeek Harness (OAuth)"],
+  ])("shows the real card name and ID on %s", (dataSource, providerName) => {
+    renderWith(log({ providerId: "my-provider", providerName, dataSource }));
+    expect(screen.getByText(providerName)).toHaveAttribute(
+      "title",
+      providerName,
+    );
+    expect(screen.getByText("my-provider")).toBeVisible();
+  });
+  it("keeps OAuth session IDs internal", () => {
+    renderWith(
+      log({
+        dataSource: "dsh_session",
+        providerId: "_dsh_account_session",
+        providerName: "DeepSeek Harness (OAuth)",
+      }),
+    );
+    expect(
+      screen.getByText("usage.sessionAccountProvider.short"),
+    ).toBeVisible();
+    expect(screen.queryByText("_dsh_account_session")).toBeNull();
+  });
+  it("distinguishes unreported Codex writes from measured writes", () => {
+    renderWith(log({ appType: "codex", cacheCreationTokens: 0 }));
+    expect(screen.getByTitle("usage.cacheWriteNotReported")).toHaveTextContent(
+      "—",
+    );
+  });
+  it("separates fresh input from Codex cache reads and writes", () => {
+    renderWith(
+      log({
+        appType: "codex",
+        inputTokens: 1000,
+        freshInputTokens: 100,
+        cacheCreationTokens: 600,
+        cacheReadTokens: 300,
+      }),
+    );
+    expect(screen.getByText("100 (usage.rawInputLabel: 1,000)")).toBeVisible();
+    expect(screen.getByText("600")).toBeVisible();
+    expect(screen.getByText("300")).toBeVisible();
+  });
+  it("does not present elapsed time to headers as a finished attempt", () => {
+    renderWith(
+      log({
+        dataSource: "attempt",
+        outcome: "headers_received",
+        latencyMs: 100,
+      }),
+    );
+    expect(screen.queryByText("usage.detail.duration")).toBeNull();
+  });
   it("explains candidate order, exclusion and the retry stop reason", () => {
     renderWith(
       log({
@@ -169,6 +264,9 @@ describe("RequestDetailPanel", () => {
     renderWith(
       log({
         dataSource: "codex_session",
+        providerId: "_codex_session",
+        providerName: "Codex (Session)",
+        appType: "codex",
         firstTokenMs: undefined,
         latencyMs: 0,
       }),

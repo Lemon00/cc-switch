@@ -188,6 +188,29 @@ fn same<T: serde::Serialize>(current: &Option<T>, expected: &T) -> Result<(), St
     Ok(())
 }
 
+// The list hydrates custom endpoints from a separate table. A single-row
+// read omits them, so use the list snapshot for actions opened from the list.
+pub(super) fn check_list_snapshot(
+    state: &AppState,
+    app: &AppType,
+    provider: &Provider,
+) -> Result<(), String> {
+    let providers = ProviderService::list(state, app.clone()).map_err(|error| error.to_string())?;
+    let current = providers.get(&provider.id);
+    if *app == AppType::OpenCode
+        && current.is_some_and(|row| {
+            !cc_switch_core::opencode_config::same_provider_settings(
+                &provider.id,
+                &row.settings_config,
+                &provider.settings_config,
+            )
+        })
+    {
+        return Err("此项目已被其他窗口修改或删除，请刷新后重试".into());
+    }
+    same(&current.cloned(), provider)
+}
+
 pub(super) fn execute(action: Action, state: &AppState, app: &AppType) -> Result<Effect, String> {
     macro_rules! call {
         ($value:expr) => {
@@ -322,10 +345,7 @@ pub(super) fn execute(action: Action, state: &AppState, app: &AppType) -> Result
             "已刷新".into()
         }
         Action::CheckProvider(provider) => {
-            same(
-                &call!(state.db.get_provider_by_id(&provider.id, app)),
-                &provider,
-            )?;
+            check_list_snapshot(state, app, &provider)?;
             let text = super::provider_tools::check(&provider, app)?;
             return Ok(Effect {
                 message: text.clone(),
@@ -335,10 +355,7 @@ pub(super) fn execute(action: Action, state: &AppState, app: &AppType) -> Result
             });
         }
         Action::FetchModels(provider) => {
-            same(
-                &call!(state.db.get_provider_by_id(&provider.id, app)),
-                &provider,
-            )?;
+            check_list_snapshot(state, app, &provider)?;
             let text = super::provider_tools::models(&provider, app)?;
             return Ok(Effect {
                 message: text.clone(),
@@ -351,10 +368,7 @@ pub(super) fn execute(action: Action, state: &AppState, app: &AppType) -> Result
             let _guard = super::super::lock_proxy_control(
                 &super::super::app_dir().join("cli-control.lock"),
             )?;
-            same(
-                &call!(state.db.get_provider_by_id(&provider.id, app)),
-                &provider,
-            )?;
+            check_list_snapshot(state, app, &provider)?;
             let notice =
                 cc_switch_core::block_on(cc_switch_core::mode::controller::set_stack_member(
                     state,
@@ -468,10 +482,7 @@ pub(super) fn execute(action: Action, state: &AppState, app: &AppType) -> Result
             let _guard = super::super::lock_proxy_control(
                 &super::super::app_dir().join("cli-control.lock"),
             )?;
-            same(
-                &call!(state.db.get_provider_by_id(&provider.id, app)),
-                &provider,
-            )?;
+            check_list_snapshot(state, app, &provider)?;
             call!(ProviderService::delete(state, app.clone(), &provider.id));
             "供应商已删除".into()
         }

@@ -204,6 +204,42 @@ pub fn notify_sync_result(result: &SessionSyncResult) {
     }
 }
 
+/// OpenCode 和 DSH 直连使用卡片 ID。路由入口代表一组候选，不能当成实际供应商。
+pub(super) fn direct_provider<'a>(
+    conn: &rusqlite::Connection,
+    app: &str,
+    id: Option<&'a str>,
+) -> Result<Option<&'a str>, AppError> {
+    let Some(id) = id.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    if (app == "opencode" && id == crate::live::project::opencode::ROUTER_ID)
+        || (app == "dsh" && id == crate::dsh_config::ROUTER_ID)
+    {
+        return Ok(None);
+    }
+    let found: bool = conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM providers WHERE app_type=?1 AND id=?2)")?
+        .query_row([app, id], |r| r.get(0))?;
+    Ok(found.then_some(id))
+}
+
+/// 只补仍然保留的同一条明细，不重建已归档请求，也不修改计费数据或代理记录。
+pub(super) fn restore_direct_provider(
+    conn: &rusqlite::Connection,
+    app: &str,
+    request_id: &str,
+    provider: &str,
+) -> Result<bool, AppError> {
+    Ok(conn
+        .prepare_cached(
+            "UPDATE proxy_request_logs SET provider_id=?3 WHERE request_id=?1 AND app_type=?2
+         AND data_source=?2||'_session' AND provider_id='_'||?2||'_session'",
+        )?
+        .execute([request_id, app, provider])?
+        > 0)
+}
+
 /// 数据来源分布
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -630,7 +666,7 @@ fn claude_tail_fingerprint(tail: &[u8]) -> i64 {
 
 /// 读取 `end` 之前最多 [`TAIL_FINGERPRINT_BYTES`] 字节；返回后文件位置
 /// 恰好停在 `end`，增量路径可直接从这里继续读。
-fn read_tail_before(file: &mut fs::File, end: i64) -> Result<Vec<u8>, AppError> {
+pub(super) fn read_tail_before(file: &mut fs::File, end: i64) -> Result<Vec<u8>, AppError> {
     let len = end.clamp(0, TAIL_FINGERPRINT_BYTES);
     let mut tail = vec![0u8; len as usize];
     file.seek(SeekFrom::Start((end - len) as u64))
@@ -687,7 +723,7 @@ fn sync_single_file(
     let last_fingerprint = cursor.and_then(|c| c.last_tail_fingerprint);
 
     // 文件未变化则跳过
-    if file_modified <= last_modified {
+    if file_modified <= last_modified && last_byte_offset == Some(file_size) {
         return Ok(ClaudeFileSync::default());
     }
 
@@ -1065,17 +1101,13 @@ fn sync_single_file(
             *timing,
             &mut pricing_cache,
             failures.contains_key(&request_id),
-        ) {
+        )? {
             // 补全已有的行也算进 imported：数据变了，界面要跟着刷新
-            Ok(SessionRowOutcome::Inserted | SessionRowOutcome::Updated) => {
+            SessionRowOutcome::Inserted | SessionRowOutcome::Updated => {
                 imported += 1;
                 changed_requests.insert(request_id);
             }
-            Ok(SessionRowOutcome::Skipped) => skipped += 1,
-            Err(e) => {
-                log::warn!("[SESSION-SYNC] 插入失败 ({}): {e}", msg.message_id);
-                skipped += 1;
-            }
+            SessionRowOutcome::Skipped => skipped += 1,
         }
     }
 
@@ -1097,7 +1129,7 @@ fn sync_single_file(
 
     // 更新同步状态（字节游标）。读错误时盖旧 mtime 而非当前值：盖当前值
     // 会让下轮在 mtime 门被跳过，未读完的完整行要等文件再次变化才有机会。
-    // incomplete_tail 无需此处理——半行补全必然伴随 append 抬高 mtime。
+    // incomplete_tail 无需此处理——半行补全后文件长度会超过游标。
     let stamped_modified = if read_error.is_some() {
         last_modified
     } else {
@@ -1895,6 +1927,44 @@ mod tests {
     }
 
     #[test]
+    fn claude_matching_counts_require_matching_session_and_no_conflicting_message_id(
+    ) -> Result<(), AppError> {
+        for (id, session, expected) in [
+            ("proxy", "session-x", 1),
+            ("proxy", "other", 2),
+            ("session:different", "session-x", 2),
+        ] {
+            for proxy_first in [true, false] {
+                let db = Database::memory()?;
+                let tmp = tempfile::tempdir().unwrap();
+                let file = tmp.path().join("session.jsonl");
+                append_lines(&file, &[assistant_line("native", 5)]);
+                let proxy = || -> Result<(), AppError> {
+                    lock_conn!(db.conn).execute("INSERT INTO proxy_request_logs
+                        (request_id,provider_id,app_type,model,input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,
+                         latency_ms,status_code,created_at,data_source,session_id)
+                     VALUES (?1,'p','claude','claude-opus-4-8',10,5,100,50,1,200,strftime('%s','2026-06-07T13:01:23Z'),'proxy',?2)", [id,session])?;
+                    Ok(())
+                };
+                if proxy_first {
+                    proxy()?;
+                }
+                assert_eq!(sync_with_cursor(&db, &file)?.imported, 1);
+                if !proxy_first {
+                    proxy()?;
+                }
+                assert_eq!(
+                    db.get_usage_summary(None, None, None, None, None)?
+                        .total_requests,
+                    expected
+                );
+                assert!(db.get_request_detail("session:native")?.is_some());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_insert_claude_session_skips_matching_proxy_log() -> Result<(), AppError> {
         let db = Database::memory()?;
         {
@@ -2109,6 +2179,47 @@ mod tests {
         let file = fs::OpenOptions::new().append(true).open(path).unwrap();
         file.set_times(fs::FileTimes::new().set_modified(later))
             .unwrap();
+    }
+
+    #[test]
+    fn same_mtime_append_retries_failed_rows_before_advancing_the_cursor() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("session.jsonl");
+        fs::write(&file, format!("{}\n", assistant_line("first", 5))).unwrap();
+        let stamp = fs::metadata(&file).unwrap().modified().unwrap();
+        assert_eq!(sync_with_cursor(&db, &file)?.imported, 1);
+        let offset = byte_cursor(&db, &file);
+        append_lines(
+            &file,
+            &[assistant_line("second", 6), assistant_line("third", 7)],
+        );
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(stamp))
+            .unwrap();
+        lock_conn!(db.conn).execute_batch(
+            "CREATE TRIGGER reject_session BEFORE INSERT ON proxy_request_logs
+            WHEN NEW.request_id = 'session:third' BEGIN SELECT RAISE(ABORT, 'failed row'); END;",
+        )?;
+        assert!(sync_with_cursor(&db, &file).is_err());
+        assert_eq!(byte_cursor(&db, &file), offset);
+        assert_eq!(
+            db.get_usage_summary(None, None, None, None, None)?
+                .total_requests,
+            1
+        );
+        lock_conn!(db.conn).execute_batch("DROP TRIGGER reject_session")?;
+        assert_eq!(sync_with_cursor(&db, &file)?.imported, 2);
+        assert_eq!(sync_with_cursor(&db, &file)?.imported, 0);
+        assert_eq!(
+            db.get_usage_summary(None, None, None, None, None)?
+                .total_requests,
+            3
+        );
+        Ok(())
     }
 
     #[test]

@@ -82,6 +82,41 @@ const setDefaultItem = (sections: ProviderSection[], id: string) => {
   if (!found) throw new Error(`no setDefault menu item on ${id}`);
   return found;
 };
+describe("OpenCode proxy eligibility", () => {
+  const providers = [
+    provider("native"),
+    provider("chat", {
+      settingsConfig: {
+        package: "aisdk:@ai-sdk/openai-compatible",
+        settings: { baseURL: "https://relay.example/v1" },
+      },
+    }),
+  ];
+  it("keeps native overrides out of the queue and accepts Chat providers", () => {
+    const { sections, input } = build({
+      app: "opencode",
+      active: "route",
+      view: "route",
+      failoverOn: true,
+      providers,
+    });
+    expect(button(sections, "native", "blocked").disabledReason).toBe(
+      "providerCard.reason.opencodeProxy",
+    );
+    button(sections, "chat", "queueAdd").onClick();
+    expect(input.actions.queueAdd).toHaveBeenCalledWith(providers[1]);
+  });
+  it("does not label native overrides as official accounts", () => {
+    const { sections } = build({
+      app: "opencode",
+      active: "direct",
+      view: "route",
+      providers,
+    });
+    expect(item(sections, "native").chips[0]?.key).toBe("opencodeProxy");
+    expect(item(sections, "chat").dim).not.toBe(true);
+  });
+});
 describe("Antigravity gateway eligibility", () => {
   const providers = [
     provider("private", {

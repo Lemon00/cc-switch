@@ -46,7 +46,8 @@ export function ProviderStatsTable({
   );
   // 画板：默认按请求数排序（后端按成本排）；点表头换列、再点反过来。名称按界面上显示的标签排
   const getName = useCallback(
-    (stat: ProviderStats) => getUsageProviderLabel(stat.providerName, t).label,
+    (stat: ProviderStats) =>
+      getUsageProviderLabel(stat.providerName, t, stat.providerId).label,
     [t],
   );
   const { sort, rows, onSort } = useStatsSort(stats, getName);
@@ -101,7 +102,11 @@ export function ProviderStatsTable({
               </tr>
             ) : (
               pagination.pageRows.map((stat) => {
-                const provider = getUsageProviderLabel(stat.providerName, t);
+                const provider = getUsageProviderLabel(
+                  stat.providerName,
+                  t,
+                  stat.providerId,
+                );
                 return (
                   <tr
                     key={JSON.stringify([stat.appType, stat.providerId])}

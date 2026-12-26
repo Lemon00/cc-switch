@@ -363,6 +363,29 @@ describe("UsageDashboard", () => {
     screen.getByRole("button", {
       name: /^(usage\.providerFilter\.label|DeepSeek) \/ /,
     });
+  it("keeps a real card name when a session placeholder shares the same filter", async () => {
+    const user = userEvent.setup();
+    const providerName = "Codex (Session)";
+    useProviderStatsMock.mockReturnValue({
+      data: [
+        { providerId: "_codex_session", providerName, requestCount: 3 },
+        { providerId: "real", providerName, requestCount: 4 },
+      ],
+    });
+    renderDashboard();
+    await user.click(scopeTrigger());
+    const item = (await screen.findByText(providerName)).closest(
+      '[role="menuitem"]',
+    )!;
+    expect(item).toHaveTextContent("7");
+    await user.click(item);
+    expect(
+      screen.getByText("Codex (Session) / usage.modelFilter.label"),
+    ).toBeVisible();
+    expect(usageHeroMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ providerName }),
+    );
+  });
   it("filters by provider and lists request counts", async () => {
     const user = userEvent.setup();
     renderDashboard();

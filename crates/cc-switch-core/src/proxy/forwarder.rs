@@ -149,6 +149,8 @@ struct Attempt<'a> {
 
 pub struct RequestForwarder {
     trace: Option<Arc<super::request_trace::RequestTrace>>,
+    /// 路由展开和档位改写之前，客户端会话里记录的模型。
+    client_model: Option<String>,
     /// 共享的 ProviderRouter（持有熔断器状态）
     router: Arc<ProviderRouter>,
     status: Arc<RwLock<ProxyStatus>>,
@@ -191,6 +193,12 @@ pub struct RequestForwarder {
 }
 
 impl RequestForwarder {
+    pub(super) fn client_model(mut self, model: &str) -> Self {
+        if !model.trim().is_empty() && model != "unknown" {
+            self.client_model = Some(model.to_owned());
+        }
+        self
+    }
     pub fn with_trace(mut self, trace: Arc<super::request_trace::RequestTrace>) -> Self {
         self.trace = Some(trace);
         self
@@ -316,6 +324,7 @@ impl RequestForwarder {
         let max_attempts = (max_retries as usize).saturating_add(1);
         Self {
             trace: None,
+            client_model: None,
             router,
             status,
             current_providers,
@@ -1342,14 +1351,14 @@ impl RequestForwarder {
             // Only strip the explicitly rejected field from the converted payload;
             // transformations and local overrides must not put it back on retry.
             log::warn!("[Claude] upstream rejected {field}; retrying once without it");
-            return tokio::time::timeout_at(
-                deadline,
-                self.forward_once(attempt, body, codex_upstream_format_out, Some(field)),
-            )
-            .await
-            .map_err(|_| {
-                ProxyError::Timeout("Optional parameter retry deadline elapsed".into())
-            })?;
+            return self
+                .forward_once(
+                    attempt,
+                    body,
+                    codex_upstream_format_out,
+                    Some((field, deadline)),
+                )
+                .await;
         }
         result
     }
@@ -1360,27 +1369,47 @@ impl RequestForwarder {
         attempt: &Attempt<'_>,
         body: &Value,
         codex_upstream_format_out: &mut Option<CodexUpstreamFormat>,
-        omit_optional_param: Option<&str>,
+        retry: Option<(&str, tokio::time::Instant)>,
     ) -> Result<(ProxyResponse, Option<String>, Option<String>), ProxyError> {
         let started = std::time::Instant::now();
         let number = self.trace.as_ref().map(|trace| trace.next_attempt());
+        let path_model = super::handler_context::extract_gemini_model_from_path(attempt.endpoint);
+        let request_model = body
+            .get("model")
+            .and_then(Value::as_str)
+            .or(path_model.as_deref())
+            .unwrap_or("unknown");
+        let client_model = self.client_model.as_deref().unwrap_or(request_model);
+        let streaming =
+            super::handler_context::is_stream_request(attempt.app_type, attempt.endpoint, body);
         let mut cancellation = self.trace.as_ref().zip(number).map(|(trace, number)| {
             trace.cancellation(
                 number,
                 attempt.app_type.as_str(),
                 &attempt.provider.id,
-                body["model"].as_str().unwrap_or("unknown"),
-                body["stream"].as_bool().unwrap_or(false),
+                request_model,
+                client_model,
+                streaming,
             )
         });
-        let result = self
-            .forward_attempt(
-                attempt,
-                body,
-                codex_upstream_format_out,
-                omit_optional_param,
-            )
-            .await;
+        let forward = self.forward_attempt(
+            attempt,
+            body,
+            codex_upstream_format_out,
+            retry.map(|(field, _)| field),
+        );
+        // Keep the client cancellation guard alive until we can record an internal timeout.
+        let result = if let Some((_, deadline)) = retry {
+            tokio::time::timeout_at(deadline, forward)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(ProxyError::Timeout(
+                        "Optional parameter retry deadline elapsed".into(),
+                    ))
+                })
+        } else {
+            forward.await
+        };
         if let Some(guard) = &mut cancellation {
             guard.disarm();
         }
@@ -1389,10 +1418,6 @@ impl RequestForwarder {
                 Ok((response, _, _)) => response.status().as_u16(),
                 Err(error) => super::request_trace::RequestTrace::error_status(error),
             };
-            let request_model = body
-                .get("model")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
             trace
                 .attempt(
                     number,
@@ -1401,11 +1426,11 @@ impl RequestForwarder {
                     self.last_outbound_model()
                         .as_deref()
                         .unwrap_or(request_model),
-                    request_model,
+                    client_model,
                     status,
                     result.as_ref().err(),
                     started.elapsed().as_millis() as u64,
-                    body.get("stream").and_then(Value::as_bool).unwrap_or(false),
+                    streaming,
                 )
                 .await;
         }
@@ -3358,6 +3383,7 @@ mod tests {
 
         RequestForwarder {
             trace: None,
+            client_model: None,
             router: Arc::new(ProviderRouter::new(db.clone())),
             status: Arc::new(RwLock::new(ProxyStatus::default())),
             current_providers: Arc::new(RwLock::new(HashMap::new())),
@@ -6502,6 +6528,58 @@ mod tests {
             assert!(requests[1].get("temperature").is_none(), "{}", requests[1]);
         }
 
+        #[tokio::test]
+        async fn sampling_retry_deadline_does_not_cancel_successful_failover() {
+            use crate::database::usage::LogFilters;
+            use crate::proxy::request_trace::RequestTrace;
+            let first = Upstream {
+                base_url: serve_upstream(axum::Router::new().fallback(|axum::Json(body): axum::Json<Value>| async move {
+                    if body.get("temperature").is_none() {
+                        std::future::pending::<()>().await;
+                    }
+                    (StatusCode::BAD_REQUEST, axum::Json(json!({"error":{
+                        "type":"invalid_request_error", "param":"temperature", "message":"Unsupported parameter: temperature"
+                    }})))
+                })).await,
+                requests: Default::default(),
+            };
+            let second = upstream(vec![ok()]).await;
+            let db = Arc::new(Database::memory().unwrap());
+            let trace = RequestTrace::new(db.clone(), true);
+            let mut fwd = forwarder(2, "p-responses").with_trace(trace.clone());
+            fwd.non_streaming_timeout = Duration::from_secs(1);
+            let mut body = plain_body();
+            body["temperature"] = json!(0.2);
+            let result = send(
+                &fwd,
+                vec![responses_provider(&first), provider("p2", &second)],
+                body,
+            )
+            .await
+            .map_err(|error| error.error.to_string())
+            .unwrap();
+            assert_eq!(result.provider.id, "p2");
+            assert_eq!(trace.status(result.response.status().as_u16()), 200);
+            trace.finish_attempt().await;
+            let filters = LogFilters {
+                attempts: true,
+                ..Default::default()
+            };
+            let mut logs = db.get_request_logs(&filters, 0, 10).unwrap().data;
+            logs.sort_by_key(|log| log.attempt_number);
+            assert_eq!(
+                logs.iter()
+                    .map(|log| (log.status_code, log.outcome.as_deref()))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (400, Some("failed")),
+                    (504, Some("failed")),
+                    (200, Some("completed"))
+                ]
+            );
+            assert_eq!(logs[1].http_status, None);
+        }
+
         #[test]
         fn rejected_optional_sampling_param_filters_errors() {
             for (status, body, expected) in [
@@ -7380,6 +7458,7 @@ mod tests {
                 trace.set_routing(selection.decision, selection.binding, selection.progress);
                 let mut fwd = forwarder(2, "a")
                     .stack_request(true)
+                    .client_model("group/alias")
                     .failover_chain(true)
                     .with_trace(trace.clone());
                 fwd.router = router.clone();
@@ -7401,6 +7480,10 @@ mod tests {
                     )
                     .unwrap();
                 assert_eq!(logs.total, 2);
+                assert!(logs
+                    .data
+                    .iter()
+                    .all(|log| log.request_model.as_deref() == Some("group/alias")));
                 let detail = db
                     .get_request_detail(&logs.data[0].request_id)
                     .unwrap()

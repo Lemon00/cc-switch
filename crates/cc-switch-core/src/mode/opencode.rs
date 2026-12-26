@@ -36,18 +36,15 @@ fn declarations(settings: &Value) -> BTreeMap<String, Value> {
 }
 
 pub fn validate_provider(provider: &Provider) -> Result<(), String> {
-    let (settings, format) = crate::opencode_config::provider_fragment(
-        &provider.id,
-        &provider.settings_config,
-        provider.opencode_config_format(),
-    )
-    .map_err(|error| error.to_string())?;
-    if format != crate::provider::OpenCodeConfigFormat::V2 {
-        return Err(format!(
-            "OpenCode V1 provider '{}' cannot be used in proxy or aggregation mode. Convert it to V2 first.",
-            provider.id
-        ));
-    }
+    model_fingerprints(provider).map(|_| ())
+}
+
+/// Proxy admission and pool construction must agree on the effective package
+/// and overrides of each upstream model. Never reorder the live declaration.
+pub(super) fn model_fingerprints(provider: &Provider) -> Result<BTreeMap<String, String>, String> {
+    let settings =
+        crate::opencode_config::provider_fragment(&provider.id, &provider.settings_config)
+            .map_err(|error| error.to_string())?;
     crate::opencode_config::validate_native_provider(&provider.id, settings)
         .map_err(|error| error.to_string())?;
 
@@ -64,39 +61,57 @@ pub fn validate_provider(provider: &Provider) -> Result<(), String> {
         ));
     }
 
-    let mut model_packages = BTreeMap::new();
-    for (id, model) in crate::opencode_config::published_model_declarations(settings) {
+    if provider.has_official_category() {
+        return Err("OpenCode official providers cannot be used in proxy mode".into());
+    }
+    let endpoint = settings
+        .pointer("/settings/baseURL")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if !url::Url::parse(endpoint)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+    {
+        return Err(format!(
+            "OpenCode provider '{}' needs an HTTP(S) settings.baseURL for proxy mode",
+            provider.id
+        ));
+    }
+
+    let mut fingerprints = BTreeMap::new();
+    for (id, mut model) in crate::opencode_config::published_model_declarations(settings) {
         let model_package = model
             .get("package")
             .and_then(Value::as_str)
-            .unwrap_or(package);
-        if !is_openai_chat_package(model_package) {
+            .unwrap_or(package)
+            .to_owned();
+        if !is_openai_chat_package(&model_package) {
             return Err(format!(
                 "OpenCode model '{id}' in provider '{}' uses unsupported proxy package '{model_package}'",
                 provider.id
             ));
         }
 
-        let mut comparable = model.as_object().cloned().unwrap_or_default();
-        comparable.remove("disabled");
-        comparable.remove("modelID");
-        comparable.remove("package");
-        if model_packages
-            .insert(
-                id.clone(),
-                (model_package.to_owned(), Value::Object(comparable.clone())),
-            )
-            .is_some_and(|previous| {
-                previous != (model_package.to_owned(), Value::Object(comparable))
-            })
+        if let Some(fields) = model.as_object_mut() {
+            fields.remove("disabled");
+            fields.remove("modelID");
+            fields.remove("package");
+        }
+        model.sort_all_objects();
+        let fingerprint =
+            serde_json::to_string(&(model_package, model)).map_err(|e| e.to_string())?;
+        if fingerprints
+            .get(&id)
+            .is_some_and(|previous| previous != &fingerprint)
         {
             return Err(format!(
                 "OpenCode provider '{}' declares model ID '{id}' with conflicting per-model settings, which cannot be represented by the proxy",
                 provider.id
             ));
         }
+        fingerprints.insert(id, fingerprint);
     }
-    Ok(())
+    Ok(fingerprints)
 }
 
 pub fn router_catalog(
@@ -126,18 +141,13 @@ pub fn router_catalog(
             .into_iter()
             .map(|pool| {
                 let member = &members[pool.members[0]];
-                let (source, format) = crate::opencode_config::provider_fragment(
+                let source = crate::opencode_config::provider_fragment(
                     &member.provider.id,
                     &member.provider.settings_config,
-                    member.provider.opencode_config_format(),
                 )
                 .map_err(|error| error.to_string())?;
-                if format != crate::provider::OpenCodeConfigFormat::V2 {
-                    return Err(format!(
-                        "OpenCode V1 provider '{}' cannot be used in aggregation mode",
-                        member.provider.id
-                    ));
-                }
+                crate::opencode_config::validate_native_provider(&member.provider.id, source)
+                    .map_err(|error| error.to_string())?;
                 let source_model = declarations(source).remove(&pool.model).ok_or_else(|| {
                     format!("OpenCode model '{}' is no longer declared", pool.model)
                 })?;
@@ -146,18 +156,8 @@ pub fn router_catalog(
             .collect::<Result<Vec<_>, String>>()?;
         (models, default)
     } else {
-        let (settings, format) = crate::opencode_config::provider_fragment(
-            &route.id,
-            &route.settings_config,
-            route.opencode_config_format(),
-        )
-        .map_err(|error| error.to_string())?;
-        if format != crate::provider::OpenCodeConfigFormat::V2 {
-            return Err(format!(
-                "OpenCode V1 provider '{}' cannot be used in proxy mode",
-                route.id
-            ));
-        }
+        let settings = crate::opencode_config::provider_fragment(&route.id, &route.settings_config)
+            .map_err(|error| error.to_string())?;
         let ids = crate::opencode_config::published_model_ids(settings);
         let default = ids
             .first()
@@ -318,6 +318,27 @@ mod tests {
     }
 
     #[test]
+    fn pools_compare_nested_objects_by_value_and_recheck_member_protocols() {
+        let a = member("a", "alpha", true, &[("m", "m")]);
+        let mut b = member("b", "beta", false, &[("m", "m")]);
+        b.provider.settings_config["models"]["m"]["capabilities"] =
+            json!({"input":["text","image"],"reasoning":{"supported":true},"tools":true});
+        let pools = |other: &crate::mode::stack::Member| {
+            crate::mode::stack::model_pools(&AppType::OpenCode, &[a.clone(), other.clone()])
+        };
+        assert_eq!(pools(&b)[0].members, vec![0, 1]);
+        b.provider.settings_config["models"]["m"]["capabilities"]["input"] =
+            json!(["image", "text"]);
+        assert_eq!(pools(&b).len(), 2);
+        b.provider.settings_config["package"] = json!("aisdk:@ai-sdk/anthropic");
+        assert_eq!(pools(&b).len(), 1);
+        let (router, default) =
+            router_catalog("http://localhost", &a.provider, &[a.clone(), b], true).unwrap();
+        assert_eq!(router["models"].as_object().unwrap().len(), 1);
+        assert_eq!(default, "alpha/m");
+    }
+
+    #[test]
     fn proxy_rejects_known_non_chat_provider_protocols() {
         let mut provider = member("a", "alpha", true, &[("model", "model")]).provider;
         provider.settings_config["package"] = json!("aisdk:@ai-sdk/anthropic");
@@ -327,8 +348,8 @@ mod tests {
     }
 
     #[test]
-    fn proxy_rejects_legacy_v1_providers() {
-        let provider = Provider::with_id(
+    fn proxy_and_aggregation_reject_flat_legacy_v1_providers() {
+        let legacy = Provider::with_id(
             "legacy".into(),
             "Legacy".into(),
             json!({
@@ -338,9 +359,23 @@ mod tests {
             }),
             None,
         );
-        assert!(validate_provider(&provider)
-            .unwrap_err()
-            .contains("cannot be used in proxy or aggregation mode"));
+        assert!(validate_provider(&legacy).is_err());
+
+        let native = member("a", "alpha", true, &[("model", "model")]);
+        let route = native.provider.clone();
+        let mut legacy_member = member("legacy", "Legacy", false, &[("m", "m")]);
+        legacy_member.provider = legacy;
+        let (router, default_model) = router_catalog(
+            "http://127.0.0.1:15721",
+            &route,
+            &[native, legacy_member],
+            true,
+        )
+        .unwrap();
+        assert_eq!(default_model, "alpha/model");
+        let models = router["models"].as_object().unwrap();
+        assert_eq!(models.len(), 1);
+        assert!(models.contains_key("alpha/model"));
     }
 
     #[test]

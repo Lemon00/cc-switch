@@ -160,7 +160,7 @@ pub struct McpRoot {
     #[serde(default, skip_serializing_if = "McpConfig::is_empty")]
     pub codex: McpConfig,
 
-    /// OpenCode MCP 配置（v4.0.0+，实际使用 opencode.json）
+    /// 仅用于迁移 CC Switch 自身旧配置中的分应用 MCP。
     #[serde(default, skip_serializing_if = "McpConfig::is_empty")]
     pub opencode: McpConfig,
 }
@@ -174,7 +174,6 @@ impl Default for McpRoot {
             claude: McpConfig::default(),
 
             codex: McpConfig::default(),
-
             opencode: McpConfig::default(),
         }
     }
@@ -687,6 +686,7 @@ impl MultiAppConfig {
         // 清空旧的分应用配置
         self.mcp.claude = McpConfig::default();
         self.mcp.codex = McpConfig::default();
+        self.mcp.opencode = McpConfig::default();
 
         Ok(true)
     }
@@ -792,6 +792,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(backup, original);
+    }
+
+    #[test]
+    #[serial]
+    fn existing_v2_config_keeps_opencode_prompts_and_mcp_through_database_import() {
+        let _home = TempHome::new();
+        write_json_file(
+            &crate::config::get_app_config_path(),
+            &serde_json::json!({
+                "version": 2,
+                "mcp": {
+                    "claude": {"servers": {"shared": {"server": {"command": "common"}}}},
+                    "opencode": {"servers": {
+                        "shared": {"server": {"command": "common"}},
+                        "disabled": {"server": {"command": "other"}, "enabled": false}
+                    }}
+                }
+            }),
+        )
+        .unwrap();
+        write_prompt_file(AppType::Claude, "claude prompt");
+        write_prompt_file(AppType::OpenCode, "opencode prompt");
+        MultiAppConfig::load().unwrap();
+        let loaded = MultiAppConfig::load().unwrap();
+        assert_eq!(loaded.prompts.claude.prompts.len(), 1);
+        assert_eq!(loaded.prompts.opencode.prompts.len(), 1);
+        let db = crate::database::Database::memory().unwrap();
+        db.migrate_from_json(&loaded).unwrap();
+        let conn = db.conn.lock().unwrap();
+        let flags: (bool, bool) = conn
+            .query_row(
+                "SELECT enabled_claude, enabled_opencode FROM mcp_servers WHERE id='shared'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(flags, (true, true));
+        assert!(!conn
+            .query_row(
+                "SELECT enabled_opencode FROM mcp_servers WHERE id='disabled'",
+                [],
+                |row| row.get::<_, bool>(0)
+            )
+            .unwrap());
     }
 
     #[test]

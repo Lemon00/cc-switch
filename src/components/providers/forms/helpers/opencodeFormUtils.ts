@@ -79,6 +79,7 @@ export function parseOpencodeConfig(
       parsed.settings && typeof parsed.settings === "object"
         ? (parsed.settings as OpenCodeProviderConfig["settings"])
         : {},
+    ...(isPlainObject(parsed.headers) ? { headers: parsed.headers } : {}),
     models:
       parsed.models && typeof parsed.models === "object"
         ? (parsed.models as Record<string, OpenCodeModel>)

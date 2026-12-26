@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  getOpencodeDeclaredModels,
   getOpencodeProviderDeclaration,
-  getOpencodeProviderFormat,
   getOpencodeProviderOptions,
   hasNativeOpencodeDefinition,
   hasOpencodeDefinition,
@@ -9,6 +9,32 @@ import {
 } from "@/lib/providerConfig";
 
 describe("OpenCode provider definitions", () => {
+  it.each(["", "   "])(
+    "does not count a blank ID %j as an enabled model",
+    (id) => {
+      const empty = { package: "aisdk:@ai-sdk/openai", models: { [id]: {} } };
+      expect(hasOpencodeDefinition(empty)).toBe(false);
+      expect(
+        getOpencodeDeclaredModels("demo", {
+          ...empty,
+          models: { ...empty.models, real: { name: "Real" } },
+        }),
+      ).toEqual([{ id: "real", name: "Real" }]);
+    },
+  );
+  it("excludes malformed and disabled model declarations", () => {
+    expect(
+      getOpencodeDeclaredModels("a", {
+        models: {
+          a: null,
+          b: 2,
+          c: [],
+          d: { disabled: true },
+          e: { name: "Model" },
+        },
+      }),
+    ).toEqual([{ id: "e", name: "Model" }]);
+  });
   it("requires at least one enabled model", () => {
     expect(
       hasOpencodeDefinition({
@@ -66,7 +92,6 @@ describe("OpenCode provider definitions", () => {
     };
 
     expect(getOpencodeProviderDeclaration(fragment, "custom")).toBe(fragment);
-    expect(getOpencodeProviderFormat(fragment, "custom")).toBe("v2");
     expect(getOpencodeProviderOptions(fragment, "custom")).toEqual(
       fragment.settings,
     );
@@ -76,28 +101,7 @@ describe("OpenCode provider definitions", () => {
     ).toBe(true);
   });
 
-  it("preserves V1 format and reads credentials from full V1 and V2 configs", () => {
-    const legacy = {
-      provider: {
-        custom: {
-          npm: "@ai-sdk/openai-compatible",
-          options: {
-            baseURL: "https://legacy.example/v1",
-            apiKey: "legacy-key",
-          },
-          models: { model: { name: "Model" } },
-        },
-      },
-    };
-    expect(getOpencodeProviderFormat(legacy, "custom")).toBe("v1");
-    expect(isNativeOpencodeConfig(JSON.stringify(legacy), "custom")).toBe(
-      false,
-    );
-    expect(getOpencodeProviderOptions(legacy, "custom")).toEqual({
-      baseURL: "https://legacy.example/v1",
-      apiKey: "legacy-key",
-    });
-
+  it("reads credentials from a full V2 config", () => {
     const native = {
       $schema: "https://opencode.ai/config.json",
       providers: {
@@ -111,11 +115,117 @@ describe("OpenCode provider definitions", () => {
         },
       },
     };
-    expect(getOpencodeProviderFormat(native, "custom")).toBe("v2");
     expect(isNativeOpencodeConfig(JSON.stringify(native), "custom")).toBe(true);
     expect(getOpencodeProviderOptions(native, "custom")).toEqual({
       baseURL: "https://native.example/v1",
       apiKey: "native-key",
     });
+  });
+
+  it("does not recognize the legacy provider root as native config", () => {
+    const legacy = JSON.stringify({
+      provider: {
+        custom: {
+          npm: "@ai-sdk/openai-compatible",
+          options: { baseURL: "https://legacy.example/v1" },
+        },
+      },
+    });
+    expect(isNativeOpencodeConfig(legacy, "custom")).toBe(false);
+    expect(getOpencodeProviderDeclaration(JSON.parse(legacy), "custom")).toBe(
+      undefined,
+    );
+    expect(
+      isNativeOpencodeConfig(
+        JSON.stringify({
+          npm: "@ai-sdk/openai-compatible",
+          options: { baseURL: "https://legacy.example/v1" },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isNativeOpencodeConfig(
+        JSON.stringify({
+          providers: { custom: { npm: "@ai-sdk/openai-compatible" } },
+        }),
+        "custom",
+      ),
+    ).toBe(false);
+    expect(
+      isNativeOpencodeConfig(
+        JSON.stringify({
+          providers: { custom: { api: "openai" } },
+        }),
+        "custom",
+      ),
+    ).toBe(false);
+    expect(getOpencodeProviderDeclaration({ providers: {} }, "__proto__")).toBe(
+      undefined,
+    );
+  });
+
+  // Keep these fixtures in sync with Rust `provider_fragment_contract_matches_frontend`.
+  it("matches the Rust fragment contract for extension keys and full configs", () => {
+    const extensionProviderFragment = {
+      provider: "extension-value",
+      package: "@opencode/ai/providers/openai-compatible",
+      settings: { baseURL: "https://example.test/v1" },
+      models: { m: { modelID: "m" } },
+    };
+    expect(
+      getOpencodeProviderDeclaration(extensionProviderFragment, "shared"),
+    ).toEqual(extensionProviderFragment);
+    expect(
+      isNativeOpencodeConfig(
+        JSON.stringify(extensionProviderFragment),
+        "shared",
+      ),
+    ).toBe(true);
+    expect(
+      hasNativeOpencodeDefinition(
+        JSON.stringify(extensionProviderFragment),
+        "shared",
+      ),
+    ).toBe(true);
+    expect(
+      getOpencodeProviderOptions(extensionProviderFragment, "shared"),
+    ).toEqual({ baseURL: "https://example.test/v1" });
+
+    const optionsAndFullConfig = {
+      options: { note: "top-level" },
+      providers: {
+        shared: { package: "custom" },
+      },
+    };
+    expect(
+      getOpencodeProviderDeclaration(optionsAndFullConfig, "shared"),
+    ).toEqual({ package: "custom" });
+
+    // Structural declaration keys also win over a top-level `provider` string key.
+    const withProvidersAndExtension = {
+      ...extensionProviderFragment,
+      providers: { other: { package: "other" } },
+    };
+    expect(
+      getOpencodeProviderDeclaration(withProvidersAndExtension, "other"),
+    ).toEqual(withProvidersAndExtension);
+
+    // A bare `provider` root without declaration keys is still rejected.
+    expect(
+      getOpencodeProviderDeclaration(
+        { provider: "extension-value", options: {} },
+        "shared",
+      ),
+    ).toBeUndefined();
+    expect(
+      getOpencodeProviderDeclaration({ providers: { shared: 5 } }, "shared"),
+    ).toBeUndefined();
+    expect(getOpencodeProviderDeclaration(5, "shared")).toBeUndefined();
+    expect(
+      getOpencodeProviderDeclaration(
+        { npm: "@ai-sdk/openai-compatible", package: "custom" },
+        "shared",
+      ),
+    ).toBeUndefined();
   });
 });

@@ -1,5 +1,7 @@
 import { isOAuthProviderType } from "@/config/constants";
 import type { AppId } from "@/lib/api";
+import { getOpencodeProviderDeclaration } from "@/lib/providerConfig";
+import { isPlainObject } from "@/lib/requestOverrides";
 import { resolveManagedAccountId } from "@/lib/authBinding";
 import type { Provider } from "@/types";
 import {
@@ -86,6 +88,62 @@ export function isOfficialAccount(
     resolveCodexOfficialIdentity(appId, provider) !== null
   );
 }
+// Compare only aliases of the same published ID, as in mode::opencode::model_fingerprints.
+function opencodeModelFingerprint(model: Record<string, unknown>, pkg: string) {
+  const { disabled, modelID, package: override, ...fields } = model;
+  return JSON.stringify([override ?? pkg, fields], (_, value) =>
+    isPlainObject(value)
+      ? Object.fromEntries(
+          Object.keys(value)
+            .sort()
+            .map((key) => [key, value[key]]),
+        )
+      : value,
+  );
+}
+
+// The backend validates the native schema on save. Check proxy eligibility
+// separately so that direct-only declarations remain usable in direct mode.
+function supportsOpencodeProxy(id: string, settings: unknown): boolean {
+  const declaration = getOpencodeProviderDeclaration(settings, id);
+  if (!declaration || !isPlainObject(declaration.settings)) return false;
+  const { baseURL } = declaration.settings;
+  if (typeof baseURL !== "string") return false;
+  try {
+    const url = new URL(baseURL.trim());
+    if (!url.hostname || !["http:", "https:"].includes(url.protocol))
+      return false;
+  } catch {
+    return false;
+  }
+  const chatPackage = (pkg: unknown) =>
+    pkg === "aisdk:@ai-sdk/openai-compatible" ||
+    pkg === "@opencode/ai/providers/openai-compatible";
+  const { package: pkg, models } = declaration;
+  if (typeof pkg !== "string" || !chatPackage(pkg)) return false;
+  if (models === undefined) return true;
+  if (!isPlainObject(models)) return false;
+  const seen = new Map<string, Record<string, unknown>>();
+  for (const [alias, model] of Object.entries(models)) {
+    if (!alias.trim() || !isPlainObject(model)) return false;
+    if (model.disabled === true) continue;
+    const target = model.modelID === undefined ? alias : model.modelID;
+    if (typeof target !== "string") return false;
+    const modelId = target.trim();
+    if (!modelId) continue;
+    if (model.package !== undefined && !chatPackage(model.package))
+      return false;
+    const previous = seen.get(modelId);
+    if (
+      previous &&
+      opencodeModelFingerprint(previous, pkg) !==
+        opencodeModelFingerprint(model, pkg)
+    )
+      return false;
+    seen.set(modelId, model);
+  }
+  return true;
+}
 /**
  * 能进故障转移队列（对应后端 `provider_router::provider_supports_failover`）：
  * Codex 官方账号卡靠客户端自己的登录走路由，不能和别家轮换。
@@ -94,6 +152,12 @@ export function supportsFailover(
   appId: AppId,
   provider: Pick<Provider, "id" | "category" | "meta" | "settingsConfig">,
 ): boolean {
+  if (appId === "opencode") {
+    return (
+      provider.category !== "official" &&
+      supportsOpencodeProxy(provider.id, provider.settingsConfig)
+    );
+  }
   if (appId === "agy") {
     const settings = provider.settingsConfig as {
       env?: { GEMINI_API_KEY?: string; GOOGLE_GEMINI_BASE_URL?: string };

@@ -30,6 +30,69 @@
       "settingsConfig": {}
     },
     "needsRouting": false,
+    "failover": false
+  },
+  {
+    "name": "OpenCode Chat endpoint without a model list",
+    "app": "opencode",
+    "provider": {"id":"demo","name":"OpenCode","settingsConfig":{"package":"aisdk:@ai-sdk/openai-compatible","settings":{"baseURL":"https://relay.example/v1"}}},
+    "needsRouting": false,
+    "failover": true
+  },
+  {
+    "name": "OpenCode full config with disabled alternate protocol",
+    "app": "opencode",
+    "provider": {"id":"demo","name":"OpenCode","settingsConfig":{"providers":{"demo":{"package":"@opencode/ai/providers/openai-compatible","settings":{"baseURL":"https://relay.example/v1"},"models":{"skip":{"disabled":true,"package":"aisdk:@ai-sdk/anthropic"},"ok":{}}}}}},
+    "needsRouting": false,
+    "failover": true
+  },
+  {
+    "name": "OpenCode official provider",
+    "app": "opencode",
+    "provider": {"id":"demo","name":"OpenCode","settingsConfig":{"package":"aisdk:@ai-sdk/openai-compatible","settings":{"baseURL":"https://relay.example/v1"}},"category":"official"},
+    "needsRouting": false,
+    "failover": false
+  },
+  {
+    "name": "OpenCode missing upstream URL",
+    "app": "opencode",
+    "provider": {"id":"demo","name":"OpenCode","settingsConfig":{"package":"aisdk:@ai-sdk/openai-compatible"}},
+    "needsRouting": false,
+    "failover": false
+  },
+  {
+    "name": "OpenCode non HTTP endpoint",
+    "app": "opencode",
+    "provider": {"id":"demo","name":"OpenCode","settingsConfig":{"package":"aisdk:@ai-sdk/openai-compatible","settings":{"baseURL":"file:///tmp/test"}}},
+    "needsRouting": false,
+    "failover": false
+  },
+  {
+    "name": "OpenCode unsupported provider protocol",
+    "app": "opencode",
+    "provider": {"id":"demo","name":"OpenCode","settingsConfig":{"package":"aisdk:@ai-sdk/anthropic","settings":{"baseURL":"https://relay.example/v1"}}},
+    "needsRouting": false,
+    "failover": false
+  },
+  {
+    "name": "OpenCode unsupported model protocol",
+    "app": "opencode",
+    "provider": {"id":"demo","name":"OpenCode","settingsConfig":{"package":"aisdk:@ai-sdk/openai-compatible","settings":{"baseURL":"https://relay.example/v1"},"models":{"a":{"package":"aisdk:@ai-sdk/anthropic"}}}},
+    "needsRouting": false,
+    "failover": false
+  },
+  {
+    "name": "OpenCode conflicting aliases",
+    "app": "opencode",
+    "provider": {"id":"demo","name":"OpenCode","settingsConfig":{"package":"aisdk:@ai-sdk/openai-compatible","settings":{"baseURL":"https://relay.example/v1"},"models":{"a":{"modelID":"m","body":{"a":1}},"b":{"modelID":"m","body":{"a":2}}}}},
+    "needsRouting": false,
+    "failover": false
+  },
+  {
+    "name": "OpenCode equivalent aliases with different field order",
+    "app": "opencode",
+    "provider": {"id":"demo","name":"OpenCode","settingsConfig":{"package":"aisdk:@ai-sdk/openai-compatible","settings":{"baseURL":"https://relay.example/v1"},"models":{"a":{"modelID":"m","body":{"a":1,"b":2}},"m":{"package":"aisdk:@ai-sdk/openai-compatible","body":{"b":2,"a":1},"disabled":false}}}},
+    "needsRouting": false,
     "failover": true
   },
   {

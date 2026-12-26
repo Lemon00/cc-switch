@@ -938,18 +938,21 @@ impl CodexAdapter {
     }
 
     fn provider_settings<'a>(&self, provider: &'a Provider) -> &'a JsonValue {
-        crate::opencode_config::provider_fragment(
-            &provider.id,
-            &provider.settings_config,
-            provider.opencode_config_format(),
-        )
-        .map(|(settings, _)| settings)
-        .unwrap_or(&provider.settings_config)
+        crate::opencode_config::provider_fragment(&provider.id, &provider.settings_config)
+            .unwrap_or(&provider.settings_config)
     }
 
     /// 从 Provider 配置中提取 API Key
     fn extract_key(&self, provider: &Provider) -> Option<String> {
         let settings = self.provider_settings(provider);
+        if let Some(key) = settings
+            .pointer("/settings/apiKey")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        {
+            return Some(key.to_owned());
+        }
         // 1. 尝试从 env 中获取
         if let Some(env) = settings.get("env") {
             if let Some(key) = env
@@ -980,10 +983,8 @@ impl CodexAdapter {
             return Some(key.to_string());
         }
 
-        // OpenCode V2 stores provider credentials in `settings`.
         if let Some(key) = settings
-            .pointer("/settings/apiKey")
-            .or_else(|| settings.pointer("/options/apiKey"))
+            .pointer("/options/apiKey")
             .and_then(|value| value.as_str())
             .map(str::trim)
             .filter(|key| !key.is_empty())
@@ -1034,10 +1035,12 @@ impl ProviderAdapter for CodexAdapter {
 
         let settings = self.provider_settings(provider);
 
-        {}
-
-        // API origin associated with the managed token.
-        {}
+        if let Some(url) = settings
+            .pointer("/settings/baseURL")
+            .and_then(JsonValue::as_str)
+        {
+            return Ok(url.trim().trim_end_matches('/').to_string());
+        }
 
         // 1. 尝试直接获取 base_url 字段
         if let Some(url) = settings.get("base_url").and_then(|v| v.as_str()) {
@@ -1049,10 +1052,9 @@ impl ProviderAdapter for CodexAdapter {
             return Ok(url.trim_end_matches('/').to_string());
         }
 
-        // OpenCode V2 keeps the upstream endpoint under `settings.baseURL`.
+        // DSH native provider options.
         if let Some(url) = settings
-            .pointer("/settings/baseURL")
-            .or_else(|| settings.pointer("/options/baseURL"))
+            .pointer("/options/baseURL")
             .and_then(|value| value.as_str())
         {
             return Ok(url.trim_end_matches('/').to_string());
@@ -1427,6 +1429,8 @@ wire_api = "responses"
         let adapter = CodexAdapter::new();
         let provider = create_provider(json!({
             "package": "@opencode/ai/providers/openai-compatible",
+            "baseURL": "https://other.example/v1",
+            "apiKey": "root-extension",
             "settings": {
                 "baseURL": "https://relay.example/v1",
                 "apiKey": "sk-opencode-v2"

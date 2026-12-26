@@ -230,13 +230,40 @@ fn agy_editor_reads_model_from_gateway_and_config_shapes() {
             "gateway-model",
         ),
         (
-            json!({"config":{"model":{"name":"config-model"}}}),
-            "config-model",
+            json!({"gateway":{"models":["x","gateway-default"],"defaultModel":"gateway-default"}}),
+            "gateway-default",
         ),
+        (json!({"gateway":{"defaultModel":"orphan"}}), ""),
     ] {
         draft.provider.settings_config = settings;
         assert_eq!(draft.field_text(3), expected);
     }
+    draft.provider.category = Some("official".into());
+    draft.provider.settings_config =
+        json!({"config":{"model":{"name":"official"}},"gateway":{"models":["x"]}});
+    assert_eq!(draft.field_text(3), "official");
+    assert_eq!(
+        crate::provider_display::Summary::new(&draft.provider, &draft.app).model,
+        "official"
+    );
+}
+
+#[test]
+fn agy_invalid_gateway_default_matches_the_projection_without_editing_the_row() {
+    let mut draft = draft();
+    draft.app = AppType::Agy;
+    draft.provider.category = None;
+    let settings = json!({"env":{"GEMINI_API_KEY":"fixture"},"gateway":{"models":["x","y"],"defaultModel":"z"}});
+    draft.provider.settings_config = settings.clone();
+    let projection =
+        cc_switch_core::services::provider::agy_direct::projection(&draft.provider).unwrap();
+    let summary = crate::provider_display::Summary::new(&draft.provider, &draft.app);
+    let actual = projection.top["models"]["defaultModelId"].as_str().unwrap();
+    assert_eq!(actual, "x");
+    assert_eq!(summary.model, actual);
+    assert_eq!(draft.field_text(3), actual);
+    draft.apply_field(3, actual).unwrap();
+    assert_eq!(draft.provider.settings_config, settings);
 }
 
 #[test]
@@ -248,9 +275,70 @@ fn agy_model_clear_removes_legacy_fallback_and_preserves_other_settings() {
     draft.apply_field(3, "new").unwrap();
     assert_eq!(draft.field_text(3), "new");
     draft.apply_field(3, "").unwrap();
-    assert_eq!(draft.field_text(3), "");
+    // With no explicit default, the retained catalog's first model is effective.
+    assert_eq!(draft.field_text(3), "new");
     assert_eq!(draft.provider.settings_config["config"]["theme"], "dark");
     assert_eq!(draft.provider.settings_config["env"]["GEMINI_API_KEY"], "k");
+}
+
+#[test]
+fn agy_api_key_does_not_promote_a_display_name_to_a_gateway_id() {
+    let mut draft = draft();
+    draft.app = AppType::Agy;
+    draft.provider.settings_config = json!({"env":{},"config":{"model":{"name":"Gemini Test"}}});
+    draft.apply_field(2, "gateway-test-key").unwrap();
+    assert!(draft.provider.settings_config.get("gateway").is_none());
+    assert_eq!(
+        draft.provider.settings_config["config"]["model"]["name"],
+        "Gemini Test"
+    );
+    assert_eq!(draft.field_text(3), "");
+    draft.apply_field(3, "gemini-test").unwrap();
+    assert_eq!(
+        draft.provider.settings_config["gateway"]["defaultModel"],
+        "gemini-test"
+    );
+    draft.provider.category = Some("official".into());
+    draft.apply_field(3, "Official model").unwrap();
+    assert_eq!(
+        draft.provider.settings_config["config"]["model"]["name"],
+        "Official model"
+    );
+}
+
+#[test]
+fn agy_clearing_the_default_keeps_the_single_model_allowlist() {
+    let mut draft = draft();
+    draft.app = AppType::Agy;
+    draft.provider.settings_config = json!({"env":{"GEMINI_API_KEY":"test-key"},"gateway":{"models":["only"],"defaultModel":"only"}});
+    draft.apply_field(3, "").unwrap();
+    assert_eq!(draft.field_text(3), "only");
+    assert_eq!(
+        draft.provider.settings_config["gateway"]["models"],
+        json!(["only"])
+    );
+    assert!(draft.provider.settings_config["gateway"]
+        .get("defaultModel")
+        .is_none());
+}
+
+#[test]
+fn list_actions_compare_hydrated_endpoints_and_detect_concurrent_edits() {
+    let state = AppState::new(Arc::new(Database::memory().unwrap()));
+    let app = AppType::Codex;
+    let mut saved = row();
+    saved.meta = Some(Default::default());
+    state.db.save_provider(&app, &saved).unwrap();
+    state
+        .db
+        .add_custom_endpoint(&app, &saved.id, "https://custom.invalid")
+        .unwrap();
+    let listed = ProviderService::list(&state, app.clone()).unwrap()[&saved.id].clone();
+    assert_eq!(listed.meta.as_ref().unwrap().custom_endpoints.len(), 1);
+    actions::check_list_snapshot(&state, &app, &listed).unwrap();
+    saved.notes = Some("updated from desktop".into());
+    state.db.save_provider(&app, &saved).unwrap();
+    assert!(actions::check_list_snapshot(&state, &app, &listed).is_err());
 }
 
 #[test]
@@ -287,6 +375,7 @@ fn agy_default_model_edit_preserves_gateway_models() {
     );
 
     draft.apply_field(3, "").unwrap();
+    assert_eq!(draft.field_text(3), "model-a");
     assert!(draft.provider.settings_config["gateway"]
         .get("defaultModel")
         .is_none());
@@ -583,8 +672,35 @@ fn exercise_all_app_provider_editors(state: &AppState) {
         if app.is_additive_mode() {
             assert!(saved.settings_config["models"].get("model-two").is_some());
         }
+        if app == AppType::OpenCode {
+            let mut reordered = saved.clone();
+            reordered.settings_config["models"] = json!({"model-two":{},"model-one":{}});
+            state.db.save_provider(&app, &reordered).unwrap();
+            assert!(super::actions::check_list_snapshot(state, &app, &saved).is_err());
+            super::actions::check_list_snapshot(state, &app, &reordered).unwrap();
+        }
         if app != AppType::Agy {
             ProviderService::switch(state, app.clone(), &id).unwrap();
+        }
+        if app == AppType::Dsh {
+            let first = ProviderService::refresh(state, app.clone()).unwrap();
+            assert_eq!(first[&id].name, draft.provider.name);
+            let mut edited = ProviderDraft::open(state, app.clone(), &id).unwrap();
+            edited.apply_field(0, "Renamed DSH").unwrap();
+            edited.save(state).unwrap();
+            let synced = ProviderService::refresh(state, app.clone()).unwrap();
+            assert_eq!(synced[&id].name, "Renamed DSH");
+            let copied = ProviderDraft::create(state, app.clone(), Some(&synced[&id])).unwrap();
+            copied.save(state).unwrap();
+            assert_eq!(
+                state
+                    .db
+                    .get_provider_by_id(&copied.provider.id, &app)
+                    .unwrap()
+                    .unwrap()
+                    .settings_config["name"],
+                copied.provider.name
+            );
         }
     }
 }

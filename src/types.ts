@@ -213,8 +213,6 @@ export interface ProviderMeta {
   localProxyRequestOverrides?: LocalProxyRequestOverrides;
   // Whether this provider is currently projected into an additive app's live config.
   liveConfigManaged?: boolean;
-  // OpenCode declaration format carried across edit and copy operations.
-  opencodeConfigFormat?: "v1" | "v2";
   providerType?: string;
 
   // Stack 模式下这家 Claude Code 供应商发布的模型；没有时按模型映射发布，空列表什么都不发布
@@ -852,6 +850,7 @@ export interface OpenCodeProviderOptions {
 export interface OpenCodeProviderConfig {
   package: string; // AI SDK packages use the `aisdk:` loader prefix.
   name?: string; // 供应商显示名称
+  headers?: Record<string, string>;
   settings: OpenCodeProviderOptions;
   models: Record<string, OpenCodeModel>;
 }

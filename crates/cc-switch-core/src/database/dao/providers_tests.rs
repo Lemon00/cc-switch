@@ -583,3 +583,106 @@ fn retired_endpoint_cards_are_rejected_without_matching_url_text_or_models() {
         );
     }
 }
+
+#[test]
+fn save_provider_checked_rejects_cross_handle_conflict_and_ignores_endpoints_or_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers-cas.db");
+    let db_a = Database::memory().unwrap();
+    {
+        let mut conn = db_a.conn.lock().unwrap();
+        conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        *conn = rusqlite::Connection::open(&path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    }
+    let db_b = Database::memory().unwrap();
+    *db_b.conn.lock().unwrap() = rusqlite::Connection::open(&path).unwrap();
+    let mut initial = provider("cas");
+    initial.notes = Some("v0".into());
+    db_a.save_provider(&AppType::Claude, &initial).unwrap();
+
+    // Handle A reads snapshot before Handle B updates `notes`.
+    let expected = db_a
+        .get_provider_by_id("cas", &AppType::Claude)
+        .unwrap()
+        .unwrap();
+    let mut edit_b = expected.clone();
+    edit_b.notes = Some("from-desktop".into());
+    db_b.save_provider(&AppType::Claude, &edit_b).unwrap();
+
+    let mut edit_a = expected.clone();
+    edit_a.notes = Some("from-tui".into());
+    let err = db_a
+        .save_provider_checked(&AppType::Claude, &edit_a, Some(&expected))
+        .unwrap_err();
+    assert!(
+        matches!(&err, AppError::Localized { key, .. } if *key == "provider.edit.conflict"),
+        "{err:?}"
+    );
+    assert_eq!(
+        db_b.get_provider_by_id("cas", &AppType::Claude)
+            .unwrap()
+            .unwrap()
+            .notes
+            .as_deref(),
+        Some("from-desktop")
+    );
+
+    // A stale rename or a failed live projection must not clobber the later edit either.
+    let mut renamed = edit_a.clone();
+    renamed.id = "new-id".into();
+    assert!(db_a
+        .replace_provider_id_checked(&AppType::Claude, "cas", &renamed, Some(&expected))
+        .is_err());
+    assert!(!db_a.provider_exists("new-id", &AppType::Claude).unwrap());
+    assert!(db_a
+        .rollback_provider_write(&AppType::Claude, &expected, Some(&initial))
+        .is_err());
+    assert!(db_a
+        .rollback_provider_write(&AppType::Claude, &expected, None)
+        .is_err());
+    assert_eq!(
+        db_b.get_provider_by_id("cas", &AppType::Claude)
+            .unwrap()
+            .unwrap()
+            .notes,
+        edit_b.notes
+    );
+
+    // Refresh expected from Handle B; changes solely to endpoints or failover queue must not conflict.
+    let latest = db_a
+        .get_provider_by_id("cas", &AppType::Claude)
+        .unwrap()
+        .unwrap();
+    db_b.add_custom_endpoint(&AppType::Claude, "cas", "https://endpoint.test")
+        .unwrap();
+    db_b.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE providers SET in_failover_queue = 1 WHERE id = 'cas' AND app_type = 'claude'",
+            [],
+        )
+        .unwrap();
+    let mut edit_after_meta = latest.clone();
+    edit_after_meta.notes = Some("from-tui-after-refresh".into());
+    db_a.save_provider_checked(&AppType::Claude, &edit_after_meta, Some(&latest))
+        .unwrap();
+    assert_eq!(
+        db_b.get_provider_by_id("cas", &AppType::Claude)
+            .unwrap()
+            .unwrap()
+            .notes
+            .as_deref(),
+        Some("from-tui-after-refresh")
+    );
+    let stored = db_b.get_all_providers(&AppType::Claude).unwrap();
+    assert!(stored["cas"].in_failover_queue);
+    assert!(stored["cas"]
+        .meta
+        .as_ref()
+        .unwrap()
+        .custom_endpoints
+        .contains_key("https://endpoint.test"));
+}

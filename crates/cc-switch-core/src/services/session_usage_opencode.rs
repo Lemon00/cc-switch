@@ -17,13 +17,16 @@
 //! 从没扫描过的库和单一布局一样，首次扫描导入全部历史。
 
 use super::session_usage_failure::{write_failure, FailureEntry, SessionFailure};
-use crate::database::usage::{find_model_pricing, should_skip_session_insert, DedupKey};
+use crate::database::usage::{
+    archived_session_request_exists, find_model_pricing, proxy_request_id_exists,
+};
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use crate::opencode_config::get_opencode_db_path;
 use crate::proxy::usage::parser::TokenUsage;
 use crate::services::session_usage::{
-    cost_columns, metadata_modified_nanos, update_sync_state, SessionSyncResult,
+    cost_columns, direct_provider, metadata_modified_nanos, restore_direct_provider,
+    update_sync_state, SessionSyncResult,
 };
 use rust_decimal::Decimal;
 use std::collections::HashSet;
@@ -40,6 +43,7 @@ struct OpenCodeMessageData {
     cache_write_tokens: u32,
     cost: f64,
     model_id: String,
+    provider_id: Option<String>,
     timestamp_ms: i64,
     /// 耗时终点优先取 time.streamed（流式结束，不含工具执行），缺失或异常时
     /// 退回 time.completed；离线回填只有整条消息的起止时间，没有首字时间，
@@ -90,7 +94,7 @@ pub fn sync_opencode_usage(db: &Database) -> Result<SessionSyncResult, AppError>
     sync_opencode_usage_from_path(db, &get_opencode_db_path())
 }
 
-fn sync_opencode_usage_from_path(
+pub(crate) fn sync_opencode_usage_from_path(
     db: &Database,
     db_path: &std::path::Path,
 ) -> Result<SessionSyncResult, AppError> {
@@ -125,10 +129,12 @@ fn sync_opencode_usage_from_path(
         rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| AppError::Database(format!("无法打开 opencode.db: {e}")))?;
     let schema = detect_schema(&opencode_conn)?;
+    let provider_key = format!("{db_path_str}:native-provider-v1");
     let cursors = crate::services::session_usage::load_sync_cursors(
         db,
         [
             db_path_str.clone(),
+            provider_key.clone(),
             format!("{db_path_str}:mixed-v1-v2-since"),
         ],
     )?;
@@ -158,6 +164,12 @@ fn sync_opencode_usage_from_path(
     };
 
     let last_modified = cursors.get(&db_path_str).map_or(0, |c| c.last_modified);
+
+    // 即使数据库未变也要修复旧明细。独立于混合布局的导入起点，绝不插入历史行。
+    if !cursors.contains_key(&provider_key) {
+        backfill_providers(db, &opencode_conn, schema)?;
+        update_sync_state(db, &provider_key, 1, 0)?;
+    }
 
     // 文件未变化则跳过
     if file_modified <= last_modified {
@@ -262,6 +274,40 @@ fn sync_opencode_usage_from_path(
     }
 
     Ok(result)
+}
+
+fn backfill_providers(
+    db: &Database,
+    source: &rusqlite::Connection,
+    schema: OpenCodeSchema,
+) -> Result<(), AppError> {
+    let sessions = {
+        let conn = lock_conn!(db.conn);
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT session_id FROM proxy_request_logs WHERE app_type='opencode'
+             AND data_source='opencode_session' AND provider_id='_opencode_session'
+             AND session_id IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut changed = false;
+    for session in sessions {
+        let batch = query_assistant_messages(source, schema, &session, 0)?;
+        let mut conn = lock_conn!(db.conn);
+        let tx = conn.transaction()?;
+        for (id, msg) in batch.messages {
+            if let Some(provider) = direct_provider(&tx, "opencode", msg.provider_id.as_deref())? {
+                let request = format!("opencode_session:{session}:{id}");
+                changed |= restore_direct_provider(&tx, "opencode", &request, provider)?;
+            }
+        }
+        tx.commit()?;
+    }
+    if changed {
+        crate::usage_events::notify_log_recorded();
+    }
+    Ok(())
 }
 
 /// 查询所有会话的 (id, sync_watermark)
@@ -520,6 +566,11 @@ fn parse_message_data(value: &serde_json::Value) -> Option<OpenCodeMessageData> 
         cache_write_tokens,
         cost,
         model_id,
+        provider_id: value
+            .pointer("/model/providerID")
+            .and_then(|v| v.as_str())
+            .or_else(|| value.get("providerID").and_then(|v| v.as_str()))
+            .map(str::to_owned),
         timestamp_ms,
         latency_ms,
     })
@@ -548,6 +599,8 @@ fn insert_opencode_message(
 ) -> Result<bool, AppError> {
     let conn = lock_conn!(db.conn);
 
+    let provider = direct_provider(&conn, "opencode", msg.provider_id.as_deref())?
+        .unwrap_or("_opencode_session");
     let created_at = if msg.timestamp_ms > 0 {
         msg.timestamp_ms / 1000
     } else {
@@ -561,17 +614,11 @@ fn insert_opencode_message(
     // output 包含 reasoning tokens（按输出计费）
     let output_with_reasoning = msg.output_tokens.saturating_add(msg.reasoning_tokens);
 
-    let dedup_key = DedupKey {
-        app_type: "opencode",
-        data_source: "opencode_session",
-        model: &msg.model_id,
-        input_tokens: msg.input_tokens,
-        output_tokens: output_with_reasoning,
-        cache_read_tokens: msg.cache_read_tokens,
-        cache_creation_tokens: msg.cache_write_tokens,
-        created_at,
-    };
-    if let Some(failure) = &msg.failure {
+    // 保留原生行供会话摘要使用。代理和原生的到达顺序不固定，指纹不能作为永久收据。
+    if proxy_request_id_exists(&conn, request_id)? {
+        let Some(failure) = &msg.failure else {
+            return Ok(false);
+        };
         let entry = FailureEntry {
             request_id: request_id.into(),
             model: msg.model_id.clone(),
@@ -580,28 +627,9 @@ fn insert_opencode_message(
             failure: failure.clone(),
         };
         // Correct retained rows previously labelled 200, including zero-output failures.
-        let exists: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM proxy_request_logs WHERE request_id=?1)",
-            [request_id],
-            |row| row.get(0),
-        )?;
-        if exists {
-            return write_failure(
-                &conn,
-                "opencode",
-                "opencode_session",
-                "_opencode_session",
-                &entry,
-            );
-        }
-        if crate::database::usage::archived_session_request_exists(
-            &conn,
-            "opencode_session",
-            request_id,
-        )? {
-            return Ok(false);
-        }
-    } else if should_skip_session_insert(&conn, request_id, &dedup_key)? {
+        return write_failure(&conn, "opencode", "opencode_session", provider, &entry);
+    }
+    if archived_session_request_exists(&conn, "opencode_session", request_id)? {
         return Ok(false);
     }
 
@@ -647,7 +675,7 @@ fn insert_opencode_message(
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
         rusqlite::params![
             request_id,
-            "_opencode_session",   // provider_id
+            provider,
             "opencode",            // app_type
             msg.model_id,
             msg.model_id,          // request_model = model
@@ -924,6 +952,59 @@ mod tests {
             .unwrap()
             .get(&key)
             .map(|c| c.last_modified)
+    }
+
+    #[test]
+    fn native_cards_survive_mixed_layout_and_restore_only_retained_rows() -> Result<(), AppError> {
+        let source = mixed_database();
+        source.execute_batch(
+            "INSERT INTO session_v2 VALUES ('s', 100);
+            INSERT INTO session VALUES ('s',100);",
+        )?;
+        for (id, provider) in [
+            ("direct", "card"),
+            ("router", "cc-switch"),
+            ("gone", "card"),
+        ] {
+            let mut msg: serde_json::Value =
+                serde_json::from_str(&usage_message(20, true)).unwrap();
+            msg["model"] = serde_json::json!({"id":"test-model","providerID":provider});
+            source.execute(
+                "INSERT INTO session_message VALUES (?1,'s','assistant',100,100,?2)",
+                [id, &msg.to_string()],
+            )?;
+        }
+        let mut old: serde_json::Value = serde_json::from_str(&usage_message(20, true)).unwrap();
+        old["providerID"] = serde_json::json!("card");
+        source.execute(
+            "INSERT INTO message VALUES ('old','s',100,100,?1)",
+            [old.to_string()],
+        )?;
+        let (_dir, path) = write_database(&source);
+        let db = Database::memory()?;
+        lock_conn!(db.conn).execute_batch("INSERT INTO providers(id,app_type,name,settings_config) VALUES
+            ('card','opencode','Direct','{}'),('card','dsh','Wrong','{}'),('cc-switch','opencode','Router','{}')")?;
+        assert_eq!(sync_opencode_usage_from_path(&db, &path)?.imported, 4);
+        let name = |id: &str| {
+            db.get_request_detail(&format!("opencode_session:s:{id}"))
+                .unwrap()
+                .unwrap()
+                .provider_name
+                .unwrap()
+        };
+        assert_eq!(name("direct"), "Direct");
+        assert_eq!(name("old"), "Direct");
+        assert_eq!(name("router"), "OpenCode (Session)");
+        lock_conn!(db.conn).execute_batch("UPDATE proxy_request_logs SET provider_id='_opencode_session';
+            DELETE FROM proxy_request_logs WHERE request_id='opencode_session:s:gone';
+            DELETE FROM session_log_sync WHERE file_path LIKE '%:native-provider-v1';
+            UPDATE session_log_sync SET last_modified=999 WHERE file_path LIKE '%:mixed-v1-v2-since'")?;
+        assert_eq!(sync_opencode_usage_from_path(&db, &path)?.imported, 0);
+        assert_eq!(name("direct"), "Direct");
+        assert_eq!(name("old"), "Direct");
+        assert_eq!(mixed_cutoff(&db, &path), Some(999));
+        assert_eq!(imported_request_ids(&db).len(), 3);
+        Ok(())
     }
 
     #[test]

@@ -102,6 +102,7 @@ import {
 import { CodexFormFields } from "./CodexFormFields";
 import { CommonConfigEditor } from "./CommonConfigEditor";
 import { DshProviderForm } from "./DshProviderForm";
+import { validateCodexAuth } from "./helpers/codexFormDraft";
 import {
   normalizeCodexCatalogModelsForSave,
   normalizeCodexChatReasoningForSave,
@@ -995,20 +996,11 @@ function ProviderFormFull({
     keepsOpencodeProviderId &&
     isOpencodeLiveProviderIdsSuccess &&
     opencodeLiveProviderIds.includes(opencodeForm.opencodeProviderKey);
-  const canInheritOpencodeDefinition =
-    canKeepExistingOpencodeOverride ||
-    (isEditMode &&
-      providerId === opencodeForm.opencodeProviderKey &&
-      getOpencodeProviderDeclaration(
-        form.getValues("settingsConfig"),
-        providerId,
-      ) !== undefined);
   const isNativeOpencode =
     appId === "opencode" &&
     isNativeOpencodeConfig(
       form.watch("settingsConfig"),
       opencodeForm.opencodeProviderKey,
-      initialData?.meta?.opencodeConfigFormat,
     );
   const initialOmoSettings =
     appId === "opencode" &&
@@ -1091,7 +1083,17 @@ function ProviderFormFull({
       return null;
     }
   };
+  const shouldStripCodexOfficialAuth =
+    isCodexOfficialManagedOauthBound || wasCodexOfficialManagedOauthBound;
   const handleSubmit = async (values: ProviderFormData) => {
+    if (
+      appId === "codex" &&
+      !shouldStripCodexOfficialAuth &&
+      validateCodexAuth(codexAuth)
+    ) {
+      toast.error(t("providerForm.authJsonRequired"));
+      return;
+    }
     if (modelIdPending) {
       toast.error(t("opencode.invalidModelId"));
       return;
@@ -1162,27 +1164,29 @@ function ProviderFormFull({
         toast.error(t("opencode.providerKeyDuplicate"));
         return;
       }
-      if (
-        !getOpencodeProviderDeclaration(
-          JSON.parse(values.settingsConfig),
-          opencodeForm.opencodeProviderKey,
-        )
-      ) {
+      const declaration = getOpencodeProviderDeclaration(
+        JSON.parse(values.settingsConfig),
+        opencodeForm.opencodeProviderKey,
+      );
+      if (!declaration) {
         toast.error(t("opencode.v2Required"));
+        return;
+      }
+      if (Object.keys(asRecord(declaration.models)).some((id) => !id.trim())) {
+        toast.error(t("opencode.invalidModelId"));
         return;
       }
       // Only an existing override keeping its ID may inherit defaults.
       // A custom provider needs a package and at least one declared model.
-      if (!canInheritOpencodeDefinition) {
-        if (
-          !hasNativeOpencodeDefinition(
-            form.getValues("settingsConfig"),
-            opencodeForm.opencodeProviderKey,
-          )
-        ) {
-          toast.error(t("opencode.customProviderRequired"));
-          return;
-        }
+      if (
+        !canKeepExistingOpencodeOverride &&
+        !hasNativeOpencodeDefinition(
+          values.settingsConfig,
+          opencodeForm.opencodeProviderKey,
+        )
+      ) {
+        toast.error(t("opencode.customProviderRequired"));
+        return;
       }
     }
     const { baseUrl: submitBaseUrl, apiKey: submitApiKey } =
@@ -1368,8 +1372,6 @@ function ProviderFormFull({
     let settingsConfig: string;
     if (appId === "codex") {
       try {
-        const shouldStripCodexOfficialAuth =
-          isCodexOfficialManagedOauthBound || wasCodexOfficialManagedOauthBound;
         const authJson = shouldStripCodexOfficialAuth
           ? {}
           : JSON.parse(codexAuth);
@@ -1423,8 +1425,9 @@ function ProviderFormFull({
           }
         }
         settingsConfig = JSON.stringify(configObj);
-      } catch (err) {
-        settingsConfig = values.settingsConfig.trim();
+      } catch {
+        toast.error(t("providerForm.configJsonError"));
+        return;
       }
     } else if (usesAgyForm(appId)) {
       const settings = parseAgySettings();
@@ -2192,7 +2195,7 @@ function ProviderFormFull({
 
           {appId === "opencode" && !isAnyOmoCategory && isNativeOpencode && (
             <OpenCodeFormFields
-              key={selectedPresetId}
+              key={JSON.stringify([selectedPresetId, opencodeForm.rawRevision])}
               onModelIdPendingChange={setModelIdPending}
               allowBuiltinDefaults={canKeepExistingOpencodeOverride}
               packageName={opencodeForm.opencodePackage}
@@ -2308,10 +2311,6 @@ function ProviderFormFull({
                   <p className="text-sm text-fg-2">
                     {t("opencode.nativeConfigHint")}
                   </p>
-                ) : initialData?.meta?.opencodeConfigFormat === "v1" ? (
-                  <p className="text-sm text-fg-2">
-                    {t("opencode.legacyConfigHint")}
-                  </p>
                 ) : (
                   <p className="text-sm text-destructive">
                     {t("opencode.v2RecordRequired")}
@@ -2319,7 +2318,7 @@ function ProviderFormFull({
                 )}
                 <JsonEditor
                   value={form.getValues("settingsConfig")}
-                  onChange={handleSettingsConfigChange}
+                  onChange={opencodeForm.handleOpencodeJsonChange}
                   placeholder={`{
   "package": "@ai-sdk/openai-compatible",
   "settings": { "baseURL": "https://your-api-endpoint.com", "apiKey": "your-api-key-here" },

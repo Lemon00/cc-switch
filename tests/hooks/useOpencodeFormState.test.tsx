@@ -52,6 +52,27 @@ describe("useOpencodeFormState", () => {
       "X-Title": "CC Switch",
     });
   });
+  it("keeps V2 headers at the declaration level across JSON reload, clearing and re-entry", () => {
+    const { result, getSettingsConfig } = renderOpencodeFormState({
+      settings: {},
+    });
+    const settings = { headers: { "X-SDK": "keep" } };
+    act(() =>
+      result.current.handleOpencodeJsonChange(
+        JSON.stringify({ headers: { "X-Tenant": "native" }, settings }),
+      ),
+    );
+    expect(result.current.opencodeHeaders).toEqual({ "X-Tenant": "native" });
+    act(() => result.current.handleOpencodeHeadersChange({}));
+    expect(JSON.parse(getSettingsConfig())).toEqual({ headers: {}, settings });
+    act(() =>
+      result.current.handleOpencodeHeadersChange({ "X-Region": "new" }),
+    );
+    expect(JSON.parse(getSettingsConfig())).toEqual({
+      headers: { "X-Region": "new" },
+      settings,
+    });
+  });
   it("writes provider headers to settings", () => {
     const { result, getSettingsConfig } = renderOpencodeFormState({
       package: "@opencode/ai/providers/openai-compatible",

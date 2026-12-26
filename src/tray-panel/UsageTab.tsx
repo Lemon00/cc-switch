@@ -7,6 +7,7 @@ import {
 } from "@/components/usage/format";
 import {
   buildUsageTrendChartData,
+  isHourlyTrend,
   createUsageTrendTokenTickFormatter,
   formatUsageTrendTokenTickLabel,
   type UsageTrendChartPoint,
@@ -229,7 +230,7 @@ export function UsageTab({
   const chartData = useMemo(() => {
     if (!data) return [];
     const points = buildUsageTrendChartData(data.trends, {
-      isHourly: data.endDate - data.startDate <= DAY_SECONDS,
+      isHourly: isHourlyTrend(data.trends, data.endDate - data.startDate),
       dateLocale: locale,
       startDate: data.startDate,
       endDate: data.endDate,

@@ -1969,9 +1969,8 @@
   },
   "opencode": {
     "package": "供应商包",
-    "v2RecordRequired": "此记录不是 OpenCode V2 供应商。请在下方 JSON 中改为 package、settings 和 models 结构后保存。",
-    "v2Required": "请提供有效的 OpenCode 供应商配置。V1 配置会保留原格式，代理模式仅接受 V2。",
-    "legacyConfigHint": "此记录使用 OpenCode V1 格式。JSON 编辑器会保留 V1 结构，代理和聚合模式不接受 V1 供应商。",
+    "v2RecordRequired": "此记录不是有效的 OpenCode 原生供应商。请在下方 JSON 中改为 package、settings 和 models 结构后保存。",
+    "v2Required": "请提供有效的 OpenCode 原生供应商配置。",
     "nativeConfigHint": "请在下方以 JSON 编辑 OpenCode V2 原生配置。保存时保留供应商和模型字段。",
     "selectPackage": "选择接口格式",
     "builtinDefaults": "使用 OpenCode 内置供应商默认值",
@@ -2189,7 +2188,7 @@
     "sessionProvider": {
       "short": "会话日志",
       "label": "{{app}} · 会话日志",
-      "hint": "没开路由时从客户端的会话日志读取，分不出具体是哪家供应商"
+      "hint": "这些会话记录按应用分组。能与代理记录唯一匹配时，请求明细会显示供应商名供参考。"
     },
     "sessionAccountProvider": {
       "short": "DeepSeek 账号",
@@ -2279,7 +2278,7 @@
     "input": "Input",
     "output": "Output",
     "cacheWrite": "创建",
-    "cacheWriteNotReported": "OpenAI 协议不区分缓存写入，仅上报缓存命中",
+    "cacheWriteNotReported": "没有记录缓存写入，部分上游仅报告缓存命中",
     "cacheWritePartial": "部分协议（如 OpenAI）不上报缓存写入，数值可能偏低",
     "cacheRead": "命中",
     "baseCost": "基础",
@@ -4159,6 +4158,7 @@
     },
     "chip": {
       "invalidGateway": "网关配置不完整",
+      "opencodeProxy": "仅支持直连",
       "official": "官方",
       "needsRoute": "需要路由",
       "directWhenDirect": "直连时使用",
@@ -4172,6 +4172,7 @@
       "noRoute": "官方订阅不经过路由，回到直连后可用。",
       "agyCa": "使用专属 CA 证书的网关仅支持直连。",
       "invalidGateway": "请检查网关的 Key 和协议，OpenAI 协议还需填写地址。",
+      "opencodeProxy": "OpenCode 路由需要兼容 OpenAI Chat 的包和 HTTP(S) 地址。请检查模型协议和同一模型 ID 下的配置冲突。",
       "noStack": "官方订阅不能用于聚合模式。",
       "officialStack": "官方账号只能做默认，不能加入聚合。",
       "defaultWhileRouting": "正在路由时，默认就是路由到的那家；切换到聚合模式时可以另选。",

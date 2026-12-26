@@ -146,6 +146,73 @@ describe("ProviderForm Codex Official managed account", () => {
     authState.codexReauthRequired = false;
     toastMocks.error.mockReset();
   });
+  it.each(["", "{", "[]"])(
+    "preserves the edited TOML and catalog after rejecting auth %j",
+    async (invalid) => {
+      const onSubmit = vi.fn();
+      const config = [
+        'model_provider = "custom"',
+        'model = "m-1"',
+        "[model_providers.custom]",
+        'base_url = "https://relay.example/v1"',
+      ].join("\n");
+      render(
+        <QueryClientProvider client={createTestQueryClient()}>
+          <ProviderForm
+            appId="codex"
+            providerId="relay"
+            submitLabel="save-provider"
+            onSubmit={onSubmit}
+            onCancel={vi.fn()}
+            initialData={{
+              name: "Relay",
+              category: "third_party",
+              settingsConfig: {
+                auth: { OPENAI_API_KEY: "original" },
+                config,
+                modelCatalog: {
+                  models: [{ model: "m-1", displayName: "Before" }],
+                },
+              },
+            }}
+          />
+        </QueryClientProvider>,
+      );
+      const editors = await screen.findAllByTestId("json-editor");
+      const auth = editors.find((el) =>
+        (el as HTMLTextAreaElement).value.includes("original"),
+      )!;
+      const toml = editors.find((el) =>
+        (el as HTMLTextAreaElement).value.includes("relay.example"),
+      )!;
+      const edited = config.replace("relay.example", "changed.example");
+      fireEvent.change(toml, { target: { value: edited } });
+      fireEvent.change(screen.getByDisplayValue("Before"), {
+        target: { value: "Edited catalog" },
+      });
+      fireEvent.change(auth, { target: { value: invalid } });
+      const save = screen.getByRole("button", { name: "save-provider" });
+      fireEvent.click(save);
+      await waitFor(() =>
+        expect(toastMocks.error).toHaveBeenCalledWith(
+          "providerForm.authJsonRequired",
+        ),
+      );
+      expect(onSubmit).not.toHaveBeenCalled();
+      expect(auth).toHaveValue(invalid);
+      expect(toml).toHaveValue(edited);
+      fireEvent.change(auth, {
+        target: { value: JSON.stringify({ OPENAI_API_KEY: "updated" }) },
+      });
+      fireEvent.click(save);
+      await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
+      const saved = JSON.parse(onSubmit.mock.calls[0][0].settingsConfig);
+      expect(saved.auth.OPENAI_API_KEY).toBe("updated");
+      expect(saved.config).toContain("changed.example");
+      expect(saved.modelCatalog.models[0].model).toBe("m-1");
+      expect(saved.modelCatalog.models[0].displayName).toBe("Edited catalog");
+    },
+  );
   it("persists the selected managed account while stripping OAuth secrets", async () => {
     const onSubmit = vi.fn();
     renderCodexForm(onSubmit);

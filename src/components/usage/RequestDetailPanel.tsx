@@ -11,6 +11,7 @@ import { useMoneyFormat } from "@/hooks/useMoneyFormat";
 import { useRequestDetail } from "@/lib/query/usage";
 import { cn } from "@/lib/utils";
 import {
+  getCacheWriteAvailability,
   getFreshInputTokens,
   isUnpricedUsage,
   type RequestLog,
@@ -24,12 +25,17 @@ import {
   fmtInt,
   formatEstimatedTokensPerSecond,
   formatOutputTokensPerSecond,
+  isSessionLogRequest,
   getLocaleFromLanguage,
   getResolvedLang,
   isSpeedBurstExcluded,
   parseFiniteNumber,
 } from "./format";
-import { getUsageProviderLabel } from "./providerLabel";
+import {
+  getRequestProviderLabel,
+  isSessionProvider,
+  usageProviderTitle,
+} from "./providerLabel";
 import { appDisplayName } from "./RequestLogTable";
 interface RequestDetailPanelProps {
   /** 要看的请求；null 时抽屉关闭 */
@@ -89,13 +95,14 @@ function useDetailSections(request: RequestLog) {
   const isCacheInclusive = request.inputTokens !== freshInput;
   const unpriced = isUnpricedUsage(request);
   const multiplier = parseFiniteNumber(request.costMultiplier);
-  const isProxy =
-    !request.dataSource ||
-    request.dataSource === "proxy" ||
-    request.dataSource === "attempt";
+  const isProxy = !isSessionLogRequest(request);
+  const provider = getRequestProviderLabel(request, t);
   const tps = formatOutputTokensPerSecond(request);
   const estimatedTps = formatEstimatedTokensPerSecond(request);
-  const latency = parseFiniteNumber(request.latencyMs);
+  const latency =
+    request.outcome === "headers_received"
+      ? null
+      : parseFiniteNumber(request.latencyMs);
   const firstToken = parseFiniteNumber(request.firstTokenMs);
   const basic: DetailRow[] = [
     {
@@ -111,12 +118,13 @@ function useDetailSections(request: RequestLog) {
     {
       key: "provider",
       label: t("usage.provider"),
-      value: getUsageProviderLabel(request.providerName, t).shortLabel,
+      value: provider.shortLabel,
+      title: usageProviderTitle(provider),
     },
     { key: "model", label: t("usage.model"), value: request.model, mono: true },
   ];
-  // 会话日志的供应商就叫「会话日志」，ID 是内部的 _session：不再重复列「供应商 ID」和「来源」
-  if (isProxy) {
+  // 直连导入也可以有真实供应商 ID。只隐藏内部会话占位标识。
+  if (isProxy || !isSessionProvider(request.providerId, request.providerName)) {
     basic.splice(3, 0, {
       key: "providerId",
       label: t("usage.detail.providerId"),
@@ -224,6 +232,11 @@ function useDetailSections(request: RequestLog) {
         }),
       );
   }
+  const cacheWriteUnknown =
+    getCacheWriteAvailability(
+      [request.appType],
+      request.cacheCreationTokens,
+    ) === "na";
   const tokens: DetailRow[] = [
     {
       key: "fresh",
@@ -245,7 +258,10 @@ function useDetailSections(request: RequestLog) {
     {
       key: "write",
       label: t("usage.pricing.cacheWrite"),
-      value: fmtInt(request.cacheCreationTokens, locale),
+      value: cacheWriteUnknown
+        ? "—"
+        : fmtInt(request.cacheCreationTokens, locale),
+      title: cacheWriteUnknown ? t("usage.cacheWriteNotReported") : undefined,
     },
   ];
   const cost: DetailRow[] = [

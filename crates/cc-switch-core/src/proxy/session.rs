@@ -8,7 +8,10 @@
 //! - Claude Code: 从会话 headers、`metadata.user_id` (JSON 字符串或旧版
 //!   `user_xxx_session_yyy` 格式) 或 `metadata.session_id` 提取
 //! - Codex: 从 headers 中的 `session_id` / `x-session-id` / `session-id` / `thread-id` 或 `metadata.session_id` 提取
-//! - 其他: 生成新的 UUID
+//! - OpenCode: 从 header `x-opencode-session` 或 `metadata.session_id` 提取
+//! - DSH: 优先读取 `x-dsh-session-id`，缺失时读取元数据
+//! - Antigravity: 从 `labels.cascade_id` 提取会话 ID
+//! - 其他: 从 `metadata.session_id` 提取，缺失时生成新的 UUID
 
 use axum::http::HeaderMap;
 use uuid::Uuid;
@@ -70,20 +73,67 @@ pub fn extract_session_id(
     client_format: &str,
 ) -> SessionIdResult {
     if client_format == "claude" {
-        if let Some(result) = extract_claude_session(headers, body) {
-            return result;
-        }
+        return extract_claude_session(headers, body).unwrap_or_else(generate_new_session_id);
     }
 
     // Responses 请求使用稳定的 Codex 会话标识。
     if matches!(client_format, "codex" | "openai") {
         let prefix = "codex";
-        if let Some(result) = extract_responses_session(headers, body, prefix) {
-            return result;
-        }
+        return extract_responses_session(headers, body, prefix)
+            .unwrap_or_else(generate_new_session_id);
     }
 
-    // Claude 请求：从 metadata 提取
+    if matches!(client_format, "opencode" | "dsh") {
+        let header = if client_format == "dsh" {
+            "x-dsh-session-id"
+        } else {
+            "x-opencode-session"
+        };
+        if let Some(session_id) = headers
+            .get(header)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && !id.contains(':'))
+        {
+            return SessionIdResult {
+                session_id: session_id.to_string(),
+                source: SessionIdSource::Header,
+                client_provided: true,
+            };
+        }
+        return body
+            .pointer("/metadata/session_id")
+            .and_then(|id| id.as_str())
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && !id.contains(':'))
+            .map(|id| SessionIdResult {
+                session_id: id.into(),
+                source: SessionIdSource::MetadataSessionId,
+                client_provided: true,
+            })
+            .unwrap_or_else(generate_new_session_id);
+    }
+
+    // Antigravity 的会话用量以 labels.cascade_id 为 session_id；沿用相同 ID
+    // 记入 attempt，才能把无 native step identity 的成功请求关联回会话用量。
+    if client_format == "agy" {
+        if let Some(session_id) = body
+            .get("labels")
+            .and_then(|labels| labels.get("cascade_id"))
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && !id.contains(':'))
+        {
+            return SessionIdResult {
+                session_id: session_id.to_string(),
+                source: SessionIdSource::MetadataSessionId,
+                client_provided: true,
+            };
+        }
+        return generate_new_session_id();
+    }
+
+    // Other compatible clients may supply metadata.session_id.
     if let Some(result) = extract_from_metadata(body) {
         return result;
     }
@@ -100,6 +150,7 @@ fn extract_claude_session(
     for header_name in &["x-claude-code-session-id", "claude-code-session-id"] {
         if let Some(value) = headers.get(*header_name) {
             if let Ok(session_id) = value.to_str() {
+                let session_id = session_id.trim();
                 if !session_id.is_empty() {
                     return Some(SessionIdResult {
                         session_id: session_id.to_string(),
@@ -179,6 +230,7 @@ fn extract_from_metadata(body: &serde_json::Value) -> Option<SessionIdResult> {
 
     // 2. 直接从 metadata.session_id 提取
     if let Some(session_id) = metadata.get("session_id").and_then(|v| v.as_str()) {
+        let session_id = session_id.trim();
         if !session_id.is_empty() {
             return Some(SessionIdResult {
                 session_id: session_id.to_string(),
@@ -253,6 +305,71 @@ mod tests {
                 assert_eq!(result.source, SessionIdSource::MetadataUserId);
                 assert!(result.client_provided);
             }
+        }
+    }
+
+    #[test]
+    fn dsh_header_takes_precedence_over_metadata_and_generated_ids() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-dsh-session-id", " native-id ".parse().unwrap());
+        let body = json!({"metadata":{"session_id":"other"}});
+        let id = extract_session_id(&headers, &body, "dsh");
+        assert_eq!(id.session_id, "native-id");
+        assert!(id.client_provided);
+        assert!(!extract_session_id(&headers, &json!({}), "opencode").client_provided);
+    }
+
+    #[test]
+    fn session_fallback_respects_the_client_protocol() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-claude-code-session-id", "  ".parse().unwrap());
+        let body = json!({"metadata":{"session_id":"short"}});
+        assert_eq!(
+            extract_session_id(&headers, &body, "claude").session_id,
+            "short"
+        );
+        for app in ["agy", "codex"] {
+            assert!(!extract_session_id(&headers, &body, app).client_provided);
+        }
+    }
+
+    #[test]
+    fn agy_cascade_id_is_the_session_identity_used_by_native_usage() {
+        let body = json!({
+            "labels": {"cascade_id": "cascade-123", "last_step_index": "4"},
+            "contents": []
+        });
+        let result = extract_session_id(&HeaderMap::new(), &body, "agy");
+        assert_eq!(result.session_id, "cascade-123");
+        assert_eq!(result.source, SessionIdSource::MetadataSessionId);
+        assert!(result.client_provided);
+    }
+
+    #[test]
+    fn opencode_uses_x_opencode_session_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-opencode-session", "ses_header_123".parse().unwrap());
+        let body = json!({"metadata": {"session_id": "body-session"}});
+        let result = extract_session_id(&headers, &body, "opencode");
+        assert_eq!(result.session_id, "ses_header_123");
+        assert_eq!(result.source, SessionIdSource::Header);
+        assert!(result.client_provided);
+
+        let mut colon_headers = HeaderMap::new();
+        colon_headers.insert("x-opencode-session", "bad:id".parse().unwrap());
+        let fallback = extract_session_id(&colon_headers, &body, "opencode");
+        assert_eq!(fallback.session_id, "body-session");
+        assert_eq!(fallback.source, SessionIdSource::MetadataSessionId);
+    }
+
+    #[test]
+    fn openai_compatible_clients_keep_metadata_session_id_for_usage_attribution() {
+        let body = json!({"metadata": {"session_id": "shared-session"}});
+        for client_format in ["opencode", "dsh"] {
+            let result = extract_session_id(&HeaderMap::new(), &body, client_format);
+            assert_eq!(result.session_id, "shared-session", "{client_format}");
+            assert_eq!(result.source, SessionIdSource::MetadataSessionId);
+            assert!(result.client_provided);
         }
     }
 

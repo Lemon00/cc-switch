@@ -15,6 +15,7 @@ pub struct JsoncDocument {
     original_value: Value,
     semantic: Value,
     text: RtJSONText,
+    ordered_objects: Vec<Vec<String>>,
 }
 
 impl JsoncDocument {
@@ -35,6 +36,7 @@ impl JsoncDocument {
         let semantic = Self::parse_value(source)?;
         let text = parse_round_trip(source)?;
         Ok(Self {
+            ordered_objects: Vec::new(),
             original_source: source.to_string(),
             original_value: semantic.clone(),
             semantic,
@@ -90,6 +92,104 @@ impl JsoncDocument {
         Ok(changed)
     }
 
+    /// Opt in only for objects where key order is part of the caller's contract.
+    /// Run after apply so inserted and removed keys have already been merged.
+    pub(crate) fn order_object(&mut self, path: &[&str]) -> Result<(), AppError> {
+        let invalid = || AppError::Config(format!("Ambiguous JSONC object at {path:?}"));
+        let mut node = &mut self.text.value;
+        let mut desired = &self.semantic;
+        for &key in path {
+            let RtJSONValue::JSONObject {
+                key_value_pairs, ..
+            } = node
+            else {
+                return Err(invalid());
+            };
+            let mut found = None;
+            for pair in key_value_pairs {
+                if json5_key_name(&pair.key)? == key && found.replace(&mut pair.value).is_some() {
+                    return Err(invalid());
+                }
+            }
+            node = found.ok_or_else(invalid)?;
+            desired = desired.get(key).ok_or_else(invalid)?;
+        }
+        let RtJSONValue::JSONObject {
+            key_value_pairs: pairs,
+            context,
+        } = node
+        else {
+            return Err(invalid());
+        };
+        let positions: std::collections::HashMap<_, _> = desired
+            .as_object()
+            .ok_or_else(invalid)?
+            .keys()
+            .enumerate()
+            .map(|(i, k)| (k, i))
+            .collect();
+        if positions.len() != pairs.len() {
+            return Err(invalid());
+        }
+        if pairs.len() < 2 {
+            return Ok(());
+        }
+        // Move each comment immediately preceding a key with that key. Keep
+        // the closing whitespace and optional trailing comma on the object.
+        let mut prefix = Some(std::mem::take(&mut ensure_object_context(context).wsc.0));
+        let mut entries = Vec::with_capacity(pairs.len());
+        for mut pair in pairs.drain(..) {
+            let position = *positions
+                .get(&json5_key_name(&pair.key)?)
+                .ok_or_else(invalid)?;
+            let leading = prefix.ok_or_else(invalid)?;
+            prefix = ensure_kvp_context(&mut pair).wsc.3.take();
+            entries.push((position, leading, pair));
+        }
+        let closing = if prefix.is_none() {
+            let last = &mut ensure_kvp_context(&mut entries.last_mut().unwrap().2).wsc.2;
+            // A line comment needs its newline before the comma when this key moves.
+            if last.trim().is_empty() {
+                std::mem::take(last)
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        entries.sort_by_key(|e| e.0);
+        for (position, leading, pair) in entries {
+            if position != pairs.len() {
+                return Err(invalid());
+            }
+            if let Some(prev) = pairs.last_mut() {
+                ensure_kvp_context(prev).wsc.3 = Some(leading);
+            } else {
+                ensure_object_context(context).wsc.0 = leading;
+            }
+            pairs.push(pair);
+        }
+        let last = ensure_kvp_context(pairs.last_mut().unwrap());
+        last.wsc.2.push_str(&closing);
+        last.wsc.3 = prefix;
+        self.ordered_objects
+            .push(path.iter().map(|s| s.to_string()).collect());
+        Ok(())
+    }
+
+    fn matches_semantic(&self, other: &Value) -> bool {
+        self.semantic == *other
+            && self.ordered_objects.iter().all(|path| {
+                let keys = |root: &Value| {
+                    path.iter()
+                        .try_fold(root, |node, key| node.get(key))
+                        .and_then(Value::as_object)
+                        .map(|obj| obj.keys().cloned().collect::<Vec<_>>())
+                };
+                keys(&self.semantic) == keys(other)
+            })
+    }
+
     pub fn validated_source(&self) -> Result<String, AppError> {
         let source = self.text.to_string();
         parse_round_trip(&source).map_err(|e| {
@@ -102,12 +202,12 @@ impl JsoncDocument {
                 "Refusing to write invalid JSONC config after round-trip serialization: {e}"
             ))
         })?;
-        if reparsed != self.semantic {
+        if !self.matches_semantic(&reparsed) {
             return Err(AppError::Config(
                 "Refusing to write JSONC config: serialized output does not match the intended state".into()
             ));
         }
-        if self.semantic == self.original_value {
+        if self.matches_semantic(&self.original_value) {
             Ok(self.original_source.clone())
         } else {
             Ok(source)
@@ -741,6 +841,25 @@ mod tests {
             doc.validated_source().unwrap(),
             "{\n\t/*keep*/ \"items\": [1,2,],\n\t\"new\": true,\n}\n"
         );
+    }
+
+    #[test]
+    fn moving_the_last_key_preserves_the_line_ending_after_its_comment() {
+        for newline in ["\n", "\r\n"] {
+            let source = format!("{{first:{{}}, second:{{}} // last{newline}}}");
+            let mut doc = JsoncDocument::parse(&source).unwrap();
+            doc.apply(&json!({"second":{},"first":{}})).unwrap();
+            doc.order_object(&[]).unwrap();
+            let output = doc.validated_source().unwrap();
+            assert!(output.contains(&format!("second:{{}} // last{newline}")));
+            let parsed = JsoncDocument::parse_value(&output).unwrap();
+            assert!(parsed
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .eq(["second", "first"]));
+        }
     }
 
     #[test]

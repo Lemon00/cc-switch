@@ -55,7 +55,7 @@ import {
 } from "./mcpDraft";
 type AppsState = Record<McpAppId, boolean>;
 const SSE_AS_HTTP_APPS: readonly McpAppId[] = ["codex"];
-const SSE_REJECTED_APPS: readonly McpAppId[] = ["agy"];
+const SSE_REJECTED_APPS: readonly McpAppId[] = ["agy", "dsh"];
 interface MetaDraft {
   name: string;
   description: string;
@@ -184,8 +184,18 @@ const McpFormModal: React.FC<McpFormModalProps> = ({
     return conn.transport === "sse";
   }, [conn, jsonText, tab]);
   // 隐藏的应用编辑时原样保留、照样写入，所以按全部启用状态判断
+  const batchChosen = batch?.items.filter((item) => item.include) ?? [];
+  const batchApps = (item: BatchItem) =>
+    (item.exists && existingServers[item.name]?.apps) || apps;
+  const sseTargets = batch
+    ? batchChosen
+        .filter((item) => transportOf(item.spec) === "sse")
+        .map(batchApps)
+    : isSse
+      ? [apps]
+      : [];
   const sseAppsIn = (list: readonly McpAppId[]) =>
-    isSse && !batch ? list.filter((app) => apps[app]) : [];
+    list.filter((app) => sseTargets.some((target) => target[app]));
   const sseAsHttpApps = sseAppsIn(SSE_AS_HTTP_APPS);
   const sseRejectedApps = sseAppsIn(SSE_REJECTED_APPS);
   const appNames = (list: McpAppId[]) =>
@@ -368,8 +378,7 @@ const McpFormModal: React.FC<McpFormModalProps> = ({
   };
   const submitBatch = async () => {
     if (!batch) return;
-    const chosen = batch.items.filter((item) => item.include);
-    if (chosen.length === 0) {
+    if (batchChosen.length === 0) {
       setBatchError(true);
       return;
     }
@@ -379,14 +388,12 @@ const McpFormModal: React.FC<McpFormModalProps> = ({
     let replaced = 0;
     const failed: string[] = [];
     try {
-      for (const item of chosen) {
+      for (const item of batchChosen) {
         const base = item.exists ? existingServers[item.name] : undefined;
         try {
           // 覆盖已有项时保留其 apps（含可见列开关）；新建才用表单「写入到」勾选
           const entry = buildEntry(item.name, item.spec, base);
-          if (item.exists && base) {
-            entry.apps = base.apps;
-          }
+          entry.apps = batchApps(item);
           await upsertMutation.mutateAsync(entry);
           if (item.exists) replaced += 1;
           else added += 1;
@@ -476,7 +483,6 @@ const McpFormModal: React.FC<McpFormModalProps> = ({
   const title = isEdit
     ? t("mcpPage.drawer.editTitle")
     : t("mcpPage.drawer.addTitle");
-  const batchChosen = batch?.items.filter((item) => item.include) ?? [];
   const batchNew = batchChosen.filter((item) => !item.exists).length;
   const batchOver = batchChosen.length - batchNew;
   const submitLabel = batch

@@ -413,6 +413,9 @@ fn login_expiry_accepts_seconds_and_milliseconds() {
     assert_eq!(login_expiry(&ms), Some(1_900_000_000_000));
     let secs = with_expiry(secret("o", "r"), 1_900_000_000);
     assert_eq!(login_expiry(&secs), Some(1_900_000_000_000));
+    let extreme_negative = with_expiry(secret("o", "r"), i64::MIN);
+    assert_eq!(login_expiry(&extreme_negative), Some(i64::MIN));
+    assert!(!login_expiry(&extreme_negative).is_none_or(|at| at > 0));
     assert_eq!(login_expiry(&secret("o", "r")), None);
 }
 

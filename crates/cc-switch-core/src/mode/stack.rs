@@ -371,15 +371,13 @@ fn model_ids_of(app: &AppType, key: &str, provider: &Provider) -> Vec<String> {
             .into_iter()
             .flat_map(|models| models.keys().cloned())
             .collect(),
-        AppType::OpenCode => crate::opencode_config::provider_fragment(
-            &provider.id,
-            &provider.settings_config,
-            provider.opencode_config_format(),
-        )
-        .ok()
-        .filter(|(_, format)| *format == crate::provider::OpenCodeConfigFormat::V2)
-        .map(|(settings, _)| crate::opencode_config::published_model_ids(settings))
-        .unwrap_or_default(),
+        AppType::OpenCode => {
+            crate::opencode_config::provider_fragment(&provider.id, &provider.settings_config)
+                .ok()
+                .filter(|settings| crate::opencode_config::is_native_provider(settings))
+                .map(crate::opencode_config::published_model_ids)
+                .unwrap_or_default()
+        }
         AppType::Claude => claude_models(key, provider)
             .into_iter()
             .map(|model| model.id)

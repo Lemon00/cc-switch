@@ -209,8 +209,37 @@ describe("McpFormModal (drawer)", () => {
       url: "http://127.0.0.1:3845/v2",
     });
   });
+  it("warns for the actual hidden DSH flag only when an SSE overwrite is selected", async () => {
+    renderForm({
+      visibleAppIds: ["claude", "codex"],
+      existingServers: {
+        remote: {
+          id: "remote",
+          name: "remote",
+          server: { command: "echo" },
+          apps: { claude: true, codex: false, opencode: false, dsh: true },
+        },
+      },
+    });
+    fireEvent.change(screen.getByLabelText("mcpPage.drawer.paste"), {
+      target: {
+        value: JSON.stringify({
+          mcpServers: {
+            remote: { type: "sse", url: "https://example.org/sse" },
+            local: { command: "echo" },
+          },
+        }),
+      },
+    });
+    expect(screen.queryByText("mcpPage.drawer.sseRejectedTitle")).toBeNull();
+    await userEvent.click(
+      screen.getByRole("button", { name: "mcpPage.drawer.batchOverwrite" }),
+    );
+    expect(screen.getByText("mcpPage.drawer.sseRejectedTitle")).toBeVisible();
+    expect(screen.queryByText("mcpPage.drawer.sseAsHttpTitle")).toBeNull();
+  });
   it("retries only the failed entries of a batch", async () => {
-    const { onSave } = renderForm();
+    const { onSave } = renderForm({ visibleAppIds: ["dsh", "claude"] });
     mocks.upsert.mockImplementation(async (entry) => {
       if (entry.id === "failed") throw new Error("write rejected");
     });
@@ -219,21 +248,28 @@ describe("McpFormModal (drawer)", () => {
         value: JSON.stringify({
           mcpServers: {
             saved: { command: "echo" },
-            failed: { command: "echo" },
+            failed: { type: "sse", url: "https://example.org/sse" },
           },
         }),
       },
     });
+    expect(screen.getByText("mcpPage.drawer.sseRejectedTitle")).toBeVisible();
     await userEvent.click(
       screen.getByRole("button", { name: "mcpPage.drawer.addMany" }),
     );
     await waitFor(() => expect(mocks.upsert).toHaveBeenCalledTimes(2));
     expect(onSave).not.toHaveBeenCalled();
+    expect(screen.getByText("mcpPage.drawer.sseRejectedTitle")).toBeVisible();
+    await userEvent.click(
+      screen.getByRole("checkbox", { name: /DeepSeek Harness/ }),
+    );
+    expect(screen.queryByText("mcpPage.drawer.sseRejectedTitle")).toBeNull();
     mocks.upsert.mockResolvedValue(undefined);
     await userEvent.click(
       screen.getByRole("button", { name: "mcpPage.drawer.addMany" }),
     );
     await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    expect(mocks.upsert.mock.calls[2][0].apps.dsh).toBe(false);
     expect(mocks.upsert.mock.calls.map(([entry]) => entry.id)).toEqual([
       "saved",
       "failed",
@@ -325,12 +361,17 @@ describe("McpFormModal (drawer)", () => {
   it("warns when an SSE server is written to apps without SSE support", async () => {
     renderForm({
       editingId: "remote",
-      visibleAppIds: ["claude", "codex", "agy"],
+      visibleAppIds: ["claude", "codex", "agy", "dsh"],
       initialData: {
         id: "remote",
         name: "remote",
         server: { type: "sse", url: "http://127.0.0.1:60002/sse" },
-        apps: { claude: true, codex: true, agy: true } as McpServer["apps"],
+        apps: {
+          claude: true,
+          codex: true,
+          agy: true,
+          dsh: true,
+        } as McpServer["apps"],
       },
     });
     expect(
@@ -343,6 +384,27 @@ describe("McpFormModal (drawer)", () => {
     expect(
       screen.queryByText("mcpPage.drawer.sseAsHttpTitle"),
     ).not.toBeInTheDocument();
+    // Uncheck Antigravity while DSH remains enabled: warning must stay visible for DSH.
+    await userEvent.click(
+      screen.getByRole("checkbox", { name: /Antigravity/ }),
+    );
+    expect(
+      screen.getByText("mcpPage.drawer.sseRejectedTitle"),
+    ).toBeInTheDocument();
+    // Unchecking DSH clears the warning even before changing transport.
+    await userEvent.click(
+      screen.getByRole("checkbox", { name: /DeepSeek Harness/i }),
+    );
+    expect(
+      screen.queryByText("mcpPage.drawer.sseRejectedTitle"),
+    ).not.toBeInTheDocument();
+    // Re-enable DSH and switch transport to HTTP to clear the warning via transport change.
+    await userEvent.click(
+      screen.getByRole("checkbox", { name: /DeepSeek Harness/i }),
+    );
+    expect(
+      screen.getByText("mcpPage.drawer.sseRejectedTitle"),
+    ).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "HTTP" }));
     expect(
       screen.queryByText("mcpPage.drawer.sseRejectedTitle"),

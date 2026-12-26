@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildUsageTrendChartData,
+  isHourlyTrend,
   createUsageTrendTokenTickFormatter,
   formatUsageTrendTokenTickLabel,
   formatUsageTrendTickLabel,
@@ -16,6 +17,32 @@ const day = (isoDate: string) =>
     totalCost: "0.01",
   }) as const;
 describe("buildUsageTrendChartData (#6302)", () => {
+  it("labels a single archived day as a date while keeping hourly detail for live days", () => {
+    const midnight = new Date(2026, 3, 27);
+    const stats = [
+      { ...day("2026-04-27"), date: midnight.toISOString(), requestCount: 8 },
+    ];
+    const startDate = midnight.getTime() / 1000;
+    const points = buildUsageTrendChartData(stats, {
+      isHourly: isHourlyTrend(stats, 86399),
+      dateLocale: "en-US",
+      startDate,
+      endDate: startDate + 86399,
+    });
+    expect(points).toMatchObject([
+      { label: "04/27", requests: 8, tokens: 150 },
+    ]);
+    expect(isHourlyTrend(stats, 300)).toBe(true);
+    expect(
+      isHourlyTrend(
+        Array.from({ length: 24 }, (_, h) => ({
+          ...stats[0],
+          date: new Date(2026, 3, 27, h).toISOString(),
+        })),
+        86399,
+      ),
+    ).toBe(true);
+  });
   it.each([false, true])(
     "keeps the invalid-date fallback without throwing (hourly: %s)",
     (isHourly) => {

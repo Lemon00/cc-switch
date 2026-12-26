@@ -1,6 +1,7 @@
 import type { UsageRangeSelection, UsageScopeFilters } from "@/types/usage";
 import type { QueryFilters } from "@tanstack/react-query";
 export type RequestLogsKey = {
+  attempts?: boolean;
   preset: UsageRangeSelection["preset"];
   customStartDate?: number;
   customEndDate?: number;
@@ -124,6 +125,7 @@ export const usageKeys = {
       key.model ?? "",
       key.statusCode ?? -1,
       key.statusClass ?? -1,
+      key.attempts ?? false,
       page,
       pageSize,
     ] as const,

@@ -119,6 +119,7 @@ describe("SessionManagerPage", () => {
     expect(screen.getByText("Readable legacy")).toBeVisible();
   });
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
   beforeEach(() => {
@@ -134,6 +135,8 @@ describe("SessionManagerPage", () => {
     Object.assign(navigator, {
       clipboard: { writeText: vi.fn().mockResolvedValue(undefined) },
     });
+    // Keep the recent sessions on the same local day even when the suite runs just after midnight.
+    vi.setSystemTime(new Date(2026, 5, 22, 12));
     const now = Date.now();
     const sessions: SessionMeta[] = [
       {

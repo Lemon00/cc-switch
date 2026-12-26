@@ -574,11 +574,48 @@ describe("useProviderActions", () => {
         },
       },
       "claude",
+      undefined,
+      undefined,
+      provider,
     );
     expect(invalidateSpy).toHaveBeenCalledWith({
       queryKey: ["providers", "claude"],
     });
     expect(toastSuccessMock).toHaveBeenCalledTimes(1);
+  });
+  it("rejects a stale usage script save without overwriting the newer endpoint", async () => {
+    const original = createProvider({
+      settingsConfig: { url: "https://old.example" },
+    });
+    let stored = createProvider({
+      settingsConfig: { url: "https://updated.example" },
+    });
+    providersApiUpdateMock.mockImplementationOnce(
+      async (next, _app, _id, _editor, expected) => {
+        if (
+          expected &&
+          expected.settingsConfig.url !== stored.settingsConfig.url
+        )
+          throw new Error("provider changed");
+        stored = next;
+        return true;
+      },
+    );
+    const { wrapper } = createWrapper();
+    const { result } = renderHook(() => useProviderActions("claude"), {
+      wrapper,
+    });
+    await act(async () => {
+      expect(
+        await result.current.saveUsageScript(original, {
+          enabled: true,
+          language: "javascript",
+          code: "return {}",
+        }),
+      ).toBe(false);
+    });
+    expect(stored.settingsConfig).toEqual({ url: "https://updated.example" });
+    expect(toastErrorMock).toHaveBeenCalledWith("provider changed");
   });
   it("should show error toast when saveUsageScript fails with error message", async () => {
     providersApiUpdateMock.mockRejectedValueOnce(new Error("Save failed"));

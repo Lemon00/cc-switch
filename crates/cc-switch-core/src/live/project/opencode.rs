@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 pub const ROUTER_ID: &str = "cc-switch";
-const MANAGED_MARKER: &str = "ccSwitchManaged";
+pub(crate) const MANAGED_MARKER: &str = "ccSwitchManaged";
 
 #[derive(Debug, Clone)]
 pub struct OpenCodeProxyPatch {
@@ -74,7 +74,7 @@ impl LivePatch for OpenCodeProxyPatch {
                 .get("model")
                 .and_then(Value::as_str)
                 .is_some_and(|model| model.starts_with(&format!("{ROUTER_ID}/")));
-            if current_is_router {
+            if was_managed && current_is_router {
                 match &self.restore_model {
                     Some(Value::String(model)) => desired["model"] = Value::String(model.clone()),
                     _ => {
@@ -164,6 +164,22 @@ mod tests {
         assert_eq!(restored_value["model"], "native/model");
         assert!(restored_value["providers"][ROUTER_ID].is_null());
         assert!(restored_value["providers"]["native"].is_object());
+    }
+
+    #[test]
+    fn first_direct_start_preserves_a_user_owned_default() {
+        let source = br#"{"providers":{"cc-switch":{"package":"custom"}},"model":"cc-switch/m"}"#;
+        let patch = OpenCodeProxyPatch {
+            provider: None,
+            default_model: None,
+            restore_model: None,
+        };
+        assert_eq!(
+            patch
+                .apply(Path::new("opencode.json"), Some(source))
+                .unwrap(),
+            source
+        );
     }
 
     #[test]

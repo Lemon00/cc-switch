@@ -48,7 +48,7 @@ impl ProviderDraft {
         } else {
             original.settings_config.clone()
         };
-        validate_settings(&app, &base)?;
+        validate_settings(&app, &original.id, &base)?;
         let mut provider = original.clone();
         provider.settings_config = base.clone();
         Ok(Self {
@@ -81,17 +81,12 @@ impl ProviderDraft {
             .cloned()
             .unwrap_or_else(|| Provider::with_id(String::new(), String::new(), settings, None));
         if app == AppType::OpenCode && source.is_some() {
-            let (settings, format) = cc_switch_core::opencode_config::provider_fragment(
+            let settings = cc_switch_core::opencode_config::provider_fragment(
                 &original.id,
                 &original.settings_config,
-                original.opencode_config_format(),
             )
             .map_err(|error| error.to_string())?;
             original.settings_config = settings.clone();
-            original
-                .meta
-                .get_or_insert_with(Default::default)
-                .opencode_config_format = Some(format);
         }
         original.id = super::data::new_id();
         original.name = source
@@ -112,7 +107,7 @@ impl ProviderDraft {
         } else {
             original.settings_config.clone()
         };
-        validate_settings(&app, &base)?;
+        validate_settings(&app, &original.id, &base)?;
         let mut provider = original.clone();
         provider.settings_config = base.clone();
         Ok(Self {
@@ -165,13 +160,15 @@ impl ProviderDraft {
             AppType::OpenCode | AppType::Dsh => {
                 let mut path = Vec::new();
                 let native = if self.app == AppType::OpenCode {
-                    let root = "providers";
-                    if settings
-                        .get(root)
-                        .and_then(|value| value.get(&self.original.id))
-                        .is_some()
+                    // A declaration may itself carry a providers extension. Only
+                    // descend when the core parser selected a nested fragment.
+                    if cc_switch_core::opencode_config::provider_fragment(
+                        &self.original.id,
+                        settings,
+                    )
+                    .is_ok_and(|fragment| !std::ptr::eq(fragment, settings))
                     {
-                        path.extend([root, self.original.id.as_str()]);
+                        path.extend(["providers", self.original.id.as_str()]);
                     }
                     true
                 } else {
@@ -191,12 +188,9 @@ impl ProviderDraft {
                 1 => vec!["env", "GOOGLE_GEMINI_BASE_URL"],
                 2 => vec!["env", "GEMINI_API_KEY"],
                 _ if self.app == AppType::Agy
-                    && self
-                        .provider
-                        .settings_config
-                        .pointer("/env/GEMINI_API_KEY")
-                        .and_then(Value::as_str)
-                        .is_some_and(|key| !key.trim().is_empty()) =>
+                    && !cc_switch_core::services::provider::agy_direct::is_official(
+                        &self.provider,
+                    ) =>
                 {
                     vec!["gateway", "defaultModel"]
                 }
@@ -207,7 +201,15 @@ impl ProviderDraft {
 
     pub fn dirty(&self) -> bool {
         self.provider.name != self.original.name
-            || self.provider.settings_config != self.base
+            || if self.app == AppType::OpenCode {
+                !cc_switch_core::opencode_config::same_provider_settings(
+                    &self.provider.id,
+                    &self.provider.settings_config,
+                    &self.base,
+                )
+            } else {
+                self.provider.settings_config != self.base
+            }
             || serde_json::to_value(&self.provider.meta).unwrap()
                 != serde_json::to_value(&self.original.meta).unwrap()
     }
@@ -216,6 +218,7 @@ impl ProviderDraft {
         let settings = &self.provider.settings_config;
         match field {
             0 => self.provider.name.clone(),
+            3 if self.app == AppType::Agy => crate::provider_display::agy_model(&self.provider),
             1..=3 if self.app == AppType::Codex => {
                 if field == 2 {
                     return settings
@@ -255,30 +258,6 @@ impl ProviderDraft {
                     field_value
                         .and_then(Value::as_str)
                         .filter(|value| !value.is_empty())
-                        .or_else(|| {
-                            (field == 3 && self.app == AppType::Agy)
-                                .then(|| {
-                                    settings
-                                        .pointer("/gateway/defaultModel")
-                                        .and_then(Value::as_str)
-                                        .or_else(|| {
-                                            settings
-                                                .pointer("/gateway/models/0")
-                                                .and_then(Value::as_str)
-                                        })
-                                        .or_else(|| {
-                                            settings
-                                                .pointer("/config/model/name")
-                                                .and_then(Value::as_str)
-                                        })
-                                        .or_else(|| {
-                                            settings
-                                                .pointer("/env/GEMINI_MODEL")
-                                                .and_then(Value::as_str)
-                                        })
-                                })
-                                .flatten()
-                        })
                         .unwrap_or_default()
                         .into()
                 }
@@ -382,33 +361,6 @@ impl ProviderDraft {
                 } else {
                     set_json_text(&mut next, &path, text)?;
                 }
-                if field == 2 && self.app == AppType::Agy && !text.trim().is_empty() {
-                    let legacy_model = next
-                        .pointer("/config/model/name")
-                        .and_then(Value::as_str)
-                        .filter(|model| !model.is_empty())
-                        .map(str::to_owned);
-                    if let Some(model) = legacy_model {
-                        let gateway = next
-                            .as_object_mut()
-                            .ok_or("供应商配置必须是 JSON 对象")?
-                            .entry("gateway")
-                            .or_insert_with(|| json!({}))
-                            .as_object_mut()
-                            .ok_or("网关必须是 JSON 对象")?;
-                        if !gateway.contains_key("defaultModel") && !gateway.contains_key("models")
-                        {
-                            gateway.insert("defaultModel".into(), json!(model));
-                            gateway.insert("models".into(), json!([model]));
-                        }
-                        if let Some(model_config) = next
-                            .pointer_mut("/config/model")
-                            .and_then(Value::as_object_mut)
-                        {
-                            model_config.remove("name");
-                        }
-                    }
-                }
                 if field == 3 && self.app == AppType::Agy {
                     if path.first() == Some(&"gateway") {
                         if let Some(model) = next
@@ -421,30 +373,8 @@ impl ProviderDraft {
                             .as_object_mut()
                             .ok_or("网关必须是 JSON 对象")?;
                         if text.is_empty() {
-                            let current_default = gateway
-                                .get("defaultModel")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                                .or_else(|| {
-                                    gateway
-                                        .get("models")
-                                        .and_then(Value::as_array)
-                                        .and_then(|models| models.first())
-                                        .and_then(Value::as_str)
-                                        .map(str::to_owned)
-                                });
+                            // The catalog is an independent allowlist, even for a single model.
                             gateway.remove("defaultModel");
-                            // If editing created the sole model, clearing the
-                            // field should remove that synthetic entry. Keep an
-                            // existing multi-model catalog intact.
-                            if gateway.get("models").and_then(Value::as_array).is_some_and(
-                                |models| {
-                                    models.len() == 1
-                                        && models[0].as_str() == current_default.as_deref()
-                                },
-                            ) {
-                                gateway.remove("models");
-                            }
                         } else {
                             let models = gateway
                                 .entry("models")
@@ -464,7 +394,7 @@ impl ProviderDraft {
             }
             _ => return Err("未知字段".into()),
         }
-        validate_settings(&self.app, &next)?;
+        validate_settings(&self.app, &self.provider.id, &next)?;
         self.provider.settings_config = next;
         Ok(())
     }
@@ -478,21 +408,19 @@ impl ProviderDraft {
         }
         let _guard =
             super::super::lock_proxy_control(&super::super::app_dir().join("cli-control.lock"))?;
+        let mut provider = self.provider.clone();
+        if self.app == AppType::Dsh && (self.is_new || provider.name != self.original.name) {
+            set_json_text(&mut provider.settings_config, &["name"], &provider.name)?;
+        }
         if self.is_new {
-            validate_settings(&self.app, &self.provider.settings_config)?;
+            validate_settings(&self.app, &self.provider.id, &self.provider.settings_config)?;
             let editor = matches!(self.app, AppType::Claude | AppType::Codex).then(|| EditorSave {
                 base: self.base.clone(),
                 draft: Some(self.original.settings_config.clone()),
                 on_conflict: Default::default(),
             });
-            ProviderService::add_from_editor(
-                state,
-                self.app.clone(),
-                self.provider.clone(),
-                false,
-                editor,
-            )
-            .map_err(|e| e.to_string())?;
+            ProviderService::add_from_editor(state, self.app.clone(), provider, false, editor)
+                .map_err(|e| e.to_string())?;
             return Ok(());
         }
         let current = state
@@ -504,18 +432,19 @@ impl ProviderDraft {
         {
             return Err("供应商已被其他窗口修改；请取消草稿并重新打开后编辑".into());
         }
-        validate_settings(&self.app, &self.provider.settings_config)?;
+        validate_settings(&self.app, &self.provider.id, &self.provider.settings_config)?;
         let editor = matches!(self.app, AppType::Claude | AppType::Codex).then(|| EditorSave {
             base: self.base.clone(),
             draft: None,
             on_conflict: Default::default(),
         });
-        ProviderService::update_from_editor(
+        ProviderService::update_from_editor_checked(
             state,
             self.app.clone(),
             None,
-            self.provider.clone(),
+            provider,
             editor,
+            Some(&self.original),
         )
         .map_err(|e| e.to_string())?;
         Ok(())
@@ -531,7 +460,7 @@ fn config_doc(settings: &Value) -> Result<DocumentMut, String> {
         .map_err(|_| "TOML 格式错误，请修正后再保存".into())
 }
 
-fn validate_settings(app: &AppType, settings: &Value) -> Result<(), String> {
+fn validate_settings(app: &AppType, provider_id: &str, settings: &Value) -> Result<(), String> {
     if !settings.is_object() {
         return Err("配置必须是 JSON 对象".into());
     }
@@ -558,7 +487,10 @@ fn validate_settings(app: &AppType, settings: &Value) -> Result<(), String> {
             }
         }
         if *app == AppType::OpenCode {
-            cc_switch_core::opencode_config::validate_native_provider("草稿", settings)
+            let fragment =
+                cc_switch_core::opencode_config::provider_fragment(provider_id, settings)
+                    .map_err(|error| error.to_string())?;
+            cc_switch_core::opencode_config::validate_native_provider(provider_id, fragment)
                 .map_err(|error| error.to_string())?;
         }
     } else {
@@ -618,4 +550,97 @@ fn set_json_text(root: &mut Value, path: &[&str], text: &str) -> Result<(), Stri
         object.insert(key.into(), json!(text));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_settings;
+    use cc_switch_core::app_config::AppType;
+    use cc_switch_core::database::Database;
+    use cc_switch_core::provider::Provider;
+    use serde_json::json;
+
+    #[test]
+    fn opencode_field_edits_target_the_same_declaration_as_validation() {
+        let fragment = json!({"package":"aisdk:@ai-sdk/openai-compatible", "settings":{"baseURL":"old"},"providers":{"own":{"settings":{"baseURL":"extension"}}}});
+        for settings in [fragment.clone(), json!({"providers":{"own":fragment}})] {
+            let p = Provider::with_id("own".into(), "Provider".into(), settings.clone(), None);
+            let mut draft = super::ProviderDraft {
+                original: p.clone(),
+                provider: p,
+                base: settings,
+                app: AppType::OpenCode,
+                field: 1,
+                is_new: false,
+            };
+            assert_eq!(draft.field_text(1), "old");
+            draft.apply_field(1, "https://new.test/v1").unwrap();
+            let saved = cc_switch_core::opencode_config::provider_fragment(
+                "own",
+                &draft.provider.settings_config,
+            )
+            .unwrap();
+            assert_eq!(saved["settings"]["baseURL"], "https://new.test/v1");
+            assert_eq!(
+                saved["providers"]["own"]["settings"]["baseURL"],
+                "extension"
+            );
+        }
+    }
+
+    #[test]
+    fn opencode_draft_detects_model_order_in_fragments_and_full_configs() {
+        let fragment = json!({"models":{"one":{},"two":{}},"settings":{"a":1,"b":2}});
+        for settings in [fragment.clone(), json!({"providers":{"own":fragment}})] {
+            let p = Provider::with_id("own".into(), "Provider".into(), settings.clone(), None);
+            let mut draft = super::ProviderDraft {
+                original: p.clone(),
+                provider: p,
+                base: settings,
+                app: AppType::OpenCode,
+                field: 3,
+                is_new: false,
+            };
+            assert!(!draft.dirty());
+            draft.apply_field(3, r#"{"two":{},"one":{}}"#).unwrap();
+            assert!(draft.dirty());
+            draft.apply_field(3, r#"{"one":{},"two":{}}"#).unwrap();
+            assert!(!draft.dirty());
+        }
+    }
+
+    #[test]
+    fn opencode_validate_settings_uses_real_provider_id_and_saves_fragment() {
+        let declaration = json!({
+            "package": "aisdk:@ai-sdk/openai-compatible",
+            "settings": {"baseURL": "https://example.test/v1"},
+            "models": {"m": {"modelID": "m"}}
+        });
+        let full = json!({"providers": {"real-id": declaration.clone()}});
+
+        // Full config keyed by the provider's actual ID must pass TUI pre-validation.
+        validate_settings(&AppType::OpenCode, "real-id", &full).unwrap();
+        validate_settings(&AppType::OpenCode, "real-id", &declaration).unwrap();
+
+        // A full config that only contains another provider ID must not pass, and
+        // the error must refer to the actual provider ID rather than a placeholder.
+        let other_full = json!({"providers": {"other-id": declaration.clone()}});
+        let err = validate_settings(&AppType::OpenCode, "real-id", &other_full).unwrap_err();
+        assert!(err.contains("real-id"), "{err}");
+        assert!(!err.contains("草稿"), "{err}");
+
+        // Legacy V1 root remains rejected.
+        let legacy = json!({"provider": {"real-id": declaration.clone()}});
+        assert!(validate_settings(&AppType::OpenCode, "real-id", &legacy).is_err());
+
+        // The backend save path accepts the same input and persists the fragment.
+        let db = Database::memory().unwrap();
+        let provider = Provider::with_id("real-id".into(), "Real".into(), full, None);
+        db.save_provider(&AppType::OpenCode, &provider).unwrap();
+        let stored = db
+            .get_provider_by_id("real-id", &AppType::OpenCode)
+            .unwrap()
+            .expect("saved provider exists");
+        assert_eq!(stored.settings_config, declaration);
+    }
 }

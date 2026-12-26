@@ -26,7 +26,7 @@ export function ModelDropdown({
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   // Group models by vendor; missing ownedBy falls back to "Other"
-  const grouped: Record<string, FetchedModel[]> = {};
+  const grouped: Record<string, FetchedModel[]> = Object.create(null);
   for (const model of models) {
     const vendor = model.ownedBy || "Other";
     if (!grouped[vendor]) grouped[vendor] = [];

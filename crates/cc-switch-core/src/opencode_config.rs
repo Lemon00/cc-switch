@@ -1,7 +1,6 @@
 use crate::config::atomic_write_private;
 use crate::error::AppError;
 use crate::jsonc_document::JsoncDocument;
-use crate::provider::OpenCodeConfigFormat;
 use crate::settings::get_override_dir;
 use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
@@ -10,7 +9,9 @@ use std::sync::{Mutex, OnceLock};
 
 const STANDARD_OMO_PLUGIN_PREFIXES: [&str; 2] = ["oh-my-openagent", "oh-my-opencode"];
 const SLIM_OMO_PLUGIN_PREFIXES: [&str; 1] = ["oh-my-opencode-slim"];
-const PROVIDER_DECLARATION_KEYS: [&str; 11] = [
+/// 与前端 `src/lib/providerConfig.ts` 的 `OPENCODE_PROVIDER_DECLARATION_KEYS` 保持一致。
+/// `options` 允许作为原生声明的扩展字段保留，但不作为「声明片段」的结构判定键。
+const PROVIDER_DECLARATION_KEYS: [&str; 8] = [
     "name",
     "package",
     "canonical",
@@ -19,9 +20,6 @@ const PROVIDER_DECLARATION_KEYS: [&str; 11] = [
     "headers",
     "body",
     "models",
-    "npm",
-    "options",
-    "api",
 ];
 fn opencode_config_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -159,10 +157,30 @@ impl OpenCodeDocument {
         &mut self,
         edit: impl FnOnce(&mut Value) -> Result<(), AppError>,
     ) -> Result<Option<Vec<u8>>, AppError> {
-        let mut desired = self.document.value().clone();
+        let before = self.document.value();
+        let mut desired = before.clone();
         edit(&mut desired)?;
-        self.document
-            .apply(&desired)?
+        let mut reordered = Vec::new();
+        if let Some(providers) = desired.get("providers").and_then(Value::as_object) {
+            for (id, provider) in providers {
+                let old = before
+                    .get("providers")
+                    .and_then(|p| p.get(id))
+                    .and_then(|p| p.get("models"))
+                    .and_then(Value::as_object);
+                let new = provider.get("models").and_then(Value::as_object);
+                if let (Some(old), Some(new)) = (old, new) {
+                    if new.len() > 1 && !old.keys().eq(new.keys()) {
+                        reordered.push(id.as_str());
+                    }
+                }
+            }
+        }
+        let changed = self.document.apply(&desired)?;
+        for id in &reordered {
+            self.document.order_object(&["providers", id, "models"])?;
+        }
+        (changed || !reordered.is_empty())
             .then(|| self.save())
             .transpose()
     }
@@ -216,39 +234,7 @@ fn try_edit_config(
 }
 
 pub fn get_providers() -> Result<Map<String, Value>, AppError> {
-    Ok(get_providers_with_format()?
-        .into_iter()
-        .map(|(id, (value, _))| (id, value))
-        .collect())
-}
-
-/// Read legacy V1 and native V2 declarations while preserving the source format.
-/// A valid V2 declaration shadows a V1 declaration with the same ID.
-pub fn get_providers_with_format(
-) -> Result<IndexMap<String, (Value, OpenCodeConfigFormat)>, AppError> {
-    let config = read_opencode_config()?;
-    let mut providers: IndexMap<_, _> = config
-        .get("provider")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flat_map(|rows| rows.iter())
-        .map(|(id, value)| (id.clone(), (value.clone(), OpenCodeConfigFormat::V1)))
-        .collect();
-
-    if let Some(native) = config.get("providers").and_then(Value::as_object) {
-        for (id, value) in native {
-            if is_native_provider(value) {
-                providers.insert(id.clone(), (value.clone(), OpenCodeConfigFormat::V2));
-            } else if !providers.contains_key(id) {
-                let field = native_provider_problem(value).unwrap_or_default();
-                log::warn!(
-                    "Invalid native OpenCode provider '{id}' at {}, leaving its source untouched",
-                    if field.is_empty() { "<root>" } else { &field }
-                );
-            }
-        }
-    }
-    Ok(providers)
+    Ok(get_native_providers()?.into_iter().collect())
 }
 
 /// Read only OpenCode's native V2 `providers` declarations.
@@ -320,6 +306,12 @@ pub fn native_provider_problem(value: &Value) -> Option<String> {
     let Some(obj) = value.as_object() else {
         return Some(String::new());
     };
+    if let Some(key) = ["npm", "api"]
+        .into_iter()
+        .find(|key| obj.contains_key(*key))
+    {
+        return Some(key.to_string());
+    }
     if let Some(key) = first_invalid_field(
         obj,
         &[
@@ -337,6 +329,9 @@ pub fn native_provider_problem(value: &Value) -> Option<String> {
     match obj.get("models") {
         None => None,
         Some(Value::Object(models)) => models.iter().find_map(|(id, model)| {
+            if id.trim().is_empty() {
+                return Some(format!("models.{id}"));
+            }
             native_model_problem(model).map(|key| match key {
                 "" => format!("models.{id}"),
                 key => format!("models.{id}.{key}"),
@@ -538,78 +533,61 @@ fn native_cost(value: &Value) -> bool {
         )
 }
 
-const V1_ONLY_KEYS: [&str; 3] = ["npm", "options", "api"];
-const V2_ONLY_KEYS: [&str; 5] = ["package", "settings", "headers", "body", "canonical"];
-
-pub fn provider_format(
-    value: &Value,
-    source: Option<OpenCodeConfigFormat>,
-) -> OpenCodeConfigFormat {
-    let has = |keys: &[&str]| keys.iter().any(|key| value.get(*key).is_some());
-    match (has(&V1_ONLY_KEYS), has(&V2_ONLY_KEYS)) {
-        (true, false) => OpenCodeConfigFormat::V1,
-        (false, true) => OpenCodeConfigFormat::V2,
-        _ => source.unwrap_or(OpenCodeConfigFormat::V2),
-    }
-}
-
 /// Settings are normally a declaration but may hold a complete OpenCode config.
-pub fn provider_fragment<'a>(
-    id: &str,
-    settings: &'a Value,
-    source: Option<OpenCodeConfigFormat>,
-) -> Result<(&'a Value, OpenCodeConfigFormat), AppError> {
-    let Some(obj) = settings.as_object().filter(|obj| {
-        !PROVIDER_DECLARATION_KEYS
-            .iter()
-            .any(|key| obj.contains_key(*key))
-            && ["provider", "providers"]
-                .iter()
-                .any(|key| obj.contains_key(*key))
-    }) else {
-        return Ok((settings, provider_format(settings, source)));
-    };
+///
+/// Contract shared with `src/lib/providerConfig.ts::getOpencodeProviderDeclaration`:
+/// 1. must be an object without legacy `npm` / `api` keys;
+/// 2. objects with any structural declaration key are declarations as-is (extension keys
+///    such as string `provider` or `options` do not turn them into a full-config wrapper);
+/// 3. otherwise a `providers` map extracts `providers[id]`; a bare `provider` root is rejected.
+pub fn provider_fragment<'a>(id: &str, settings: &'a Value) -> Result<&'a Value, AppError> {
+    let obj = settings.as_object().ok_or_else(|| {
+        AppError::InvalidInput("OpenCode provider settings must be a JSON object".into())
+    })?;
+    if obj.contains_key("npm") || obj.contains_key("api") {
+        return Err(AppError::InvalidInput(
+            "Legacy OpenCode npm/api fields are unsupported in native provider declarations".into(),
+        ));
+    }
+    if PROVIDER_DECLARATION_KEYS
+        .iter()
+        .any(|key| obj.contains_key(*key))
+    {
+        return Ok(settings);
+    }
+    if !obj.contains_key("providers") {
+        if obj.contains_key("provider") {
+            return Err(AppError::localized(
+                "provider.opencode.legacy_format_unsupported",
+                "OpenCode V1 供应商格式已不受支持，请迁移到 providers 原生格式",
+                "Legacy OpenCode provider format is unsupported; migrate to the native providers format",
+            ));
+        }
+        return Ok(settings);
+    }
     log::warn!(
         "OpenCode provider '{id}' has full config structure in settings_config, attempting to extract fragment"
     );
-    let native = obj.get("providers").and_then(|providers| providers.get(id));
-    let legacy = obj.get("provider").and_then(|providers| providers.get(id));
-    match (native, legacy) {
-        (Some(native), _) if is_native_provider(native) => Ok((native, OpenCodeConfigFormat::V2)),
-        (Some(native), Some(legacy)) if !is_native_provider(native) => {
-            Ok((legacy, OpenCodeConfigFormat::V1))
-        }
-        (Some(native), None) => Ok((native, OpenCodeConfigFormat::V2)),
-        (None, Some(legacy)) => Ok((legacy, OpenCodeConfigFormat::V1)),
-        _ => Err(AppError::localized(
+    let native = if id.is_empty() {
+        None
+    } else {
+        obj.get("providers")
+            .and_then(Value::as_object)
+            .and_then(|providers| providers.get(id))
+            .filter(|native| {
+                native
+                    .as_object()
+                    .is_some_and(|inner| !inner.contains_key("npm") && !inner.contains_key("api"))
+            })
+    };
+    match native {
+        Some(native) => Ok(native),
+        None => Err(AppError::localized(
             "provider.opencode.fragment_missing",
             format!("OpenCode 配置中没有供应商「{id}」"),
             format!("OpenCode config does not contain provider '{id}'"),
         )),
     }
-}
-
-pub fn validate_legacy_provider(id: &str, value: &Value) -> Result<(), AppError> {
-    let Some(obj) = value.as_object() else {
-        return Err(AppError::localized(
-            "provider.opencode.legacy_not_object",
-            format!("OpenCode V1 供应商「{id}」必须是 JSON 对象"),
-            format!("Legacy OpenCode provider '{id}' must be a JSON object"),
-        ));
-    };
-    let invalid = obj.iter().find_map(|(key, value)| match key.as_str() {
-        "npm" | "api" | "name" if !value.is_string() => Some(key),
-        "options" | "models" if !value.is_object() => Some(key),
-        _ => None,
-    });
-    if let Some(field) = invalid {
-        return Err(AppError::localized(
-            "provider.opencode.legacy_invalid_field",
-            format!("OpenCode V1 供应商「{id}」的字段 {field} 类型不正确"),
-            format!("Legacy OpenCode provider '{id}' has an invalid field: {field}"),
-        ));
-    }
-    Ok(())
 }
 
 /// OpenCode V2 resolves AI SDK packages through the `aisdk:` loader.
@@ -654,22 +632,89 @@ pub fn validate_native_provider(id: &str, value: &Value) -> Result<(), AppError>
 }
 
 pub fn set_provider(id: &str, config: Value) -> Result<(), AppError> {
-    let format = provider_format(&config, None);
-    set_provider_with_format(id, config, format)
+    write_provider(id, config, ProviderWrite::Upsert).map(|_| ())
 }
 
-pub fn set_provider_with_format(
+pub(crate) fn create_provider(id: &str, config: Value) -> Result<(), AppError> {
+    write_provider(id, config, ProviderWrite::Create).map(|_| ())
+}
+
+enum ProviderWrite {
+    Upsert,
+    Create,
+    Update,
+}
+
+/// An active native node and the proxy catalog share one document. Restore
+/// only the edited node if publication fails, preserving concurrent edits.
+pub(crate) struct NativeEdit {
+    id: String,
+    path: PathBuf,
+    original_contents: Vec<u8>,
+    written_contents: Vec<u8>,
+    previous: Value,
+    written: Value,
+}
+
+/// JSON object equality ignores order, but the first published model is the default.
+pub fn same_provider_settings(id: &str, left: &Value, right: &Value) -> bool {
+    fn models<'a>(id: &str, settings: &'a Value) -> Option<&'a Map<String, Value>> {
+        provider_fragment(id, settings)
+            .ok()?
+            .get("models")?
+            .as_object()
+    }
+    left == right
+        && match (models(id, left), models(id, right)) {
+            (Some(a), Some(b)) => a.keys().eq(b.keys()),
+            (None, None) => true,
+            _ => false,
+        }
+}
+
+impl NativeEdit {
+    pub(crate) fn rollback(self) -> Result<(), AppError> {
+        let _guard = opencode_config_lock().lock()?;
+        let mut document = OpenCodeDocument::load(&self.path)?;
+        // Restore comments and model order exactly if no other edit intervened.
+        if document.previous_contents.as_deref() == Some(self.written_contents.as_slice()) {
+            return atomic_write_private(&self.path, &self.original_contents);
+        }
+        document
+            .edit(|full| {
+                let node = full
+                    .get_mut("providers")
+                    .and_then(|providers| providers.get_mut(&self.id));
+                match node {
+                    Some(node) if same_provider_settings(&self.id, node, &self.written) => {
+                        *node = self.previous;
+                        Ok(())
+                    }
+                    _ => Err(AppError::Message(format!(
+                        "OpenCode provider '{}' changed during rollback",
+                        self.id
+                    ))),
+                }
+            })
+            .map(|_| ())
+    }
+}
+
+pub(crate) fn update_existing_provider(
+    id: &str,
+    config: Value,
+) -> Result<Option<NativeEdit>, AppError> {
+    write_provider(id, config, ProviderWrite::Update)
+}
+
+fn write_provider(
     id: &str,
     mut config: Value,
-    format: OpenCodeConfigFormat,
-) -> Result<(), AppError> {
-    if format == OpenCodeConfigFormat::V2 {
-        normalize_native_provider_packages(&mut config);
-    }
-    match format {
-        OpenCodeConfigFormat::V1 => validate_legacy_provider(id, &config)?,
-        OpenCodeConfigFormat::V2 => validate_native_provider(id, &config)?,
-    }
+    mode: ProviderWrite,
+) -> Result<Option<NativeEdit>, AppError> {
+    let mut previous_node = None;
+    normalize_native_provider_packages(&mut config);
+    validate_native_provider(id, &config)?;
     // Explicit blank display names fall back to the model ID. Leave missing/
     // non-string names and unrelated fields untouched.
     if let Some(models) = config.get_mut("models").and_then(Value::as_object_mut) {
@@ -682,26 +727,13 @@ pub fn set_provider_with_format(
         }
     }
 
-    try_edit_config(get_opencode_config_path, |full_config| {
+    let _guard = opencode_config_lock().lock()?;
+    let path = get_opencode_config_path()?;
+    let mut document = OpenCodeDocument::load(&path)?;
+    let written_contents = document.edit(|full_config| {
         // Treat a present non-object section as an error rather than silently
         // replacing user configuration and reporting a successful save.
-        let key = match format {
-            OpenCodeConfigFormat::V1 => {
-                if full_config
-                    .get("providers")
-                    .and_then(|providers| providers.get(id))
-                    .is_some_and(is_native_provider)
-                {
-                    return Err(AppError::localized(
-                        "provider.opencode.native_shadows_legacy",
-                        format!("OpenCode 配置中已有原生 V2 格式的供应商「{id}」，请重新导入供应商后再编辑"),
-                        format!("OpenCode provider '{id}' has a native V2 declaration. Reload providers before editing it."),
-                    ));
-                }
-                "provider"
-            }
-            OpenCodeConfigFormat::V2 => "providers",
-        };
+        let key = "providers";
         match full_config.get(key) {
             Some(Value::Object(_)) => {}
             Some(_) => {
@@ -713,22 +745,42 @@ pub fn set_provider_with_format(
             }
             None => full_config[key] = json!({}),
         }
-        full_config[key][id] = config;
+        if matches!(mode, ProviderWrite::Create) && full_config[key].get(id).is_some() {
+            return Err(AppError::Conflict(format!(
+                "OpenCode provider '{id}' already exists in the native config"
+            )));
+        }
+        if matches!(mode, ProviderWrite::Update) {
+            let previous = full_config[key].get(id).ok_or_else(|| {
+                AppError::Message(format!("OpenCode provider '{id}' no longer exists"))
+            })?;
+            if same_provider_settings(id, previous, &config) {
+                return Ok(());
+            }
+            previous_node = Some(previous.clone());
+        }
+        full_config[key][id] = config.clone();
         Ok(())
-    })
-    .map(|_| ())
+    })?;
+    Ok(
+        match (previous_node, document.previous_contents, written_contents) {
+            (Some(previous), Some(original_contents), Some(written_contents)) => Some(NativeEdit {
+                id: id.to_owned(),
+                path,
+                original_contents,
+                written_contents,
+                previous,
+                written: config,
+            }),
+            _ => None,
+        },
+    )
 }
 
 pub fn remove_provider(id: &str) -> Result<(), AppError> {
     edit_config(get_opencode_config_path, |config| {
-        let removed_legacy = config
-            .get_mut("provider")
-            .and_then(Value::as_object_mut)
-            .is_some_and(|providers| providers.remove(id).is_some());
         if let Some(providers) = config.get_mut("providers").and_then(Value::as_object_mut) {
-            if !removed_legacy || providers.get(id).is_some_and(is_native_provider) {
-                providers.remove(id);
-            }
+            providers.remove(id);
         }
     })
     .map(|_| ())
@@ -762,11 +814,6 @@ pub fn set_default_model(model: &str) -> Result<(), AppError> {
             .get("providers")
             .and_then(|rows| rows.get(provider_id))
             .filter(|row| is_native_provider(row))
-            .or_else(|| {
-                config
-                    .get("provider")
-                    .and_then(|rows| rows.get(provider_id))
-            })
             .ok_or_else(|| {
                 AppError::InvalidInput(format!(
                     "OpenCode provider \"{provider_id}\" is not in opencode.json"
@@ -1095,6 +1142,64 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn native_model_insert_and_reorder_keep_jsonc_line_comments() {
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = TestHomeGuard::set(temp.path());
+        let source =
+            "{providers:{a:{models:{\r\n  // one\r\n  first:{},\r\n  // two\r\n  second:{}\r\n}}}}";
+        write_config(temp.path(), source);
+        let previous = json!({"models":{"first":{},"second":{}}});
+        let next = json!({"models":{"second":{},"middle":{},"first":{}}});
+        let undo = update_existing_provider("a", next.clone())
+            .unwrap()
+            .unwrap();
+        let written = std::fs::read_to_string(get_opencode_config_path().unwrap()).unwrap();
+        for comment in ["// one\r\n  first:", "// two\r\n  second:"] {
+            assert!(written.contains(comment));
+        }
+        assert!(same_provider_settings(
+            "a",
+            &read_opencode_config().unwrap()["providers"]["a"],
+            &next
+        ));
+        write_config(temp.path(), &format!("// user edit\r\n{written}"));
+        undo.rollback().unwrap();
+        assert!(same_provider_settings(
+            "a",
+            &read_opencode_config().unwrap()["providers"]["a"],
+            &previous
+        ));
+        assert!(std::fs::read_to_string(get_opencode_config_path().unwrap())
+            .unwrap()
+            .starts_with("// user edit"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn native_reorder_preserves_comments_and_rollback_respects_newer_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = TestHomeGuard::set(temp.path());
+        let source =
+            r#"{providers:{a:{models:{/* A */ first:{},/* B */ second:{},third:{},}}},other:true}"#;
+        write_config(temp.path(), source);
+        let next = json!({"models":{"second":{},"first":{},"third":{}}});
+        let undo = update_existing_provider("a", next.clone())
+            .unwrap()
+            .unwrap();
+        let written = std::fs::read_to_string(get_opencode_config_path().unwrap()).unwrap();
+        assert!(written.contains("/* B */ second:{},/* A */ first:{},third:{},"));
+        assert!(update_existing_provider("a", next).unwrap().is_none());
+        let newer = written.replace("/* A */ first:{},third:{}", "third:{},/* A */ first:{}");
+        write_config(temp.path(), &newer);
+        assert!(undo.rollback().is_err());
+        assert_eq!(
+            std::fs::read_to_string(get_opencode_config_path().unwrap()).unwrap(),
+            newer
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn native_provider_write_and_remove_preserve_other_declarations() {
         let temp = tempfile::tempdir().unwrap();
         let _guard = TestHomeGuard::set(temp.path());
@@ -1129,42 +1234,6 @@ mod tests {
             .remove("shared");
         assert_eq!(read_opencode_config().unwrap(), expected);
         assert!(!get_providers().unwrap().contains_key("shared"));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn legacy_v1_providers_remain_importable_editable_and_removable() {
-        let temp = tempfile::tempdir().unwrap();
-        let _guard = TestHomeGuard::set(temp.path());
-        let original = json!({
-            "model": "legacy/model",
-            "provider": {
-                "legacy": {
-                    "npm": "@ai-sdk/openai-compatible",
-                    "options": {"baseURL": "https://legacy.example/v1", "apiKey": "old"},
-                    "models": {"model": {"name": "Legacy model"}}
-                }
-            },
-            "providers": {"native": {"package": "@opencode/ai/providers/openai-compatible"}}
-        });
-        write_config(temp.path(), &original.to_string());
-
-        let imported = get_providers_with_format().unwrap();
-        assert_eq!(imported["legacy"].1, OpenCodeConfigFormat::V1);
-        assert_eq!(imported["legacy"].0, original["provider"]["legacy"]);
-
-        let mut edited = imported["legacy"].0.clone();
-        edited["options"]["apiKey"] = json!("new");
-        set_provider_with_format("legacy", edited.clone(), OpenCodeConfigFormat::V1).unwrap();
-        let saved = read_opencode_config().unwrap();
-        assert_eq!(saved["provider"]["legacy"], edited);
-        assert!(saved["providers"]["legacy"].is_null());
-        assert!(saved["providers"]["native"].is_object());
-
-        remove_provider("legacy").unwrap();
-        let saved = read_opencode_config().unwrap();
-        assert!(saved["provider"]["legacy"].is_null());
-        assert!(saved["providers"]["native"].is_object());
     }
 
     #[test]
@@ -1238,6 +1307,8 @@ mod tests {
         for (value, path) in [
             (json!(5), Some("")),
             (json!({}), None),
+            (json!({"npm": "@ai-sdk/openai-compatible"}), Some("npm")),
+            (json!({"api": "openai"}), Some("api")),
             (json!({"settings": {"timeout": "1"}}), Some("settings")),
             (json!({"headers": {"X": 1}}), Some("headers")),
             (json!({"models": []}), Some("models")),
@@ -1267,36 +1338,76 @@ mod tests {
     fn provider_fragment_only_extracts_native_providers() {
         let full = |native: Value| json!({"providers": {"shared": native}});
         assert_eq!(
-            provider_fragment("shared", &full(json!({"package": "custom"})), None).unwrap(),
-            (&json!({"package": "custom"}), OpenCodeConfigFormat::V2)
+            provider_fragment("shared", &full(json!({"package": "custom"}))).unwrap(),
+            &json!({"package": "custom"})
         );
         assert_eq!(
-            provider_fragment("shared", &full(json!({})), None).unwrap(),
-            (&json!({}), OpenCodeConfigFormat::V2)
+            provider_fragment("shared", &full(json!({}))).unwrap(),
+            &json!({})
         );
         let invalid_config = full(json!({"package": false}));
-        let (invalid, format) = provider_fragment("shared", &invalid_config, None).unwrap();
-        assert_eq!(format, OpenCodeConfigFormat::V2);
+        let invalid = provider_fragment("shared", &invalid_config).unwrap();
         assert!(validate_native_provider("shared", invalid).is_err());
-        assert!(provider_fragment("other", &full(json!({})), None).is_err());
-
-        let full_legacy = json!({"provider": {"shared": {"npm": "legacy", "options": {}}}});
-        assert_eq!(
-            provider_fragment("shared", &full_legacy, None).unwrap(),
-            (&full_legacy["provider"]["shared"], OpenCodeConfigFormat::V1)
-        );
+        assert!(provider_fragment("other", &full(json!({}))).is_err());
+        let legacy = json!({"provider": {"shared": {"npm": "old", "options": {}}}});
+        assert!(provider_fragment("shared", &legacy).is_err());
 
         let declaration_with_extension_keys = json!({
             "$schema": "https://example.test/provider.json",
             "providers": {"extension": {"keep": true}},
+            "provider": "extension-value",
             "package": "@opencode/ai/providers/openai-compatible",
             "settings": {"baseURL": "https://example.test/v1"},
             "models": {"m": {"modelID": "m"}}
         });
-        let (fragment, format) =
-            provider_fragment("shared", &declaration_with_extension_keys, None).unwrap();
+        let fragment = provider_fragment("shared", &declaration_with_extension_keys).unwrap();
         assert_eq!(fragment, &declaration_with_extension_keys);
-        assert_eq!(format, OpenCodeConfigFormat::V2);
+    }
+
+    #[test]
+    fn provider_fragment_contract_matches_frontend() {
+        // Keep these fixtures in sync with `tests/lib/providerConfig.test.ts`.
+        let extension_provider_fragment = json!({
+            "provider": "extension-value",
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {"baseURL": "https://example.test/v1"},
+            "models": {"m": {"modelID": "m"}}
+        });
+        assert_eq!(
+            provider_fragment("shared", &extension_provider_fragment).unwrap(),
+            &extension_provider_fragment
+        );
+        assert!(validate_native_provider("shared", &extension_provider_fragment).is_ok());
+
+        let options_and_full_config = json!({
+            "options": {"note": "top-level"},
+            "providers": {"shared": {"package": "custom"}}
+        });
+        assert_eq!(
+            provider_fragment("shared", &options_and_full_config).unwrap(),
+            &json!({"package": "custom"})
+        );
+
+        let mut with_providers_and_extension = extension_provider_fragment.clone();
+        with_providers_and_extension["providers"] = json!({"other": {"package": "other"}});
+        assert_eq!(
+            provider_fragment("other", &with_providers_and_extension).unwrap(),
+            &with_providers_and_extension
+        );
+
+        assert!(provider_fragment(
+            "shared",
+            &json!({"provider": "extension-value", "options": {}})
+        )
+        .is_err());
+        assert!(provider_fragment("shared", &json!({"providers": {"shared": 5}})).is_err());
+        assert!(provider_fragment("shared", &json!(5)).is_err());
+        assert!(provider_fragment(
+            "shared",
+            &json!({"npm": "@ai-sdk/openai-compatible", "package": "custom"})
+        )
+        .is_err());
+        assert!(provider_fragment("", &options_and_full_config).is_err());
     }
 
     #[test]
@@ -2008,10 +2119,12 @@ mod tests {
                 set_default_model(allowed).unwrap();
                 assert_eq!(get_default_model().unwrap().as_deref(), Some(allowed));
             } else {
-                // An invalid V2 entry is skipped during import, so the valid
-                // same-ID V1 declaration remains the available provider.
-                set_default_model(allowed).unwrap();
-                assert_eq!(get_default_model().unwrap().as_deref(), Some(allowed));
+                // Invalid native declarations must not fall back to legacy V1 `provider`.
+                assert!(set_default_model(allowed).is_err());
+                assert_eq!(
+                    std::fs::read(get_opencode_config_path().unwrap()).unwrap(),
+                    source.as_bytes()
+                );
             }
         }
     }

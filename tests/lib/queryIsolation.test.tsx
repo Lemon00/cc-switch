@@ -17,7 +17,13 @@ import {
 import { useAppMode, useSetProxyClientHost } from "@/lib/query/proxy";
 import { useSettingsQuery } from "@/lib/query/queries";
 import { queryClient as desktopClient } from "@/lib/query/queryClient";
-import { usageKeys, isRemoteScriptUsageQueryKey } from "@/lib/query/usage";
+import {
+  usageKeys,
+  isRemoteScriptUsageQueryKey,
+  useRequestLogs,
+} from "@/lib/query/usage";
+import { http, HttpResponse } from "msw";
+import { server } from "../msw/server";
 const api = vi.hoisted(() => ({
   add: vi.fn(),
   update: vi.fn(),
@@ -252,15 +258,49 @@ describe("desktop IPC query isolation", () => {
     }
     expect(isRemoteScriptUsageQueryKey(usageKeys.detail("claude"))).toBe(false);
   });
-  it("separates log query keys by statusCode and statusClass", () => {
+  it("keeps requests and attempts separate through IPC and the cache", async () => {
+    const calls: boolean[] = [];
+    server.use(
+      http.post("http://tauri.local/get_request_logs", async ({ request }) => {
+        const { filters } = (await request.json()) as {
+          filters: { attempts: boolean };
+        };
+        calls.push(filters.attempts);
+        return HttpResponse.json({
+          data: [],
+          total: filters.attempts ? 11 : 3,
+          page: 0,
+          pageSize: 20,
+        });
+      }),
+    );
+    const { client, wrapper } = setup();
+    const range = { preset: "today" as const };
+    const { result, rerender } = renderHook(
+      (attempts: boolean) => useRequestLogs({ filters: { attempts }, range }),
+      { initialProps: false, wrapper },
+    );
+    await waitFor(() => expect(result.current.data?.total).toBe(3));
+    rerender(true);
+    await waitFor(() => expect(result.current.data?.total).toBe(11));
+    expect(calls).toEqual([false, true]);
+    expect(client.getQueryData(usageKeys.logs(range, 0, 20))).toMatchObject({
+      total: 3,
+    });
+    expect(
+      client.getQueryData(usageKeys.logs({ ...range, attempts: true }, 0, 20)),
+    ).toMatchObject({ total: 11 });
+  });
+  it("separates log query keys by attempts, statusCode and statusClass", () => {
     const base = { preset: "today" as const };
     const keys = [
       usageKeys.logs(base, 0, 20),
+      usageKeys.logs({ ...base, attempts: true }, 0, 20),
       usageKeys.logs({ ...base, statusCode: 200 }, 0, 20),
       usageKeys.logs({ ...base, statusClass: 4 }, 0, 20),
       usageKeys.logs({ ...base, statusClass: 5 }, 0, 20),
       usageKeys.logs({ ...base, statusCode: 0 }, 0, 20),
     ].map((key) => JSON.stringify(key));
-    expect(new Set(keys).size).toBe(5);
+    expect(new Set(keys).size).toBe(6);
   });
 });

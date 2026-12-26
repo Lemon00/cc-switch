@@ -4134,6 +4134,12 @@ mod tests {
     #[serial]
     fn binary_restore_rejects_views_and_triggers_without_changing_live_data() -> Result<(), AppError>
     {
+        fn stable_export(sql: &str) -> (&str, &str) {
+            let (header, rest) = sql.split_once('\n').expect("export header");
+            let (timestamp, body) = rest.split_once('\n').expect("timestamp header");
+            assert!(timestamp.starts_with("-- 生成时间: "));
+            (header, body)
+        }
         let _home = TestHomeGuard::new();
         let db = Database::init()?;
         db.set_setting("restore-sentinel", "kept")?;
@@ -4147,7 +4153,7 @@ mod tests {
             drop(staged);
             let before = db.export_sql_string()?;
             assert!(db.restore_from_backup(backup.file_name().unwrap().to_str().unwrap()).is_err());
-            assert_eq!(db.export_sql_string()?, before);
+            assert_eq!(stable_export(&db.export_sql_string()?), stable_export(&before));
             std::fs::remove_file(&backup).map_err(|error| AppError::io(&backup, error))?;
         }
         Ok(())

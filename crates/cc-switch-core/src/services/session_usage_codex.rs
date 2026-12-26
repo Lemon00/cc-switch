@@ -66,7 +66,7 @@ struct CumulativeTokens {
 }
 
 /// 单次 API 调用的 token 增量
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct DeltaTokens {
     input: u32,
     cached_input: u32,
@@ -2385,6 +2385,56 @@ fn verified_bounded_fork(parsed: &ParsedCodexFile, index: &RolloutIndex) -> bool
     .is_some()
 }
 
+/// Copied remote compactions have no token_count ordinal. Match only a full
+/// parent event with the same response ID, timestamp and counters. Do not
+/// compare per-file line-number fallbacks or infer a match from counts alone.
+fn inherited_compactions(
+    parsed: &ParsedCodexFile,
+    last_offset: i64,
+    rollout_index: &RolloutIndex,
+) -> Result<HashSet<i64>, AppError> {
+    let mut inherited = HashSet::new();
+    let (ParentResolution::Parent(parent), Some(cutoff)) = (&parsed.parent, parsed.root_timestamp)
+    else {
+        return Ok(inherited);
+    };
+    let candidates: Vec<_> = parsed
+        .usage_record_events
+        .iter()
+        .filter(|event| {
+            event.line_offset > last_offset
+                && event
+                    .request_suffix
+                    .as_deref()
+                    .is_some_and(|id| !id.starts_with("usage:line"))
+                && event
+                    .timestamp
+                    .as_deref()
+                    .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+                    .is_some_and(|ts| ts <= cutoff)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(inherited);
+    }
+    // Only reparse a parent when a new child event predates the fork. The
+    // regular token timeline does not track standalone compaction billing.
+    for file in rollout_index.get(parent).into_iter().flatten() {
+        let history =
+            parse_codex_file_with_index(file, thread_id_from_filename(file), Some(rollout_index))?;
+        for event in &candidates {
+            if history.usage_record_events.iter().any(|old| {
+                old.request_suffix == event.request_suffix
+                    && old.timestamp == event.timestamp
+                    && old.delta == event.delta
+            }) {
+                inherited.insert(event.line_offset);
+            }
+        }
+    }
+    Ok(inherited)
+}
+
 /// 同步单个 Codex JSONL 文件。
 fn sync_single_codex_file(
     db: &Database,
@@ -2623,6 +2673,7 @@ fn sync_single_codex_file(
         }
         to_insert.push((event, event_index.to_string()));
     }
+    let inherited = inherited_compactions(&parsed, last_offset, rollout_index)?;
     for event in &parsed.usage_record_events {
         let Some(suffix) = event.request_suffix.as_deref() else {
             continue;
@@ -2630,12 +2681,16 @@ fn sync_single_codex_file(
         if event.line_offset <= last_offset {
             continue;
         }
+        if inherited.contains(&event.line_offset) {
+            result.skipped = result.skipped.saturating_add(1);
+            continue;
+        }
         to_insert.push((event, suffix.to_string()));
     }
 
     // 分批事务写库：逐行 autocommit（journal_mode=delete 下每行一整套
-    // journal 建立/fsync/删除）是全量重导的最大耗时项。批内单条插入失败
-    // 沿用旧行为跳过该条继续；某批 commit 失败则该批整体回滚且游标不推进，
+    // journal 建立/fsync/删除）是全量重导的最大耗时项。批内单条插入或
+    // commit 失败则该批整体回滚且游标不推进，
     // 下一 pass 重扫时由 request_id 主键 + 指纹去重兜底，不会双算。
     //
     // session_id 记 root meta 的线程 ID：双段文件名（thread/revert 的替换
@@ -2665,13 +2720,9 @@ fn sync_single_codex_file(
                 event.timing,
                 &mut batch_suspected,
                 &mut pass.pricing,
-            ) {
-                Ok(true) => batch_imported += 1,
-                Ok(false) => batch_skipped += 1,
-                Err(e) => {
-                    log::warn!("[CODEX-SYNC] 插入失败 ({request_id}): {e}");
-                    batch_skipped += 1;
-                }
+            )? {
+                true => batch_imported += 1,
+                false => batch_skipped += 1,
             }
         }
         tx.commit()
@@ -3438,6 +3489,49 @@ mod tests {
     }
 
     #[test]
+    fn forked_remote_compactions_skip_only_the_copied_parent_response() -> Result<(), AppError> {
+        let temp = tempdir().unwrap();
+        let parent = rollout_path(temp.path(), PARENT_ID);
+        let child = rollout_path(temp.path(), CHILD_A_ID);
+        let timestamp = "2026-07-10T03:00:02Z";
+        let compact = |id: &str| token_usage_record_at(id, 26_705, 0, 491, timestamp);
+        let zero = || token_count_with_last_at(0, 0, 0, 0, 0, 0, "default", timestamp);
+        write_jsonl(
+            &parent,
+            &[
+                session_meta(PARENT_ID),
+                turn_context(),
+                compact("resp_parent"),
+                zero(),
+                turn_context_at("2026-07-10T03:00:10Z"),
+            ],
+        );
+        write_jsonl(
+            &child,
+            &[
+                session_meta_at(CHILD_A_ID, None, Some(PARENT_ID), "2026-07-10T03:00:05Z"),
+                turn_context(),
+                compact("resp_parent"),
+                zero(),
+                compact("resp_child"),
+                zero(),
+            ],
+        );
+        for order in [[&child, &parent], [&parent, &child]] {
+            let db = Database::memory()?;
+            for file in order {
+                let result = sync_test_file(&db, file, &[&parent, &child])?;
+                assert!(!result.deferred);
+                assert_eq!(result.imported, 1);
+            }
+            let rows = codex_usage_rows(&db)?;
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().any(|row| row.0.ends_with(":usage:resp_child")));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn remote_compaction_usage_record_survives_a_sync_pass_before_its_token_count(
     ) -> Result<(), AppError> {
         // The usage record and its compensating zero-last token_count can land
@@ -3577,6 +3671,33 @@ mod tests {
             .collect::<Vec<_>>();
         let mut pass = CodexSyncPass::load(db, &files)?;
         sync_single_codex_file(db, file, &build_rollout_index(&files), &mut pass)
+    }
+
+    #[test]
+    fn failed_codex_insert_replays_the_unchanged_file() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let tmp = tempdir().unwrap();
+        let file = rollout_path(tmp.path(), PARENT_ID);
+        write_jsonl(
+            &file,
+            &[
+                session_meta(PARENT_ID),
+                turn_context(),
+                token_count(1000, 800, 100),
+                token_count_at(1200, 900, 120, "2026-07-10T03:00:05Z"),
+            ],
+        );
+        lock_conn!(db.conn).execute_batch(
+            "CREATE TRIGGER reject_codex BEFORE INSERT ON proxy_request_logs
+            WHEN NEW.output_tokens=20 BEGIN SELECT RAISE(ABORT, 'failed row'); END;",
+        )?;
+        assert!(sync_test_file(&db, &file, &[&file]).is_err());
+        assert!(codex_usage_rows(&db)?.is_empty());
+        lock_conn!(db.conn).execute_batch("DROP TRIGGER reject_codex")?;
+        assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 2);
+        assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 0);
+        assert_eq!(codex_usage_rows(&db)?.len(), 2);
+        Ok(())
     }
 
     fn assert_unchanged_codex_file_is_skipped(db: &Database, file: &Path) -> Result<(), AppError> {
@@ -3790,10 +3911,12 @@ mod tests {
             .remove("forked_from_ordinal_exclusive");
         let mut copied = meta.clone();
         copied["ordinal"] = serde_json::json!(0);
-        for (variant, records) in [
+        for (mut variant, records) in [
             (no_boundary, vec![turn_context(), event.clone()]),
             (copied, vec![turn_context(), event.clone()]),
         ] {
+            let db = Database::memory()?;
+            variant["payload"]["id"] = serde_json::json!("00000000-0000-4000-8000-000000000009");
             let path = rollout_path(dir.path(), "00000000-0000-4000-8000-000000000009");
             write_jsonl(
                 &path,
@@ -5740,7 +5863,7 @@ mod tests {
             &[
                 session_meta(PARENT_ID),
                 token_count_at(1_000, 900, 100, "2026-07-10T03:00:01Z"),
-                token_count(500, 400, 50),
+                token_count_without_timestamp(500, 400, 50),
                 turn_context_at("2026-07-10T03:00:10Z"),
             ],
         );
@@ -5760,6 +5883,8 @@ mod tests {
             "任一副本含有无效时间戳时，必须保留无效时间戳保护并 deferred"
         );
 
+        clear_codex_replay_caches();
+        let db = Database::memory()?;
         let result_swapped =
             sync_test_file(&db, &child, &[&sessions_parent, &archived_parent, &child])?;
         assert!(
@@ -6952,6 +7077,71 @@ mod tests {
             thread_id_from_filename(&two_segment).as_deref(),
             Some(CHILD_A_ID)
         );
+    }
+
+    #[test]
+    fn codex_usage_requires_matching_thread_and_preserves_session_summary() -> Result<(), AppError>
+    {
+        for (model, thread, count) in [
+            ("gpt-5.4", "codex_other", 2),
+            ("gpt-5.4", "codex_thread", 1),
+            ("gpt-5.4-2026-03-05", "codex_thread", 1),
+            ("vendor/GPT-5.4-20260305", "thread", 1),
+            ("gpt-5.4-2026-03-05", "codex_other", 2),
+            ("gpt-5.4-2026-03-05", "", 2),
+            ("gpt-5.4-260305", "thread", 2),
+        ] {
+            for native_first in [true, false] {
+                let db = Database::memory()?;
+                let proxy = || -> Result<(), AppError> {
+                    lock_conn!(db.conn).execute("INSERT INTO proxy_request_logs
+                        (request_id,provider_id,app_type,model,request_model,input_tokens,output_tokens,
+                         latency_ms,status_code,created_at,data_source,session_id)
+                        VALUES ('proxy','a','codex','deployment',?1,100,20,5,200,1000,'proxy',?2)",
+                        rusqlite::params![model,thread])?;
+                    Ok(())
+                };
+                if !native_first {
+                    proxy()?;
+                }
+                let input = DeltaTokens {
+                    input: 100,
+                    output: 20,
+                    cached_input: 0,
+                    cache_write_input: 0,
+                };
+                let base = normalize_codex_model("gpt-5.4-2026-03-05");
+                assert!(insert_codex_session_entry(
+                    &db,
+                    "native",
+                    &input,
+                    &base,
+                    Some("thread"),
+                    Some("1970-01-01T00:16:45Z"),
+                    &mut 0
+                )?);
+                if native_first {
+                    proxy()?;
+                }
+                let logs = db.get_request_logs(&Default::default(), 0, 10)?;
+                assert_eq!(logs.total, count, "{model} {thread} {native_first}");
+                let summary = db.get_usage_summary(None, None, None, None, None)?;
+                assert_eq!(summary.total_requests, u64::from(count));
+                assert_eq!(summary.real_total_tokens, 120 * u64::from(count));
+                assert_eq!(
+                    db.get_session_usage_summary("codex", "thread")?
+                        .real_total_tokens,
+                    120
+                );
+                assert_eq!(db.rollup_and_prune(30)?, 2);
+                assert_eq!(
+                    db.get_usage_summary(None, None, None, None, None)?
+                        .real_total_tokens,
+                    summary.real_total_tokens
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

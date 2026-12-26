@@ -1,4 +1,4 @@
-use cc_switch_core::provider::{OpenCodeConfigFormat, Provider};
+use cc_switch_core::provider::Provider;
 use cc_switch_core::proxy::providers::{ClaudeAdapter, CodexAdapter, ProviderAdapter};
 use cc_switch_core::services::model_fetch::{self, FetchedModel};
 use cc_switch_core::services::stream_check::{HealthStatus, StreamCheckConfig, StreamCheckService};
@@ -14,6 +14,20 @@ fn is_official(provider: &Provider, app: &AppType) -> bool {
     }
 }
 
+// Public protocol metadata may be a single digit or a common version
+// string. Keep masking arbitrary custom headers, including short credentials.
+fn private_header(name: &str) -> bool {
+    !matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "x-version"
+            | "x-api-version"
+            | "anthropic-version"
+            | "content-type"
+            | "accept"
+            | "user-agent"
+    )
+}
+
 fn redact_credentials(provider: &Provider, error: &str) -> String {
     let mut text = error.to_owned();
     let auth = CodexAdapter::new().extract_auth(provider);
@@ -22,7 +36,7 @@ fn redact_credentials(provider: &Provider, error: &str) -> String {
         .map(|a| a.api_key.as_str())
         .into_iter()
         .collect();
-    let (settings, _) = provider_settings(provider);
+    let settings = provider_settings(provider);
     secrets.extend(
         [
             "/env/GEMINI_API_KEY",
@@ -35,9 +49,14 @@ fn redact_credentials(provider: &Provider, error: &str) -> String {
         .into_iter()
         .filter_map(|path| settings.pointer(path).and_then(|value| value.as_str())),
     );
-    for path in ["/headers", "/options/headers"] {
+    for path in ["/headers", "/options/headers", "/gateway/customHeaders"] {
         if let Some(headers) = settings.pointer(path).and_then(|value| value.as_object()) {
-            secrets.extend(headers.values().filter_map(|value| value.as_str()));
+            secrets.extend(
+                headers
+                    .iter()
+                    .filter(|(name, _)| private_header(name))
+                    .filter_map(|(_, value)| value.as_str()),
+            );
         }
     }
     if let Some(headers) = provider
@@ -45,7 +64,13 @@ fn redact_credentials(provider: &Provider, error: &str) -> String {
         .as_ref()
         .and_then(|m| m.local_proxy_request_overrides.as_ref())
     {
-        secrets.extend(headers.headers.values().map(String::as_str));
+        secrets.extend(
+            headers
+                .headers
+                .iter()
+                .filter(|(name, _)| private_header(name))
+                .map(|(_, value)| value.as_str()),
+        );
     }
     secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
     for secret in secrets.into_iter().filter(|s| !s.is_empty()) {
@@ -68,7 +93,6 @@ pub(super) fn check(provider: &Provider, app: &AppType) -> Result<String, String
         &StreamCheckConfig::default(),
         if *app == AppType::Dsh {
             provider_settings(provider)
-                .0
                 .pointer("/options/baseURL")
                 .and_then(|value| value.as_str())
                 .map(str::to_owned)
@@ -93,32 +117,52 @@ pub(super) fn check(provider: &Provider, app: &AppType) -> Result<String, String
     }
 }
 
-fn provider_settings(provider: &Provider) -> (&serde_json::Value, OpenCodeConfigFormat) {
-    cc_switch_core::opencode_config::provider_fragment(
-        &provider.id,
-        &provider.settings_config,
-        provider.opencode_config_format(),
-    )
-    .unwrap_or((
-        &provider.settings_config,
-        provider
-            .opencode_config_format()
-            .unwrap_or(OpenCodeConfigFormat::V2),
-    ))
+fn provider_settings(provider: &Provider) -> &serde_json::Value {
+    cc_switch_core::opencode_config::provider_fragment(&provider.id, &provider.settings_config)
+        .unwrap_or(&provider.settings_config)
 }
 
 async fn fetch(provider: &Provider, app: &AppType) -> Result<Vec<FetchedModel>, String> {
     if *app == AppType::Agy {
+        if is_official(provider, app) {
+            return cc_switch_core::services::agy_models::get_agy_models(None, None).await;
+        }
+        // agy models returns runtime display names. Gateways require the API's
+        // model IDs, with the same protocol and default endpoint as projection.
+        let settings = &provider.settings_config;
         let field = |path| {
-            provider
-                .settings_config
+            settings
                 .pointer(path)
-                .and_then(|v| v.as_str())
-                .map(str::to_owned)
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         };
-        return cc_switch_core::services::agy_models::get_agy_models(
-            field("/env/GEMINI_API_KEY"),
-            field("/env/GOOGLE_GEMINI_BASE_URL"),
+        let key = field("/env/GEMINI_API_KEY").ok_or("请先配置网关 API Key")?;
+        let openai = field("/gateway/wireProtocol") == Some("openai");
+        let base = match field("/env/GOOGLE_GEMINI_BASE_URL") {
+            Some(url) => url,
+            None if openai => return Err("请先配置 OpenAI 网关地址".into()),
+            None => cc_switch_core::live::project::agy::GOOGLE_GEMINI_API_URL,
+        };
+        let headers = settings
+            .pointer("/gateway/customHeaders")
+            .and_then(|value| value.as_object())
+            .map(|headers| {
+                headers
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        Some((name.to_ascii_lowercase(), value.as_str()?.to_owned()))
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            });
+        return model_fetch::fetch_models(
+            base,
+            key,
+            false,
+            None,
+            None,
+            (!openai).then_some("google-generative-ai"),
+            headers.as_ref(),
         )
         .await;
     }
@@ -132,17 +176,13 @@ async fn fetch(provider: &Provider, app: &AppType) -> Result<Vec<FetchedModel>, 
             }
         ));
     }
-    let (settings, opencode_format) = provider_settings(provider);
+    let settings = provider_settings(provider);
     let (base_url, api_key) = if app.is_additive_mode() {
-        let options = settings.get(
-            if *app == AppType::OpenCode && opencode_format == OpenCodeConfigFormat::V1 {
-                "options"
-            } else if *app == AppType::OpenCode {
-                "settings"
-            } else {
-                "options"
-            },
-        );
+        let options = settings.get(if *app == AppType::OpenCode {
+            "settings"
+        } else {
+            "options"
+        });
         let field = |key| {
             options
                 .and_then(|options| options.get(key))
@@ -181,11 +221,7 @@ async fn fetch(provider: &Provider, app: &AppType) -> Result<Vec<FetchedModel>, 
     } else {
         meta.and_then(|m| m.api_format.as_deref()).or_else(|| {
             let package = match app {
-                AppType::OpenCode => settings.get(if opencode_format == OpenCodeConfigFormat::V1 {
-                    "npm"
-                } else {
-                    "package"
-                }),
+                AppType::OpenCode => settings.get("package"),
                 AppType::Dsh => settings.get("api"),
                 _ => None,
             };
@@ -194,10 +230,18 @@ async fn fetch(provider: &Provider, app: &AppType) -> Result<Vec<FetchedModel>, 
     };
     let format = match declared_format {
         Some(
-            "gemini_native" | "@ai-sdk/google" | "aisdk:@ai-sdk/google" | "google-generative-ai",
+            "gemini_native"
+            | "@ai-sdk/google"
+            | "aisdk:@ai-sdk/google"
+            | "@opencode/ai/providers/google"
+            | "google-generative-ai",
         ) => Some("google-generative-ai"),
         Some(
-            "anthropic" | "anthropic-messages" | "@ai-sdk/anthropic" | "aisdk:@ai-sdk/anthropic",
+            "anthropic"
+            | "anthropic-messages"
+            | "@ai-sdk/anthropic"
+            | "aisdk:@ai-sdk/anthropic"
+            | "@opencode/ai/providers/anthropic",
         ) => Some("anthropic-messages"),
         None if *app == AppType::Claude => Some("anthropic-messages"),
         _ => None,
@@ -411,6 +455,32 @@ mod tests {
     }
 
     #[test]
+    fn native_opencode_packages_use_their_model_protocol_and_auth_headers() {
+        for (package, path, header) in [
+            ("anthropic", "/v1/models", "x-api-key"),
+            ("google", "/v1beta/models?pagesize=1000", "x-goog-api-key"),
+        ] {
+            let (base, worker) = serve("200 OK", r#"{"data":[{"id":"native-model"}]}"#);
+            let p = Provider::with_id(
+                "native".into(),
+                "Native".into(),
+                json!({"package":format!("@opencode/ai/providers/{package}"),"settings":{"baseURL":base,"apiKey":"native-test"}}),
+                None,
+            );
+            assert!(models(&p, &AppType::OpenCode)
+                .unwrap()
+                .contains("native-model"));
+            let request = worker.join().unwrap().to_lowercase();
+            assert!(
+                request.starts_with(&format!("get {path} http/1.1")),
+                "{request}"
+            );
+            assert!(request.contains(&format!("{header}: native-test")));
+            assert!(!request.contains("authorization: bearer"));
+        }
+    }
+
+    #[test]
     fn additional_apps_use_native_endpoints_credentials_and_model_protocols() {
         for app in [AppType::Claude, AppType::OpenCode, AppType::Dsh] {
             let (base, worker) = serve("200 OK", r#"{"data":[{"id":"native-model"}]}"#);
@@ -555,6 +625,43 @@ mod tests {
         assert!(request.contains("authorization: bearer bearer-secret"));
         assert!(request.contains("anthropic-version: 2023-06-01"));
         assert!(!request.contains("x-api-key:"));
+    }
+
+    #[test]
+    fn agy_gateway_discovery_uses_wire_protocol_and_keeps_version_digits() {
+        for (wire, response, header) in [
+            (
+                "genai",
+                r#"{"models":[{"name":"models/model-1","displayName":"Pretty Name"}]}"#,
+                "x-goog-api-key: gateway-test-key",
+            ),
+            (
+                "openai",
+                r#"{"data":[{"id":"model-1"}]}"#,
+                "authorization: bearer gateway-test-key",
+            ),
+        ] {
+            let (base, worker) = serve("200 OK", response);
+            let provider = Provider::with_id(
+                "agy".into(),
+                "Gateway".into(),
+                json!({
+                    "env":{"GOOGLE_GEMINI_BASE_URL":base,"GEMINI_API_KEY":"gateway-test-key"},
+                    "gateway":{"wireProtocol":wire,"customHeaders":{"X-Version":"1","X-Private":"hidden-header"}}
+                }),
+                None,
+            );
+            let output = models(&provider, &AppType::Agy).unwrap();
+            assert!(output.contains("model-1"));
+            assert!(!output.contains("Pretty Name"));
+            let request = worker.join().unwrap().to_lowercase();
+            assert!(request.contains(header));
+            assert!(request.contains("x-version: 1"));
+            assert_eq!(
+                redact_credentials(&provider, "model-1 hidden-header"),
+                "model-1 [REDACTED]"
+            );
+        }
     }
 
     #[test]

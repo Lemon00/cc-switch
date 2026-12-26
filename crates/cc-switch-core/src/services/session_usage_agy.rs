@@ -208,7 +208,7 @@ fn costs(
 }
 
 #[cfg(test)]
-fn import_records(
+pub(crate) fn import_records(
     db: &Database,
     session: &str,
     rows: &[Value],

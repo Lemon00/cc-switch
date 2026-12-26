@@ -103,9 +103,9 @@ const KEY_ONLY_CONFIG: &str = r#"{
 
 #[test]
 #[serial]
-fn legacy_v1_provider_import_edit_switch_and_delete_preserve_its_format() {
+fn legacy_v1_providers_are_ignored_on_import_and_rejected_on_add() {
     let fixture = Fixture::new();
-    let legacy = json!({
+    let legacy_file = json!({
         "provider": {
             "legacy": {
                 "npm": "@ai-sdk/openai-compatible",
@@ -114,39 +114,36 @@ fn legacy_v1_provider_import_edit_switch_and_delete_preserve_its_format() {
             }
         }
     });
-    fs::write(&fixture.config_path, legacy.to_string()).unwrap();
+    let original = legacy_file.to_string();
+    fs::write(&fixture.config_path, &original).unwrap();
 
     assert_eq!(
         import_opencode_providers_from_live(&fixture.state).unwrap(),
-        1
+        0
     );
-    let mut provider = fixture
-        .state
-        .db
-        .get_provider_by_id("legacy", &AppType::OpenCode)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        provider.opencode_config_format(),
-        Some(crate::provider::OpenCodeConfigFormat::V1)
-    );
-    ProviderService::switch(&fixture.state, AppType::OpenCode, "legacy").unwrap();
-
-    provider.settings_config["options"]["apiKey"] = json!("updated");
-    ProviderService::update(&fixture.state, AppType::OpenCode, None, provider).unwrap();
-    let saved = opencode_config::read_opencode_config().unwrap();
-    assert_eq!(saved["provider"]["legacy"]["options"]["apiKey"], "updated");
-    assert!(saved["providers"]["legacy"].is_null());
-
-    ProviderService::delete(&fixture.state, AppType::OpenCode, "legacy").unwrap();
-    let saved = opencode_config::read_opencode_config().unwrap();
-    assert!(saved["provider"]["legacy"].is_null());
+    assert_eq!(fs::read_to_string(&fixture.config_path).unwrap(), original);
     assert!(fixture
         .state
         .db
         .get_provider_by_id("legacy", &AppType::OpenCode)
         .unwrap()
         .is_none());
+
+    let wrapped = Provider::with_id(
+        "wrapped-v1".into(),
+        "Wrapped V1".into(),
+        legacy_file.clone(),
+        None,
+    );
+    assert!(ProviderService::add(&fixture.state, AppType::OpenCode, wrapped, false).is_err());
+
+    let flat = Provider::with_id(
+        "flat-v1".into(),
+        "Flat V1".into(),
+        legacy_file["provider"]["legacy"].clone(),
+        None,
+    );
+    assert!(ProviderService::add(&fixture.state, AppType::OpenCode, flat, false).is_err());
 }
 
 #[test]
@@ -570,4 +567,514 @@ fn opencode_duplicate_add_cannot_replace_existing_card_or_native_configuration()
         fs::read_to_string(&fixture.config_path).unwrap(),
         KEY_ONLY_CONFIG
     );
+}
+
+fn chat_card(id: &str) -> Provider {
+    Provider::with_id(
+        id.into(),
+        id.into(),
+        json!({"package":"aisdk:@ai-sdk/openai-compatible","settings":{"baseURL":"https://relay.example/v1"},"models":{"m":{}}}),
+        None,
+    )
+}
+
+fn routed_fixture() -> Fixture {
+    use crate::{live::engine::DeviceStore, mode::state};
+    let fx = Fixture::new();
+    for id in ["a", "b"] {
+        fx.state
+            .db
+            .save_provider(&AppType::OpenCode, &chat_card(id))
+            .unwrap();
+    }
+    state::update(&DeviceStore::for_device(), |live| {
+        let app = live.apps.entry("opencode".into()).or_default();
+        app.mode = Some(state::Mode::Proxy);
+        app.attached = true;
+        app.proxy_route = Some("a".into());
+        app.stack.enabled = true;
+        for id in ["a", "b"] {
+            app.stack.members.push(id.into());
+            app.stack.keys.insert(id.into(), id.into());
+        }
+    })
+    .unwrap();
+    fx
+}
+
+#[test]
+#[serial]
+fn routed_cards_cannot_be_orphaned_or_changed_to_a_different_protocol() {
+    let fx = routed_fixture();
+    let app = AppType::OpenCode;
+    for id in ["a", "b"] {
+        assert!(ProviderService::delete(&fx.state, app.clone(), id).is_err());
+        assert!(
+            ProviderService::update(&fx.state, app.clone(), Some(id), chat_card("new")).is_err()
+        );
+        let mut incompatible = chat_card(id);
+        incompatible.settings_config["package"] = json!("@ai-sdk/anthropic");
+        assert!(ProviderService::update(&fx.state, app.clone(), Some(id), incompatible).is_err());
+        let stored = fx.state.db.get_provider_by_id(id, &app).unwrap().unwrap();
+        assert_eq!(stored.settings_config, chat_card(id).settings_config);
+    }
+    assert!(!fx.state.db.provider_exists("new", &app).unwrap());
+}
+
+#[test]
+#[serial]
+fn edited_db_only_member_refreshes_the_managed_catalog_without_adding_a_direct_card() {
+    let fx = routed_fixture();
+    fs::write(&fx.config_path, "{}").unwrap();
+    for id in ["b", "a"] {
+        let mut p = chat_card(id);
+        let model = format!("new-{id}");
+        p.settings_config["models"] = json!({(model.clone()):{}});
+        ProviderService::update(&fx.state, AppType::OpenCode, None, p).unwrap();
+        let live = opencode_config::read_opencode_config().unwrap();
+        assert!(
+            live["providers"]["cc-switch"]["models"][format!("{id}/{model}")].is_object(),
+            "{live}"
+        );
+        assert!(live["providers"].get(id).is_none());
+    }
+}
+
+#[test]
+#[serial]
+fn catalog_conflict_rolls_back_native_and_database_changes() {
+    let fx = routed_fixture();
+    let config = json!({"providers":{"cc-switch":{"name":"User provider"},"b":chat_card("b").settings_config}});
+    fs::write(&fx.config_path, config.to_string()).unwrap();
+    let mut edited = chat_card("b");
+    edited.settings_config["models"] = json!({"new":{}});
+    assert!(ProviderService::update(&fx.state, AppType::OpenCode, None, edited).is_err());
+    assert_eq!(
+        fx.state
+            .db
+            .get_provider_by_id("b", &AppType::OpenCode)
+            .unwrap()
+            .unwrap()
+            .settings_config,
+        chat_card("b").settings_config
+    );
+    assert_eq!(opencode_config::read_opencode_config().unwrap(), config);
+}
+
+#[test]
+#[serial]
+fn rename_normalizes_packages_validates_fragments_and_preserves_original_on_failure() {
+    let fx = Fixture::new();
+    let db = &fx.state.db;
+    let app = AppType::OpenCode;
+    db.save_provider(&app, &chat_card("a")).unwrap();
+    let mut p = chat_card("b");
+    p.settings_config = json!({"providers":{"b":{"models":{"m":null}}}});
+    assert!(db.replace_provider_id(&app, "a", &p).is_err());
+    assert!(db.provider_exists("a", &app).unwrap());
+    p.settings_config = json!({"providers":{"b":{"package":"@ai-sdk/openai-compatible","settings":{"baseURL":"https://relay.example/v1"},"models":{"m":{"package":"@ai-sdk/openai-compatible"}}}}});
+    ProviderService::update(&fx.state, app.clone(), Some("a"), p).unwrap();
+    let stored = db.get_provider_by_id("b", &app).unwrap().unwrap();
+    crate::mode::opencode::validate_provider(&stored).unwrap();
+    assert!(stored.settings_config.get("providers").is_none());
+}
+
+#[test]
+#[serial]
+fn additive_sync_skips_omo_and_slim_cards_without_live_flags() {
+    let fx = Fixture::new();
+    let app = AppType::OpenCode;
+    for category in ["omo", "omo-slim"] {
+        let mut p = Provider::with_id(category.into(), category.into(), json!({"agents":{}}), None);
+        p.category = Some(category.into());
+        fx.state.db.save_provider(&app, &p).unwrap();
+    }
+    fx.state
+        .db
+        .save_provider(&app, &chat_card("valid"))
+        .unwrap();
+    super::live::sync_additive_app_to_live(&fx.state, &app).unwrap();
+    let providers = opencode_config::get_providers().unwrap();
+    assert!(providers.contains_key("valid"));
+    assert_eq!(providers.len(), 1);
+}
+
+#[test]
+#[serial]
+fn pre_publish_pending_failure_rolls_back_db_and_native_and_settle_stays_consistent() {
+    use crate::mode::operation::failpoint;
+    let fx = routed_fixture();
+    let config = json!({"providers":{"b":chat_card("b").settings_config}});
+    fs::write(&fx.config_path, config.to_string()).unwrap();
+
+    let mut edited = chat_card("b");
+    edited.settings_config["models"] = json!({"new":{}});
+    failpoint::crash_at(Some("pending"));
+    let err = ProviderService::update(&fx.state, AppType::OpenCode, None, edited);
+    failpoint::crash_at(None);
+    assert!(err.is_err());
+
+    assert_eq!(
+        fx.state
+            .db
+            .get_provider_by_id("b", &AppType::OpenCode)
+            .unwrap()
+            .unwrap()
+            .settings_config,
+        chat_card("b").settings_config
+    );
+    assert_eq!(opencode_config::read_opencode_config().unwrap(), config);
+
+    crate::mode::operation::settle(&fx.state.db, AppType::OpenCode.as_str()).unwrap();
+    assert_eq!(
+        crate::mode::operation::pending_published(
+            &crate::live::engine::DeviceStore::for_device(),
+            AppType::OpenCode.as_str(),
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(opencode_config::read_opencode_config().unwrap(), config);
+}
+
+#[test]
+#[serial]
+fn native_import_refreshes_routed_catalog_and_rejects_protocol_change() {
+    let fx = routed_fixture();
+    let app = AppType::OpenCode;
+    let mut updated_b = chat_card("b");
+    updated_b.settings_config["models"] = json!({"n":{}});
+    fs::write(
+        &fx.config_path,
+        json!({"providers":{"b":updated_b.settings_config}}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(import_opencode_providers_from_live(&fx.state).unwrap(), 1);
+    let live = opencode_config::read_opencode_config().unwrap();
+    assert!(
+        live["providers"]["cc-switch"]["models"]["b/n"].is_object(),
+        "{live}"
+    );
+    assert!(
+        live["providers"]["cc-switch"]["models"]
+            .get("b/m")
+            .is_none(),
+        "{live}"
+    );
+
+    let mut incompatible = updated_b.clone();
+    incompatible.settings_config["package"] = json!("@ai-sdk/anthropic");
+    opencode_config::set_provider("b", incompatible.settings_config).unwrap();
+    assert!(import_opencode_providers_from_live(&fx.state).is_err());
+    assert_eq!(
+        fx.state
+            .db
+            .get_provider_by_id("b", &app)
+            .unwrap()
+            .unwrap()
+            .settings_config,
+        updated_b.settings_config
+    );
+    let live_after = opencode_config::read_opencode_config().unwrap();
+    assert!(live_after["providers"]["cc-switch"]["models"]["b/n"].is_object());
+}
+
+#[test]
+#[serial]
+fn retired_opencode_card_can_be_replaced_by_add_and_import_without_inheriting_flags() {
+    let fx = Fixture::new();
+    let app = AppType::OpenCode;
+    let retired_settings = json!({
+        "package": "@ai-sdk/openai-compatible",
+        "settings": {"baseURL": "https://api.moonshot.cn/v1", "apiKey": "old"},
+        "models": {"m": {}}
+    });
+    let seed_retired = || {
+        let conn = fx.state.db.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM provider_endpoints WHERE provider_id = 'relay' AND app_type = 'opencode'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM providers WHERE id = 'relay' AND app_type = 'opencode'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO providers (id, app_type, name, settings_config, meta, is_current, in_failover_queue)
+             VALUES ('relay', 'opencode', 'Old Kimi', ?1, '{}', 1, 1)",
+            [retired_settings.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO provider_endpoints (provider_id, app_type, url, added_at)
+             VALUES ('relay', 'opencode', 'https://api.moonshot.cn/v1', 1)",
+            [],
+        )
+        .unwrap();
+    };
+
+    // Manual add replaces the hidden retired row and does not inherit queue/current flags.
+    seed_retired();
+    assert!(fx
+        .state
+        .db
+        .get_provider_by_id("relay", &app)
+        .unwrap()
+        .is_none());
+    let valid = chat_card("relay");
+    ProviderService::add(&fx.state, app.clone(), valid.clone(), false).unwrap();
+    let stored = fx
+        .state
+        .db
+        .get_provider_by_id("relay", &app)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.settings_config, valid.settings_config);
+    assert!(!stored.in_failover_queue);
+    let is_current: bool = fx
+        .state
+        .db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT is_current FROM providers WHERE id = 'relay' AND app_type = 'opencode'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!is_current);
+
+    // Native import also replaces a hidden retired row cleanly without inheriting flags.
+    seed_retired();
+    fs::write(
+        &fx.config_path,
+        json!({"providers": {"relay": valid.settings_config}}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(import_opencode_providers_from_live(&fx.state).unwrap(), 1);
+    let imported = fx
+        .state
+        .db
+        .get_provider_by_id("relay", &app)
+        .unwrap()
+        .unwrap();
+    assert_eq!(imported.settings_config, valid.settings_config);
+    assert!(!imported.in_failover_queue);
+}
+
+#[test]
+#[serial]
+fn rollback_pins_the_original_path_and_restores_jsonc_bytes() {
+    let fx = Fixture::new();
+    let source =
+        r#"{"providers":{"b":{"models":{"first":{/* keep-me */"name":"first"},"second":{}}}}}"#;
+    fs::write(&fx.config_path, source).unwrap();
+    let changed = json!({"models":{"second":{}}});
+    let edit = opencode_config::update_existing_provider("b", changed.clone())
+        .unwrap()
+        .unwrap();
+    let higher = fx.config_path.with_extension("jsonc");
+    let external = json!({"providers":{"b":changed}}).to_string();
+    fs::write(&higher, &external).unwrap();
+    edit.rollback().unwrap();
+    assert_eq!(fs::read_to_string(&higher).unwrap(), external);
+    assert_eq!(fs::read_to_string(&fx.config_path).unwrap(), source);
+
+    let edit = opencode_config::update_existing_provider("b", json!({"models":{"third":{}}}))
+        .unwrap()
+        .unwrap();
+    opencode_config::set_provider("other", json!({"name":"external"})).unwrap();
+    edit.rollback().unwrap();
+    let live = opencode_config::get_providers().unwrap();
+    assert_eq!(live["b"], changed);
+    assert_eq!(live["other"]["name"], "external");
+}
+
+#[test]
+#[serial]
+fn imported_router_is_skipped_but_user_owned_names_are_preserved() {
+    let fx = routed_fixture();
+    fs::write(&fx.config_path, "{}").unwrap();
+    crate::block_on(crate::mode::controller::resync_route(
+        &fx.state,
+        &AppType::OpenCode,
+    ))
+    .unwrap();
+    assert!(
+        opencode_config::read_opencode_config().unwrap()["providers"]["cc-switch"]
+            ["ccSwitchManaged"]
+            == true
+    );
+    assert_eq!(import_opencode_providers_from_live(&fx.state).unwrap(), 0);
+    assert!(!fx
+        .state
+        .db
+        .provider_exists("cc-switch", &AppType::OpenCode)
+        .unwrap());
+    fs::write(
+        &fx.config_path,
+        r#"{"providers":{"cc-switch":{"name":"User"},"b2":{"models":{"x":null}}}}"#,
+    )
+    .unwrap();
+    assert_eq!(import_opencode_providers_from_live(&fx.state).unwrap(), 1);
+    assert_eq!(
+        fx.state
+            .db
+            .get_provider_by_id("cc-switch", &AppType::OpenCode)
+            .unwrap()
+            .unwrap()
+            .name,
+        "User"
+    );
+    let before = fs::read(&fx.config_path).unwrap();
+    assert!(ProviderService::add(&fx.state, AppType::OpenCode, chat_card("b2"), true).is_err());
+    assert_eq!(fs::read(&fx.config_path).unwrap(), before);
+    assert!(!fx
+        .state
+        .db
+        .provider_exists("b2", &AppType::OpenCode)
+        .unwrap());
+    assert!(
+        opencode_config::validate_native_provider("blank", &json!({"models":{"  ":{}}})).is_err()
+    );
+}
+
+#[test]
+#[serial]
+fn mcp_import_keeps_valid_rows_and_retries_bad_rows_at_startup() {
+    let fx = Fixture::new();
+    let db = &fx.state.db;
+    let run = || {
+        crate::startup::run_startup_imports(
+            db,
+            "mcp-test",
+            &[AppType::OpenCode],
+            || Ok(db.get_all_mcp_servers()?.is_empty()),
+            |app| crate::services::mcp::McpService::import_from_app(&fx.state, app),
+        )
+    };
+    let mut config = json!({"mcp":{"servers":{"good":{"type":"local","command":["echo"]},"bad":{"type":"local","command":[]}}}});
+    fs::write(&fx.config_path, config.to_string()).unwrap();
+    assert!(run().is_err());
+    assert!(db.get_mcp_server("good").unwrap().is_some());
+    assert!(db.get_mcp_server("bad").unwrap().is_none());
+    assert_eq!(
+        db.get_setting("mcp-test").unwrap().as_deref(),
+        Some(r#"["opencode"]"#)
+    );
+    config["mcp"]["servers"]["bad"]["command"] = json!(["fixed"]);
+    fs::write(&fx.config_path, config.to_string()).unwrap();
+    run().unwrap();
+    assert_eq!(
+        db.get_mcp_server("bad").unwrap().unwrap().server["command"],
+        "fixed"
+    );
+    assert_eq!(db.get_setting("mcp-test").unwrap().as_deref(), Some("[]"));
+}
+
+#[test]
+#[serial]
+fn queued_cards_and_the_active_route_require_proxy_compatible_settings() {
+    let fx = Fixture::new();
+    let app = AppType::OpenCode;
+    let db = &fx.state.db;
+    let valid = chat_card("a");
+    db.save_provider(&app, &valid).unwrap();
+    db.add_to_failover_queue(&app, "a").unwrap();
+    let revision = db.route_revision(&app);
+    db.update_provider_sort_indexes(&app, &[("a".to_owned(), 1)])
+        .unwrap();
+    assert_ne!(db.route_revision(&app), revision);
+    let mut official = valid.clone();
+    official.category = Some("official".into());
+    let mut no_url = valid.clone();
+    no_url.settings_config["settings"] = json!({});
+    let mut incompatible = valid.clone();
+    incompatible.settings_config["package"] = json!("aisdk:@ai-sdk/anthropic");
+    for card in [official, no_url, incompatible] {
+        assert!(!crate::proxy::provider_router::provider_supports_failover(
+            &app, &card
+        ));
+        assert!(ProviderService::update(&fx.state, app.clone(), None, card).is_err());
+    }
+    assert_eq!(
+        db.get_provider_by_id("a", &app)
+            .unwrap()
+            .unwrap()
+            .settings_config,
+        valid.settings_config
+    );
+}
+
+#[test]
+#[serial]
+fn stale_draft_cannot_revert_a_reordered_router_default() {
+    let fx = routed_fixture();
+    let app = AppType::OpenCode;
+    fs::write(&fx.config_path, "{}").unwrap();
+    let mut p = chat_card("a");
+    let get = || fx.state.db.get_provider_by_id("a", &app).unwrap().unwrap();
+    let live = || opencode_config::read_opencode_config().unwrap()["model"].clone();
+    p.settings_config["models"] = json!({"first":{},"second":{}});
+    ProviderService::update(&fx.state, app.clone(), None, p).unwrap();
+    let expected = get();
+    let one = live();
+    let mut other = expected.clone();
+    other.settings_config["models"] = json!({"second":{},"first":{}});
+    ProviderService::update(&fx.state, app.clone(), None, other).unwrap();
+    let two = live();
+    let mut edited = expected.clone();
+    edited.name = "new name".to_string();
+    let result =
+        ProviderService::update_checked(&fx.state, app.clone(), None, edited, Some(&expected));
+    assert_eq!(one, "cc-switch/a/first");
+    assert_eq!(two, "cc-switch/a/second");
+    assert!(result.is_err());
+    assert!(fx
+        .state
+        .db
+        .save_provider_checked(&app, &expected, Some(&expected))
+        .is_err());
+    assert!(fx
+        .state
+        .db
+        .rollback_provider_write(&app, &expected, None)
+        .is_err());
+    assert_eq!(live(), two);
+    assert_eq!(
+        opencode_config::published_model_ids(&get().settings_config),
+        ["second", "first"]
+    );
+}
+
+#[test]
+#[serial]
+fn native_reimport_detects_a_change_in_model_order() {
+    let fx = Fixture::new();
+    let mut p = chat_card("a");
+    let import = |row: &Provider| {
+        fs::write(
+            &fx.config_path,
+            json!({"providers":{"a":row.settings_config}}).to_string(),
+        )
+        .unwrap();
+        import_opencode_providers_from_live(&fx.state).unwrap()
+    };
+    p.settings_config["models"] = json!({"first":{},"second":{}});
+    assert_eq!(import(&p), 1);
+    p.settings_config["models"] = json!({"second":{},"first":{}});
+    let count = import(&p);
+    let stored = fx
+        .state
+        .db
+        .get_provider_by_id("a", &AppType::OpenCode)
+        .unwrap()
+        .unwrap();
+    let ids = opencode_config::published_model_ids(&stored.settings_config);
+    assert_eq!(count, 1);
+    assert_eq!(ids, ["second", "first"]);
+    assert_eq!(import(&p), 0);
 }

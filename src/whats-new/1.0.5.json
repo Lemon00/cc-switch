@@ -3,23 +3,23 @@
   "items": [
     {
       "type": "new",
-      "zh": "新增 Antigravity 网关与账号、额度和代理工作流",
-      "en": "Add Antigravity gateway, account, quota and proxy workflows"
+      "zh": "新增 Antigravity 网关、额度及 OpenCode V2 支持",
+      "en": "Add Antigravity gateway/accounts/quota and full OpenCode V2 & OMO support"
     },
     {
       "type": "improve",
-      "zh": "增强 Codex 协议转换、推理档位和额度保护",
-      "en": "Improve Codex protocol transforms, reasoning levels and quota protection"
+      "zh": "增强 Codex 协议转换、推理档位、额度保护与可解释聚合路由",
+      "en": "Enhance Codex transforms, reasoning levels, quota protection and explainable routing"
     },
     {
       "type": "improve",
-      "zh": "扩展 CLI/TUI 会话、用量汇总和五客户端管理",
-      "en": "Expand CLI/TUI sessions, usage summaries and five-app management"
+      "zh": "扩展配置诊断恢复、跨进程并发保护与 CLI/TUI 五客户端管理",
+      "en": "Expand config diagnostics, recovery, cross-process safety and CLI/TUI workflows"
     },
     {
       "type": "fix",
-      "zh": "加强路由、流式响应、失败恢复和数据一致性",
-      "en": "Harden routing, streaming, failure recovery and data consistency"
+      "zh": "修复用量归因去重、归档统计、流式取消及表单配置回滚问题",
+      "en": "Fix usage attribution/dedup, archive stats, stream cancellation and config rollback"
     }
   ]
 }

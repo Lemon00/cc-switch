@@ -121,7 +121,6 @@ export function createCodexFormDraft(
   };
 }
 export function validateCodexAuth(value: string): string {
-  if (!value.trim()) return "";
   try {
     const parsed: unknown = JSON.parse(value);
     return !parsed || typeof parsed !== "object" || Array.isArray(parsed)

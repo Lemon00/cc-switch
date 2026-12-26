@@ -297,18 +297,10 @@ impl StreamCheckService {
     /// OpenCode's native V2 declaration uses `package` and `settings`.
     /// If no URL is specified, use a known SDK endpoint when available.
     fn resolve_opencode_base_url(provider: &Provider) -> Result<String, AppError> {
-        let (settings, format) = crate::opencode_config::provider_fragment(
-            &provider.id,
-            &provider.settings_config,
-            provider.opencode_config_format(),
-        )?;
-        let options_path = if format == crate::provider::OpenCodeConfigFormat::V1 {
-            "/options"
-        } else {
-            "/settings"
-        };
+        let settings =
+            crate::opencode_config::provider_fragment(&provider.id, &provider.settings_config)?;
         if let Some(explicit) = settings
-            .pointer(&format!("{options_path}/baseURL"))
+            .pointer("/settings/baseURL")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -316,19 +308,13 @@ impl StreamCheckService {
             return Ok(explicit.to_string());
         }
 
-        let package_key = if format == crate::provider::OpenCodeConfigFormat::V1 {
-            "npm"
-        } else {
-            "package"
-        };
         let package = settings
-            .get(package_key)
+            .get("package")
             .and_then(Value::as_str)
             .map(|package| package.strip_prefix("aisdk:").unwrap_or(package));
         let fallback = match package {
             Some(
                 "@ai-sdk/openai"
-                | "@ai-sdk/openai-compatible"
                 | "@opencode/ai/providers/openai"
                 | "@opencode/ai/providers/openai/chat"
                 | "@opencode/ai/providers/openai/responses",
@@ -456,13 +442,19 @@ mod tests {
 
     #[test]
     fn test_resolve_opencode_base_url_errors_for_openai_compatible_without_url() {
-        let p = make_provider(serde_json::json!({
-            "package": "@opencode/ai/providers/openai-compatible",
-            "settings": { "apiKey": "k" },
-            "models": {},
-        }));
-        let result = StreamCheckService::resolve_opencode_base_url(&p);
-        assert!(result.is_err());
+        for package in [
+            "@opencode/ai/providers/openai-compatible",
+            "aisdk:@ai-sdk/openai-compatible",
+            "@ai-sdk/openai-compatible",
+        ] {
+            let p = make_provider(
+                serde_json::json!({"package":package,"settings":{"apiKey":"k"},"models":{}}),
+            );
+            assert!(
+                StreamCheckService::resolve_opencode_base_url(&p).is_err(),
+                "{package}"
+            );
+        }
     }
 
     fn make_v2_provider(settings_config: serde_json::Value) -> Provider {

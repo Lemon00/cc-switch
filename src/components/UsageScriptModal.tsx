@@ -23,7 +23,6 @@ import { settingsApi, usageApi, type AppId } from "@/lib/api";
 import { resolveManagedAccountId } from "@/lib/authBinding";
 import { getOpencodeProviderOptions } from "@/lib/providerConfig";
 import { useSettingsQuery } from "@/lib/query";
-import { usageKeys } from "@/lib/query/usage";
 import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import { Provider, UsageData, UsageScript, createUsageScript } from "@/types";
@@ -56,7 +55,7 @@ interface UsageScriptModalProps {
   appId: AppId;
   isOpen: boolean;
   onClose: () => void;
-  onSave: (script: UsageScript) => void;
+  onSave: (script: UsageScript) => Promise<boolean> | void;
 }
 // 生成预设模板的函数（支持国际化）
 const generatePresetTemplates = (
@@ -86,7 +85,7 @@ const generatePresetTemplates = (
   },
   extractor: function(response) {
     return {
-      isValid: response.is_active || true,
+      isValid: response.is_active ?? true,
       remaining: response.balance,
       unit: "USD"
     };
@@ -270,11 +269,7 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
         } else if (appId === "opencode" || appId === "dsh") {
           const options =
             (appId === "opencode"
-              ? getOpencodeProviderOptions(
-                  config,
-                  provider.id,
-                  provider.meta?.opencodeConfigFormat,
-                )
+              ? getOpencodeProviderOptions(config, provider.id)
               : config.options) || {};
           return {
             apiKey:
@@ -449,6 +444,7 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
     }
   };
   const handleUsageConfirm = async () => {
+    const current = generation.current;
     setShowUsageConfirm(false);
     try {
       if (settingsData) {
@@ -458,9 +454,20 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
     } catch (error) {
       console.error("Failed to save usage confirmed:", error);
     }
-    setScript({ ...script, enabled: true });
+    if (current === generation.current)
+      setScript((prev) => ({ ...prev, enabled: true }));
   };
-  const handleSave = () => {
+  const [saving, setSaving] = useState(false);
+  const generation = React.useRef(0);
+  React.useLayoutEffect(() => {
+    setTesting(false);
+    setSaving(false);
+    return () => {
+      generation.current++;
+    };
+  }, [appId, provider.id, isOpen]);
+  const handleSave = async () => {
+    if (saving) return;
     // 专用模板不需要脚本验证
     if (!NATIVE_USAGE_TEMPLATES.has(selectedTemplate || "")) {
       if (script.enabled && !script.code.trim()) {
@@ -477,10 +484,24 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
       ...script,
       templateType: (selectedTemplate ?? undefined) as TemplateType | undefined,
     };
-    onSave(scriptWithTemplate);
-    onClose();
+    const current = ++generation.current;
+    setTesting(false);
+    setSaving(true);
+    try {
+      const saved = await onSave(scriptWithTemplate);
+      if (current === generation.current && saved !== false) onClose();
+    } catch (error) {
+      if (current === generation.current)
+        toast.error(
+          extractErrorMessage(error) || t("provider.usageSaveFailed"),
+        );
+    } finally {
+      if (current === generation.current) setSaving(false);
+    }
   };
+  // 草稿结果只在当前编辑窗口提示。正式额度由保存成功后的查询刷新。
   const handleTest = async () => {
+    const current = ++generation.current;
     setTesting(true);
     try {
       // 官方订阅额度模板使用 CLI/OAuth 凭据和官方 API
@@ -497,6 +518,7 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
           : claudeBoundAccountId
             ? await subscriptionApi.getClaudeAccountQuota(claudeBoundAccountId)
             : await subscriptionApi.getQuota(appId);
+        if (current !== generation.current) return;
         if (quota.success && quota.tiers.length > 0) {
           const summary = quota.tiers
             .map((tier) => `${tier.name}: ${Math.round(tier.utilization)}%`)
@@ -505,14 +527,6 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
             duration: 3000,
             closeButton: true,
           });
-          queryClient.setQueryData(
-            isBoundCodexOfficial
-              ? ["codex_oauth", "quota", accountId ?? "default"]
-              : claudeBoundAccountId
-                ? ["claude_official", "quota", claudeBoundAccountId]
-                : ["subscription", "quota", appId],
-            quota,
-          );
         } else {
           toast.error(
             `${t("usageScript.testFailed")}: ${quota.error || t("endpointTest.noResult")}`,
@@ -527,6 +541,7 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
         const apiKey = providerCredentials.apiKey ?? "";
         const { subscriptionApi } = await import("@/lib/api/subscription");
         const result = await subscriptionApi.getBalance(baseUrl, apiKey);
+        if (current !== generation.current) return;
         if (result.success && result.data && result.data.length > 0) {
           const summary = result.data
             .map((d) =>
@@ -541,10 +556,6 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
             duration: 3000,
             closeButton: true,
           });
-          queryClient.setQueryData(
-            usageKeys.script(provider.id, appId),
-            result,
-          );
         } else {
           toast.error(
             `${t("usageScript.testFailed")}: ${result.error || t("endpointTest.noResult")}`,
@@ -576,6 +587,7 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
           isZhipuTeam ? script.teamOrganizationId : undefined,
           isZhipuTeam ? script.teamProjectId : undefined,
         );
+        if (current !== generation.current) return;
         if (quota.success && quota.tiers.length > 0) {
           const summary = quota.tiers
             .map((tier) => `${tier.name}: ${Math.round(tier.utilization)}%`)
@@ -583,18 +595,6 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
           toast.success(`${t("usageScript.testSuccess")}${summary}`, {
             duration: 3000,
             closeButton: true,
-          });
-          // 将结果转换为 UsageResult 格式更新缓存
-          const usageData = quota.tiers.map((tier) => ({
-            planName: tier.name,
-            remaining: 100 - tier.utilization,
-            total: 100,
-            used: tier.utilization,
-            unit: "%",
-          }));
-          queryClient.setQueryData(usageKeys.script(provider.id, appId), {
-            success: true,
-            data: usageData,
           });
         } else {
           toast.error(
@@ -616,6 +616,7 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
         script.userId,
         (selectedTemplate ?? undefined) as TemplateType | undefined,
       );
+      if (current !== generation.current) return;
       if (result.success && result.data && result.data.length > 0) {
         const summary = result.data
           .map((plan: UsageData) =>
@@ -630,8 +631,6 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
           duration: 3000,
           closeButton: true,
         });
-        // 🔧 测试成功后，更新主界面列表的用量查询缓存
-        queryClient.setQueryData(usageKeys.script(provider.id, appId), result);
       } else {
         toast.error(
           `${t("usageScript.testFailed")}: ${result.error || t("endpointTest.noResult")}`,
@@ -641,6 +640,7 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
         );
       }
     } catch (error: any) {
+      if (current !== generation.current) return;
       // 后端命令 Err(String) 时 invoke 以裸字符串 reject（如瞬时网络失败），
       // 直接读 .message 会得到 undefined。
       toast.error(
@@ -650,10 +650,15 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
         },
       );
     } finally {
-      setTesting(false);
+      if (current === generation.current) setTesting(false);
     }
   };
+  const latestCode = React.useRef(script.code);
+  React.useLayoutEffect(() => {
+    latestCode.current = script.code;
+  }, [script.code]);
   const handleFormat = async () => {
+    const current = generation.current;
     try {
       const formatted = await prettier.format(script.code, {
         parser: "babel",
@@ -663,12 +668,16 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
         tabWidth: 2,
         printWidth: 80,
       });
-      setScript({ ...script, code: formatted.trim() });
+      if (current !== generation.current || latestCode.current !== script.code)
+        return;
+      setScript((prev) => ({ ...prev, code: formatted.trim() }));
       toast.success(t("usageScript.formatSuccess"), {
         duration: 1000,
         closeButton: true,
       });
     } catch (error: any) {
+      if (current !== generation.current || latestCode.current !== script.code)
+        return;
       toast.error(
         `${t("usageScript.formatFailed")}: ${error?.message || t("jsonEditor.invalidJson")}`,
         {
@@ -770,7 +779,7 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
           variant="secondary"
           size="sm"
           onClick={handleTest}
-          disabled={!script.enabled || testing}
+          disabled={!script.enabled || testing || saving}
         >
           <Play size={14} className="mr-1" />
           {testing ? t("usageScript.testing") : t("usageScript.testScript")}
@@ -780,6 +789,7 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
           size="sm"
           onClick={handleFormat}
           disabled={
+            saving ||
             !script.enabled ||
             NATIVE_USAGE_TEMPLATES.has(selectedTemplate || "")
           }
@@ -797,7 +807,7 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
         >
           {t("common.cancel")}
         </Button>
-        <Button onClick={handleSave}>
+        <Button onClick={handleSave} disabled={saving}>
           <Save size={16} className="mr-2" />
           {t("usageScript.saveConfig")}
         </Button>
@@ -817,6 +827,7 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
           {t("usageScript.enableUsageQuery")}
         </p>
         <Switch
+          disabled={saving}
           checked={script.enabled}
           onCheckedChange={handleEnableToggle}
           aria-label={t("usageScript.enableUsageQuery")}
@@ -824,7 +835,11 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
       </div>
 
       {script.enabled && (
-        <div className="space-y-6">
+        <fieldset
+          className="min-w-0 space-y-6"
+          disabled={saving}
+          {...(saving ? { inert: "" } : {})}
+        >
           {/* 预设模板选择 */}
           <div className="space-y-4 glass rounded-xl border border-white/10 p-6">
             <Label className="text-base font-medium">
@@ -1538,7 +1553,7 @@ const UsageScriptModal: React.FC<UsageScriptModalProps> = ({
               </div>
             </div>
           )}
-        </div>
+        </fieldset>
       )}
 
       <ConfirmDialog

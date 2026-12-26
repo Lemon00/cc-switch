@@ -8,9 +8,6 @@ const OPENCODE_PROVIDER_DECLARATION_KEYS = [
   "headers",
   "body",
   "models",
-  "npm",
-  "options",
-  "api",
 ];
 
 function parseJson(json: string): unknown {
@@ -20,96 +17,52 @@ function parseJson(json: string): unknown {
     return undefined;
   }
 }
-function isClearlyV2Declaration(
-  value: unknown,
-): value is Record<string, unknown> {
-  if (!isPlainObject(value)) return false;
-  const hasV2Field = [
-    "package",
-    "settings",
-    "headers",
-    "body",
-    "canonical",
-  ].some((key) => key in value);
-  const hasV1Field = ["npm", "options", "api"].some((key) => key in value);
-  return hasV2Field || !hasV1Field;
-}
-
-/** Read a declaration from a full config, or return a provider fragment. */
+/**
+ * Read a declaration from a full config, or return a provider fragment.
+ * Keep this contract aligned with Rust `opencode_config::provider_fragment`:
+ * structural declaration keys win over extension keys like `options` or a string
+ * `provider`; only objects without declaration keys extract `providers.<id>` or
+ * reject a bare legacy `provider` root.
+ */
 export function getOpencodeProviderDeclaration(
   value: unknown,
   providerId?: string,
 ): Record<string, unknown> | undefined {
   if (!isPlainObject(value)) return undefined;
+  if ("npm" in value || "api" in value) return undefined;
   const isProviderDeclaration = OPENCODE_PROVIDER_DECLARATION_KEYS.some(
     (key) => key in value,
   );
-  if (
-    !isProviderDeclaration &&
-    ["provider", "providers"].some((key) => key in value)
-  ) {
+  if (isProviderDeclaration) return value;
+  if ("providers" in value) {
     if (!providerId) return undefined;
-    const native = isPlainObject(value.providers)
-      ? value.providers[providerId]
-      : undefined;
-    const legacy = isPlainObject(value.provider)
-      ? value.provider[providerId]
-      : undefined;
-    if (isPlainObject(native) && (isClearlyV2Declaration(native) || !legacy)) {
-      return native;
+    const native =
+      isPlainObject(value.providers) &&
+      Object.prototype.hasOwnProperty.call(value.providers, providerId)
+        ? value.providers[providerId]
+        : undefined;
+    if (!isPlainObject(native) || "npm" in native || "api" in native) {
+      return undefined;
     }
-    return isPlainObject(legacy) ? legacy : undefined;
+    return native;
   }
+  if ("provider" in value) return undefined;
   return value;
 }
 export function isNativeOpencodeConfig(
   json: string,
   providerId?: string,
-  sourceFormat?: "v1" | "v2",
 ): boolean {
   return (
-    getOpencodeProviderFormat(parseJson(json), providerId, sourceFormat) ===
-    "v2"
+    getOpencodeProviderDeclaration(parseJson(json), providerId) !== undefined
   );
-}
-export function getOpencodeProviderFormat(
-  value: unknown,
-  providerId?: string,
-  sourceFormat?: "v1" | "v2",
-): "v1" | "v2" | undefined {
-  const declaration = getOpencodeProviderDeclaration(value, providerId);
-  if (!declaration) return undefined;
-  if (isPlainObject(value) && providerId) {
-    if (
-      isPlainObject(value.providers) &&
-      value.providers[providerId] === declaration
-    ) {
-      return "v2";
-    }
-    if (
-      isPlainObject(value.provider) &&
-      value.provider[providerId] === declaration
-    ) {
-      return "v1";
-    }
-  }
-  const hasV1 = ["npm", "options", "api"].some((key) => key in declaration);
-  const hasV2 = ["package", "settings", "headers", "body", "canonical"].some(
-    (key) => key in declaration,
-  );
-  if (hasV1 && !hasV2) return "v1";
-  if (hasV2 && !hasV1) return "v2";
-  return sourceFormat ?? "v2";
 }
 export function getOpencodeProviderOptions(
   value: unknown,
   providerId?: string,
-  sourceFormat?: "v1" | "v2",
 ): Record<string, unknown> | undefined {
   const declaration = getOpencodeProviderDeclaration(value, providerId);
-  const format = getOpencodeProviderFormat(value, providerId, sourceFormat);
-  const options =
-    format === "v1" ? declaration?.options : declaration?.settings;
+  const options = declaration?.settings;
   return isPlainObject(options) ? options : undefined;
 }
 /** A declaration that does not rely on a built-in definition names a package
@@ -118,14 +71,15 @@ export function getOpencodeProviderOptions(
 export function hasOpencodeDefinition(declaration: unknown): boolean {
   if (!getOpencodeProviderDeclaration(declaration)) return false;
   if (!isPlainObject(declaration)) return false;
-  const pkg = declaration.package ?? declaration.npm;
+  const pkg = declaration.package;
   const { models } = declaration;
   return (
     typeof pkg === "string" &&
     pkg.trim() !== "" &&
     isPlainObject(models) &&
-    Object.values(models).some(
-      (model) => isPlainObject(model) && model.disabled !== true,
+    Object.entries(models).some(
+      ([id, model]) =>
+        id.trim() && isPlainObject(model) && model.disabled !== true,
     )
   );
 }
@@ -162,7 +116,7 @@ export function getOpencodeDeclaredModels(
       // 原生声明可以 `disabled: true` 关掉某个模型，不能拿它当默认
       .filter(
         ([id, model]) =>
-          id.trim() && !(isPlainObject(model) && model.disabled === true),
+          id.trim() && isPlainObject(model) && model.disabled !== true,
       )
       .map(([id, model]) => ({
         id,

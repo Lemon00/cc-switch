@@ -93,8 +93,12 @@ pub(super) fn login_expiry(secret: &Secret) -> Option<i64> {
     let at = value
         .as_i64()
         .or_else(|| value.as_f64().map(|at| at as i64))?;
-    // 秒级的时间戳换成毫秒
-    Some(if at < 100_000_000_000 { at * 1000 } else { at })
+    // 秒级的时间戳换成毫秒；极端负值饱和到 i64::MIN，避免返回 None 被当成永不过期。
+    if at < 100_000_000_000 {
+        Some(at.saturating_mul(1000))
+    } else {
+        Some(at)
+    }
 }
 
 /// 凭据里 Claude Code 记的套餐（非机密字段）。

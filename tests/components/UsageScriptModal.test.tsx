@@ -1,10 +1,12 @@
 import type { ReactNode } from "react";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import UsageScriptModal from "@/components/UsageScriptModal";
-import type { Provider, UsageScript } from "@/types";
+import type { Provider, UsageScript, UsageResult } from "@/types";
+import { usageApi } from "@/lib/api";
+import { usageKeys } from "@/lib/query/usage";
 vi.mock("@/components/common/FullScreenPanel", () => ({
   FullScreenPanel: ({
     isOpen,
@@ -51,7 +53,8 @@ function renderModal(
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  render(
+  const onClose = vi.fn();
+  const view = render(
     <QueryClientProvider client={client}>
       <UsageScriptModal
         provider={
@@ -61,12 +64,115 @@ function renderModal(
         }
         appId="claude"
         isOpen
-        onClose={() => {}}
+        onClose={onClose}
         onSave={onSave}
       />
     </QueryClientProvider>,
   );
+  return { client, onClose, ...view };
 }
+describe("UsageScriptModal draft isolation", () => {
+  it("keeps a failed save open with its draft and closes only on successful retry", async () => {
+    let finish!: (ok: boolean) => void;
+    const onSave = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve) => {
+            finish = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(true);
+    const { onClose } = renderModal(onSave);
+    await userEvent.click(
+      screen.getByRole("button", { name: "usageScript.templateSub2API" }),
+    );
+    const save = screen.getByRole("button", { name: "usageScript.saveConfig" });
+    await userEvent.click(save);
+    expect(save).toBeDisabled();
+    const general = screen.getByRole("button", {
+      name: "usageScript.templateGeneral",
+    });
+    await userEvent.click(general);
+    expect(screen.getByTestId("usage-script-code")).toHaveValue(
+      onSave.mock.calls[0][0].code,
+    );
+    expect(screen.getByLabelText(/API Key/)).toBeDisabled();
+    expect(screen.getByRole("switch")).toBeDisabled();
+    expect(onClose).not.toHaveBeenCalled();
+    await act(async () => finish(false));
+    expect(onClose).not.toHaveBeenCalled();
+    expect(save).toBeEnabled();
+    expect(general).toBeEnabled();
+    await userEvent.click(save);
+    expect(onSave.mock.calls[1][0]).toEqual(onSave.mock.calls[0][0]);
+    expect(onSave.mock.calls[1][0].templateType).toBe("sub2api");
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+  it.each(["cancel", "switch", "save"])(
+    "does not publish a late draft result after %s",
+    async (action) => {
+      let finish!: (result: UsageResult) => void;
+      const test = vi.spyOn(usageApi, "testScript").mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
+      try {
+        const { client, onClose, unmount, rerender } = renderModal(
+          vi.fn().mockResolvedValue(true),
+        );
+        const key = usageKeys.script(provider.id, "claude");
+        const saved = { success: true, data: [{ remaining: 20 }] };
+        client.setQueryData(key, saved);
+        await userEvent.click(
+          screen.getByRole("button", { name: "usageScript.templateSub2API" }),
+        );
+        await userEvent.click(
+          screen.getByRole("button", { name: "usageScript.testScript" }),
+        );
+        expect(test).toHaveBeenCalledOnce();
+        if (action === "cancel") {
+          await userEvent.click(
+            screen.getByRole("button", { name: "common.cancel" }),
+          );
+          expect(onClose).toHaveBeenCalledOnce();
+          unmount();
+        } else if (action === "switch") {
+          rerender(
+            <QueryClientProvider client={client}>
+              <UsageScriptModal
+                provider={{ ...provider, id: "other" }}
+                appId="claude"
+                isOpen
+                onClose={onClose}
+                onSave={vi.fn()}
+              />
+            </QueryClientProvider>,
+          );
+        } else {
+          await userEvent.click(
+            screen.getByRole("button", { name: "usageScript.templateGeneral" }),
+          );
+          await userEvent.click(
+            screen.getByRole("button", { name: "usageScript.saveConfig" }),
+          );
+          expect(onClose).toHaveBeenCalledOnce();
+        }
+        await act(async () =>
+          finish({ success: true, data: [{ remaining: 999 }] }),
+        );
+        expect(client.getQueryData(key)).toEqual(saved);
+        expect(
+          client.getQueryData(usageKeys.script("other", "claude")),
+        ).toBeUndefined();
+      } finally {
+        test.mockRestore();
+      }
+    },
+  );
+});
 describe("UsageScriptModal Sub2API template", () => {
   it("fills the /v1/usage script and saves it as the sub2api template", async () => {
     const onSave = vi.fn();
@@ -103,6 +209,26 @@ describe("UsageScriptModal Sub2API template", () => {
     expect(onSave).toHaveBeenCalledWith(
       expect.objectContaining({ templateType: "sub2api" }),
     );
+  });
+});
+describe("UsageScriptModal general template", () => {
+  it("preserves an explicit inactive account status", async () => {
+    renderModal(vi.fn());
+    await userEvent.click(
+      screen.getByRole("button", { name: "usageScript.templateGeneral" }),
+    );
+    const code = (
+      screen.getByTestId("usage-script-code") as HTMLTextAreaElement
+    ).value;
+    const script = new Function(`return ${code}`)() as {
+      extractor: (response: { is_active?: boolean; balance: number }) => {
+        isValid: boolean;
+      };
+    };
+    expect(script.extractor({ is_active: false, balance: 0 }).isValid).toBe(
+      false,
+    );
+    expect(script.extractor({ balance: 0 }).isValid).toBe(true);
   });
 });
 describe("UsageScriptModal official subscription hint", () => {
@@ -184,11 +310,6 @@ describe("UsageScriptModal Claude official card bound to an account", () => {
     );
   });
 });
-/**
- * Oh My Pi has its own `AppId` ("omp"), so it never matched the `pi` branch
- * and both built-in tests reported "API key is empty" on an omp card. The
- * provider key and base URL must reach the balance API like they do for Pi.
- */
 
 describe("UsageScriptModal DeepSeek Harness credentials", () => {
   const dshProvider: Provider = {
@@ -293,7 +414,6 @@ describe("UsageScriptModal OpenCode credentials", () => {
               },
             },
             meta: {
-              opencodeConfigFormat: "v2",
               usage_script: {
                 enabled: true,
                 language: "javascript",

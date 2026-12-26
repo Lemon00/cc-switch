@@ -267,6 +267,7 @@ impl Database {
             input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
             cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
             cache_creation_1h_tokens INTEGER NOT NULL DEFAULT 0,
+            prune_visible INTEGER,
             input_token_semantics INTEGER NOT NULL DEFAULT 0,
             input_cost_usd TEXT NOT NULL DEFAULT '0', output_cost_usd TEXT NOT NULL DEFAULT '0',
             cache_read_cost_usd TEXT NOT NULL DEFAULT '0', cache_creation_cost_usd TEXT NOT NULL DEFAULT '0',
@@ -650,6 +651,17 @@ impl Database {
                             )?;
                         }
                         Self::set_user_version(conn, 26)?;
+                    }
+                    26 => {
+                        if Self::table_exists(conn, "proxy_request_logs")? {
+                            Self::add_column_if_missing(
+                                conn,
+                                "proxy_request_logs",
+                                "prune_visible",
+                                "INTEGER",
+                            )?;
+                        }
+                        Self::set_user_version(conn, 27)?;
                     }
                     _ => {
                         return Err(AppError::Database(format!(
@@ -3793,6 +3805,11 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(ttl, 0);
+        assert!(conn.query_row(
+            "SELECT prune_visible IS NULL FROM proxy_request_logs WHERE request_id = 'old'",
+            [],
+            |row| row.get::<_, bool>(0)
+        )?);
         assert_eq!(Database::get_user_version(&conn)?, SCHEMA_VERSION);
         Ok(())
     }

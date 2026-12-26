@@ -20,8 +20,14 @@ fn require_failover_provider(
         .get_provider_by_id(provider_id, app_type)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("供应商不存在: {provider_id}"))?;
-    if !crate::proxy::provider_router::provider_supports_failover(app_type, &provider) {
-        return Err("Codex Official 账号卡不支持自动故障转移".to_string());
+    if *app_type == AppType::OpenCode {
+        crate::mode::opencode::validate_provider(&provider)?;
+    } else if !crate::proxy::provider_router::provider_supports_failover(app_type, &provider) {
+        return Err(match app_type {
+            AppType::Codex => "Codex Official 账号卡不支持自动故障转移".to_string(),
+            AppType::Agy => "此 AGY 供应商不支持自动故障转移".to_string(),
+            _ => format!("此 {} 供应商不支持自动故障转移", app_type.as_str()),
+        });
     }
     Ok(provider)
 }
@@ -38,6 +44,16 @@ mod tests {
     fn failover_rejects_apps_without_a_proxy_data_plane() {
         assert!(require_failover_app("claude").is_ok());
         assert!(require_failover_app("pi").is_err());
+    }
+
+    #[test]
+    fn failover_reports_the_rejected_agy_card() {
+        let db = Database::memory().unwrap();
+        let mut card = Provider::with_id("agy-card".into(), "AGY".into(), json!({"env":{}}), None);
+        card.category = Some("official".into());
+        db.save_provider(&AppType::Agy, &card).unwrap();
+        let message = require_failover_provider(&db, &AppType::Agy, &card.id).unwrap_err();
+        assert_eq!(message, "此 AGY 供应商不支持自动故障转移");
     }
 
     #[test]
@@ -110,7 +126,7 @@ pub async fn list(
     app_type: &str,
 ) -> Result<(Vec<FailoverQueueItem>, bool), String> {
     let app_enum = require_failover_app(app_type)?;
-    let _prune_guard = if app_enum == AppType::Codex {
+    let _prune_guard = if matches!(app_enum, AppType::Codex | AppType::OpenCode) {
         Some(
             crate::mode::controller::lock_settled(state, &app_enum)
                 .await

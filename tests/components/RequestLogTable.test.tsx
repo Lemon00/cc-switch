@@ -16,8 +16,12 @@ vi.mock("react-i18next", () => ({
       key: string,
       options?: {
         defaultValue?: string;
+        write?: string;
       },
-    ) => options?.defaultValue ?? key,
+    ) =>
+      key === "usage.cacheTip"
+        ? options?.write
+        : (options?.defaultValue ?? key),
     i18n: {
       resolvedLanguage: "en",
       language: "en",
@@ -42,17 +46,95 @@ describe("RequestLogTable", () => {
       }),
     );
   });
+  it("shows attributed provider as reference while keeping the canonical provider name for filtering", () => {
+    useRequestLogsMock.mockReturnValue({
+      data: {
+        data: [
+          {
+            requestId: "session-attributed",
+            providerId: "_opencode_session",
+            providerName: "OpenCode (Session)",
+            attributedProviderName: "OpenCode real",
+            appType: "opencode",
+            dataSource: "opencode_session",
+            model: "shared-model",
+            costMultiplier: "1",
+            inputTokens: 10,
+            outputTokens: 5,
+            cacheReadTokens: 0,
+            cacheCreationTokens: 0,
+            inputCostUsd: "0",
+            outputCostUsd: "0",
+            cacheReadCostUsd: "0",
+            cacheCreationCostUsd: "0",
+            totalCostUsd: "0",
+            isStreaming: false,
+            statusCode: 200,
+            latencyMs: 100,
+            createdAt: Math.floor(Date.now() / 1000),
+          },
+        ],
+        total: 1,
+        page: 0,
+        pageSize: 20,
+      },
+      isLoading: false,
+    });
+    render(
+      <RequestLogTable
+        providerName="OpenCode (Session)"
+        range={{ preset: "all" }}
+        refreshIntervalMs={0}
+      />,
+    );
+    const cell = screen.getByText("OpenCode real");
+    expect(cell).toHaveAttribute(
+      "title",
+      "OpenCode real\nusage.sessionProvider.label",
+    );
+    const lastArgs = useRequestLogsMock.mock.calls.at(-1)?.[0] as {
+      filters?: Record<string, unknown>;
+    };
+    expect(lastArgs?.filters?.providerName).toBe("OpenCode (Session)");
+  });
   it("labels session failures without an HTTP status and retains their diagnostic", () => {
-    useRequestLogsMock.mockReturnValue({data: {data: [{
-      requestId: "native-error", appType: "codex", providerId: "_codex_session",
-      model: "unknown", dataSource: "codex_session", createdAt: 1700000000,
-      statusCode: 0, errorMessage: "connection closed before response",
-      inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0,
-      totalCostUsd: "0", costMultiplier: "1", latencyMs: 0,
-    }],total: 1,page: 0,pageSize: 20},isLoading: false});
-    render(<RequestLogTable range={{preset: "all"}} appType="all" refreshIntervalMs={0} />);
-    expect(screen.getByTitle("connection closed before response"))
-      .toHaveTextContent("usage.statusFilter.noHttpStatus");
+    useRequestLogsMock.mockReturnValue({
+      data: {
+        data: [
+          {
+            requestId: "native-error",
+            appType: "codex",
+            providerId: "_codex_session",
+            model: "unknown",
+            dataSource: "codex_session",
+            createdAt: 1700000000,
+            statusCode: 0,
+            errorMessage: "connection closed before response",
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            cacheCreationTokens: 0,
+            totalCostUsd: "0",
+            costMultiplier: "1",
+            latencyMs: 0,
+          },
+        ],
+        total: 1,
+        page: 0,
+        pageSize: 20,
+      },
+      isLoading: false,
+    });
+    render(
+      <RequestLogTable
+        range={{ preset: "all" }}
+        appType="all"
+        refreshIntervalMs={0}
+      />,
+    );
+    expect(
+      screen.getByTitle("connection closed before response"),
+    ).toHaveTextContent("usage.statusFilter.noHttpStatus");
   });
   it("resets pagination when the dashboard range changes", async () => {
     const initialRange: UsageRangeSelection = { preset: "today" };
@@ -94,6 +176,31 @@ describe("RequestLogTable", () => {
         }),
       );
     });
+  });
+  it("resets pagination when only live end time changes", async () => {
+    const range = {
+      preset: "custom" as const,
+      customStartDate: 1710000000,
+      customEndDate: 1710086400,
+    };
+    const { rerender } = render(
+      <RequestLogTable range={range} refreshIntervalMs={0} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "usage.nextPage" }));
+    expect(useRequestLogsMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ page: 1 }),
+    );
+    rerender(
+      <RequestLogTable
+        range={{ ...range, liveEndTime: true }}
+        refreshIntervalMs={0}
+      />,
+    );
+    await waitFor(() =>
+      expect(useRequestLogsMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({ page: 0 }),
+      ),
+    );
   });
   it("resets pagination when the dashboard app filter changes", async () => {
     const range: UsageRangeSelection = { preset: "today" };
@@ -493,6 +600,59 @@ describe("RequestLogTable optional columns", () => {
     expect(headers).not.toContain("usage.logColumns.hitRate");
     expect(screen.getByText("usage.noData")).toHaveAttribute("colspan", "10");
   });
+  it("counts Codex cache writes exactly once and waits for attempt completion", () => {
+    const log = {
+      ...base,
+      model: "cached",
+      requestId: "cached",
+      appType: "codex",
+      inputTokens: 1000,
+      freshInputTokens: 100,
+      cacheReadTokens: 300,
+      cacheCreationTokens: 600,
+      statusCode: 200,
+      latencyMs: 100,
+    };
+    useRequestLogsMock.mockReturnValue({
+      data: {
+        data: [
+          log,
+          {
+            ...log,
+            requestId: "pending",
+            model: "pending",
+            dataSource: "attempt",
+            outcome: "headers_received",
+            inputTokens: 0,
+            freshInputTokens: 0,
+            cacheReadTokens: 0,
+            cacheCreationTokens: 0,
+            outputTokens: 0,
+          },
+        ],
+        total: 2,
+        page: 0,
+        pageSize: 20,
+      },
+      isLoading: false,
+    });
+    render(
+      <RequestLogTable
+        range={{ preset: "today" }}
+        refreshIntervalMs={0}
+        columns={allColumns}
+      />,
+    );
+    for (const id of ["cached", "pending"])
+      screen.getByTitle(id).setAttribute("data-request", id);
+    const cached = cellsOf("cached");
+    expect(cached("usage.freshInput")).toHaveTextContent(/^100$/);
+    expect(cached("usage.logColumns.cacheWrite")).toHaveTextContent(/^600$/);
+    expect(cached("usage.logColumns.hitRate")).toHaveTextContent("30.0%");
+    expect(cellsOf("pending")("usage.logColumns.duration")).toHaveTextContent(
+      "—",
+    );
+  });
   it("renders cache write, hit rate, total time and status code", () => {
     useRequestLogsMock.mockReturnValue({
       data: {
@@ -520,6 +680,20 @@ describe("RequestLogTable optional columns", () => {
             dataSource: "codex_session",
             statusCode: 200,
           },
+          {
+            ...base,
+            requestId: "attempt",
+            appType: "codex",
+            inputTokens: 0,
+            outputTokens: 0,
+            freshInputTokens: 0,
+            cacheCreationTokens: 0,
+            cacheReadTokens: 0,
+            outcome: "completed",
+            dataSource: "attempt",
+            latencyMs: 4000,
+            statusCode: 200,
+          },
           // 失败请求：没有输入，也没有耗时
           {
             ...base,
@@ -533,7 +707,7 @@ describe("RequestLogTable optional columns", () => {
             errorMessage: "rate limited",
           },
         ].map((log) => ({ ...log, model: log.requestId })),
-        total: 3,
+        total: 4,
         page: 0,
         pageSize: 20,
       },
@@ -547,7 +721,7 @@ describe("RequestLogTable optional columns", () => {
       />,
     );
     // 给每行打个标记，按列头找单元格
-    for (const id of ["claude", "codex", "failed"]) {
+    for (const id of ["claude", "codex", "attempt", "failed"]) {
       screen.getByTitle(id).setAttribute("data-request", id);
     }
     const claude = cellsOf("claude");
@@ -561,9 +735,14 @@ describe("RequestLogTable optional columns", () => {
       "title",
       "usage.cacheWriteNotReported",
     );
+    expect(codex("usage.cacheReadTokens")).toHaveAttribute("title", "—");
+    expect(claude("usage.cacheReadTokens")).toHaveAttribute("title", "800");
     // 999 / 1000 不进成 100%
     expect(codex("usage.logColumns.hitRate")).toHaveTextContent("99.9%");
     expect(codex("usage.logColumns.duration")).toHaveTextContent("≈4.0s");
+    expect(cellsOf("attempt")("usage.logColumns.duration")).toHaveTextContent(
+      /^4\.0s$/,
+    );
     const failed = cellsOf("failed");
     expect(failed("usage.logColumns.hitRate")).toHaveTextContent("—");
     expect(failed("usage.logColumns.duration")).toHaveTextContent("—");

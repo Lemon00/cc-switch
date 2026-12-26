@@ -133,7 +133,7 @@ impl EditorSaveKind {
                 "Provider ID must not be empty".into(),
             ));
         }
-        let exists = state.db.provider_exists(id, app)?;
+        let exists = state.db.read_provider(app, id)?.is_some();
         match (self, exists) {
             (Self::Add, true) => Err(AppError::InvalidInput(format!(
                 "Provider '{id}' already exists in app '{}'",
@@ -333,24 +333,30 @@ mod tests {
 
     #[test]
     fn edit_snapshot_checks_persisted_fields_but_allows_independent_flags() {
+        fn validate(
+            current: Option<&Provider>,
+            expected: Option<&Provider>,
+        ) -> Result<(), AppError> {
+            ProviderService::validate_edit_snapshot(&AppType::Claude, current, expected)
+        }
         let base = Provider::with_id("draft".into(), "Opening".into(), json!({}), None);
         let mut current = base.clone();
         current.in_failover_queue = true;
         current.meta = Some(ProviderMeta::default());
-        assert!(ProviderService::validate_edit_snapshot(Some(&current), Some(&base)).is_ok());
+        assert!(validate(Some(&current), Some(&base)).is_ok());
         current.name = "Updated".into();
-        assert!(ProviderService::validate_edit_snapshot(Some(&current), Some(&base)).is_err());
+        assert!(validate(Some(&current), Some(&base)).is_err());
         current = base.clone();
         current.settings_config = json!({"new": true});
-        assert!(ProviderService::validate_edit_snapshot(Some(&current), Some(&base)).is_err());
+        assert!(validate(Some(&current), Some(&base)).is_err());
         current = base.clone();
         current
             .meta
             .get_or_insert_with(Default::default)
             .api_key_field = Some("ANTHROPIC_API_KEY".into());
-        assert!(ProviderService::validate_edit_snapshot(Some(&current), Some(&base)).is_err());
-        assert!(ProviderService::validate_edit_snapshot(None, Some(&base)).is_err());
-        assert!(ProviderService::validate_edit_snapshot(Some(&current), None).is_ok());
+        assert!(validate(Some(&current), Some(&base)).is_err());
+        assert!(validate(None, Some(&base)).is_err());
+        assert!(validate(Some(&current), None).is_ok());
     }
 
     #[test]
@@ -3526,6 +3532,8 @@ wire_api = "responses"
     #[test]
     fn native_opencode_common_config_excludes_provider_credentials() {
         let config = json!({
+            "providers": {"native": {"settings": {"apiKey":"private"}}},
+            "mcp": {"servers": {"local": {"command":["test"]}}},
             "settings": {"baseURL": "https://native.example", "apiKey": "test", "timeout": 1000},
             "body": {"metadata": {"keep": true}}
         });
@@ -4867,6 +4875,17 @@ impl ProviderService {
         write_live: bool,
         create: bool,
     ) -> Result<bool, AppError> {
+        Self::save_native_provider_checked(state, app_type, provider, write_live, create, None)
+    }
+
+    fn save_native_provider_checked(
+        state: &AppState,
+        app_type: &AppType,
+        provider: &Provider,
+        write_live: bool,
+        create: bool,
+        expected: Option<&Provider>,
+    ) -> Result<bool, AppError> {
         if matches!(app_type, AppType::Dsh) {
             return if write_live {
                 crate::dsh_config::save_and_commit(
@@ -4874,12 +4893,16 @@ impl ProviderService {
                     Some(provider.settings_config.clone()),
                     create,
                     || {
-                        state.db.save_provider(app_type, provider)?;
+                        state
+                            .db
+                            .save_provider_checked(app_type, provider, expected)?;
                         Ok(true)
                     },
                 )
             } else {
-                state.db.save_provider(app_type, provider)?;
+                state
+                    .db
+                    .save_provider_checked(app_type, provider, expected)?;
                 Ok(true)
             };
         }
@@ -5007,9 +5030,9 @@ impl ProviderService {
             return Self::keep_row_if_written(
                 state,
                 &app_type,
-                &provider.id,
+                &provider,
                 existing_row.as_ref(),
-                write_live_for_state(state, &app_type, &provider),
+                live::write_opencode_provider(&provider, true),
             );
         }
 
@@ -5026,7 +5049,7 @@ impl ProviderService {
                     return Self::keep_row_if_written(
                         state,
                         &app_type,
-                        &provider.id,
+                        &provider,
                         None,
                         claude_direct::switch_to(state.db.as_ref(), None, &provider).map(|_| ()),
                     );
@@ -5036,7 +5059,7 @@ impl ProviderService {
                     Self::keep_row_if_written(
                         state,
                         &app_type,
-                        &provider.id,
+                        &provider,
                         existing_row.as_ref(),
                         agy_direct::switch_to(&state.db, None, &provider).map(|_| ()),
                     )?;
@@ -5281,7 +5304,7 @@ impl ProviderService {
         let _guard = crate::mode::controller::lock_settled_blocking(state, &app)?;
         kind.validate_target(state, &app, &provider.id)?;
         let existing = state.db.get_provider_by_id(&provider.id, &app)?;
-        Self::validate_edit_snapshot(existing.as_ref(), expected)?;
+        Self::validate_edit_snapshot(&app, existing.as_ref(), expected)?;
         let plan =
             agy_editor::plan_save(&provider.settings_config, &editor.base, editor.on_conflict)?;
         provider.settings_config = plan.row_settings;
@@ -5298,7 +5321,7 @@ impl ProviderService {
             key_fields: key_fields.then_some(&patch),
         };
         let pointer = (key_fields && kind == EditorSaveKind::Add).then(|| provider.id.clone());
-        state.db.save_provider(&app, &provider)?;
+        state.db.save_provider_checked(&app, &provider, expected)?;
         let written = if key_fields || !plan.edits.is_empty() {
             agy_direct::run(
                 &state.db,
@@ -5317,36 +5340,17 @@ impl ProviderService {
                 Self::resync_proxy_for_saved_row(state, &app, &provider)
             }
         });
-        Self::keep_row_if_written(state, &app, &provider.id, existing.as_ref(), written)?;
+        Self::keep_row_if_written(state, &app, &provider, existing.as_ref(), written)?;
         agy_direct::ensure_login_card(&state.db)?;
         Ok(true)
     }
 
     fn validate_edit_snapshot(
+        app: &AppType,
         current: Option<&Provider>,
         expected: Option<&Provider>,
     ) -> Result<(), AppError> {
-        let Some(expected) = expected else {
-            return Ok(());
-        };
-        // Endpoint membership and failover flags have independent writers and
-        // are preserved by save_provider. Normalize absent/default metadata too.
-        let snapshot = |provider: &Provider| -> Result<Value, AppError> {
-            let mut provider = provider.clone();
-            provider.in_failover_queue = false;
-            let mut meta = provider.meta.take().unwrap_or_default();
-            meta.custom_endpoints.clear();
-            provider.meta = Some(meta);
-            serde_json::to_value(provider).map_err(|e| AppError::Config(e.to_string()))
-        };
-        if current.map(snapshot).transpose()?.as_ref() != Some(&snapshot(expected)?) {
-            return Err(AppError::localized(
-                "provider.edit.conflict",
-                "供应商在编辑期间已被修改或删除。草稿已保留，请重新打开并核对最新配置后保存。",
-                "This provider changed or was deleted while you were editing. Your draft is retained; reopen and review the latest configuration before saving.",
-            ));
-        }
-        Ok(())
+        crate::database::dao::providers::validate_provider_edit_snapshot(app, current, expected)
     }
 
     /// 从编辑器新增或保存 Codex 供应商：关键字段、独有字段存回行，其余改动作为全局设置
@@ -5363,7 +5367,7 @@ impl ProviderService {
         let _switch_guard = crate::mode::controller::lock_settled_blocking(state, &app_type)?;
         kind.validate_target(state, &app_type, &provider.id)?;
         let existing = state.db.get_provider_by_id(&provider.id, &app_type)?;
-        Self::validate_edit_snapshot(existing.as_ref(), expected)?;
+        Self::validate_edit_snapshot(&app_type, existing.as_ref(), expected)?;
         let mut provider = provider;
         let plan = codex_editor::plan_save(
             existing.as_ref().map(|row| &row.settings_config),
@@ -5387,7 +5391,9 @@ impl ProviderService {
         let mode = crate::mode::current::mode_state(&app_type)?;
         let key_fields = kind.writes_key_fields(state, &app_type, &mode, &provider.id)?;
 
-        state.db.save_provider(&app_type, &provider)?;
+        state
+            .db
+            .save_provider_checked(&app_type, &provider, expected)?;
         let written = if key_fields {
             codex_editor::write_live(
                 state.db.as_ref(),
@@ -5408,29 +5414,34 @@ impl ProviderService {
             )
             .and_then(|()| Self::resync_proxy_for_saved_row(state, &app_type, &provider))
         };
-        Self::keep_row_if_written(state, &app_type, &provider.id, existing.as_ref(), written)
+        Self::keep_row_if_written(state, &app_type, &provider, existing.as_ref(), written)
+    }
+
+    fn publication_started(app: &AppType) -> Result<bool, AppError> {
+        Ok(crate::mode::operation::pending_published(
+            &crate::live::engine::DeviceStore::for_device(),
+            app.as_str(),
+        )? == Some(true))
     }
 
     /// 编辑器保存先存行、再写 live（`written`）。写 live 失败时：文件已经发布、只是落定
     /// 状态失败的，pending 会在下次操作或启动时补完，行要留着；还没发布就失败（没有
-    /// pending），撤回刚存的行。
+    /// pending 或 pending 未发布），撤回刚存的行。
     fn keep_row_if_written(
         state: &AppState,
         app_type: &AppType,
-        provider_id: &str,
+        saved: &Provider,
         existing: Option<&Provider>,
         written: Result<(), AppError>,
     ) -> Result<bool, AppError> {
         let Err(error) = written else {
             return Ok(true);
         };
-        if crate::mode::operation::has_pending(app_type.as_str()) {
+        if Self::publication_started(app_type)? {
             return Err(error);
         }
-        let rollback = match existing {
-            Some(existing) => state.db.save_provider(app_type, existing),
-            None => state.db.delete_provider(app_type, provider_id),
-        };
+        let provider_id = &saved.id;
+        let rollback = state.db.rollback_provider_write(app_type, saved, existing);
         if let Err(rollback) = rollback {
             log::error!(
                 "恢复 {} 供应商 '{provider_id}' 失败: {rollback}",
@@ -5489,7 +5500,7 @@ impl ProviderService {
         });
         let written =
             claude_editor::write_live(state.db.as_ref(), &plan, editor.on_conflict, key_fields);
-        Self::keep_row_if_written(state, &app_type, &provider.id, existing.as_ref(), written)
+        Self::keep_row_if_written(state, &app_type, &provider, existing.as_ref(), written)
     }
 
     /// 和其他编辑器一样先存行、再写 live：写 live 失败且没有 pending 时撤回行；已经发布的
@@ -5504,7 +5515,7 @@ impl ProviderService {
         let _switch_guard = crate::mode::controller::lock_settled_blocking(state, &app_type)?;
         EditorSaveKind::Update.validate_target(state, &app_type, &provider.id)?;
         let existing = state.db.get_provider_by_id(&provider.id, &app_type)?;
-        Self::validate_edit_snapshot(existing.as_ref(), expected)?;
+        Self::validate_edit_snapshot(&app_type, existing.as_ref(), expected)?;
         let mut provider = provider;
         Self::normalize_provider_if_claude(&app_type, &mut provider);
         let plan = claude_editor::plan_save(
@@ -5528,11 +5539,13 @@ impl ProviderService {
                 set_pointer: false,
             });
 
-        state.db.save_provider(&app_type, &provider)?;
+        state
+            .db
+            .save_provider_checked(&app_type, &provider, expected)?;
         let written =
             claude_editor::write_live(state.db.as_ref(), &plan, editor.on_conflict, key_fields)
                 .and_then(|()| Self::resync_proxy_for_saved_row(state, &app_type, &provider));
-        Self::keep_row_if_written(state, &app_type, &provider.id, existing.as_ref(), written)
+        Self::keep_row_if_written(state, &app_type, &provider, existing.as_ref(), written)
     }
 
     /// Update a provider
@@ -5544,6 +5557,31 @@ impl ProviderService {
     ) -> Result<bool, AppError> {
         let _dataset = crate::dataset::read()?;
         Self::update_checked(state, app_type, original_id, provider, None)
+    }
+
+    /// Called under the settled OpenCode operation lock for editor and native imports.
+    fn validate_opencode_route_edit(
+        provider: &Provider,
+        existing: Option<&Provider>,
+    ) -> Result<bool, AppError> {
+        let app = AppType::OpenCode;
+        let mode = crate::mode::current::mode_state(&app)?;
+        let member = crate::mode::stack::is_member(&app, &provider.id)?;
+        let routed = mode.routes_to(&provider.id);
+        if routed
+            || member
+            || existing.is_some_and(|row| row.in_failover_queue)
+            || provider.in_failover_queue
+        {
+            if matches!(provider.category.as_deref(), Some("omo" | "omo-slim")) {
+                return Err(AppError::InvalidInput(
+                    "Remove the provider from routing and aggregation before changing its type"
+                        .into(),
+                ));
+            }
+            crate::mode::opencode::validate_provider(provider).map_err(AppError::InvalidInput)?;
+        }
+        Ok(mode.is_proxy() && (routed || member))
     }
 
     fn update_checked(
@@ -5572,7 +5610,7 @@ impl ProviderService {
         // 字段会盖掉刚写的代理契约）。Codex 还要在锁里读旧行，看它是不是托管账号的行。
         let _switch_guard = crate::mode::controller::lock_settled_blocking(state, &app_type)?;
         let existing_provider = state.db.get_provider_by_id(&original_id, &app_type)?;
-        Self::validate_edit_snapshot(existing_provider.as_ref(), expected)?;
+        Self::validate_edit_snapshot(&app_type, existing_provider.as_ref(), expected)?;
         if !provider_id_changed {
             EditorSaveKind::Update.validate_target(state, &app_type, &original_id)?;
         }
@@ -5583,7 +5621,9 @@ impl ProviderService {
                 ));
             }
             Self::prepare_new_provider(&app_type, &mut provider)?;
-            state.db.save_provider(&app_type, &provider)?;
+            state
+                .db
+                .save_provider_checked(&app_type, &provider, expected)?;
             return Ok(true);
         }
         // Normalize Claude model keys
@@ -5597,7 +5637,7 @@ impl ProviderService {
         Self::normalize_usage_script_credential_overrides(&app_type, &mut provider);
 
         if provider_id_changed {
-            if app_type == AppType::Dsh
+            if matches!(app_type, AppType::Dsh | AppType::OpenCode)
                 && (crate::mode::current::mode_state(&app_type)?.routes_to(&original_id)
                     || crate::mode::stack::is_member(&app_type, &original_id)?)
             {
@@ -5664,13 +5704,38 @@ impl ProviderService {
                 )));
             }
 
+            if app_type == AppType::OpenCode && existing_provider.in_failover_queue {
+                let normalized =
+                    crate::database::Database::normalized_opencode_provider(&provider)?;
+                crate::mode::opencode::validate_provider(&normalized)
+                    .map_err(AppError::InvalidInput)?;
+            }
+            let remembered = crate::mode::current::mode_state(&app_type)?
+                .proxy_route
+                .as_deref()
+                == Some(&original_id);
             Self::set_provider_live_config_managed(&mut provider, false);
             let was_current = crate::mode::current::local_direct_pointer(&app_type).as_deref()
                 == Some(original_id.as_str());
             state
                 .db
-                .replace_provider_id(&app_type, &original_id, &provider)?;
+                .replace_provider_id_checked(&app_type, &original_id, &provider, expected)?;
 
+            if remembered {
+                let store = crate::live::engine::DeviceStore::for_device();
+                if let Err(error) = crate::mode::state::update(&store, |live| {
+                    if let Some(app) = live.apps.get_mut(app_type.as_str()) {
+                        if app.proxy_route.as_deref() == Some(&original_id) {
+                            app.proxy_route = Some(provider.id.clone());
+                        }
+                    }
+                }) {
+                    state
+                        .db
+                        .replace_provider_id(&app_type, &provider.id, &existing_provider)?;
+                    return Err(error);
+                }
+            }
             if was_current {
                 crate::settings::set_current_provider(&app_type, Some(provider.id.as_str()))?;
             }
@@ -5681,6 +5746,12 @@ impl ProviderService {
         // Additive mode apps: only sync to live when the provider
         // already exists in live config. Editing a DB-only provider must not auto-add it.
         if app_type.is_additive_mode() {
+            let refresh_router = if app_type == AppType::OpenCode {
+                provider = crate::database::Database::normalized_opencode_provider(&provider)?;
+                Self::validate_opencode_route_edit(&provider, existing_provider.as_ref())?
+            } else {
+                false
+            };
             let omo_variant = if matches!(app_type, AppType::OpenCode) {
                 match provider.category.as_deref() {
                     Some("omo") => Some(&crate::services::omo::STANDARD),
@@ -5698,7 +5769,10 @@ impl ProviderService {
                 if is_current {
                     crate::services::OmoService::write_provider_config_to_file(&provider, variant)?;
                 }
-                if let Err(err) = state.db.save_provider(&app_type, &provider) {
+                if let Err(err) = state
+                    .db
+                    .save_provider_checked(&app_type, &provider, expected)
+                {
                     if is_current {
                         if let Err(rollback_err) =
                             crate::services::OmoService::write_config_to_file(state, variant)
@@ -5726,48 +5800,58 @@ impl ProviderService {
             Self::set_provider_live_config_managed(&mut provider, live_config_managed);
 
             if matches!(app_type, AppType::Dsh) {
-                Self::save_native_provider(
+                Self::save_native_provider_checked(
                     state,
                     &app_type,
                     &provider,
                     live_config_managed,
                     false,
+                    expected,
                 )?;
                 Self::resync_proxy_for_saved_row(state, &app_type, &provider)?;
                 return Ok(true);
             }
 
-            let previous = existing_provider.clone();
-            state.db.save_provider(&app_type, &provider)?;
-
-            if !live_config_managed {
-                return Ok(true);
-            }
-            if let Err(error) = write_live_for_state(state, &app_type, &provider) {
-                match previous {
-                    Some(previous) => {
-                        if let Err(rollback_err) = state.db.save_provider(&app_type, &previous) {
-                            log::warn!(
-                                "Failed to roll back additive provider {} after live write error: {}",
-                                provider.id,
-                                rollback_err
-                            );
-                        }
+            state
+                .db
+                .save_provider_checked(&app_type, &provider, expected)?;
+            let written = (|| {
+                if !refresh_router {
+                    if live_config_managed {
+                        write_live_for_state(state, &app_type, &provider)?;
                     }
-                    None => {
-                        if let Err(rollback_err) = state.db.delete_provider(&app_type, &provider.id)
-                        {
-                            log::warn!(
-                                "Failed to roll back new additive provider {} after live write error: {}",
-                                provider.id,
-                                rollback_err
-                            );
-                        }
-                    }
+                    return Ok(());
                 }
-                return Err(error);
-            }
-            return Ok(true);
+                // DB-only members affect the catalog but must stay DB-only.
+                let undo = if live_config_managed {
+                    crate::opencode_config::update_existing_provider(
+                        &provider.id,
+                        provider.settings_config.clone(),
+                    )?
+                } else {
+                    None
+                };
+                if let Err(error) = Self::resync_proxy_for_saved_row(state, &app_type, &provider) {
+                    if !Self::publication_started(&app_type)? {
+                        if let Some(edit) = undo {
+                            edit.rollback().map_err(|restore| {
+                                AppError::Message(format!(
+                                    "{error}; OpenCode rollback failed: {restore}"
+                                ))
+                            })?;
+                        }
+                    }
+                    return Err(error);
+                }
+                Ok(())
+            })();
+            return Self::keep_row_if_written(
+                state,
+                &app_type,
+                &provider,
+                existing_provider.as_ref(),
+                written,
+            );
         }
 
         // For other apps: 是否是直连指针那家。代理模式下是不是代理路由或 Stack 名单里的一家，
@@ -5787,10 +5871,13 @@ impl ProviderService {
                 &provider,
                 existing_provider.as_ref(),
                 is_direct_current,
+                expected,
             );
         }
         if app_type == AppType::Agy {
-            state.db.save_provider(&app_type, &provider)?;
+            state
+                .db
+                .save_provider_checked(&app_type, &provider, expected)?;
             let written = if mode.is_proxy() {
                 Self::resync_proxy_for_saved_row(state, &app_type, &provider)
             } else if is_direct_current {
@@ -5801,7 +5888,7 @@ impl ProviderService {
             Self::keep_row_if_written(
                 state,
                 &app_type,
-                &provider.id,
+                &provider,
                 existing_provider.as_ref(),
                 written,
             )?;
@@ -5812,7 +5899,9 @@ impl ProviderService {
         // 进去，存了行也同步不到 Desktop。先进入路由模式再改。
 
         // Save to database
-        state.db.save_provider(&app_type, &provider)?;
+        state
+            .db
+            .save_provider_checked(&app_type, &provider, expected)?;
 
         if is_direct_current || mode.is_proxy() {
             let outcome = live::sync_live_for_provider_respecting_mode(
@@ -5848,18 +5937,23 @@ impl ProviderService {
         provider: &Provider,
         existing: Option<&Provider>,
         is_direct_current: bool,
+        expected: Option<&Provider>,
     ) -> Result<bool, AppError> {
         let app_type = AppType::Codex;
         let mode = crate::mode::current::mode_state(&app_type)?;
         if !mode.is_proxy() && !is_direct_current {
-            state.db.save_provider(&app_type, provider)?;
+            state
+                .db
+                .save_provider_checked(&app_type, provider, expected)?;
             return Ok(true);
         }
         if !mode.is_proxy() {
             codex_direct::preflight(state.db.as_ref(), provider)?;
         }
 
-        state.db.save_provider(&app_type, provider)?;
+        state
+            .db
+            .save_provider_checked(&app_type, provider, expected)?;
         let written = if mode.is_proxy() {
             Self::resync_proxy_for_saved_row(state, &app_type, provider)
         } else {
@@ -5873,20 +5967,7 @@ impl ProviderService {
             )
             .map(|_| ())
         };
-        if let Err(error) = written {
-            if crate::mode::operation::has_pending(AppType::Codex.as_str()) {
-                return Err(error);
-            }
-            if let Some(existing) = existing {
-                if let Err(rollback) = state.db.save_provider(&app_type, existing) {
-                    return Err(AppError::Message(format!(
-                        "更新 Codex 供应商失败: {error}; 恢复供应商数据同时失败: {rollback}"
-                    )));
-                }
-            }
-            return Err(error);
-        }
-        Ok(true)
+        Self::keep_row_if_written(state, &app_type, provider, existing, written)
     }
 
     pub fn delete(state: &AppState, app_type: AppType, id: &str) -> Result<(), AppError> {
@@ -5899,12 +5980,17 @@ impl ProviderService {
         if !app_type.capabilities().live_providers {
             return state.db.delete_provider(&app_type, id);
         }
-        if matches!(app_type, AppType::Dsh) {
+        if matches!(app_type, AppType::Dsh | AppType::OpenCode) {
             if crate::mode::current::mode_state(&app_type)?.routes_to(id) {
                 return Err(AppError::Message(
                     "Switch the active route before deleting this provider".into(),
                 ));
             }
+        }
+        if app_type == AppType::OpenCode && crate::mode::stack::is_member(&app_type, id)? {
+            return Err(AppError::Message(
+                "Remove the provider from aggregation before deleting it".into(),
+            ));
         }
         if state.db.get_unreadable_provider(&app_type, id)?.is_some() {
             return Self::delete_unreadable(state, &app_type, id);
@@ -6788,6 +6874,8 @@ impl ProviderService {
 
         // Remove provider-specific fields
         if let Some(obj) = config.as_object_mut() {
+            obj.remove("providers");
+            obj.remove("mcp");
             if let Some(settings) = obj.get_mut("settings").and_then(|v| v.as_object_mut()) {
                 settings.remove("apiKey");
                 settings.remove("baseURL");
@@ -6981,9 +7069,7 @@ impl ProviderService {
             }
 
             AppType::OpenCode => {
-                // OpenCode stores both legacy V1 and native V2 declarations. Keep
-                // their format explicit so an edit cannot silently move one schema
-                // into the other map.
+                // OpenCode provider records must use its native `providers` schema.
                 if !provider.settings_config.is_object() {
                     return Err(AppError::localized(
                         "provider.opencode.settings.not_object",
@@ -6992,25 +7078,11 @@ impl ProviderService {
                     ));
                 }
                 if !matches!(provider.category.as_deref(), Some("omo") | Some("omo-slim")) {
-                    let (fragment, format) = crate::opencode_config::provider_fragment(
+                    let fragment = crate::opencode_config::provider_fragment(
                         &provider.id,
                         &provider.settings_config,
-                        provider.opencode_config_format(),
                     )?;
-                    match format {
-                        crate::provider::OpenCodeConfigFormat::V1 => {
-                            crate::opencode_config::validate_legacy_provider(
-                                &provider.id,
-                                fragment,
-                            )?;
-                        }
-                        crate::provider::OpenCodeConfigFormat::V2 => {
-                            crate::opencode_config::validate_native_provider(
-                                &provider.id,
-                                fragment,
-                            )?;
-                        }
-                    }
+                    crate::opencode_config::validate_native_provider(&provider.id, fragment)?;
                 }
             }
 

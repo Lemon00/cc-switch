@@ -44,6 +44,15 @@ export interface UsageTrendStatLike {
   totalCacheReadTokens: number;
   totalCost: string | number;
 }
+// 小时查询会补齐空桶。包含完整归档日时，后端改为每个本地日一条，
+// 两种时间戳都是 RFC3339，不能把返回的日汇总标成零点的小时数据。
+export function isHourlyTrend(
+  trends: UsageTrendStatLike[] | undefined,
+  durationSeconds: number,
+): boolean {
+  if (durationSeconds > 24 * 60 * 60) return false;
+  return !trends?.length || trends.length >= Math.ceil(durationSeconds / 3600);
+}
 export interface UsageTrendChartPoint {
   /** Unique category key for Recharts — must not collide across years. */
   xKey: string;
@@ -287,7 +296,7 @@ export function UsageTrendChart({
     },
   );
   const durationSeconds = Math.max(endDate - startDate, 0);
-  const isHourly = durationSeconds <= 24 * 60 * 60;
+  const isHourly = isHourlyTrend(trends, durationSeconds);
   const language = i18n.resolvedLanguage || i18n.language || "en";
   const dateLocale = getLocaleFromLanguage(language);
   const tokenTickFormatter = useMemo(

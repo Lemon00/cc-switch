@@ -28,6 +28,44 @@ type OmoProviderRow = (
 
 pub(super) const PROVIDER_SELECT: &str = "SELECT id, name, settings_config, website_url, category, created_at, sort_index, notes, icon, icon_color, meta, in_failover_queue FROM providers";
 
+/// Normalize away fields with independent writers (`in_failover_queue`,
+/// `meta.custom_endpoints`) and absent/default metadata before comparing an
+/// editor's expected snapshot against the stored row.
+pub(crate) fn validate_provider_edit_snapshot(
+    app: &AppType,
+    current: Option<&Provider>,
+    expected: Option<&Provider>,
+) -> Result<(), AppError> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let snapshot = |provider: &Provider| -> Result<serde_json::Value, AppError> {
+        let mut provider = provider.clone();
+        provider.in_failover_queue = false;
+        let mut meta = provider.meta.take().unwrap_or_default();
+        meta.custom_endpoints.clear();
+        provider.meta = Some(meta);
+        serde_json::to_value(provider).map_err(|e| AppError::Config(e.to_string()))
+    };
+    let settings_changed = *app == AppType::OpenCode
+        && current.is_some_and(|row| {
+            !crate::opencode_config::same_provider_settings(
+                &expected.id,
+                &row.settings_config,
+                &expected.settings_config,
+            )
+        });
+    if settings_changed || current.map(snapshot).transpose()?.as_ref() != Some(&snapshot(expected)?)
+    {
+        return Err(AppError::localized(
+            "provider.edit.conflict",
+            "供应商在编辑期间已被修改或删除。草稿已保留，请重新打开并核对最新配置后保存。",
+            "This provider changed or was deleted while you were editing. Your draft is retained; reopen and review the latest configuration before saving.",
+        ));
+    }
+    Ok(())
+}
+
 impl Database {
     /// Detach Codex providers bound to these deleted local accounts, atomically.
     /// Only this device's account IDs are passed in: provider rows sync across
@@ -340,11 +378,94 @@ impl Database {
             )
             .map_err(|e| AppError::Database(e.to_string()))?;
         }
-        tx.commit().map_err(|e| AppError::Database(e.to_string()))
+        tx.commit().map_err(|e| AppError::Database(e.to_string()))?;
+        self.advance_route_revision(app_type);
+        Ok(())
     }
 
     pub fn save_provider(&self, app_type: &AppType, provider: &Provider) -> Result<(), AppError> {
         self.save_providers(app_type, std::slice::from_ref(provider))
+    }
+
+    /// Save a provider atomically after verifying its stored row still matches
+    /// `expected` inside an `IMMEDIATE` SQLite write transaction. This closes
+    /// cross-process TOCTOU races between snapshot comparison and update.
+    pub fn save_provider_checked(
+        &self,
+        app_type: &AppType,
+        provider: &Provider,
+        expected: Option<&Provider>,
+    ) -> Result<(), AppError> {
+        let normalized;
+        let provider = if *app_type == AppType::OpenCode {
+            normalized = Self::normalized_opencode_provider(provider)?;
+            &normalized
+        } else {
+            provider
+        };
+        provider.validate_service_support()?;
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Self::check_stored_snapshot(&tx, app_type, &provider.id, expected)?;
+        Self::save_provider_in_transaction(&tx, app_type, provider)?;
+        tx.commit().map_err(|e| AppError::Database(e.to_string()))
+    }
+
+    fn check_stored_snapshot(
+        tx: &rusqlite::Transaction<'_>,
+        app_type: &AppType,
+        id: &str,
+        expected: Option<&Provider>,
+    ) -> Result<(), AppError> {
+        if expected.is_some() {
+            let current = match tx.query_row(
+                &format!("{PROVIDER_SELECT} WHERE id = ?1 AND app_type = ?2"),
+                params![id, app_type],
+                ProviderRow::read,
+            ) {
+                Ok(row) => {
+                    let decoded = row
+                        .decode()
+                        .map_err(|e| AppError::Database(e.to_string()))?;
+                    (!decoded.is_retired_service()).then_some(decoded)
+                }
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(AppError::Database(e.to_string())),
+            };
+            validate_provider_edit_snapshot(app_type, current.as_ref(), expected)?;
+        }
+        Ok(())
+    }
+
+    /// Only undo our own write. A different process may already have edited this card.
+    pub(crate) fn rollback_provider_write(
+        &self,
+        app: &AppType,
+        saved: &Provider,
+        previous: Option<&Provider>,
+    ) -> Result<(), AppError> {
+        let normalized;
+        let saved = if *app == AppType::OpenCode {
+            normalized = Self::normalized_opencode_provider(saved)?;
+            &normalized
+        } else {
+            saved
+        };
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::check_stored_snapshot(&tx, app, &saved.id, Some(saved))?;
+        if let Some(previous) = previous {
+            Self::save_provider_in_transaction(&tx, app, previous)?;
+        } else {
+            tx.execute(
+                "DELETE FROM providers WHERE id=?1 AND app_type=?2",
+                params![saved.id, app],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Commit a reconciled catalog together, retaining ordinary save semantics.
@@ -354,6 +475,22 @@ impl Database {
         providers: &[Provider],
     ) -> Result<(), AppError> {
         self.save_providers_with_current(app_type, providers, None)
+    }
+
+    pub(crate) fn normalized_opencode_provider(provider: &Provider) -> Result<Provider, AppError> {
+        if matches!(provider.category.as_deref(), Some("omo") | Some("omo-slim")) {
+            return Ok(provider.clone());
+        }
+        let fragment =
+            crate::opencode_config::provider_fragment(&provider.id, &provider.settings_config)?;
+        let mut normalized = provider.clone();
+        normalized.settings_config = fragment.clone();
+        crate::opencode_config::normalize_native_provider_packages(&mut normalized.settings_config);
+        crate::opencode_config::validate_native_provider(
+            &provider.id,
+            &normalized.settings_config,
+        )?;
+        Ok(normalized)
     }
 
     pub(crate) fn save_providers_with_current(
@@ -369,40 +506,7 @@ impl Database {
         let providers = if *app_type == AppType::OpenCode {
             normalized_providers = providers
                 .iter()
-                .map(|provider| {
-                    if matches!(provider.category.as_deref(), Some("omo") | Some("omo-slim")) {
-                        return Ok(provider.clone());
-                    }
-                    let (fragment, format) = crate::opencode_config::provider_fragment(
-                        &provider.id,
-                        &provider.settings_config,
-                        provider.opencode_config_format(),
-                    )?;
-                    let mut normalized = provider.clone();
-                    normalized.settings_config = fragment.clone();
-                    match format {
-                        crate::provider::OpenCodeConfigFormat::V1 => {
-                            crate::opencode_config::validate_legacy_provider(
-                                &provider.id,
-                                &normalized.settings_config,
-                            )?;
-                        }
-                        crate::provider::OpenCodeConfigFormat::V2 => {
-                            crate::opencode_config::normalize_native_provider_packages(
-                                &mut normalized.settings_config,
-                            );
-                            crate::opencode_config::validate_native_provider(
-                                &provider.id,
-                                &normalized.settings_config,
-                            )?;
-                        }
-                    }
-                    normalized
-                        .meta
-                        .get_or_insert_with(Default::default)
-                        .opencode_config_format = Some(format);
-                    Ok(normalized)
-                })
+                .map(Self::normalized_opencode_provider)
                 .collect::<Result<Vec<_>, AppError>>()?;
             normalized_providers.as_slice()
         } else {
@@ -434,14 +538,44 @@ impl Database {
         let mut meta_json = serde_json::to_string(&meta_clone)
             .map_err(|e| AppError::Database(format!("Failed to serialize meta: {e}")))?;
 
-        let existing: Option<(bool, bool, String)> = match tx.query_row(
-            "SELECT is_current, in_failover_queue, meta FROM providers WHERE id = ?1 AND app_type = ?2",
+        let existing_row: Option<(bool, bool, String, bool)> = match tx.query_row(
+            "SELECT id, name, settings_config, website_url, category, created_at, sort_index, notes, icon, icon_color, meta, in_failover_queue, is_current FROM providers WHERE id = ?1 AND app_type = ?2",
             params![provider.id, app_type],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| {
+                let current: bool = row.get(12)?;
+                let queued: bool = row.get(11)?;
+                let stored_meta: String = row.get(10)?;
+                let is_retired = ProviderRow::read(row)
+                    .ok()
+                    .and_then(|decoded| decoded.decode().ok())
+                    .is_some_and(|decoded| decoded.is_retired_service());
+                Ok((current, queued, stored_meta, is_retired))
+            },
         ) {
             Ok(row) => Some(row),
             Err(rusqlite::Error::QueryReturnedNoRows) => None,
             Err(e) => return Err(AppError::Database(e.to_string())),
+        };
+
+        let existing = match existing_row {
+            Some((_, _, _, true)) => {
+                // Hidden retired rows may be replaced by a valid card with the
+                // same ID; drop the retired row and its endpoints so the new
+                // card does not inherit `is_current` or `in_failover_queue`.
+                tx.execute(
+                    "DELETE FROM provider_endpoints WHERE provider_id = ?1 AND app_type = ?2",
+                    params![provider.id, app_type],
+                )
+                .map_err(|e| AppError::Database(e.to_string()))?;
+                tx.execute(
+                    "DELETE FROM providers WHERE id = ?1 AND app_type = ?2",
+                    params![provider.id, app_type],
+                )
+                .map_err(|e| AppError::Database(e.to_string()))?;
+                None
+            }
+            Some((current, queued, stored_meta, false)) => Some((current, queued, stored_meta)),
+            None => None,
         };
 
         let is_update = existing.is_some();
@@ -562,15 +696,31 @@ impl Database {
         original_id: &str,
         provider: &Provider,
     ) -> Result<(), AppError> {
-        provider.validate_service_support()?;
+        self.replace_provider_id_checked(app_type, original_id, provider, None)
+    }
+
+    pub(crate) fn replace_provider_id_checked(
+        &self,
+        app_type: &AppType,
+        original_id: &str,
+        provider: &Provider,
+        expected: Option<&Provider>,
+    ) -> Result<(), AppError> {
         if original_id == provider.id {
-            return self.save_provider(app_type, provider);
+            return self.save_provider_checked(app_type, provider, expected);
         }
+        let normalized;
+        let provider = if *app_type == AppType::OpenCode {
+            normalized = Self::normalized_opencode_provider(provider)?;
+            &normalized
+        } else {
+            provider
+        };
+        provider.validate_service_support()?;
 
         let mut conn = lock_conn!(self.conn);
-        let tx = conn
-            .transaction()
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::check_stored_snapshot(&tx, app_type, original_id, expected)?;
 
         let (is_current, in_failover_queue) = tx
             .query_row(

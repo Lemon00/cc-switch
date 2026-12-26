@@ -251,8 +251,10 @@ pub async fn handle_non_streaming(
         } else {
             Duration::ZERO
         };
-    let (mut response_headers, status, body_bytes) =
-        read_decoded_body(response, ctx.tag, body_timeout).await?;
+    let (mut response_headers, status, body_bytes) = ctx
+        .trace
+        .response_result(read_decoded_body(response, ctx.tag, body_timeout))
+        .await?;
     strip_hop_by_hop_response_headers(&mut response_headers);
 
     log::debug!(
@@ -347,6 +349,9 @@ pub async fn handle_non_streaming(
             );
         }
     } else {
+        if ctx.trace.enabled() {
+            ctx.trace.finish_attempt_with_status(status.as_u16()).await;
+        }
         log::debug!("[{}] usage logging 已关闭，跳过非流式 usage 解析", ctx.tag);
     }
 
@@ -435,6 +440,19 @@ struct SseUsageCollectorInner {
     finished: AtomicBool,
     expects_terminal: AtomicBool,
     saw_terminal: AtomicBool,
+}
+
+/// 从 SSE chunk 的 error 字段提取可报告的错误消息。占位形状（空对象、空消息、
+/// false、空字符串等，常见于 OpenAI 兼容网关每 chunk 附带的 error 字段）返回
+/// None——不应据此判定整条流失败（否则会把成功流误杀成 422，C12/C2234 目标人群）。
+pub(super) fn error_event_message(error: &Value) -> Option<String> {
+    if let Some(msg) = error.get("message").and_then(|m| m.as_str()) {
+        return (!msg.is_empty()).then(|| msg.to_string());
+    }
+    if let Some(s) = error.as_str() {
+        return (!s.is_empty()).then(|| s.to_string());
+    }
+    None
 }
 
 impl SseUsageCollector {
@@ -527,7 +545,8 @@ impl SseUsageCollector {
             }
             if kind == "error"
                 || kind == "response.failed"
-                || value.get("error").is_some_and(|e| !e.is_null())
+                || event_name.is_some_and(|name| name.eq_ignore_ascii_case("error"))
+                || value.get("error").and_then(error_event_message).is_some()
             {
                 self.inner.saw_terminal.store(true, Ordering::Relaxed);
                 self.fail("upstream_error", 502, &value.to_string());
@@ -562,10 +581,8 @@ impl SseUsageCollector {
             return;
         }
 
-        if let Some(trace) = &self.trace {
-            trace.finish_attempt().await;
-        }
-
+        // The callback owns completion, including the no-usage case. Publishing
+        // completed before the write would expose an AGY attempt without its key.
         let events = {
             let mut guard = self.inner.events.lock().await;
             std::mem::take(&mut *guard)
@@ -747,6 +764,19 @@ impl Drop for SseUsageFinishGuard {
 // 内部辅助函数
 // ============================================================================
 
+/// A recording switch can be turned off between the forwarder and the body.
+/// Close the already recorded attempt without collecting any more usage.
+pub(super) fn collect_stream_usage(ctx: &RequestContext, state: &ProxyState) -> bool {
+    let enabled = usage_logging_enabled(state);
+    if !enabled && ctx.trace.enabled() {
+        let trace = ctx.trace.clone();
+        tokio::spawn(async move {
+            trace.finish_attempt().await;
+        });
+    }
+    enabled
+}
+
 /// 创建使用量收集器
 pub fn create_usage_collector(
     ctx: &RequestContext,
@@ -754,12 +784,7 @@ pub fn create_usage_collector(
     status_code: u16,
     parser_config: &UsageParserConfig,
 ) -> Option<SseUsageCollector> {
-    let logging_enabled = state
-        .config
-        .try_read()
-        .map(|c| c.enable_logging)
-        .unwrap_or(true);
-    if !logging_enabled {
+    if !collect_stream_usage(ctx, state) {
         return None;
     }
 
@@ -773,12 +798,11 @@ pub fn create_usage_collector(
         .clone()
         .unwrap_or_else(|| ctx.request_model.clone());
     let app_type_str = ctx.app_type_str;
-    let tag = ctx.tag;
     let start_time = ctx.start_time;
     let requested_fast = ctx.requested_fast;
     let stream_parser = parser_config.stream_parser;
     let model_extractor = parser_config.model_extractor;
-    let session_id = ctx.session_id.clone();
+    let session_id = ctx.usage_session_id();
     let trace = ctx.trace.clone();
 
     Some(
@@ -787,67 +811,36 @@ pub fn create_usage_collector(
             parser_config.stream_event_filter,
             move |events, first_token_ms| {
                 let fast = super::usage::codex_pricing::stream_fast(&events, requested_fast);
-                if let Some(usage) = stream_parser(&events) {
-                    let model = model_extractor(&events, &fallback_model);
-                    let latency_ms = start_time.elapsed().as_millis() as u64;
+                let usage = stream_parser(&events).unwrap_or_default();
+                let model = model_extractor(&events, &fallback_model);
+                let latency_ms = start_time.elapsed().as_millis() as u64;
 
-                    let state = state.clone();
-                    let provider_id = provider_id.clone();
-                    let session_id = session_id.clone();
-                    let trace = trace.clone();
-                    let request_model = request_model.clone();
-                    let outbound_model = fallback_model.clone();
+                let state = state.clone();
+                let provider_id = provider_id.clone();
+                let session_id = session_id.clone();
+                let trace = trace.clone();
+                let request_model = request_model.clone();
+                let outbound_model = fallback_model.clone();
 
-                    tokio::spawn(async move {
-                        log_usage_internal(
-                            Some(trace.clone()),
-                            &state,
-                            &provider_id,
-                            fast,
-                            app_type_str,
-                            &model,
-                            &request_model,
-                            &outbound_model,
-                            usage,
-                            latency_ms,
-                            first_token_ms,
-                            true, // is_streaming
-                            status_code,
-                            Some(session_id),
-                        )
-                        .await;
-                    });
-                } else {
-                    let model = model_extractor(&events, &fallback_model);
-                    let latency_ms = start_time.elapsed().as_millis() as u64;
-                    let state = state.clone();
-                    let provider_id = provider_id.clone();
-                    let session_id = session_id.clone();
-                    let trace = trace.clone();
-                    let request_model = request_model.clone();
-                    let outbound_model = fallback_model.clone();
-
-                    tokio::spawn(async move {
-                        log_usage_internal(
-                            Some(trace.clone()),
-                            &state,
-                            &provider_id,
-                            fast,
-                            app_type_str,
-                            &model,
-                            &request_model,
-                            &outbound_model,
-                            TokenUsage::default(),
-                            latency_ms,
-                            first_token_ms,
-                            true, // is_streaming
-                            status_code,
-                            Some(session_id),
-                        )
-                        .await;
-                    });
-                    log::debug!("[{tag}] 流式响应缺少 usage 统计，跳过消费记录");
-                }
+                tokio::spawn(async move {
+                    log_usage_internal(
+                        Some(trace.clone()),
+                        &state,
+                        &provider_id,
+                        fast,
+                        app_type_str,
+                        &model,
+                        &request_model,
+                        &outbound_model,
+                        usage,
+                        latency_ms,
+                        first_token_ms,
+                        true, // is_streaming
+                        status_code,
+                        session_id,
+                    )
+                    .await;
+                });
             },
         )
         .with_trace(ctx.trace.clone()),
@@ -866,13 +859,6 @@ fn spawn_log_usage(
     status_code: u16,
     is_streaming: bool,
 ) {
-    // Check enable_logging before spawning the log task
-    if let Ok(config) = state.config.try_read() {
-        if !config.enable_logging {
-            return;
-        }
-    }
-
     let state = state.clone();
     let provider_id = ctx.provider.id.clone();
     let app_type_str = ctx.app_type_str.to_string();
@@ -884,7 +870,7 @@ fn spawn_log_usage(
         .clone()
         .unwrap_or_else(|| ctx.request_model.clone());
     let latency_ms = ctx.latency_ms();
-    let session_id = ctx.session_id.clone();
+    let session_id = ctx.usage_session_id();
     let trace = ctx.trace.clone();
 
     tokio::spawn(async move {
@@ -902,7 +888,7 @@ fn spawn_log_usage(
             None,
             is_streaming,
             status_code,
-            Some(session_id),
+            session_id,
         )
         .await;
     });
@@ -948,9 +934,28 @@ pub(super) async fn log_usage_internal(
         .map_or(http_status, |trace| trace.status(http_status));
     let dedup_scope = super::usage::parser::dedup_scope_for_app(app_type, provider_id);
     let identity = trace.as_ref().and_then(|trace| trace.usage_identity());
+    // These protocols include both cache reads and writes in prompt tokens.
+    // Normalize once for native attribution, storage and pricing.
+    let mut usage = usage;
+    if matches!(app_type, "opencode" | "dsh" | "agy") {
+        usage.input_tokens = usage
+            .input_tokens
+            .saturating_sub(usage.cache_read_tokens)
+            .saturating_sub(usage.cache_creation_tokens);
+    }
     // OpenAI gateway responses lack a native step identity. Successful usage is
     // imported from the native transcript; failed requests remain visible here.
     if app_type == "agy" && identity.is_none() && (200..300).contains(&status_code) {
+        if let Some(trace) = &trace {
+            // 无原生步骤 ID 时仅在诊断行保留计数，消费仍由原生导入器记录一次。
+            let key = crate::database::usage::agy_usage_key(
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_read_tokens,
+                usage.cache_creation_tokens,
+            );
+            trace.finish_with_usage(key).await;
+        }
         return;
     }
     let request_id = match (app_type, identity, usage.message_id.as_deref()) {
@@ -958,13 +963,6 @@ pub(super) async fn log_usage_internal(
         ("dsh", _, Some(id)) => format!("dsh:{id}"),
         _ => usage.dedup_request_id(dedup_scope),
     };
-    // Responses/GenAI prompt counts include cached input; native DSH/AGY
-    // transcripts and their stored statistics use fresh-input semantics.
-    let mut usage = usage;
-    if matches!(app_type, "dsh" | "agy") {
-        usage.input_tokens = usage.input_tokens.saturating_sub(usage.cache_read_tokens);
-    }
-
     log::debug!(
         "[{app_type}] 记录请求日志: id={request_id}, provider={provider_id}, model={model}, streaming={is_streaming}, status={status_code}, latency_ms={latency_ms}, first_token_ms={first_token_ms:?}, session={}, input={}, output={}, cache_read={}, cache_creation={}",
         session_id.as_deref().unwrap_or("none"),
@@ -1016,11 +1014,14 @@ pub(super) async fn log_usage_internal(
         Ok(id) => id,
         Err(e) => {
             log::warn!("[USG-001] 记录使用量失败: {e}");
-            return;
+            None
         }
     };
-    if let (Some(trace), Some(id)) = (trace, stored_id) {
-        trace.bind(id, status_code, Some(http_status)).await;
+    if let Some(trace) = trace {
+        match stored_id {
+            Some(id) => trace.bind(id, status_code, Some(http_status)).await,
+            None => trace.finish_attempt_with_status(status_code).await,
+        }
     }
 }
 
@@ -1091,11 +1092,12 @@ pub fn create_logged_passthrough_stream(
     timeout_config: StreamingTimeoutConfig,
     connection_guard: Option<ActiveConnectionGuard>,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    // The response body can be dropped before the generator is first polled.
+    let mut finish_guard = usage_collector.clone().map(SseUsageFinishGuard::new);
     async_stream::stream! {
         let _conn_guard = connection_guard;
         let mut sse = SseBuffer::new();
         let mut collector = usage_collector;
-        let mut finish_guard = collector.clone().map(SseUsageFinishGuard::new);
         let inspect_sse_events =
             collector.is_some() || log::log_enabled!(log::Level::Debug);
         let sse_parse_enabled = inspect_sse_events;
@@ -1173,6 +1175,11 @@ pub fn create_logged_passthrough_stream(
                 }
                 None => {
                     if let Some(c) = &collector {
+                        // Some gateways close after the final JSON without a blank line.
+                        let tail = sse.take_tail();
+                        if !tail.is_empty() {
+                            inspect_usage_event(&tail, &collector).await;
+                        }
                         if c.inner.expects_terminal.load(Ordering::Relaxed) && !c.inner.saw_terminal.load(Ordering::Relaxed) {
                             c.fail("incomplete", 502, "Upstream closed the stream before its terminal event");
                         }
@@ -1506,10 +1513,12 @@ mod tests {
         db.save_provider(&app, &provider).unwrap();
         let state = build_state(db);
         state.config.write().await.enable_logging = logging;
-        let app_str = if app == AppType::Claude {
-            "claude"
-        } else {
-            "codex"
+        let app_str = match app {
+            AppType::Claude => "claude",
+            AppType::Agy => "agy",
+            AppType::Codex => "codex",
+            AppType::Dsh => "dsh",
+            AppType::OpenCode => "opencode",
         };
         let ctx = RequestContext::new(
             &state,
@@ -1528,6 +1537,118 @@ mod tests {
         .await
         .unwrap();
         (state, ctx)
+    }
+
+    #[tokio::test]
+    async fn usage_session_id_omits_generated_uuid_for_all_apps() {
+        for app in AppType::all() {
+            let (_state, mut ctx) = non_streaming_fixture(app, true).await;
+            assert!(!ctx.session_id.is_empty());
+            assert_eq!(ctx.usage_session_id(), None);
+            ctx.session_client_provided = true;
+            assert_eq!(
+                ctx.usage_session_id().as_deref(),
+                Some(ctx.session_id.as_str())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_unpolled_stream_or_pending_body_closes_the_attempt() {
+        use super::super::handler_config::CLAUDE_PARSER_CONFIG;
+        for streaming in [false, true] {
+            let (state, ctx) = non_streaming_fixture(AppType::Claude, true).await;
+            ctx.trace
+                .attempt(
+                    ctx.trace.next_attempt(),
+                    "claude",
+                    &ctx.provider.id,
+                    "m",
+                    "m",
+                    200,
+                    None,
+                    1,
+                    streaming,
+                )
+                .await;
+            let id = format!("attempt:{}:0001", ctx.trace.id);
+            let guard = ActiveConnectionGuard::acquire(state.status.clone()).await;
+            let upstream = ProxyResponse::streamed(
+                http::StatusCode::OK,
+                HeaderMap::new(),
+                futures::stream::pending(),
+            );
+            if streaming {
+                let response =
+                    handle_streaming(upstream, &ctx, &state, &CLAUDE_PARSER_CONFIG, Some(guard))
+                        .await;
+                drop(response);
+            } else {
+                let mut pending = Box::pin(handle_non_streaming(
+                    upstream,
+                    &ctx,
+                    &state,
+                    &CLAUDE_PARSER_CONFIG,
+                    Some(guard),
+                ));
+                assert!(futures::poll!(&mut pending).is_pending());
+                drop(pending);
+            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let log = state.db.get_request_detail(&id).unwrap().unwrap();
+                    if log.outcome.as_deref() == Some("cancelled") {
+                        assert_eq!(log.http_status, Some(200));
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(state.status.read().await.active_connections, 0);
+            assert_eq!(ctx.trace.status(200), 499);
+        }
+    }
+
+    #[tokio::test]
+    async fn generated_sessions_stay_out_of_usage_and_streams_keep_the_last_usage() {
+        use super::super::handler_config::{CODEX_PARSER_CONFIG, OPENAI_PARSER_CONFIG};
+        use http_body_util::BodyExt;
+        for (app, parser, event) in [
+            (AppType::OpenCode, &OPENAI_PARSER_CONFIG,
+                "data: {\"id\":\"c1\",\"model\":\"m\",\"error\":{},\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n"),
+            (AppType::Dsh, &CODEX_PARSER_CONFIG,
+                "data: {\"type\":\"response.created\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"m\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}"),
+        ] {
+            for streaming in [false, true] {
+                let (state, ctx) = non_streaming_fixture(app.clone(), true).await;
+                assert!(!ctx.session_client_provided);
+                ctx.trace.attempt(ctx.trace.next_attempt(), ctx.app_type_str, &ctx.provider.id, "m", "m", 200, None, 1, streaming).await;
+                let bytes = if streaming {
+                    Bytes::from_static(event.as_bytes())
+                } else if app == AppType::Dsh {
+                    Bytes::from_static(br#"{"usage":{"input_tokens":10,"output_tokens":2}}"#)
+                } else {
+                    Bytes::from_static(br#"{"usage":{"prompt_tokens":10,"completion_tokens":2}}"#)
+                };
+                let upstream = ProxyResponse::buffered(http::StatusCode::OK, HeaderMap::new(), bytes.clone());
+                let response = process_response(upstream, &ctx, &state, parser, streaming, None).await.unwrap();
+                assert_eq!(response.into_body().collect().await.unwrap().to_bytes(), bytes);
+                let log = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let logs = state.db.get_request_logs(&Default::default(), 0, 10).unwrap();
+                        if let Some(log) = logs.data.into_iter().find(|l| l.outcome.is_some()) { break log; }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.unwrap();
+                assert_eq!(log.outcome.as_deref(), Some("completed"));
+                assert_eq!((log.input_tokens, log.output_tokens), (10, 2));
+                let session: Option<String> = state.db.conn.lock().unwrap().query_row(
+                    "SELECT session_id FROM proxy_request_logs WHERE request_id=?1", [&log.request_id], |row| row.get(0)).unwrap();
+                assert_eq!(session, None);
+            }
+        }
     }
 
     #[tokio::test]
@@ -2509,6 +2630,505 @@ mod tests {
             Decimal::from_str(&total_cost).unwrap(),
             Decimal::from_str("1").unwrap()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "session-monitor")]
+    async fn opencode_usage_keeps_direct_turns_and_counts_routed_turns_once() -> Result<(), AppError>
+    {
+        use crate::services::session_usage_opencode::sync_opencode_usage_from_path;
+        for native_first in [false, true] {
+            for (session, provider, read, write, same_request) in [
+                ("other", "b", 0, 0, false),
+                ("s", "b", 0, 0, false),
+                ("other", "cc-switch", 0, 0, false),
+                ("s", "cc-switch", 0, 0, true),
+                ("s", "cc-switch", 25, 0, true),
+                ("s", "cc-switch", 25, 7, true),
+            ] {
+                let db = Arc::new(Database::memory()?);
+                let state = build_state(db.clone());
+                seed_pricing(&db)?;
+                crate::database::lock_conn!(db.conn).execute_batch(
+                    "INSERT INTO providers(id,app_type,name,settings_config) VALUES
+                     ('a','opencode','Relay','{}'),('b','opencode','Direct','{}')",
+                )?;
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("opencode.db");
+                let source = rusqlite::Connection::open(&path)?;
+                source.execute_batch(
+                    "CREATE TABLE session_v2(id TEXT, time_updated INTEGER);
+                    CREATE TABLE session_message(id TEXT, session_id TEXT, type TEXT,
+                    time_created INTEGER, time_updated INTEGER, data TEXT)",
+                )?;
+                source.execute("INSERT INTO session_v2 VALUES (?1,1)", [session])?;
+                let now = chrono::Utc::now().timestamp_millis();
+                let message = serde_json::json!({"model":{"id":"alias","providerID":provider},
+                    "time":{"created":now,"completed":now+1},
+                    "tokens":{"input":100,"output":20,"cache":{"read":read,"write":write}}});
+                source.execute(
+                    "INSERT INTO session_message VALUES ('m',?1,'assistant',1,1,?2)",
+                    rusqlite::params![session, message.to_string()],
+                )?;
+                drop(source);
+                let sync = || sync_opencode_usage_from_path(&db, &path);
+                if native_first {
+                    assert_eq!(sync()?.imported, 1);
+                }
+                let response = serde_json::json!({"id":"proxy-id","model":"resp-model",
+                    "usage":{"prompt_tokens":100+read+write,"completion_tokens":20,
+                    "prompt_tokens_details":{"cached_tokens":read,"cache_write_tokens":write}}});
+                let streaming = native_first;
+                let usage = if streaming {
+                    TokenUsage::from_openai_stream_events(&[response])
+                } else {
+                    TokenUsage::from_openai_response(&response)
+                }
+                .unwrap();
+                log_usage_internal(
+                    None,
+                    &state,
+                    "a",
+                    false,
+                    "opencode",
+                    "resp-model",
+                    "alias",
+                    "resp-model",
+                    usage,
+                    20,
+                    None,
+                    streaming,
+                    200,
+                    Some("s".into()),
+                )
+                .await;
+                if !native_first {
+                    assert_eq!(sync()?.imported, 1);
+                }
+                assert_eq!(sync()?.imported, 0);
+                let logs = db.get_request_logs(&Default::default(), 0, 10)?;
+                let summary = db.get_usage_summary(None, None, None, None, None)?;
+                let expected = if same_request { 1 } else { 2 };
+                assert_eq!(logs.total, expected, "{session} {provider} {native_first}");
+                assert_eq!(summary.total_requests, u64::from(expected));
+                let total = 120 + read + write;
+                assert_eq!(summary.real_total_tokens, total * u64::from(expected));
+                assert_eq!(
+                    db.get_session_usage_summary("opencode", session)?
+                        .real_total_tokens,
+                    total
+                );
+                let proxy = logs.data.iter().find(|l| l.provider_id == "a").unwrap();
+                assert_eq!(proxy.input_tokens, 100);
+                assert_eq!(proxy.input_cost_usd.parse::<f64>().unwrap(), 0.0001);
+                let detail = db
+                    .get_request_detail(&format!("opencode_session:{session}:m"))?
+                    .unwrap();
+                assert_eq!(
+                    detail.attributed_provider_name.as_deref(),
+                    same_request.then_some("Relay")
+                );
+                if provider == "b" {
+                    assert_eq!(detail.provider_name.as_deref(), Some("Direct"));
+                }
+                // The ordinary filter used by pruning must agree with the dashboard join.
+                crate::database::lock_conn!(db.conn)
+                    .execute("UPDATE proxy_request_logs SET created_at=1000", [])?;
+                assert_eq!(db.rollup_and_prune(30)?, 2);
+                let archived = db.get_usage_summary(None, None, None, None, None)?;
+                assert_eq!(archived.total_requests, summary.total_requests);
+                assert_eq!(archived.real_total_tokens, summary.real_total_tokens);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "session-monitor")]
+    async fn dsh_responses_cache_and_native_compaction_count_once() -> Result<(), AppError> {
+        for native_first in [false, true] {
+            for response_id in [None, Some("resp_abc")] {
+                let db = Arc::new(Database::memory()?);
+                let state = build_state(db.clone());
+                crate::database::lock_conn!(db.conn).execute(
+            "INSERT INTO model_pricing (model_id, display_name, input_cost_per_million, output_cost_per_million,
+             cache_read_cost_per_million, cache_creation_cost_per_million)
+             VALUES ('deployment','Deployment','2','3','1','4')",[],
+        )?;
+                let raw = serde_json::json!({"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":25,"cache_creation_input_tokens":7});
+                let response=crate::proxy::providers::transform_codex_anthropic::build_responses_usage_from_anthropic(Some(&raw));
+                let usage = TokenUsage::from_codex_response(
+                    &serde_json::json!({"id":response_id,"usage":response}),
+                )
+                .unwrap();
+                let dir = tempfile::tempdir().unwrap();
+                let session = dir.path().join("proj/session-one");
+                std::fs::create_dir_all(&session).unwrap();
+                let event = serde_json::json!({"type":"compaction/summary","time":chrono::Utc::now().timestamp_millis(),
+            "data":{"model":"global:m","provider":"cc-switch-router","compactionId":"step",
+            "usage":{"inputTokens":100,"outputTokens":20,"cacheReadTokens":25,"cacheWriteTokens":7}}});
+                std::fs::write(session.join("session.v4.jsonl"), format!("{event}\n")).unwrap();
+                let sync =
+                    || crate::services::session_usage_dsh::sync_dsh_usage_from(&db, dir.path());
+                if native_first {
+                    assert_eq!(sync()?.imported, 1);
+                }
+                log_usage_internal(
+                    None,
+                    &state,
+                    "relay",
+                    false,
+                    "dsh",
+                    "deployment",
+                    "m",
+                    "deployment",
+                    usage,
+                    50,
+                    None,
+                    false,
+                    200,
+                    Some("one".into()),
+                )
+                .await;
+                if !native_first {
+                    assert_eq!(sync()?.imported, 1);
+                }
+                assert_eq!(sync()?.imported, 0);
+                let rows = db.get_request_logs(&Default::default(), 0, 10)?;
+                assert_eq!(rows.total, 1);
+                assert_eq!(rows.data[0].provider_id, "relay");
+                assert_eq!(rows.data[0].input_tokens, 100);
+                // 100 fresh × 2 + 20 output × 3 + 25 reads × 1 + 7 writes × 4.
+                assert_eq!(
+                    Decimal::from_str(&rows.data[0].total_cost_usd).unwrap(),
+                    Decimal::new(313, 6)
+                );
+                assert_eq!(
+                    db.get_usage_summary(None, None, None, None, None)?
+                        .real_total_tokens,
+                    152
+                );
+                crate::database::lock_conn!(db.conn)
+                    .execute("UPDATE proxy_request_logs SET created_at=1000", [])?;
+                assert_eq!(db.rollup_and_prune(30)?, 2);
+                assert_eq!(
+                    db.get_usage_summary(None, None, None, None, None)?
+                        .real_total_tokens,
+                    152
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "session-monitor")]
+    async fn agy_gateway_usage_matches_one_native_step_without_counting_twice(
+    ) -> Result<(), AppError> {
+        for effort in ["High", "Max"] {
+            let db = Arc::new(Database::memory()?);
+            let state = build_state(db.clone());
+            crate::database::lock_conn!(db.conn).execute("INSERT INTO providers(id,app_type,name,settings_config) VALUES ('relay','agy','Gateway','{}')",[])?;
+            let trace = crate::proxy::request_trace::RequestTrace::new(db.clone(), true);
+            trace
+                .attempt(
+                    trace.next_attempt(),
+                    "agy",
+                    "relay",
+                    "gemini-3.8-flash",
+                    &format!("gemini-3.8-flash@effort-{}", effort.to_ascii_lowercase()),
+                    200,
+                    None,
+                    10,
+                    true,
+                )
+                .await;
+            log_usage_internal(
+                Some(trace),
+                &state,
+                "relay",
+                false,
+                "agy",
+                "gemini-3.8-flash",
+                &format!("gemini-3.8-flash@effort-{}", effort.to_ascii_lowercase()),
+                "gemini-3.8-flash",
+                TokenUsage::from_openai_response(
+                    &serde_json::json!({"usage":{"prompt_tokens":132,"completion_tokens":60,
+                    "prompt_tokens_details":{"cached_tokens":25,"cache_write_tokens":7}}}),
+                )
+                .unwrap(),
+                10,
+                None,
+                true,
+                200,
+                None,
+            )
+            .await;
+            let row = serde_json::json!({"type":"PLANNER_RESPONSE","step_index":1,"status":"DONE",
+            "created_at":chrono::Utc::now().to_rfc3339(),"model":format!("Gemini 3.8 Flash ({effort})"),
+            "input_tokens":100,"output_tokens":60,"cache_read_tokens":25,"cache_write_tokens":7});
+            let import = |session: &str| {
+                crate::services::session_usage_agy::import_records(
+                    &db,
+                    session,
+                    std::slice::from_ref(&row),
+                    None,
+                )
+            };
+            import("first")?;
+            let logs = db.get_request_logs(&Default::default(), 0, 10)?;
+            assert_eq!(logs.total, 1);
+            assert_eq!(
+                logs.data[0].attributed_provider_name.as_deref(),
+                Some("Gateway")
+            );
+            assert_eq!(
+                db.get_request_detail("agy:first:1")?
+                    .unwrap()
+                    .attributed_provider_name
+                    .as_deref(),
+                Some("Gateway")
+            );
+            assert_eq!(
+                db.get_usage_summary(None, None, None, None, None)?
+                    .real_total_tokens,
+                192
+            );
+            import("second")?;
+            assert_eq!(
+                db.get_request_detail("agy:first:1")?
+                    .unwrap()
+                    .attributed_provider_name,
+                None
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn agy_stream_publishes_one_completion_with_its_usage_key() -> Result<(), AppError> {
+        let (state, ctx) = non_streaming_fixture(AppType::Agy, true).await;
+        ctx.trace
+            .attempt(
+                ctx.trace.next_attempt(),
+                "agy",
+                "relay",
+                "m",
+                "m",
+                200,
+                None,
+                10,
+                true,
+            )
+            .await;
+        crate::database::lock_conn!(state.db.conn).execute_batch(
+            "CREATE TEMP TABLE completions (usage_key TEXT);
+             CREATE TEMP TRIGGER record_completion AFTER UPDATE OF outcome ON proxy_attempt_logs
+             WHEN NEW.outcome='completed' BEGIN INSERT INTO completions VALUES (NEW.usage_key); END;"
+        )?;
+        let collector = create_usage_collector(
+            &ctx,
+            &state,
+            200,
+            &super::super::handler_config::OPENAI_PARSER_CONFIG,
+        )
+        .unwrap();
+        collector.push(serde_json::json!({"usage":{"prompt_tokens":132,"completion_tokens":60,"prompt_tokens_details":{"cached_tokens":25,"cache_write_tokens":7}}})).await;
+        collector.finish().await;
+        collector.finish().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let count: i64 = state
+                    .db
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT COUNT(*) FROM completions WHERE usage_key='100:60:25:7'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                if count > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let total: i64 = crate::database::lock_conn!(state.db.conn).query_row(
+            "SELECT COUNT(*) FROM completions",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(total, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn skipped_or_failed_usage_write_still_finishes_the_attempt() -> Result<(), AppError> {
+        for archived in [true, false] {
+            let db = Arc::new(Database::memory()?);
+            let state = build_state(db.clone());
+            let trace = crate::proxy::request_trace::RequestTrace::new(db.clone(), true);
+            trace
+                .attempt(
+                    trace.next_attempt(),
+                    "dsh",
+                    "relay",
+                    "m",
+                    "m",
+                    200,
+                    None,
+                    1,
+                    false,
+                )
+                .await;
+            if archived {
+                let conn = crate::database::lock_conn!(db.conn);
+                crate::database::usage::remember_session_request(&conn, "dsh_session", "dsh:step")?;
+            } else {
+                crate::database::lock_conn!(db.conn).execute_batch("CREATE TEMP TRIGGER reject_usage BEFORE INSERT ON proxy_request_logs BEGIN SELECT RAISE(ABORT,'test error'); END;")?;
+            }
+            let usage = TokenUsage {
+                message_id: Some("step".into()),
+                input_tokens: 50,
+                output_tokens: 10,
+                ..Default::default()
+            };
+            log_usage_internal(
+                Some(trace),
+                &state,
+                "relay",
+                false,
+                "dsh",
+                "m",
+                "m",
+                "m",
+                usage,
+                1,
+                None,
+                false,
+                200,
+                None,
+            )
+            .await;
+            let rows = db.get_request_logs(
+                &crate::database::usage::LogFilters {
+                    attempts: true,
+                    ..Default::default()
+                },
+                0,
+                10,
+            )?;
+            assert_eq!(rows.data[0].outcome.as_deref(), Some("completed"));
+            assert_eq!(db.get_request_logs(&Default::default(), 0, 10)?.total, 0);
+        }
+
+        // Failed status (>= 400) whose usage row fails to persist must stay `failed`.
+        let db = Arc::new(Database::memory()?);
+        let state = build_state(db.clone());
+        let trace = crate::proxy::request_trace::RequestTrace::new(db.clone(), true);
+        trace
+            .attempt(
+                trace.next_attempt(),
+                "dsh",
+                "relay",
+                "m",
+                "m",
+                503,
+                None,
+                1,
+                false,
+            )
+            .await;
+        crate::database::lock_conn!(db.conn).execute_batch(
+            "CREATE TEMP TRIGGER reject_usage_503 BEFORE INSERT ON proxy_request_logs BEGIN SELECT RAISE(ABORT,'test error'); END;",
+        )?;
+        log_usage_internal(
+            Some(trace),
+            &state,
+            "relay",
+            false,
+            "dsh",
+            "m",
+            "m",
+            "m",
+            TokenUsage::default(),
+            1,
+            None,
+            false,
+            503,
+            None,
+        )
+        .await;
+        let rows = db.get_request_logs(
+            &crate::database::usage::LogFilters {
+                attempts: true,
+                ..Default::default()
+            },
+            0,
+            10,
+        )?;
+        assert_eq!(rows.data[0].outcome.as_deref(), Some("failed"));
+        assert_eq!(db.get_request_logs(&Default::default(), 0, 10)?.total, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn agy_success_without_native_identity_finishes_attempt() -> Result<(), AppError> {
+        let db = Arc::new(Database::memory()?);
+        let state = build_state(db.clone());
+        let trace = crate::proxy::request_trace::RequestTrace::new(db.clone(), true);
+        let number = trace.next_attempt();
+        trace.set_session_id("cascade-non-stream");
+        trace
+            .attempt(
+                number,
+                "agy",
+                "agy-provider",
+                "gemini-2.5-pro",
+                "gemini-2.5-pro",
+                200,
+                None,
+                15,
+                false,
+            )
+            .await;
+
+        let usage = TokenUsage {
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            model: Some("gemini-2.5-pro".to_string()),
+            message_id: None,
+        };
+        log_usage_internal(
+            Some(trace.clone()),
+            &state,
+            "agy-provider",
+            false,
+            "agy",
+            "gemini-2.5-pro",
+            "gemini-2.5-pro",
+            "gemini-2.5-pro",
+            usage,
+            15,
+            None,
+            false,
+            200,
+            Some("cascade-non-stream".to_string()),
+        )
+        .await;
+
+        let detail = db
+            .get_request_detail(&format!("attempt:{}:{number:04}", trace.id))?
+            .expect("attempt row exists");
+        assert_eq!(detail.outcome.as_deref(), Some("completed"));
         Ok(())
     }
 

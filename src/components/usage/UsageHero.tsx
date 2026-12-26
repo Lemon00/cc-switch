@@ -229,12 +229,13 @@ export function UsageHero({
   // KNOWN_APP_TYPES list only governs which filter chips appear.
   const allApps = data ?? [];
   const summary = pickSummary(allApps, appType);
+  const cacheWrite = summary?.totalCacheCreationTokens ?? 0;
   const cacheWriteState = getCacheWriteAvailability(
     appType ? [appType] : allApps.map((a) => a.appType),
+    cacheWrite,
   );
   const input = summary?.totalInputTokens ?? 0;
   const output = summary?.totalOutputTokens ?? 0;
-  const cacheWrite = summary?.totalCacheCreationTokens ?? 0;
   const cacheRead = summary?.totalCacheReadTokens ?? 0;
   const realTotal = summary?.realTotalTokens ?? 0;
   const hitRate = summary?.cacheHitRate ?? 0;

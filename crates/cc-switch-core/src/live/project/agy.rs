@@ -318,9 +318,14 @@ fn custom_headers(
     headers
 }
 
-/// 选了推理强度档位的模型换成它的变体。`route` 决定发布哪些档位、ID 怎么写（见
-/// [`AgyProjection::route_models`]）。
-fn models_block(options: Option<&Map<String, Value>>, route: bool) -> Option<Value> {
+/// 返回展开推理强度变体前的基础模型 ID。默认模型无效时取目录首项，空目录返回 None。
+pub fn gateway_default_model(settings: &Value) -> Option<String> {
+    gateway_catalog(settings.get("gateway").and_then(Value::as_object)).map(|(_, id)| id)
+}
+
+fn gateway_catalog(
+    options: Option<&Map<String, Value>>,
+) -> Option<(indexmap::IndexSet<String>, String)> {
     let ids: indexmap::IndexSet<String> = options?
         .get("models")?
         .as_array()?
@@ -331,6 +336,13 @@ fn models_block(options: Option<&Map<String, Value>>, route: bool) -> Option<Val
     let default = option_text(options, "defaultModel")
         .filter(|id| ids.contains(id))
         .unwrap_or(first);
+    Some((ids, default))
+}
+
+/// 选了推理强度档位的模型换成它的变体。`route` 决定发布哪些档位、ID 怎么写（见
+/// [`AgyProjection::route_models`]）。
+fn models_block(options: Option<&Map<String, Value>>, route: bool) -> Option<Value> {
+    let (ids, default) = gateway_catalog(options)?;
     let per_model = options.and_then(|options| options.get("modelOptions"));
     let openai = wire_protocol(options) == WIRE_OPENAI;
     let mut list: Vec<Value> = Vec::new();

@@ -17,6 +17,9 @@ use std::collections::{HashMap, VecDeque};
 use std::str::FromStr;
 use std::sync::LazyLock;
 
+mod attribution;
+pub(crate) use attribution::agy_usage_key;
+
 /// 使用量汇总
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -374,12 +377,18 @@ pub struct RequestLogDetail {
     pub provider_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_name: Option<String>,
+    /// 会话用量行与代理用量唯一匹配时的供应商名（仅展示参考）。
+    /// `provider_name` 始终是筛选/统计分组共用的规范名，筛选键不能使用本字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attributed_provider_name: Option<String>,
     pub app_type: String,
     pub model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_model: Option<String>,
     pub cost_multiplier: String,
     pub input_tokens: u32,
+    #[serde(default)]
+    pub fresh_input_tokens: u32,
     pub output_tokens: u32,
     pub cache_read_tokens: u32,
     pub cache_creation_tokens: u32,
@@ -407,15 +416,15 @@ pub struct RequestLogDetail {
     pub pricing_model: Option<String>,
 }
 
-/// 把 27 列的查询结果映射为 `RequestLogDetail`。
+/// 把 28 列的查询结果映射为 `RequestLogDetail`。
 ///
-/// 调用方的 SELECT **必须**按以下顺序返回 27 列：
+/// 调用方的 SELECT **必须**按以下顺序返回 28 列：
 /// `request_id, provider_id, provider_name, app_type, model, request_model,
 ///  cost_multiplier, input_tokens, output_tokens, cache_read_tokens,
 ///  cache_creation_tokens, input_cost_usd, output_cost_usd, cache_read_cost_usd,
 ///  cache_creation_cost_usd, total_cost_usd, is_streaming, latency_ms,
 ///  first_token_ms, duration_ms, status_code, error_message, created_at,
-///  data_source, pricing_model, input_token_semantics, cache_creation_1h_tokens`
+///  data_source, pricing_model, input_token_semantics, cache_creation_1h_tokens, fresh_input_tokens`
 ///
 /// 不需要 provider_name 时（如 backfill）SELECT `NULL AS provider_name` 占位即可。
 fn row_to_request_log_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestLogDetail> {
@@ -428,6 +437,7 @@ fn row_to_request_log_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<Reques
         request_id: row.get(0)?,
         provider_id: row.get(1)?,
         provider_name: row.get(2)?,
+        attributed_provider_name: None,
         app_type: row.get(3)?,
         model: row.get(4)?,
         request_model: row.get(5)?,
@@ -454,6 +464,7 @@ fn row_to_request_log_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<Reques
         pricing_model: row.get(24)?,
         input_token_semantics: row.get::<_, i64>(25)?,
         cache_creation_1h_tokens: row.get(26)?,
+        fresh_input_tokens: row.get(27)?,
     })
 }
 
@@ -738,7 +749,8 @@ fn session_proxy_model_match_sql(
     let s_model = strip_model_prefix_sql(session_model);
     let p_req_model = strip_model_prefix_sql(proxy_request_model);
     format!(
-        "NOT ({session_data_source} = 'dsh_session'
+        "NOT ({session_app_type} = 'claude' AND {proxy_request_id} GLOB 'session:*')
+         AND NOT ({session_data_source} = 'dsh_session'
               AND ({proxy_request_id} GLOB 'session:dsh:?*:?*'
                    OR {proxy_request_id} GLOB 'dsh:?*')) AND (
             (
@@ -766,6 +778,114 @@ fn session_proxy_model_match_sql(
     )
 }
 
+/// OpenCode/DSH 别名和 Codex 日期后缀只在两侧明细都存在时比较。导入时没有
+/// 反向排歧所需的信息，不能因命中这些规则就永久跳过一条原生消息。
+fn retained_model_match_sql(p: &str, s: &str) -> String {
+    let source = data_source_expr(s);
+    let matches_model = |native: &str| {
+        session_proxy_model_match_sql(
+            &format!("{p}.request_id"),
+            &format!("{p}.model"),
+            &format!("{p}.request_model"),
+            &format!("{native}.model"),
+            &format!("{native}.app_type"),
+            &data_source_expr(native),
+        )
+    };
+    let ordinary = matches_model(s);
+    let base = strip_model_prefix_sql(&format!("{s}.model"));
+    let upstream = strip_model_prefix_sql(&format!("{p}.model"));
+    let requested = strip_model_prefix_sql(&format!("{p}.request_model"));
+    // 只把固定的日期格式当作模式，模型名中的通配符必须按字面值比较。
+    let dated = |model: &str| {
+        format!(
+            "(SUBSTR({model},1,LENGTH({base})) = {base} COLLATE NOCASE AND (
+            SUBSTR({model},LENGTH({base})+1) GLOB '-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+            OR SUBSTR({model},LENGTH({base})+1) GLOB '-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'))"
+        )
+    };
+    let upstream_date = dated(&upstream);
+    let requested_date = dated(&requested);
+    // 依赖外层按应用、时间和三项计数的等值连接。扩展匹配还要求第四项相同，
+    // 同一会话的计数在两个方向都唯一。不同会话的同量请求不参与排歧。
+    let unique = |row: &str, center: &str, session: &str| {
+        // 写入量完全一致的配对优先。Codex 缺报时，排歧也要覆盖能匹配另一端的写入量，
+        // 否则一条代理可能同时抵消写入量为 0 和 7 的两条原生记录。
+        format!(
+        "NOT EXISTS (SELECT 1 FROM proxy_request_logs other
+          WHERE other.app_type={row}.app_type AND COALESCE(other.data_source,'proxy')=COALESCE({row}.data_source,'proxy')
+            AND other.input_tokens={row}.input_tokens AND other.output_tokens={row}.output_tokens
+            AND other.cache_read_tokens={row}.cache_read_tokens
+            AND (other.cache_creation_tokens={row}.cache_creation_tokens
+                 OR ({s}.app_type='codex' AND {s}.cache_creation_tokens<>{p}.cache_creation_tokens
+                     AND ({center}.cache_creation_tokens=0 OR other.cache_creation_tokens={center}.cache_creation_tokens)))
+            AND other.created_at BETWEEN {center}.created_at-{SESSION_PROXY_DEDUP_WINDOW_SECONDS}
+                                     AND {center}.created_at+{SESSION_PROXY_DEDUP_WINDOW_SECONDS}
+            AND other.status_code BETWEEN 200 AND 299 AND other.request_id<>{row}.request_id
+            AND {session})")
+    };
+    let same_session = |proxy: &str| {
+        format!(
+            "({proxy}.session_id={s}.session_id OR
+        ({s}.app_type='codex' AND {proxy}.session_id='codex_'||{s}.session_id) OR
+        ({s}.app_type='dsh' AND CASE WHEN SUBSTR({s}.session_id,1,8)='session-'
+             THEN {proxy}.session_id=SUBSTR({s}.session_id,9) ELSE {proxy}.session_id='session-'||{s}.session_id END))"
+        )
+    };
+    let session_match = same_session(p);
+    // DSH uses route:provider/model in native logs, and may omit the session- prefix.
+    let dsh_model =
+        |column: &str| strip_model_prefix_sql(&format!("SUBSTR({column}, INSTR({column}, ':')+1)"));
+    let dsh_base = dsh_model(&format!("{s}.model"));
+    let dsh_upstream = dsh_model(&format!("{p}.model"));
+    let dsh_requested = dsh_model(&format!("{p}.request_model"));
+    // A missing proxy session cannot disambiguate either side. Require
+    // uniqueness across sessions in that case, including other unlabelled proxies.
+    let one_proxy = unique(
+        p,
+        s,
+        &format!(
+            "({p}.session_id IS NULL OR other.session_id IS NULL OR {})",
+            same_session("other")
+        ),
+    );
+    // 已知直连卡片不是代理的候选，不能挡住同一会话里另一次路由请求的去重。
+    // 旧代理没有会话标识。只有命中同一代理模型或请求别名的原生行才会竞争。
+    let legacy_one_native = unique(
+        s,
+        p,
+        &format!(
+            "other.provider_id={s}.provider_id AND ({})",
+            matches_model("other")
+        ),
+    );
+    let one_native = unique(
+        s,
+        p,
+        &format!("({p}.session_id IS NULL OR other.session_id={s}.session_id) AND other.provider_id={s}.provider_id"),
+    );
+    format!("(CASE
+        WHEN {s}.app_type IN ('claude','codex') AND ({ordinary}) AND (
+             ({p}.session_id IS NULL AND {p}.input_token_semantics={INPUT_TOKEN_SEMANTICS_LEGACY}
+                 AND ({s}.app_type<>'codex' OR {legacy_one_native}))
+             OR (TRIM({s}.session_id)<>'' AND ({p}.session_id IS NULL OR {session_match})
+                AND {one_proxy} AND {one_native})) THEN 1
+        WHEN {s}.app_type IN ('opencode','codex','dsh') AND {source}={s}.app_type||'_session'
+          AND {s}.provider_id='_'||{source} AND TRIM({s}.session_id)<>''
+          AND ({session_match} OR {p}.session_id IS NULL)
+          AND {s}.output_tokens>0 AND ({s}.input_tokens>0 OR {s}.cache_read_tokens>0 OR {s}.cache_creation_tokens>0)
+          AND {s}.cache_creation_tokens={p}.cache_creation_tokens AND LOWER({base}) NOT IN ('','unknown')
+          AND (CASE WHEN {s}.app_type='opencode' THEN
+                    {base}={upstream} COLLATE NOCASE OR {base}={requested} COLLATE NOCASE
+               WHEN {s}.app_type='dsh' THEN
+                    ({s}.request_id GLOB 'dsh:compaction:?*' OR ({p}.request_id NOT GLOB 'dsh:*' AND {p}.request_id NOT GLOB 'session:dsh:*'))
+                    AND LOWER({dsh_base}) NOT IN ('','unknown')
+                    AND ({dsh_base}={dsh_upstream} COLLATE NOCASE OR {dsh_base}={dsh_requested} COLLATE NOCASE)
+               ELSE {upstream_date} OR {requested_date} END)
+          AND {one_proxy} AND {one_native} THEN 1
+        ELSE 0 END)")
+}
+
 // Older proxies prefixed the message ID with the provider ID. Normalize the
 // successful rows once per query, not once for every DSH session row.
 pub(crate) const LEGACY_DSH_IDS: &str = "SELECT 'dsh:' || substr(request_id,
@@ -791,16 +911,9 @@ pub fn effective_usage_log_filter(log_alias: &str) -> String {
     let proxy_data_source = data_source_expr("proxy_dedup");
     let app_type_match =
         dedup_app_type_match_sql("proxy_dedup.app_type", &format!("{log_alias}.app_type"));
-    let model_match = session_proxy_model_match_sql(
-        "proxy_dedup.request_id",
-        "proxy_dedup.model",
-        "proxy_dedup.request_model",
-        &format!("{log_alias}.model"),
-        &format!("{log_alias}.app_type"),
-        &data_source,
-    );
+    let model_match = retained_model_match_sql("proxy_dedup", log_alias);
     format!(
-        "{native_filter} AND NOT (
+        "{native_filter} AND COALESCE({log_alias}.prune_visible, NOT (
             {data_source} IN ({DEDUP_SESSION_SOURCES_SQL})
             AND {log_alias}.status_code >= 200 AND {log_alias}.status_code < 300
             AND EXISTS (
@@ -830,7 +943,7 @@ pub fn effective_usage_log_filter(log_alias: &str) -> String {
                       AND {log_alias}.created_at + {SESSION_PROXY_DEDUP_WINDOW_SECONDS}
                   AND {model_match}
             )
-        )"
+        ))"
     )
 }
 
@@ -876,7 +989,10 @@ pub fn effective_usage_log_filter_for_range(
     )?;
 
     if proxy_count == 0 || session_count == 0 {
-        return Ok(native_identity_filter(log_alias));
+        return Ok(format!(
+            "{} AND COALESCE({log_alias}.prune_visible, 1)",
+            native_identity_filter(log_alias)
+        ));
     }
     if proxy_count > session_count {
         return Ok(effective_usage_log_filter(log_alias));
@@ -884,17 +1000,10 @@ pub fn effective_usage_log_filter_for_range(
 
     let dp_source = data_source_expr("dedup_p");
     let ds_source = data_source_expr("dedup_s");
-    let model_match = session_proxy_model_match_sql(
-        "dedup_p.request_id",
-        "dedup_p.model",
-        "dedup_p.request_model",
-        "dedup_s.model",
-        "dedup_s.app_type",
-        &ds_source,
-    );
+    let model_match = retained_model_match_sql("dedup_p", "dedup_s");
     let native_filter = native_identity_filter(log_alias);
     Ok(format!(
-        "{native_filter} AND {log_alias}.rowid NOT IN (
+        "{native_filter} AND COALESCE({log_alias}.prune_visible, {log_alias}.rowid NOT IN (
             SELECT dedup_s.rowid
             FROM proxy_request_logs dedup_p
             JOIN proxy_request_logs dedup_s
@@ -924,7 +1033,7 @@ pub fn effective_usage_log_filter_for_range(
               AND dedup_p.status_code >= 200
               AND dedup_p.status_code < 300
               AND dedup_p.created_at BETWEEN {lo} AND {hi}
-        )"
+        ))"
     ))
 }
 
@@ -982,9 +1091,13 @@ fn cached_log_count(
         (cached, current) if cached == current => Ok(Some(entry.total)),
         (Some(cached), Some(current)) if current > cached => {
             // 结束时间往后推了：新增区间里没有任何行，总数就不变
+            let table = if filters.attempts {
+                "proxy_attempt_logs"
+            } else {
+                "proxy_request_logs"
+            };
             let has_new_rows: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM proxy_request_logs
-                  WHERE created_at > ?1 AND created_at <= ?2)",
+                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE created_at > ?1 AND created_at <= ?2)"),
                 params![cached, current],
                 |row| row.get(0),
             )?;
@@ -1067,7 +1180,10 @@ pub(crate) fn archived_session_request_exists(
     .map_err(AppError::from)
 }
 
-fn proxy_request_id_exists(conn: &Connection, request_id: &str) -> Result<bool, AppError> {
+pub(crate) fn proxy_request_id_exists(
+    conn: &Connection,
+    request_id: &str,
+) -> Result<bool, AppError> {
     conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM proxy_request_logs WHERE request_id = ?1)")
         .and_then(|mut stmt| stmt.query_row(params![request_id], |row| row.get::<_, bool>(0)))
         .map_err(|e| AppError::Database(format!("查询 request_id 失败: {e}")))
@@ -1106,6 +1222,10 @@ static MATCHING_PROXY_USAGE_LOG_SQL: LazyLock<String> = LazyLock::new(|| {
                       AND l.input_token_semantics = {INPUT_TOKEN_SEMANTICS_LEGACY}
                   )
               )
+              -- Only legacy logs use irreversible import-time matching. A modern proxy
+              -- without a session must be disambiguated across sessions at read time.
+              AND l.session_id IS NULL
+              AND l.input_token_semantics = {INPUT_TOKEN_SEMANTICS_LEGACY}
               AND l.created_at BETWEEN ?7 - ?8 AND ?7 + ?8
               AND {model_match}
         )"
@@ -1216,7 +1336,7 @@ fn compute_rollup_date_bounds(
         Some(ts) => {
             let local = local_datetime_from_timestamp(ts)?;
             let day = local.date_naive();
-            if local.time().hour() == 23 && local.time().minute() == 59 {
+            if local.time().num_seconds_from_midnight() == 86_399 {
                 Some(day.format("%Y-%m-%d").to_string())
             } else {
                 day.pred_opt()
@@ -1581,7 +1701,17 @@ impl Database {
         }
 
         let duration = end_ts - start_ts;
-        if duration <= 24 * 60 * 60 {
+        // A full archived day has no hourly distribution. Use daily buckets only
+        // when this filter actually includes a rollup, keeping live views hourly.
+        let rollup_bounds = compute_rollup_date_bounds(Some(start_ts), Some(end_ts))?;
+        let (rollup_where, rollup_params) =
+            filter.rollup_where(&conn, &rollup_bounds)?.into_where();
+        let rollup_join = filter.join("r", "p2");
+        let rollup_param_refs: Vec<&dyn rusqlite::ToSql> =
+            rollup_params.iter().map(|param| param.as_ref()).collect();
+        if duration <= 24 * 60 * 60 && (rollup_bounds.is_empty || !conn.query_row(
+            &format!("SELECT EXISTS (SELECT 1 FROM usage_daily_rollups r {rollup_join} {rollup_where})"),
+            rollup_param_refs.as_slice(), |row| row.get::<_,bool>(0))?) {
             let bucket_seconds: i64 = 60 * 60;
             let mut bucket_count: i64 = if duration <= 0 {
                 1
@@ -1745,11 +1875,6 @@ impl Database {
             map.insert(date, stat);
         }
 
-        let rollup_bounds = compute_rollup_date_bounds(Some(start_ts), Some(end_ts))?;
-        let (rollup_where, rollup_params) =
-            filter.rollup_where(&conn, &rollup_bounds)?.into_where();
-        let rollup_join = filter.join("r", "p2");
-
         let fresh_input_rollup = fresh_input_sql("r");
         let rollup_sql = format!(
             "SELECT
@@ -1782,8 +1907,6 @@ impl Database {
                 ),
             ))
         };
-        let rollup_param_refs: Vec<&dyn rusqlite::ToSql> =
-            rollup_params.iter().map(|param| param.as_ref()).collect();
         let rollup_rows = rollup_stmt.query_map(rollup_param_refs.as_slice(), rollup_row_mapper)?;
 
         for row in rollup_rows {
@@ -1856,6 +1979,9 @@ impl Database {
             pricing: OnceCell::new(),
         };
         let mut detail = SqlWhere::default();
+        detail.push_condition(effective_usage_log_filter_for_range(
+            &conn, "l", None, None,
+        )?);
         filter.push_to(&conn, &mut detail, "l", "p")?;
         let (detail_where, detail_params) = detail.into_where();
         let detail_join = filter.join("l", "p");
@@ -2239,8 +2365,9 @@ impl Database {
             ));
         }
         let conn = lock_conn!(self.conn);
+        let columns = super::request_traces::attempt_columns(&conn)?;
         let table = if filters.attempts {
-            super::request_traces::ATTEMPT_DETAILS
+            super::request_traces::attempt_details_sql(&columns)
         } else {
             "proxy_request_logs"
         };
@@ -2314,6 +2441,7 @@ impl Database {
         params.push(Box::new(page_size as i64));
         params.push(Box::new(offset));
 
+        let fresh_input = fresh_input_sql("l");
         let logs_pname = provider_name_coalesce("l", "p");
         let sql = format!(
             "SELECT l.request_id, l.provider_id, {logs_pname} as provider_name, l.app_type, l.model,
@@ -2322,7 +2450,7 @@ impl Database {
                     l.input_cost_usd, l.output_cost_usd, l.cache_read_cost_usd, l.cache_creation_cost_usd, l.total_cost_usd,
                     l.is_streaming, l.latency_ms, l.first_token_ms, l.duration_ms,
                     l.status_code, l.error_message, l.created_at, l.data_source, l.pricing_model,
-                    l.input_token_semantics, l.cache_creation_1h_tokens
+                    l.input_token_semantics, l.cache_creation_1h_tokens, {fresh_input}, l.session_id
              FROM {table} l
              LEFT JOIN providers p ON l.provider_id = p.id AND l.app_type = p.app_type
              {where_clause}
@@ -2332,7 +2460,13 @@ impl Database {
 
         let mut stmt = conn.prepare(&sql)?;
         let params_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
-        let rows = stmt.query_map(params_refs.as_slice(), row_to_request_log_detail)?;
+        let rows = stmt.query_map(params_refs.as_slice(), |row| {
+            let mut log = row_to_request_log_detail(row)?;
+            let session: Option<String> = row.get(28)?;
+            log.attributed_provider_name =
+                attribution::provider_name(&conn, &columns, &log, session.as_deref())?;
+            Ok(log)
+        })?;
 
         let mut logs = Vec::new();
         let mut pricing_cache = HashMap::new();
@@ -2359,11 +2493,13 @@ impl Database {
     ) -> Result<Option<RequestLogDetail>, AppError> {
         let conn = lock_conn!(self.conn);
 
+        let columns = super::request_traces::attempt_columns(&conn)?;
         let table = if request_id.starts_with("attempt:") {
-            super::request_traces::ATTEMPT_DETAILS
+            super::request_traces::attempt_details_sql(&columns)
         } else {
             "proxy_request_logs"
         };
+        let fresh_input = fresh_input_sql("l");
         let detail_pname = provider_name_coalesce("l", "p");
         let supported_apps = supported_usage_apps_sql("l.app_type");
         let detail_sql = format!(
@@ -2373,12 +2509,18 @@ impl Database {
                     l.input_cost_usd, l.output_cost_usd, l.cache_read_cost_usd, l.cache_creation_cost_usd, l.total_cost_usd,
                     l.is_streaming, l.latency_ms, l.first_token_ms, l.duration_ms,
                     l.status_code, l.error_message, l.created_at, l.data_source, l.pricing_model,
-                    l.input_token_semantics, l.cache_creation_1h_tokens
+                    l.input_token_semantics, l.cache_creation_1h_tokens, {fresh_input}, l.session_id
              FROM {table} l
              LEFT JOIN providers p ON l.provider_id = p.id AND l.app_type = p.app_type
              WHERE {supported_apps} AND l.request_id = ?"
         );
-        let result = conn.query_row(&detail_sql, [request_id], row_to_request_log_detail);
+        let result = conn.query_row(&detail_sql, [request_id], |row| {
+            let mut log = row_to_request_log_detail(row)?;
+            let session: Option<String> = row.get(28)?;
+            log.attributed_provider_name =
+                attribution::provider_name(&conn, &columns, &log, session.as_deref())?;
+            Ok(log)
+        });
 
         match result {
             Ok(mut detail) => {
@@ -2518,21 +2660,22 @@ impl Database {
         params: impl rusqlite::Params,
         target: Option<&[PricingCandidate]>,
     ) -> Result<u64, AppError> {
-        const BASE_SQL: &str =
+        let fresh_input = fresh_input_sql("");
+        let base_sql = format!(
             "SELECT request_id, provider_id, NULL AS provider_name, app_type, model, request_model,
                         cost_multiplier,
                         input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                         input_cost_usd, output_cost_usd, cache_read_cost_usd,
                         cache_creation_cost_usd, total_cost_usd, is_streaming, latency_ms,
                         first_token_ms, duration_ms, status_code, error_message, created_at,
-                        data_source, pricing_model, input_token_semantics, cache_creation_1h_tokens
+                        data_source, pricing_model, input_token_semantics, cache_creation_1h_tokens, {fresh_input}
              FROM proxy_request_logs
              WHERE CAST(total_cost_usd AS REAL) <= 0
                AND (input_tokens > 0 OR output_tokens > 0
-                    OR cache_read_tokens > 0 OR cache_creation_tokens > 0)";
+                    OR cache_read_tokens > 0 OR cache_creation_tokens > 0)");
 
         let mut logs = {
-            let mut stmt = conn.prepare(&format!("{BASE_SQL} AND ({selection})"))?;
+            let mut stmt = conn.prepare(&format!("{base_sql} AND ({selection})"))?;
             let rows = stmt.query_map(params, row_to_request_log_detail)?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
@@ -3686,7 +3829,21 @@ mod tests {
         match Local.with_ymd_and_hms(year, month, day, hour, minute, second) {
             chrono::LocalResult::Single(dt) => dt.timestamp(),
             chrono::LocalResult::Ambiguous(earliest, _) => earliest.timestamp(),
-            chrono::LocalResult::None => panic!("valid local datetime"),
+            chrono::LocalResult::None => {
+                // Some zones advance clocks at midnight. Use the next real
+                // time on this date instead of constructing a nonexistent hour.
+                let day = NaiveDate::from_ymd_opt(year, month, day).unwrap();
+                let nominal = day.and_hms_opt(hour, minute, second).unwrap();
+                (1..1440)
+                    .filter_map(|m| {
+                        Local
+                            .from_local_datetime(&(nominal + chrono::Duration::minutes(m)))
+                            .earliest()
+                    })
+                    .find(|dt| dt.date_naive() == day)
+                    .expect("local date must exist")
+                    .timestamp()
+            }
         }
     }
 
@@ -3737,6 +3894,8 @@ mod tests {
             "CREATE TABLE proxy_request_logs (
                 request_id TEXT PRIMARY KEY,
                 provider_id TEXT NOT NULL DEFAULT 'p',
+                session_id TEXT,
+                prune_visible INTEGER,
                 app_type TEXT NOT NULL,
                 model TEXT NOT NULL,
                 request_model TEXT,
@@ -3755,15 +3914,549 @@ mod tests {
     }
 
     #[test]
+    fn codex_missing_write_does_not_choose_between_two_proxies() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            for (id, write) in [("p1", 7), ("p2", 9)] {
+                insert_usage_log(
+                    &conn, id, "codex", "relay", "m", "proxy", 1000, 100, 20, 25, write, 200, "1",
+                )?;
+            }
+            insert_usage_log(
+                &conn,
+                "native",
+                "codex",
+                "_codex_session",
+                "m",
+                "codex_session",
+                1001,
+                100,
+                20,
+                25,
+                0,
+                200,
+                "1",
+            )?;
+            conn.execute(
+                "UPDATE proxy_request_logs SET session_id='thread',input_token_semantics=?1",
+                [INPUT_TOKEN_SEMANTICS_TOTAL],
+            )?;
+        }
+        assert_eq!(
+            db.get_usage_summary(None, None, None, None, None)?
+                .total_requests,
+            3
+        );
+        assert_eq!(db.rollup_and_prune(30)?, 3);
+        assert_eq!(
+            db.get_usage_summary(None, None, None, None, None)?
+                .total_requests,
+            3
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn codex_missing_writes_cannot_reuse_a_proxy_across_prune_batches() -> Result<(), AppError> {
+        for (native, proxy, legacy, session, expected) in [
+            ([7, 0], 7, false, Some("codex_thread"), 2),
+            ([0, 7], 7, false, None, 2),
+            ([7, 9], 0, true, Some("thread"), 3),
+            ([7, 9], 0, true, None, 3),
+            ([0, 7], 0, true, Some("thread"), 2),
+            ([0, 0], 7, false, Some("thread"), 3),
+        ] {
+            let db = Database::memory()?;
+            {
+                let conn = lock_conn!(db.conn);
+                // Put the first candidate at the end of a 256-row pruning batch.
+                for i in 0..255 {
+                    insert_usage_log(
+                        &conn,
+                        &format!("pad-{i}"),
+                        "claude",
+                        "relay",
+                        "m",
+                        "proxy",
+                        500 + i,
+                        3,
+                        1,
+                        0,
+                        0,
+                        200,
+                        "1",
+                    )?;
+                }
+                for (id, at, w) in [("first", 999, native[0]), ("second", 1001, native[1])] {
+                    insert_usage_log(
+                        &conn,
+                        id,
+                        "codex",
+                        "_codex_session",
+                        "m",
+                        "codex_session",
+                        at,
+                        100,
+                        20,
+                        25,
+                        w,
+                        200,
+                        "1",
+                    )?;
+                }
+                insert_usage_log(
+                    &conn, "p", "codex", "relay", "m", "proxy", 1000, 100, 20, 25, proxy, 200, "1",
+                )?;
+                conn.execute("UPDATE proxy_request_logs SET session_id='thread',input_token_semantics=?1 WHERE app_type='codex'", [INPUT_TOKEN_SEMANTICS_TOTAL])?;
+                conn.execute("UPDATE proxy_request_logs SET session_id=?1,input_token_semantics=?2 WHERE request_id='p'", params![session, if legacy {INPUT_TOKEN_SEMANTICS_LEGACY} else {INPUT_TOKEN_SEMANTICS_TOTAL}])?;
+                for filter in [
+                    effective_usage_log_filter("l"),
+                    effective_usage_log_filter_for_range(&conn, "l", Some(998), Some(1002))?,
+                ] {
+                    let count: u64=conn.query_row(&format!("SELECT count(*) FROM proxy_request_logs l WHERE l.app_type='codex' AND {filter}"),[],|r|r.get(0))?;
+                    assert_eq!(count, expected, "native={native:?} proxy={proxy}");
+                }
+            }
+            let count = || {
+                db.get_usage_summary(None, None, Some("codex"), None, None)
+                    .map(|v| v.total_requests)
+            };
+            assert_eq!(count()?, expected);
+            let logs = db.get_request_logs(
+                &LogFilters {
+                    app_type: Some("codex".into()),
+                    ..Default::default()
+                },
+                0,
+                10,
+            )?;
+            assert_eq!(logs.total as u64, expected);
+            if expected == 2 {
+                let surviving = if native[0] == proxy {
+                    "second"
+                } else {
+                    "first"
+                };
+                assert!(logs.data.iter().any(|r| r.request_id == surviving));
+            }
+            assert_eq!(db.rollup_and_prune(30)?, 258);
+            assert_eq!(count()?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_keeps_ambiguous_matches_across_batches() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            for i in 0..255 {
+                insert_usage_log(
+                    &conn,
+                    &format!("pad-{i}"),
+                    "opencode",
+                    "direct",
+                    "m",
+                    "opencode_session",
+                    500 + i,
+                    3,
+                    1,
+                    0,
+                    0,
+                    200,
+                    "1",
+                )?;
+            }
+            for (id, t) in [("n1", 1000), ("n2", 1010)] {
+                insert_usage_log(
+                    &conn,
+                    id,
+                    "opencode",
+                    "_opencode_session",
+                    "m",
+                    "opencode_session",
+                    t,
+                    100,
+                    20,
+                    25,
+                    0,
+                    200,
+                    "1",
+                )?;
+            }
+            insert_usage_log(
+                &conn, "proxy", "opencode", "relay", "m", "proxy", 1005, 100, 20, 25, 0, 200, "1",
+            )?;
+            conn.execute("UPDATE proxy_request_logs SET session_id='thread'", [])?;
+        }
+        let before = db.get_usage_summary(None, None, None, None, None)?;
+        assert_eq!(before.total_requests, 258);
+        assert_eq!(db.rollup_and_prune(30)?, 258);
+        let after = db.get_usage_summary(None, None, None, None, None)?;
+        assert_eq!(after.total_requests, before.total_requests);
+        assert_eq!(after.real_total_tokens, before.real_total_tokens);
+        assert_eq!(after.total_cost, before.total_cost);
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_an_unrelated_session_allows_a_late_proxy_match() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let yesterday = Local::now().date_naive().pred_opt().unwrap();
+        let t = chrono::DateTime::parse_from_rfc3339(&local_day_start_rfc3339(yesterday))
+            .unwrap()
+            .timestamp();
+        {
+            let conn = lock_conn!(db.conn);
+            for (id, timestamp) in [("a", t - 1), ("b", t + 1)] {
+                insert_usage_log(
+                    &conn,
+                    id,
+                    "opencode",
+                    "_opencode_session",
+                    "m",
+                    "opencode_session",
+                    timestamp,
+                    100,
+                    20,
+                    25,
+                    0,
+                    200,
+                    "1",
+                )?;
+            }
+            conn.execute("UPDATE proxy_request_logs SET session_id=request_id", [])?;
+        }
+        assert_eq!(db.rollup_and_prune(2)?, 1);
+        {
+            let conn = lock_conn!(db.conn);
+            insert_usage_log(
+                &conn,
+                "proxy",
+                "opencode",
+                "relay",
+                "m",
+                "proxy",
+                t + 2,
+                100,
+                20,
+                25,
+                0,
+                200,
+                "1",
+            )?;
+            conn.execute(
+                "UPDATE proxy_request_logs SET session_id='b' WHERE request_id='proxy'",
+                [],
+            )?;
+        }
+        assert_eq!(
+            db.get_usage_summary(None, None, None, None, None)?
+                .total_requests,
+            2
+        );
+        assert_eq!(db.get_request_logs(&LogFilters::default(), 0, 10)?.total, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_only_the_proxy_keeps_the_native_hidden() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let yesterday = Local::now().date_naive().pred_opt().unwrap();
+        let t = chrono::DateTime::parse_from_rfc3339(&local_day_start_rfc3339(yesterday))
+            .unwrap()
+            .timestamp();
+        {
+            let conn = lock_conn!(db.conn);
+            insert_usage_log(
+                &conn,
+                "n1",
+                "opencode",
+                "_opencode_session",
+                "alias",
+                "opencode_session",
+                t + 1,
+                100,
+                20,
+                25,
+                0,
+                200,
+                "1",
+            )?;
+            insert_usage_log(
+                &conn,
+                "proxy",
+                "opencode",
+                "relay",
+                "dep",
+                "proxy",
+                t - 1,
+                100,
+                20,
+                25,
+                0,
+                200,
+                "1",
+            )?;
+            conn.execute(
+                "UPDATE proxy_request_logs SET session_id='thread',request_model='alias'",
+                [],
+            )?;
+        }
+        assert_eq!(
+            db.get_usage_summary(None, None, None, None, None)?
+                .total_requests,
+            1
+        );
+        assert_eq!(db.rollup_and_prune(2)?, 1);
+        assert!(db.get_request_detail("n1")?.is_some());
+        assert_eq!(db.get_request_logs(&LogFilters::default(), 0, 10)?.total, 0);
+        let after = db.get_usage_summary(None, None, None, None, None)?;
+        assert_eq!(after.total_requests, 1);
+        assert_eq!(after.real_total_tokens, 145);
+        assert_eq!(db.rollup_and_prune(1)?, 1);
+        assert_eq!(
+            db.get_usage_summary(None, None, None, None, None)?
+                .total_requests,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unlabelled_proxy_needs_a_unique_native_turn_across_sessions() -> Result<(), AppError> {
+        for app in ["opencode", "dsh", "claude", "codex"] {
+            let db = Database::memory()?;
+            let (source, placeholder) = if app == "claude" {
+                ("session_log".to_owned(), "_session".to_owned())
+            } else {
+                (format!("{app}_session"), format!("_{app}_session"))
+            };
+            {
+                let conn = lock_conn!(db.conn);
+                insert_usage_log(
+                    &conn,
+                    "n1",
+                    app,
+                    &placeholder,
+                    "m",
+                    &source,
+                    999,
+                    100,
+                    20,
+                    25,
+                    0,
+                    200,
+                    "1",
+                )?;
+                insert_usage_log(
+                    &conn, "proxy", app, "relay", "m", "proxy", 1000, 100, 20, 25, 0, 200, "1",
+                )?;
+                conn.execute(
+                    "UPDATE proxy_request_logs SET session_id='ses_1' WHERE request_id='n1'",
+                    [],
+                )?;
+                let semantics = if app == "codex" {
+                    INPUT_TOKEN_SEMANTICS_TOTAL
+                } else {
+                    INPUT_TOKEN_SEMANTICS_FRESH
+                };
+                conn.execute("UPDATE proxy_request_logs SET input_token_semantics=?1 WHERE request_id='proxy'", [semantics])?;
+                if matches!(app, "claude" | "codex") {
+                    let key = DedupKey {
+                        app_type: app,
+                        data_source: &source,
+                        model: "m",
+                        input_tokens: 100,
+                        output_tokens: 20,
+                        cache_read_tokens: 25,
+                        cache_creation_tokens: 0,
+                        created_at: 1001,
+                    };
+                    assert!(
+                        !should_skip_session_insert(&conn, "n2", &key)?,
+                        "{app} must keep both turns for disambiguation"
+                    );
+                }
+            }
+            assert_eq!(
+                db.get_usage_summary(None, None, None, None, None)?
+                    .total_requests,
+                1
+            );
+            assert_eq!(
+                db.get_request_detail("n1")?
+                    .unwrap()
+                    .attributed_provider_name
+                    .as_deref(),
+                Some("relay")
+            );
+            {
+                let conn = lock_conn!(db.conn);
+                insert_usage_log(
+                    &conn,
+                    "n2",
+                    app,
+                    &placeholder,
+                    "m",
+                    &source,
+                    1001,
+                    100,
+                    20,
+                    25,
+                    0,
+                    200,
+                    "1",
+                )?;
+                conn.execute(
+                    "UPDATE proxy_request_logs SET session_id='ses_2' WHERE request_id='n2'",
+                    [],
+                )?;
+            }
+            assert_eq!(
+                db.get_usage_summary(None, None, None, None, None)?
+                    .total_requests,
+                3
+            );
+            assert_eq!(
+                db.get_request_detail("n1")?
+                    .unwrap()
+                    .attributed_provider_name,
+                None
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn partial_last_minute_does_not_gain_requests_after_pruning() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let start = local_ts(2024, 1, 2, 0, 0, 0);
+        let end = local_ts(2024, 1, 2, 23, 59, 59);
+        {
+            let conn = lock_conn!(db.conn);
+            insert_usage_log(
+                &conn, "late", "claude", "relay", "m", "proxy", end, 100, 20, 25, 0, 200, "1",
+            )?;
+        }
+        let check = || -> Result<(), AppError> {
+            for (until, expected) in [(end - 59, 0), (end - 1, 0), (end, 1)] {
+                let summary = db.get_usage_summary(Some(start), Some(until), None, None, None)?;
+                let trends = db.get_daily_trends(Some(start), Some(until), None, None, None)?;
+                assert_eq!(summary.total_requests, expected);
+                assert_eq!(
+                    trends.iter().map(|r| r.request_count).sum::<u64>(),
+                    expected
+                );
+            }
+            Ok(())
+        };
+        check()?;
+        assert_eq!(db.rollup_and_prune(30)?, 1);
+        check()
+    }
+
+    #[test]
+    fn archived_full_day_trends_follow_the_summary_and_filters() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let start = local_ts(2024, 1, 2, 0, 0, 0);
+        let end = local_ts(2024, 1, 2, 23, 59, 59);
+        {
+            let conn = lock_conn!(db.conn);
+            insert_usage_log(
+                &conn,
+                "archived",
+                "claude",
+                "relay",
+                "m",
+                "proxy",
+                start + 1,
+                100,
+                20,
+                25,
+                0,
+                200,
+                "1",
+            )?;
+        }
+        assert_eq!(db.rollup_and_prune(30)?, 1);
+        let stats = db.get_daily_trends(Some(start), Some(end), Some("claude"), None, None)?;
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].request_count, 1);
+        assert_eq!(stats[0].total_tokens, 120);
+        assert_eq!(stats[0].total_cache_read_tokens, 25);
+        assert_eq!(
+            db.get_daily_trends(Some(start), Some(end), Some("codex"), None, None)?
+                .len(),
+            24
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn serialized_fresh_tokens_follow_the_summary_for_every_storage_semantics(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            insert_usage_log(
+                &conn, "row", "codex", "relay", "m", "proxy", 1000, 1000, 20, 300, 600, 200, "1",
+            )?;
+        }
+        for (semantics, fresh) in [
+            (INPUT_TOKEN_SEMANTICS_LEGACY, 700u32),
+            (INPUT_TOKEN_SEMANTICS_TOTAL, 100),
+            (INPUT_TOKEN_SEMANTICS_FRESH, 1000),
+        ] {
+            lock_conn!(db.conn).execute(
+                "UPDATE proxy_request_logs SET input_token_semantics=?1",
+                [semantics],
+            )?;
+            let detail = db.get_request_detail("row")?.unwrap();
+            let json = serde_json::to_value(&detail).unwrap();
+            assert_eq!(json["freshInputTokens"], fresh);
+            assert_eq!(json["inputTokens"], 1000);
+            assert_eq!(
+                db.get_request_logs(&LogFilters::default(), 0, 10)?.data[0].fresh_input_tokens,
+                fresh
+            );
+            assert_eq!(
+                db.get_usage_summary(None, None, None, None, None)?
+                    .total_input_tokens,
+                u64::from(fresh)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn distinct_dsh_message_ids_survive_matching_usage_fingerprints() -> Result<(), AppError> {
         let db = Database::memory()?;
         {
             let conn = lock_conn!(db.conn);
             for (id, source) in [("dsh:one", "proxy"), ("dsh:two", "dsh_session")] {
                 insert_usage_log(
-                    &conn, id, "dsh", "p", "same", source, 1000, 4, 2, 0, 0, 200, "1",
+                    &conn,
+                    id,
+                    "dsh",
+                    if source == "proxy" {
+                        "p"
+                    } else {
+                        "_dsh_session"
+                    },
+                    "same",
+                    source,
+                    1000,
+                    4,
+                    2,
+                    0,
+                    0,
+                    200,
+                    "1",
                 )?;
             }
+            conn.execute("UPDATE proxy_request_logs SET session_id='session-t'", [])?;
             let key = DedupKey {
                 app_type: "dsh",
                 data_source: "dsh_session",
@@ -4096,7 +4789,7 @@ mod tests {
             );
         }
         let all = effective_usage_log_filter_for_range(&conn, "l", None, None)?;
-        assert!(all.contains("NOT IN"));
+        assert!(all.contains("rowid NOT IN"));
         assert_eq!(ids(&all, 0, 50000)?, ids(&original, 0, 50000)?);
         assert_eq!(
             ids(&all, 0, 50000)?,
@@ -4195,6 +4888,7 @@ mod tests {
 
         let mut different_app = key;
         different_app.app_type = "gemini";
+        different_app.data_source = "gemini_session";
         assert!(!has_matching_proxy_usage_log(&conn, &different_app)?);
 
         let mut mismatched_codex_source = key;
@@ -4228,6 +4922,485 @@ mod tests {
             params!["gpt-5.6-sol-joybuilder", "codex-proxy-alias"],
         )?;
         assert!(!has_matching_proxy_usage_log(&conn, &key)?);
+
+        Ok(())
+    }
+
+    #[test]
+    fn opencode_alias_alone_never_creates_a_permanent_receipt() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        insert_usage_log(
+            &conn,
+            "opencode-proxy-alias",
+            "opencode",
+            "provider-1",
+            "vendor/model-deployment",
+            "proxy",
+            1_000,
+            100,
+            20,
+            10,
+            0,
+            200,
+            "0.10",
+        )?;
+        conn.execute(
+            "UPDATE proxy_request_logs SET request_model = ?1 WHERE request_id = ?2",
+            params!["model-alias", "opencode-proxy-alias"],
+        )?;
+
+        let key = DedupKey {
+            app_type: "opencode",
+            data_source: "opencode_session",
+            model: "MODEL-ALIAS",
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 10,
+            cache_creation_tokens: 0,
+            created_at: 1_060,
+        };
+        assert!(!has_matching_proxy_usage_log(&conn, &key)?);
+        assert!(!should_skip_session_insert(
+            &conn,
+            "opencode_session:s1:message-1",
+            &key
+        )?);
+        assert!(!archived_session_request_exists(
+            &conn,
+            "opencode_session",
+            "opencode_session:s1:message-1"
+        )?);
+
+        let mut different_tokens = key;
+        different_tokens.output_tokens += 1;
+        assert!(!has_matching_proxy_usage_log(&conn, &different_tokens)?);
+
+        Ok(())
+    }
+
+    #[test]
+    fn retained_proxy_sessions_resolve_native_models_without_overriding_accounts(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        for (app, native, client, session) in [
+            (
+                "codex",
+                "gpt-test",
+                "vendor/gpt-test-2026-01-01",
+                "codex_thread",
+            ),
+            ("dsh", "global:vendor/m", "m", "session-thread"),
+            ("opencode", "group/alias", "group/alias", "thread"),
+        ] {
+            let conn = lock_conn!(db.conn);
+            conn.execute("INSERT INTO providers(id,app_type,name,settings_config) VALUES ('card',?1,?1,'{}')",[app])?;
+            insert_usage_log(
+                &conn,
+                app,
+                app,
+                &format!("_{app}_session"),
+                native,
+                &format!("{app}_session"),
+                1000,
+                200,
+                90,
+                30,
+                0,
+                200,
+                "1",
+            )?;
+            let proxy = format!("proxy-{app}");
+            insert_usage_log(
+                &conn,
+                &proxy,
+                app,
+                "card",
+                "deployment",
+                "proxy",
+                1001,
+                202,
+                91,
+                30,
+                0,
+                200,
+                "1",
+            )?;
+            conn.execute(
+                "UPDATE proxy_request_logs SET session_id='thread' WHERE request_id=?1",
+                [app],
+            )?;
+            conn.execute(
+                "UPDATE proxy_request_logs SET session_id=?1, request_model=?2 WHERE request_id=?3",
+                params![session, client, proxy],
+            )?;
+            drop(conn);
+            // 同会话、同模型的相邻直连请求，用量不同就不能借用代理供应商。
+            assert_eq!(
+                db.get_request_detail(app)?
+                    .unwrap()
+                    .attributed_provider_name,
+                None,
+                "{app}"
+            );
+            lock_conn!(db.conn).execute(
+                "UPDATE proxy_request_logs SET input_tokens=200,output_tokens=90 WHERE request_id=?1",
+                [&proxy],
+            )?;
+            assert_eq!(
+                db.get_request_detail(app)?
+                    .unwrap()
+                    .attributed_provider_name
+                    .as_deref(),
+                Some(app)
+            );
+        }
+        let list = db.get_request_logs(&LogFilters::default(), 0, 10)?;
+        assert_eq!(list.total, 3);
+        assert_eq!(
+            db.get_usage_summary(None, None, None, None, None)?
+                .total_requests,
+            3
+        );
+        for app in ["codex", "opencode", "dsh"] {
+            assert!(!list.data.iter().any(|row| row.request_id == app));
+            assert!(list
+                .data
+                .iter()
+                .any(|row| row.request_id == format!("proxy-{app}")
+                    && row.provider_name.as_deref() == Some(app)));
+        }
+        lock_conn!(db.conn).execute(
+            "UPDATE proxy_request_logs SET session_id='elsewhere' WHERE request_id='proxy-dsh'",
+            [],
+        )?;
+        assert_eq!(db.get_request_logs(&LogFilters::default(), 0, 10)?.total, 4);
+        lock_conn!(db.conn).execute("UPDATE proxy_request_logs SET session_id='session-thread' WHERE request_id='proxy-dsh'",[])?;
+        lock_conn!(db.conn).execute_batch("UPDATE proxy_request_logs SET provider_id='_dsh_account_session' WHERE request_id='dsh';
+            UPDATE proxy_request_logs SET created_at=1601 WHERE request_id='proxy-codex';
+            UPDATE proxy_request_logs SET session_id='codex_thread' WHERE request_id='proxy-opencode';")?;
+        for app in ["codex", "opencode", "dsh"] {
+            assert_eq!(
+                db.get_request_detail(app)?
+                    .unwrap()
+                    .attributed_provider_name,
+                None
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn attempts_count_tracks_the_visible_time_range() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        lock_conn!(db.conn).execute_batch(
+            "INSERT INTO proxy_attempt_logs(request_id,client_request_id,attempt_number,app_type,
+                provider_id,model,request_model,status_code,latency_ms,is_streaming,created_at,outcome)
+             VALUES('attempt:one','one',1,'codex','p','m','m',200,1,0,123,'completed');",
+        )?;
+        let mut filters = LogFilters {
+            attempts: true,
+            end_date: Some(122),
+            ..Default::default()
+        };
+        assert_eq!(db.get_request_logs(&filters, 0, 10)?.total, 0);
+        filters.end_date = Some(124);
+        let rows = db.get_request_logs(&filters, 0, 10)?;
+        assert_eq!(rows.data.len(), 1);
+        assert_eq!(rows.total, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn retained_matches_require_one_candidate_in_each_direction() -> Result<(), AppError> {
+        for (app, client) in [
+            ("opencode", "alias"),
+            ("codex", "alias-2026-03-05"),
+            ("codex", "alias"),
+            ("dsh", "global:alias"),
+        ] {
+            let db = Database::memory()?;
+            let source = format!("{app}_session");
+            let placeholder = format!("_{source}");
+            let input = if app == "codex" { 125 } else { 100 };
+            {
+                let conn = lock_conn!(db.conn);
+                for (id, origin, provider, model) in [
+                    ("proxy", "proxy", "relay", client),
+                    ("turn", source.as_str(), placeholder.as_str(), "alias"),
+                    ("extra", source.as_str(), placeholder.as_str(), "alias"),
+                ] {
+                    insert_usage_log(
+                        &conn, id, app, provider, model, origin, 1000, input, 20, 25, 0, 200, "1",
+                    )?;
+                }
+                conn.execute("UPDATE proxy_request_logs SET session_id='thread'", [])?;
+            }
+            let check = |count: u32, name: Option<&str>| -> Result<(), AppError> {
+                let logs = db.get_request_logs(&LogFilters::default(), 0, 10)?;
+                assert_eq!(logs.total, count, "{app}");
+                assert!(logs.data.iter().any(|row| row.request_id == "extra"));
+                assert_eq!(
+                    db.get_usage_summary(None, None, None, None, None)?
+                        .real_total_tokens,
+                    u64::from(count) * 145,
+                    "{app}"
+                );
+                assert_eq!(
+                    db.get_request_detail("turn")?
+                        .unwrap()
+                        .attributed_provider_name
+                        .as_deref(),
+                    name,
+                    "{app}"
+                );
+                Ok(())
+            };
+            check(3, None)?; // Two native turns for one proxy.
+            lock_conn!(db.conn).execute(
+                "UPDATE proxy_request_logs SET session_id='other' WHERE request_id='extra'",
+                [],
+            )?;
+            check(2, Some("relay"))?;
+            if matches!(app, "opencode" | "dsh") {
+                lock_conn!(db.conn).execute("UPDATE proxy_request_logs SET session_id='thread',provider_id='direct' WHERE request_id='extra'", [])?;
+                check(2, Some("relay"))?;
+            }
+            lock_conn!(db.conn).execute(
+                "UPDATE proxy_request_logs SET session_id='thread',provider_id='relay',
+                data_source='proxy',model=?1,request_model=?1 WHERE request_id='extra'",
+                [client],
+            )?;
+            check(3, None)?; // Two proxy requests for one native turn.
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_usage_and_conflicting_native_ids_never_supply_a_provider() -> Result<(), AppError>
+    {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        for (id, source, provider) in [
+            ("turn", "codex_session", "_codex_session"),
+            ("first", "proxy", "a"),
+            ("second", "proxy", "a"),
+        ] {
+            insert_usage_log(
+                &conn, id, "codex", provider, "gpt-test", source, 1000, 200, 90, 30, 1, 200, "1",
+            )?;
+        }
+        conn.execute("UPDATE proxy_request_logs SET session_id='thread'", [])?;
+        drop(conn);
+        let name = || {
+            db.get_request_detail("turn")
+                .unwrap()
+                .unwrap()
+                .attributed_provider_name
+        };
+        assert_eq!(name(), None, "two turns on the same provider");
+        lock_conn!(db.conn).execute(
+            "UPDATE proxy_request_logs SET provider_id='b' WHERE request_id='second'",
+            [],
+        )?;
+        assert_eq!(name(), None, "two providers");
+        lock_conn!(db.conn).execute(
+            "UPDATE proxy_request_logs SET output_tokens=92 WHERE request_id='second'",
+            [],
+        )?;
+        assert_eq!(name().as_deref(), Some("a"));
+        lock_conn!(db.conn).execute("UPDATE proxy_request_logs SET data_source='codex_session', provider_id='_codex_session',output_tokens=90 WHERE request_id='second'",[])?;
+        assert_eq!(name(), None, "one proxy row cannot label two native turns");
+        lock_conn!(db.conn).execute_batch("DELETE FROM proxy_request_logs WHERE request_id='second';
+            UPDATE proxy_request_logs SET request_id='dsh:other',app_type='dsh' WHERE request_id='first';
+            UPDATE proxy_request_logs SET request_id='dsh:turn',app_type='dsh',provider_id='_dsh_session',data_source='dsh_session' WHERE request_id='turn';")?;
+        assert_eq!(
+            db.get_request_detail("dsh:turn")?
+                .unwrap()
+                .attributed_provider_name,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nearby_completed_attempts_cannot_label_unrelated_native_turns() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        for (app, source, placeholder) in [
+            ("claude", "session_log", "_session"),
+            ("codex", "codex_session", "_codex_session"),
+            ("opencode", "opencode_session", "_opencode_session"),
+            ("dsh", "dsh_session", "_dsh_session"),
+            ("agy", "agy_session", "_agy_session"),
+        ] {
+            let conn = lock_conn!(db.conn);
+            let session = format!("{app}-session");
+            let request = format!("{app}-session-row");
+            let routed_session = if app == "codex" {
+                format!("codex_{session}")
+            } else {
+                session.clone()
+            };
+            conn.execute("INSERT INTO providers(id,app_type,name,settings_config) VALUES ('card',?1,'Routed','{}')", [app])?;
+            insert_usage_log(
+                &conn,
+                &request,
+                app,
+                placeholder,
+                "shared-model",
+                source,
+                1000,
+                251,
+                83,
+                20,
+                0,
+                200,
+                "0.0284",
+            )?;
+            conn.execute(
+                "UPDATE proxy_request_logs SET session_id=?1 WHERE request_id=?2",
+                params![session, request],
+            )?;
+            conn.execute(
+                "INSERT INTO proxy_attempt_logs (
+                    request_id,client_request_id,attempt_number,app_type,session_id,provider_id,
+                    model,request_model,status_code,latency_ms,is_streaming,created_at,outcome,http_status
+                 ) VALUES (?1,?2,1,?3,?4,'card','shared-model','shared-model',200,10,1,999,'completed',200)",
+                params![format!("attempt-{app}"), format!("client-{app}"), app, routed_session],
+            )?;
+            drop(conn);
+            let detail = db.get_request_detail(&request)?.unwrap();
+            assert_eq!(detail.attributed_provider_name, None, "{app}");
+        }
+        let logs = db.get_request_logs(&LogFilters::default(), 0, 10)?;
+        assert_eq!(logs.total, 5);
+        assert!(logs
+            .data
+            .iter()
+            .all(|row| row.attributed_provider_name.is_none()));
+        // An AGY attempt with usage is evidence only for the matching step.
+        let agy = || {
+            db.get_request_detail("agy-session-row")
+                .unwrap()
+                .unwrap()
+                .attributed_provider_name
+        };
+        for key in ["250:83:20:0", "251:82:20:0", "251:83:19:0", "251:83:20:1"] {
+            lock_conn!(db.conn).execute(
+                "UPDATE proxy_attempt_logs SET usage_key=?1 WHERE app_type='agy'",
+                [key],
+            )?;
+            assert_eq!(agy(), None, "{key}");
+        }
+        lock_conn!(db.conn).execute(
+            "UPDATE proxy_attempt_logs SET usage_key='251:83:20:0' WHERE app_type='agy'",
+            [],
+        )?;
+        assert_eq!(agy().as_deref(), Some("Routed"));
+        let filtered = |provider: &str| {
+            db.get_request_logs(
+                &LogFilters {
+                    provider_name: Some(provider.into()),
+                    ..Default::default()
+                },
+                0,
+                10,
+            )
+        };
+        let group = filtered("Antigravity (Session)")?;
+        assert_eq!(group.total, 1);
+        assert_eq!(
+            group.data[0].provider_name.as_deref(),
+            Some("Antigravity (Session)")
+        );
+        assert_eq!(
+            group.data[0].attributed_provider_name.as_deref(),
+            Some("Routed")
+        );
+        assert_eq!(filtered("Routed")?.total, 0);
+        let stats = db.get_provider_stats(None, None, None, None, None)?;
+        let agy_stat = stats
+            .iter()
+            .find(|stat| stat.provider_id == "_agy_session" && stat.app_type == "agy")
+            .unwrap();
+        assert_eq!(agy_stat.provider_name, "Antigravity (Session)");
+        lock_conn!(db.conn).execute(
+            "UPDATE proxy_attempt_logs SET outcome='cancelled' WHERE app_type='agy'",
+            [],
+        )?;
+        assert_eq!(agy(), None);
+        lock_conn!(db.conn).execute("UPDATE proxy_attempt_logs SET outcome='completed',model='other',request_model='other' WHERE app_type='agy'",[])?;
+        assert_eq!(agy(), None);
+        lock_conn!(db.conn).execute(
+            "UPDATE proxy_attempt_logs SET model='shared-model' WHERE app_type='agy'",
+            [],
+        )?;
+        assert_eq!(agy().as_deref(), Some("Routed"));
+
+        lock_conn!(db.conn).execute("INSERT INTO proxy_attempt_logs (request_id,client_request_id,attempt_number,app_type,session_id,provider_id,model,request_model,status_code,latency_ms,is_streaming,created_at,outcome,usage_key)
+            VALUES ('attempt-agy-2','client-agy-2',1,'agy',NULL,'card','shared-model','shared-model',200,1,0,1000,'completed','251:83:20:0')",[])?;
+        assert_eq!(agy(), None, "multiple identical gateway attempts");
+        lock_conn!(db.conn).execute(
+            "DELETE FROM proxy_attempt_logs WHERE request_id='attempt-agy-2'",
+            [],
+        )?;
+
+        // Deleted provider's attempt row must NOT be misattributed to another provider in the same session.
+        db.insert_attempt(&crate::database::request_traces::AttemptLog {
+            request_id: "attempt:deleted-provider:0001".into(),
+            client_request_id: "client-deleted-provider".into(),
+            attempt_number: 1,
+            app_type: "claude".into(),
+            session_id: Some("claude-session".into()),
+            provider_id: "deleted-provider".into(),
+            model: "shared-model".into(),
+            request_model: "shared-model".into(),
+            status_code: 200,
+            http_status: Some(200),
+            error_message: None,
+            latency_ms: 10,
+            is_streaming: false,
+            created_at: 1_004,
+            outcome: "cancelled".into(),
+        })?;
+        let attempt_detail = db
+            .get_request_detail("attempt:deleted-provider:0001")?
+            .expect("attempt detail exists");
+        assert_eq!(
+            attempt_detail.provider_name.as_deref(),
+            Some("deleted-provider")
+        );
+        let attempt_logs = db.get_request_logs(
+            &LogFilters {
+                attempts: true,
+                app_type: Some("claude".into()),
+                ..Default::default()
+            },
+            0,
+            10,
+        )?;
+        let deleted_row = attempt_logs
+            .data
+            .iter()
+            .find(|log| log.request_id == "attempt:deleted-provider:0001")
+            .expect("deleted provider attempt row exists");
+        assert_eq!(
+            deleted_row.provider_name.as_deref(),
+            Some("deleted-provider")
+        );
+
+        lock_conn!(db.conn).execute(
+            "UPDATE proxy_attempt_logs SET session_id='unrelated-session' WHERE app_type='agy'",
+            [],
+        )?;
+        let unmatched = db.get_request_logs(&LogFilters::default(), 0, 10)?;
+        let agy = unmatched
+            .data
+            .iter()
+            .find(|log| log.request_id == "agy-session-row")
+            .expect("AGY session usage remains visible");
+        assert_eq!(agy.provider_name.as_deref(), Some("Antigravity (Session)"));
+        assert_eq!(agy.attributed_provider_name.as_deref(), None);
 
         Ok(())
     }
@@ -4418,7 +5591,7 @@ mod tests {
         assert!(has_matching_proxy_usage_log(&conn, &key)?);
         assert!(should_skip_session_insert(
             &conn,
-            "codex-session-prefix",
+            "codex-session-prefix-initial",
             &key
         )?);
 
@@ -5736,7 +6909,7 @@ mod tests {
 
         // ⑧ 趋势（>24h 走天分桶 + rollup 分支）。
         let t_start = local_ts(2026, 6, 8, 0, 0, 0);
-        let t_end = local_ts(2026, 6, 10, 23, 59, 0);
+        let t_end = local_ts(2026, 6, 10, 23, 59, 59);
         let trends = db.get_daily_trends(Some(t_start), Some(t_end), None, Some("Packy"), None)?;
         let total_req: u64 = trends.iter().map(|d| d.request_count).sum();
         assert_eq!(total_req, 7, "明细 2 + rollup 5");
@@ -5772,11 +6945,10 @@ mod tests {
     }
 
     #[test]
-    fn test_get_usage_summary_includes_end_day_rollup_for_minute_precision_end_time(
-    ) -> Result<(), AppError> {
+    fn test_get_usage_summary_includes_end_day_rollup_only_for_full_days() -> Result<(), AppError> {
         let db = Database::memory()?;
         let start = local_ts(2024, 1, 1, 0, 0, 0);
-        let end = local_ts(2024, 1, 2, 23, 59, 0);
+        let end = local_ts(2024, 1, 2, 23, 59, 59);
 
         {
             let conn = lock_conn!(db.conn);
@@ -5828,7 +7000,11 @@ mod tests {
         assert_eq!(summary.total_requests, 30);
         assert_eq!(summary.total_input_tokens, 3000);
         assert_eq!(summary.total_output_tokens, 1500);
-
+        for partial_end in [end - 59, end - 1] {
+            let partial =
+                db.get_usage_summary(Some(start), Some(partial_end), Some("claude"), None, None)?;
+            assert_eq!(partial.total_requests, 10);
+        }
         Ok(())
     }
 
@@ -6240,7 +7416,7 @@ mod tests {
         // 逐行 EXISTS 和按窗口的 rowid NOT IN 两种写法都要去掉 session-vs-legacy。
         let conn = lock_conn!(db.conn);
         let ranged = effective_usage_log_filter_for_range(&conn, "l", None, None)?;
-        assert!(ranged.contains("NOT IN"));
+        assert!(ranged.contains("rowid NOT IN"));
         for filter in [effective_usage_log_filter("l"), ranged] {
             let mut stmt = conn.prepare(&format!(
                 "SELECT request_id FROM proxy_request_logs l WHERE {filter} ORDER BY request_id"
@@ -6481,6 +7657,21 @@ mod tests {
                 params!["shared-p1", "claude-desktop", "Shared Provider"],
             )?;
 
+            insert_usage_log(
+                &conn,
+                "retired-request",
+                "claude-desktop",
+                "shared-p1",
+                "m1",
+                "proxy",
+                1000,
+                100,
+                50,
+                0,
+                0,
+                200,
+                "0.1",
+            )?;
             // Detail log under claude
             conn.execute(
                 "INSERT INTO proxy_request_logs (
@@ -6755,7 +7946,7 @@ mod tests {
             };
             // 计入：2000 token / 20000 ms
             insert("ok-a", 2_000, 20_000, "session_log")?;
-            // 计入：500 token / 5000 ms
+            // 计入：200 token / 5000 ms
             insert("ok-b", 200, 5_000, "session_log")?;
             // 不计：输出不到 200
             insert("short", 199, 5_000, "session_log")?;

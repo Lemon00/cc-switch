@@ -222,6 +222,7 @@ export function useRequestLogs({
   options,
 }: RequestLogsQueryArgs) {
   const key: RequestLogsKey = {
+    attempts: filters.attempts,
     preset: range.preset,
     customStartDate: range.customStartDate,
     customEndDate: range.customEndDate,

@@ -349,6 +349,9 @@ export function OpenCodeFormFields({
       return next;
     });
   };
+  const modelEntries = Object.entries(models).filter(([, model]) =>
+    isPlainObject(model),
+  );
   // Add a new model entry
   const handleAddModel = () => {
     const newKey = `model-${Date.now()}`;
@@ -852,7 +855,7 @@ export function OpenCodeFormFields({
           </div>
         </div>
 
-        {Object.keys(models).length === 0 ? (
+        {modelEntries.length === 0 ? (
           <p className="text-sm text-fg-2 py-2">
             {t("opencode.noModels", {
               defaultValue: "No models configured. Click Add to add a model.",
@@ -870,7 +873,7 @@ export function OpenCodeFormFields({
               </span>
               <span className="w-9" />
             </div>
-            {Object.entries(models).map(([key, model]) => (
+            {modelEntries.map(([key, model]) => (
               <div key={key} className="space-y-2">
                 {/* Model row */}
                 <div className="flex items-center gap-2">

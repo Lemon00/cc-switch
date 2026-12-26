@@ -38,15 +38,14 @@
 //! ```
 
 use crate::database::sql_helpers::INPUT_TOKEN_SEMANTICS_FRESH;
-use crate::database::usage::{
-    find_model_pricing, has_matching_proxy_usage_log, DedupKey, LEGACY_DSH_IDS,
-};
+use crate::database::usage::{find_model_pricing, LEGACY_DSH_IDS};
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use crate::proxy::usage::parser::TokenUsage;
 use crate::services::session_usage::{
-    cost_columns, estimated_first_token_ms, estimated_latency_ms, load_sync_cursors,
-    metadata_modified_nanos, SessionSyncResult, SyncCursor,
+    cost_columns, direct_provider, estimated_first_token_ms, estimated_latency_ms,
+    load_sync_cursors, metadata_modified_nanos, restore_direct_provider, SessionSyncResult,
+    SyncCursor,
 };
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -67,7 +66,7 @@ pub const DSH_APP_TYPE: &str = "dsh";
 
 /// `session_usage_dedup` / `proxy_request_logs.data_source` 里的来源标识。
 const DSH_DATA_SOURCE: &str = "dsh_session";
-/// 占位供应商 ID：会话日志不知道用户在 CC Switch 里建过哪张卡，和其余应用一致。
+/// 路由入口或未匹配到本地卡片时保留占位 ID。
 const DSH_PROVIDER_ID: &str = "_dsh_session";
 /// `provider_type`：详情面板里标明这条记录来自会话日志导入。
 const DSH_PROVIDER_TYPE: &str = "dsh_session";
@@ -91,8 +90,27 @@ struct PendingRequest {
     latency_ms: i64,
     first_token_ms: Option<i64>,
     session_id: String,
-    /// 走的是 DeepSeek 账号（OAuth）路由
-    via_account: bool,
+    provider: Option<String>,
+}
+
+struct PendingFailure {
+    entry: super::session_usage_failure::FailureEntry,
+    provider: Option<String>,
+}
+
+fn dsh_provider<'a>(
+    conn: &rusqlite::Connection,
+    route: Option<&'a str>,
+) -> Result<&'a str, AppError> {
+    if route.map(str::trim) == Some(DSH_ACCOUNT_ROUTE) {
+        return Ok(DSH_ACCOUNT_PROVIDER_ID);
+    }
+    Ok(direct_provider(conn, DSH_APP_TYPE, route)?.unwrap_or(DSH_PROVIDER_ID))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DshCursorState {
+    steps: Vec<((u64, u64), i64)>,
 }
 
 /// 扫描并导入 DSH 会话用量（后台定时任务与手动同步共用）。
@@ -180,6 +198,18 @@ struct SessionChunk {
     boundary_ok: bool,
 }
 
+// A transcript can be replaced in place. Check the committed boundary before
+// resuming, including when the replacement is longer than the original.
+fn dsh_tail_fingerprint(path: &Path, offset: i64) -> Result<i64, AppError> {
+    let mut file = fs::File::open(path).map_err(|error| AppError::io(path, error))?;
+    let tail = super::session_usage::read_tail_before(&mut file, offset)?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"dsh-session-tail-v1");
+    hasher.update(tail);
+    let digest = hasher.finalize();
+    Ok(i64::from_be_bytes(digest[..8].try_into().unwrap()))
+}
+
 fn sync_file(
     db: &Database,
     path: &Path,
@@ -192,24 +222,33 @@ fn sync_file(
     let modified = metadata_modified_nanos(&metadata);
     let size = metadata.len() as i64;
     let cursor = cursors.get(key);
-    // 上次已经处理到文件末尾、文件也没变：直接跳过。
-    if cursor.is_some_and(|cursor| {
-        cursor.last_modified == modified
-            && cursor.last_byte_offset == Some(size)
-            && cursor.parser_state.is_some()
-    }) {
-        return Ok(SessionSyncResult::default());
-    }
-
+    // 旧版本只保存步骤数组。首次升级重读一次，利用收据只更新保留行的供应商。
+    let state = cursor
+        .and_then(|c| c.parser_state.as_deref())
+        .filter(|state| !state.trim_start().starts_with('['));
     // 从上次处理到的字节位置续读。会话日志只会追加，整份重读/重解压是 O(文件长度) 的
     // 无谓开销：一个长会话每次同步都要把所有历史重新解一遍。
     let mut start = cursor
         // Older cursors did not save step timestamps. Replay once to recover the context;
         // the durable request ledger prevents previously imported usage from being counted twice.
-        .filter(|cursor| cursor.parser_state.is_some())
+        .filter(|_| state.is_some())
         .and_then(|cursor| cursor.last_byte_offset)
         .filter(|offset| (0..=size).contains(offset))
         .unwrap_or(0);
+    if start > 0 {
+        let saved = cursor.and_then(|c| c.last_tail_fingerprint);
+        let unchanged = match saved {
+            Some(expected) => dsh_tail_fingerprint(path, start)? == expected,
+            None => false,
+        };
+        // 等长替换可能保留修改时间。只在已提交边界也匹配时跳过解析。
+        if start == size && unchanged && cursor.is_some_and(|c| c.last_modified == modified) {
+            return Ok(SessionSyncResult::default());
+        }
+        if start == size || !unchanged {
+            start = 0;
+        }
+    }
     let mut chunk = read_chunk(path, start)?;
     if !chunk.boundary_ok {
         // 续读点不在帧头说明文件被重写过，从头重扫（去重账本保证不会重复入库）。
@@ -225,20 +264,21 @@ fn sync_file(
         });
     }
     let mut step_starts: HashMap<(u64, u64), i64> = if start > 0 {
-        serde_json::from_str::<Vec<((u64, u64), i64)>>(
-            cursor
-                .and_then(|cursor| cursor.parser_state.as_deref())
-                .unwrap_or("[]"),
-        )
-        .map_err(|error| AppError::Config(format!("Invalid DSH session parser state: {error}")))?
-        .into_iter()
-        .collect()
+        serde_json::from_str::<DshCursorState>(state.unwrap_or_default())
+            .map_err(|error| {
+                AppError::Config(format!("Invalid DSH session parser state: {error}"))
+            })?
+            .steps
+            .into_iter()
+            .collect()
     } else {
         HashMap::new()
     };
     let (pending, failures) = collect_requests(&chunk.text, session_id, &mut step_starts);
-    let parser_state = serde_json::to_string(&step_starts.into_iter().collect::<Vec<_>>())
-        .map_err(|error| AppError::Config(error.to_string()))?;
+    let parser_state = serde_json::to_string(&DshCursorState {
+        steps: step_starts.into_iter().collect(),
+    })
+    .map_err(|error| AppError::Config(error.to_string()))?;
     // 游标推进到这批增量最后一个完整帧的末尾：下一轮只读新追加的部分。测试与真实日志里
     // 一次 append 就是一帧，所以窗口边界永远落在帧边界上。
     let next_offset = chunk
@@ -246,6 +286,7 @@ fn sync_file(
         .last()
         .map(|(_, file_end)| *file_end)
         .unwrap_or(start);
+    let fingerprint = dsh_tail_fingerprint(path, next_offset)?;
 
     let mut result = SessionSyncResult {
         files_scanned: 1,
@@ -253,6 +294,7 @@ fn sync_file(
     };
     let mut conn = lock_conn!(db.conn);
     let tx = conn.transaction()?;
+    let mut restored = false;
     for mut request in pending {
         if request.failure.is_some() {
             request.request_id = super::session_usage_failure::failure_key(
@@ -261,6 +303,8 @@ fn sync_file(
                 &request.request_id,
             )?;
         }
+        let provider = dsh_provider(&tx, request.provider.as_deref())?;
+        let via_account = provider == DSH_ACCOUNT_PROVIDER_ID;
         // 先记长期收据：日志被重写、分叉或明细行被汇总剪掉之后，都不会重导。
         if tx.execute(
             "INSERT OR IGNORE INTO session_usage_dedup (data_source, request_id, semantic_id, has_entry_id)
@@ -268,6 +312,9 @@ fn sync_file(
             rusqlite::params![DSH_DATA_SOURCE, request.request_id],
         )? == 0
         {
+            if provider != DSH_PROVIDER_ID && !via_account {
+                restored |= restore_direct_provider(&tx, DSH_APP_TYPE, &request.request_id, provider)?;
+            }
             result.skipped += 1;
             continue;
         }
@@ -292,24 +339,8 @@ fn sync_file(
             result.skipped += 1;
             continue;
         }
-        let fingerprint_matched = request.failure.is_none()
-            && has_matching_proxy_usage_log(
-                &tx,
-                &DedupKey {
-                    app_type: DSH_APP_TYPE,
-                    data_source: DSH_DATA_SOURCE,
-                    model: &request.model,
-                    input_tokens: request.usage.input_tokens,
-                    output_tokens: request.usage.output_tokens,
-                    cache_read_tokens: request.usage.cache_read_tokens,
-                    cache_creation_tokens: request.usage.cache_creation_tokens,
-                    created_at: request.created_at_ms / 1000,
-                },
-            )?;
-        if fingerprint_matched {
-            result.skipped += 1;
-            continue;
-        }
+        // Only reliable native IDs justify skipping an import. Keep both sides
+        // for reversible session/model matching, including late or ambiguous rows.
         // DSH 的模型 id 可能带 `<路由>:<模型>` 前缀（如 `global:deepseek-v4.1-flash`）。
         // 计价按去掉前缀的模型名，并把真正用于计价的 id 记在 pricing_model 上，
         // 面板的模型分组也按它收敛，避免同一个模型被拆成两行。
@@ -331,11 +362,7 @@ fn sync_file(
             ) VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?22, ?17, ?18, 1, '1', ?19, ?20, ?21, ?23)",
             rusqlite::params![
                 request.request_id,
-                if request.via_account {
-                    DSH_ACCOUNT_PROVIDER_ID
-                } else {
-                    DSH_PROVIDER_ID
-                },
+                provider,
                 DSH_APP_TYPE,
                 request.model,
                 pricing_model,
@@ -351,7 +378,7 @@ fn sync_file(
                 request.latency_ms,
                 request.first_token_ms,
                 request.session_id,
-                if request.via_account {
+                if via_account {
                     DSH_ACCOUNT_PROVIDER_TYPE
                 } else {
                     DSH_PROVIDER_TYPE
@@ -365,14 +392,23 @@ fn sync_file(
         )?;
         result.imported += 1;
     }
-    for mut entry in failures {
+    for PendingFailure {
+        mut entry,
+        provider,
+    } in failures
+    {
         entry.request_id =
             super::session_usage_failure::failure_key(&tx, DSH_DATA_SOURCE, &entry.request_id)?;
+        let provider = dsh_provider(&tx, provider.as_deref())?;
+        // 旧版本的无用量失败行只有占位 ID。只修复这个失败键，不触碰同 ID 的成功重试。
+        if provider != DSH_PROVIDER_ID {
+            restored |= restore_direct_provider(&tx, DSH_APP_TYPE, &entry.request_id, provider)?;
+        }
         if super::session_usage_failure::write_failure(
             &tx,
             DSH_APP_TYPE,
             DSH_DATA_SOURCE,
-            DSH_PROVIDER_ID,
+            provider,
             &entry,
         )? {
             result.imported += 1;
@@ -380,8 +416,20 @@ fn sync_file(
             result.skipped += 1;
         }
     }
-    update_dsh_sync_state(&tx, key, modified, size, next_offset, &parser_state)?;
+    update_dsh_sync_state(
+        &tx,
+        key,
+        modified,
+        size,
+        next_offset,
+        fingerprint,
+        &parser_state,
+    )?;
     tx.commit()?;
+    drop(conn);
+    if restored {
+        crate::usage_events::notify_log_recorded();
+    }
     Ok(result)
 }
 
@@ -392,6 +440,7 @@ fn update_dsh_sync_state(
     last_modified: i64,
     file_size: i64,
     byte_offset: i64,
+    fingerprint: i64,
     parser_state: &str,
 ) -> Result<(), AppError> {
     let now = std::time::SystemTime::now()
@@ -400,8 +449,8 @@ fn update_dsh_sync_state(
         .unwrap_or(0);
     conn.prepare_cached(
         "INSERT OR REPLACE INTO session_log_sync
-             (file_path, last_modified, last_line_offset, last_synced_at, last_byte_offset, parser_state)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             (file_path, last_modified, last_line_offset, last_synced_at, last_byte_offset, last_tail_fingerprint, parser_state)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )
     .and_then(|mut stmt| {
         stmt.execute(rusqlite::params![
@@ -410,6 +459,7 @@ fn update_dsh_sync_state(
             file_size,
             now,
             byte_offset,
+            fingerprint,
             parser_state
         ])
     })
@@ -611,10 +661,7 @@ fn collect_requests(
     text: &[u8],
     session_id: &str,
     step_starts: &mut HashMap<(u64, u64), i64>,
-) -> (
-    Vec<PendingRequest>,
-    Vec<super::session_usage_failure::FailureEntry>,
-) {
+) -> (Vec<PendingRequest>, Vec<PendingFailure>) {
     let mut requests = Vec::new();
     let mut failures = Vec::new();
     // (turn, step) → step/start 时间，用来估算本次请求的耗时与首字。
@@ -638,12 +685,10 @@ fn collect_requests(
             }
             Some(kind @ ("assistant/message" | "assistant/attempt")) => {
                 let failure = parse_failure(&value, session_id);
-                if kind == "assistant/attempt" {
-                    failures.extend(failure);
-                    continue;
-                }
-                if let Some(mut request) = parse_assistant_message(&value, session_id, step_starts)
-                {
+                let request = (kind == "assistant/message")
+                    .then(|| parse_assistant_message(&value, session_id, step_starts))
+                    .flatten();
+                if let Some(mut request) = request {
                     if let Some(entry) = failure {
                         request.request_id = entry.request_id;
                         request.failure = Some(entry.failure);
@@ -653,8 +698,14 @@ fn collect_requests(
                         value["data"]["turn"].as_u64().unwrap_or(u64::MAX),
                         value["data"]["step"].as_u64().unwrap_or(u64::MAX),
                     ));
-                } else {
-                    failures.extend(failure);
+                } else if let Some(entry) = failure {
+                    failures.push(PendingFailure {
+                        entry,
+                        provider: value
+                            .pointer("/data/message/source/provider")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    });
                 }
             }
             Some("compaction/summary") => {
@@ -687,10 +738,10 @@ fn parse_assistant_message(
         .and_then(Value::as_str)
         .filter(|model| !model.is_empty())
         .unwrap_or("unknown");
-    let via_account = message
+    let provider = message
         .and_then(|message| message.pointer("/source/provider"))
         .and_then(Value::as_str)
-        == Some(DSH_ACCOUNT_ROUTE);
+        .map(str::to_owned);
 
     let step_start = step_starts.get(&(
         data.get("turn").and_then(Value::as_u64).unwrap_or(u64::MAX),
@@ -721,7 +772,7 @@ fn parse_assistant_message(
         latency_ms,
         first_token_ms,
         session_id: session_id.to_owned(),
-        via_account,
+        provider,
     })
 }
 
@@ -752,7 +803,7 @@ fn parse_compaction_summary(value: &Value, session_id: &str) -> Option<PendingRe
         latency_ms: 0,
         first_token_ms: None,
         session_id: session_id.to_owned(),
-        via_account: text("provider") == Some(DSH_ACCOUNT_ROUTE),
+        provider: text("provider").map(str::to_owned),
     })
 }
 
@@ -1035,6 +1086,139 @@ mod tests {
                 .status_code,
             200
         );
+    }
+
+    #[test]
+    fn dsh_failures_without_tokens_keep_native_provider_and_retry_identity() -> Result<(), AppError>
+    {
+        let db = Database::memory()?;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("project/session-one/session.v4.jsonl");
+        lock_conn!(db.conn).execute_batch(
+            "INSERT INTO providers(id,app_type,name,settings_config) VALUES
+            ('card','dsh','Direct','{}'),('cc-switch-router','dsh','Router','{}')",
+        )?;
+        let mut events = vec![header()];
+        let cases = [
+            ("m", "assistant/message", "card", "Direct"),
+            ("a", "assistant/attempt", "card", "Direct"),
+            (
+                "o",
+                "assistant/message",
+                DSH_ACCOUNT_ROUTE,
+                "DeepSeek Harness (OAuth)",
+            ),
+            (
+                "r",
+                "assistant/attempt",
+                crate::dsh_config::ROUTER_ID,
+                "DeepSeek Harness (Session)",
+            ),
+        ];
+        for (id, kind, provider, _) in cases {
+            let mut failed = assistant_message(1, 1, id, 1700000001000, "m", 0, 0, 0, 0);
+            failed["type"] = json!(kind);
+            failed["data"]["message"]["source"]["provider"] = json!(provider);
+            failed["data"].as_object_mut().unwrap().remove("usage");
+            failed["data"]["stream"] = json!([{"chunk":{"type":"finish","reason":{
+                "kind":"error","failure":{"message":"status: 504"}}}}]);
+            events.push(failed);
+        }
+        events.push(assistant_message(
+            1,
+            2,
+            "m",
+            1700000002000,
+            "m",
+            100,
+            20,
+            0,
+            0,
+        ));
+        write_lines(&path, &events);
+        for pass in 0..2 {
+            let sync = sync_dsh_usage_from(&db, dir.path())?;
+            assert!(sync.errors.is_empty(), "{:?}", sync.errors);
+            assert_eq!(sync.imported, if pass == 0 { 5 } else { 0 });
+            let logs = db.get_request_logs(&Default::default(), 0, 10)?;
+            assert_eq!(logs.total, 5);
+            for (id, _, _, name) in cases {
+                let request = format!("failure:dsh:{id}");
+                let failed = logs.data.iter().find(|r| r.request_id == request).unwrap();
+                assert_eq!(failed.status_code, 504);
+                assert_eq!(failed.provider_name.as_deref(), Some(name));
+                assert_eq!(
+                    db.get_request_detail(&request)?.unwrap().provider_name,
+                    failed.provider_name
+                );
+            }
+            assert_eq!(
+                db.get_request_detail("dsh:m")?
+                    .unwrap()
+                    .provider_name
+                    .as_deref(),
+                Some("DeepSeek Harness (OAuth)")
+            );
+            if pass == 0 {
+                lock_conn!(db.conn).execute_batch("UPDATE session_log_sync SET parser_state='[]';
+                    UPDATE proxy_request_logs SET provider_id='_dsh_session' WHERE status_code=504;")?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_cards_restore_messages_and_compactions_without_reimporting() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("project/session-one/session.v4.jsonl.zstd");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let time = 1_700_000_003_000;
+        let mut msg = assistant_message(1, 1, "msg", time, "model", 100, 50, 0, time);
+        msg["data"]["message"]["source"]["provider"] = json!("card");
+        let usage = json!({"inputTokens":20,"outputTokens":5});
+        fs::write(
+            &path,
+            frame(&[
+                header(),
+                msg,
+                compaction_summary("c", time + 1000, "card", Some(usage.clone())),
+                compaction_summary("gone", time + 2000, "card", Some(usage.clone())),
+                compaction_summary(
+                    "r",
+                    time + 3000,
+                    crate::dsh_config::ROUTER_ID,
+                    Some(usage.clone()),
+                ),
+                compaction_summary("a", time + 4000, DSH_ACCOUNT_ROUTE, Some(usage)),
+            ]),
+        )
+        .unwrap();
+        lock_conn!(db.conn).execute_batch("INSERT INTO providers(id,app_type,name,settings_config) VALUES
+            ('card','dsh','Direct','{}'),('card','opencode','Wrong','{}'),('cc-switch-router','dsh','Router','{}')")?;
+        assert_eq!(sync_dsh_usage_from(&db, dir.path())?.imported, 5);
+        let name = |id: &str| {
+            db.get_request_detail(id)
+                .unwrap()
+                .unwrap()
+                .provider_name
+                .unwrap()
+        };
+        assert_eq!(name("dsh:msg"), "Direct");
+        assert_eq!(name("dsh:compaction:c"), "Direct");
+        assert_eq!(name("dsh:compaction:r"), "DeepSeek Harness (Session)");
+        assert_eq!(name("dsh:compaction:a"), "DeepSeek Harness (OAuth)");
+        lock_conn!(db.conn).execute_batch(
+            "UPDATE session_log_sync SET parser_state='[]';
+            UPDATE proxy_request_logs SET provider_id='_dsh_session' WHERE provider_id='card';
+            DELETE FROM proxy_request_logs WHERE request_id='dsh:compaction:gone'",
+        )?;
+        assert_eq!(sync_dsh_usage_from(&db, dir.path())?.imported, 0);
+        assert_eq!(name("dsh:msg"), "Direct");
+        assert_eq!(name("dsh:compaction:c"), "Direct");
+        assert_eq!(row_count(&db), 4);
+        assert_eq!(sync_dsh_usage_from(&db, dir.path())?.files_scanned, 0);
+        Ok(())
     }
 
     #[test]
@@ -1868,6 +2052,58 @@ mod tests {
     }
 
     #[test]
+    fn dsh_usage_rescans_equal_and_larger_replacements() {
+        let db = Database::memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("--proj--/session-test/session.v4.jsonl");
+        let msg = |id: &str| {
+            assistant_message(
+                1,
+                1,
+                id,
+                1_700_000_003_000,
+                "deepseek-flash",
+                100,
+                50,
+                900,
+                1_700_000_000_200,
+            )
+        };
+        write_lines(&path, &[header(), msg("m1")]);
+        assert_eq!(sync_dsh_usage_from(&db, dir.path()).unwrap().imported, 1);
+        let original = fs::metadata(&path).unwrap();
+        write_lines(&path, &[header(), msg("m0")]);
+        assert_eq!(original.len(), fs::metadata(&path).unwrap().len());
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(original.modified().unwrap())
+            .unwrap();
+        assert_eq!(sync_dsh_usage_from(&db, dir.path()).unwrap().imported, 1);
+        assert_eq!(
+            sync_dsh_usage_from(&db, dir.path()).unwrap().files_scanned,
+            0
+        );
+        write_lines(&path, &[header(), msg("m2")]);
+        assert_eq!(original.len(), fs::metadata(&path).unwrap().len());
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new()
+                    .set_modified(original.modified().unwrap() + std::time::Duration::from_secs(2)),
+            )
+            .unwrap();
+        assert_eq!(sync_dsh_usage_from(&db, dir.path()).unwrap().imported, 1);
+        write_lines(&path, &[header(), msg("m3"), msg("m4")]);
+        assert_eq!(sync_dsh_usage_from(&db, dir.path()).unwrap().imported, 2);
+        assert_eq!(row_count(&db), 5);
+        assert_eq!(sync_dsh_usage_from(&db, dir.path()).unwrap().imported, 0);
+    }
+
+    #[test]
     fn dsh_usage_reports_missing_session_root_as_empty() {
         let db = Database::memory().unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -2080,12 +2316,12 @@ mod tests {
         assert_eq!(total_changes()?, changes);
         let synced = sync_dsh_usage_from(&db, dir.path()).unwrap();
         assert_eq!(
-            synced.imported, 3,
-            "m-distinct, m-retry and cmp-log-first should import"
+            synced.imported, 4,
+            "retain compactions for reversible matching"
         );
         assert_eq!(
-            synced.skipped, 2,
-            "cmp-proxy-first and m-proxied must be skipped"
+            synced.skipped, 1,
+            "only the native message ID is conclusive"
         );
 
         // Now simulate proxy row arriving after cmp-log-first was imported.
