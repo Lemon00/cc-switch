@@ -1,6 +1,6 @@
 import { act, fireEvent, screen } from "@testing-library/react";
 import { useForm } from "react-hook-form";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AgyGatewayFields,
   agyGatewayFromSettings,
@@ -27,16 +27,22 @@ function Gateway({
   baseUrl = "https://a.example.com",
   apiKey = "first",
   wireProtocol = "genai",
+  customHeaders,
+  models,
 }: {
   baseUrl?: string;
   apiKey?: string;
   wireProtocol?: AgyWireProtocol;
+  customHeaders?: Record<string, string>;
+  models?: string[];
 }) {
   const form = useForm();
   return (
     <Form {...form}>
       <AgyGatewayFields
-        value={agyGatewayFromSettings({ gateway: { wireProtocol } })}
+        value={agyGatewayFromSettings({
+          gateway: { wireProtocol, customHeaders, models },
+        })}
         onChange={vi.fn()}
         apiKey={apiKey}
         baseUrl={baseUrl}
@@ -60,6 +66,98 @@ function queueRequest() {
 }
 
 describe("AgyGatewayFields", () => {
+  beforeEach(() => {
+    vi.mocked(fetchModelsForConfig).mockReset().mockResolvedValue([]);
+  });
+  it.each(["genai", "openai"] as const)(
+    "sends valid gateway headers for %s without overriding managed credentials",
+    async (wireProtocol) => {
+      const pending = queueRequest();
+      render(
+        <Gateway
+          wireProtocol={wireProtocol}
+          customHeaders={{
+            " User-Agent ": " test-client/1 ",
+            "X-Team": " team ",
+            "draft-header:1": "draft",
+            "X-Blank": "  ",
+            Host: "other.test",
+            "X-CC-Switch-Token": "local",
+            "Copilot-Session-Token": "private",
+            " aUtHoRiZaTiOn ": "Bearer stale",
+            "X-Api-Key": "stale",
+            "X-Goog-Api-Key": "custom-google-key",
+          }}
+        />,
+      );
+      fireEvent.click(fetchButton());
+      await act(async () => pending.resolve([]));
+      expect(fetchModelsForConfig).toHaveBeenLastCalledWith(
+        "https://a.example.com",
+        "first",
+        false,
+        undefined,
+        undefined,
+        {
+          apiFormat: wireProtocol === "genai" ? "agy-genai" : "agy-openai",
+          requestHeaders: {
+            "User-Agent": "test-client/1",
+            "X-Team": "team",
+            ...(wireProtocol === "genai"
+              ? { "X-Goog-Api-Key": "custom-google-key" }
+              : {}),
+          },
+        },
+      );
+    },
+  );
+
+  it("requires an endpoint for OpenAI and keeps Google's default only for GenAI", async () => {
+    const { rerender } = render(<Gateway baseUrl=" " wireProtocol="openai" />);
+    fireEvent.click(fetchButton());
+    expect(fetchModelsForConfig).not.toHaveBeenCalled();
+    expect(showFetchModelsError).toHaveBeenCalledWith(
+      null,
+      expect.any(Function),
+      { hasApiKey: true, hasBaseUrl: false },
+    );
+    rerender(<Gateway baseUrl=" " />);
+    const pending = queueRequest();
+    fireEvent.click(fetchButton());
+    await act(async () => pending.resolve([]));
+    expect(fetchModelsForConfig).toHaveBeenCalledWith(
+      "https://generativelanguage.googleapis.com",
+      "first",
+      false,
+      undefined,
+      undefined,
+      expect.objectContaining({ apiFormat: "agy-genai" }),
+    );
+  });
+
+  it("ignores superseded headers, including late errors, but keeps equivalent drafts", async () => {
+    const old = queueRequest();
+    const current = queueRequest();
+    const { rerender } = render(<Gateway customHeaders={{ "X-Team": "a" }} />);
+    fireEvent.click(fetchButton());
+    rerender(
+      <Gateway customHeaders={{ "x-team": " a ", "draft-header:1": "" }} />,
+    );
+    expect(fetchButton()).toBeDisabled();
+    rerender(<Gateway customHeaders={{ "X-Team": "b" }} />);
+    expect(fetchButton()).toBeEnabled();
+    fireEvent.click(fetchButton());
+    await act(async () => old.reject(new Error("old")));
+    expect(showFetchModelsError).not.toHaveBeenCalled();
+    expect(fetchButton()).toBeDisabled();
+    rerender(
+      <Gateway customHeaders={{ "X-Team": "c" }} models={["gemini-kept"]} />,
+    );
+    await act(async () => current.resolve([{ id: "late", ownedBy: null }]));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByDisplayValue("gemini-kept")).toBeInTheDocument();
+  });
+
   it("preserves the effective protocol, default and metadata when reopening a padded row", () => {
     const draft = agyGatewayFromSettings({
       gateway: {
@@ -92,7 +190,11 @@ describe("AgyGatewayFields", () => {
     expect(screen.queryByText("old")).not.toBeInTheDocument();
   });
 
-  it.each([{ apiKey: "second" }, { wireProtocol: "openai" as const }])(
+  it.each([
+    { apiKey: "second" },
+    { wireProtocol: "openai" as const },
+    { customHeaders: { "X-Team": "other" } },
+  ])(
     "discards the picker and its selection when switching %o",
     async (next) => {
       vi.mocked(fetchModelsForConfig).mockResolvedValueOnce([

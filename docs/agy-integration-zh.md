@@ -4,49 +4,57 @@
 
 `agy` 是独立应用 ID，复用 CCS 的供应商、Skills、MCP、会话和用量页面。它与 Gemini CLI 的数据库标记、供应商选择和文件路径分别管理。此次在已有未完成实现上直接补齐；不迁移或覆盖 Gemini CLI 的配置。
 
-| 功能       | 实现                                                      | 数据来源 / 写入目标                                                     |
-| ---------- | --------------------------------------------------------- | ----------------------------------------------------------------------- |
-| 供应商切换 | 官方登录切模型；第三方 Key 经「打开终端」用私有目录启动   | `~/.gemini/antigravity-cli/settings.json`、`~/.cc-switch/agy/<供应商>/` |
-| 模型选择   | 手动填写、第三方 Gemini models API、当前本机 `agy models` | `config.model.name`，兼容 `env.GEMINI_MODEL`                            |
-| Token 信息 | 输入、输出、缓存读写；会话消息元数据和统一用量面板        | `brain/<id>/.system_generated/logs/transcript_full.jsonl`               |
-| MCP        | 导入、编辑、独立启用/禁用、删除、重新同步                 | `~/.gemini/config/mcp_config.json`                                      |
-| Skills     | 扫描导入、安装、启用/禁用、更新、迁移存储、卸载           | `~/.gemini/config/skills/<name>/`                                       |
-| 会话       | 列表、摘要、工作目录、消息预览、Token、恢复命令、CLI 会话删除 | 只读 SQLite 索引和 JSONL 日志（CLI / IDE / ACP / T3 Code）              |
+| 功能       | 实现                                                          | 数据来源 / 写入目标                                             |
+| ---------- | ------------------------------------------------------------- | --------------------------------------------------------------- |
+| 供应商切换 | 官方登录、第三方网关直连、本地路由和聚合                      | `~/.gemini/config/config.json`、卡片终端的私有目录              |
+| 模型选择   | 官方卡读取本机 `agy models`，网关卡按协议取模型或手动填写     | `config.model.name`、`gateway.models` 和 `gateway.modelOptions` |
+| Token 信息 | 输入、输出、缓存读写；会话消息元数据和统一用量面板            | `brain/<id>/.system_generated/logs/transcript_full.jsonl`       |
+| MCP        | 导入、编辑、独立启用/禁用、删除、重新同步                     | `~/.gemini/config/mcp_config.json`                              |
+| Skills     | 扫描导入、安装、启用/禁用、更新、迁移存储、卸载               | `~/.gemini/config/skills/<name>/`                               |
+| 会话       | 列表、摘要、工作目录、消息预览、Token、恢复命令、CLI 会话删除 | 只读 SQLite 索引和 JSONL 日志（CLI / IDE / ACP / T3 Code）      |
 
 本机 CLI 自带文档明确全局定制目录为 `~/.gemini/config/`。公开迁移文档存在不同历史路径，因此本次以安装版本的内置文档和隔离 HOME 实测为准。参考：[官方 MCP 说明](https://www.agy.dev/docs/cli/mcp)、[官方迁移说明](https://www.antigravity.google/docs/cli/gcli-migration/)。MCP 与 Skills 的全局目录可能被同机其他 Antigravity 产品共享，CCS 页面显示实际写入路径。
 
 ## 供应商、凭据和模型
 
-供应商在 CCS 中继续使用兼容现有 Gemini 表单的数据结构：
+官方卡使用模型显示名。点击「获取模型列表」时，CC Switch 运行本机 `agy models`。编辑账号绑定不会切换当前登录。如果本机已启用第三方网关，命令可能列出该网关的模型。此时可手动填写目标账号的模型显示名。
+
+第三方卡使用模型 ID。下面是保存在 CC Switch 中的网关配置示例，密钥为占位符。
 
 ```json
 {
   "env": {
     "GEMINI_API_KEY": "your-key",
-    "GOOGLE_GEMINI_BASE_URL": "https://your-gemini-endpoint"
+    "GOOGLE_GEMINI_BASE_URL": "https://relay.example"
   },
-  "config": {
-    "model": { "name": "Gemini 3.1 Pro (High)" }
+  "gateway": {
+    "wireProtocol": "genai",
+    "customHeaders": { "X-Team": "example" },
+    "models": ["gemini-example"],
+    "defaultModel": "gemini-example"
   }
 }
 ```
 
-这是 CCS 的存储结构，并不原样写入 agy。agy 的 `settings.json` 里 `model` 只认显示名（如 `Gemini 3.8 Flash (Low)`），写模型 ID 会被静默忽略并回落到默认模型，所以两种模式都存显示名。
+- Gemini 原生协议（`genai`）默认取 `/v1beta/models?pageSize=1000`，地址留空时使用 Google 的 Gemini API。Google 官方地址只发送 `x-goog-api-key`，第三方 GenAI 网关同时携带 Bearer 和 Google Key。
+- OpenAI 兼容协议（`openai`）要求填写 API 端点，默认取 `/v1/models`，使用 Bearer 鉴权。版本号已在路径末尾时，常规数字版本地址会优先取该版本下的 `/models`。
+- 获取列表和代理转发都带上有效的自定义请求头（包括 `User-Agent`），忽略空值、未命名的草稿和受保护的请求头。直连的自定义头会保留在卡片中。代理使用卡片的 API Key 生成 Bearer，不接受自定义 Authorization 覆盖。GenAI 允许单独指定 `x-goog-api-key`。请求不会跟随重定向。修改有效请求头、地址、密钥或协议会清空候选列表和未应用的勾选，保留已经配置的模型。保存时首个非空 ID 是默认模型。
+- 请求头名称不区分大小写。重复且值相同的头会合并，值冲突或格式非法时须先修正。只改名称大小写不会清空勾选。
+- 原生直连会自行追加标准版本。代理遇到 `/v4` 这样的数字版本时优先复用该版本。单路由查询收到 404 或 405 后会试标准子目录。成功后，同一代理进程会按供应商、地址、协议和凭据等连接设置记住路径，调整排序不影响结果。若网关要求 `/v4/v1` 或 `/v4/v1beta`，建议直接填写完整端点，尤其是静态模型、聚合成员等不会查询上游目录的场景。代理不会为探测地址重放生成请求。
+- 代理跳过以 `ccs-`、`models/` 开头或以保留推理档位标记结尾的原始 ID，避免 agy 去掉前缀后误选其他成员。Gemini 资源名 `models/foo` 中的标准前缀会先解析掉，模型 ID 为 `foo`。若手动配置的 ID 全部冲突，请换用其他模型或直连。接管、恢复和编辑当前路由都会检查。直连保留原始 ID。
+- 两种网关协议都接受 `models` 中只有 `name` 的模型，例如 `plain-gpt`。有 `slug` 或 `id` 时优先使用它们。目录同时包含 `data` 和 `models` 且有共同 ID 时，按 `data` 的范围和顺序发布，按 ID 补充能力和参数。两份名单完全不重合时，优先使用 `models` 中明确带 `models/` 前缀的资源名，避免把附带的展示名当成模型。
+- 编辑器按 `nextPageToken` 翻页并去重。代理会跳过过滤后为空的中间页，非空页由 agy 继续翻页。单次自动读取最多 32 页，游标重复时停止。GenAI 聚合回退到 `/v1/models` 时保留 `pageSize` 和 `pageToken`。
+- 动态聚合只在末页追加一次成员。一次目录请求的上游探测、自动翻页和正文读取共用 10 秒。默认上游超时或拒绝时仍会返回成员。如果没有指定模型，agy 可能选中首个可用成员，生成请求和费用会归到该成员。目录查询只记录尝试明细，不计入生成请求。
+- 发布时输出最多为上下文的一半。agy 1.6.4 在部分窗口下会在发送前失败，窗口大于 40000、小于 54000 时按 40000 发布。动态目录中只给上下文且小于 80000 时，代理补充窗口的八分之一作为输出上限，最多 4096。卡片原值保留。很小的窗口可能仍不足以容纳原生客户端的提示和工具定义，请按上游实际能力配置。
+- 收到 HTTP 403 时，先检查 API 地址、账号权限和供应商允许使用的客户端。能获取列表不代表拥有每个模型的调用权限。
 
-官方身份由分类或明确的官方预设标记决定；供应商名称含 Google 不会自动删除其 API Key。第三方供应商须兼容 Gemini 协议，不能将任意 OpenAI/Anthropic 端点直接当作 Gemini 使用。
+### 网关配置写入位置
 
-agy 只从进程环境读 Key 和端点，不读取任何文件里的 Key，`modelProvider` 又是全局开关：写进真实 `settings.json` 后，没有带 Key 启动的 agy 会直接报错。所以两种卡分开处理：
+- **直连**将网关、模型选项及可选的 CA 路径写到 `~/.gemini/config/config.json`。文件可能包含真实密钥和自定义凭据头，分享配置前请脱敏。启用官方登录卡时移除 CC Switch 管理的网关配置。切到不带 CA 的配置时，即使旧卡的请求头已无法通过校验，也会清理与旧卡一致的 CA 路径，保留用户自行修改的值。
+- **路由和聚合**将网关指向本地代理，使用占位密钥。代理转发时加上游凭据和请求头。配置自定义 CA 的卡只能直连。GenAI 模型表由代理返回。OpenAI 默认供应商已配置模型时，成员模型追加到原生模型表。未配置模型时，代理在 `/v1/models` 合并默认供应商和成员的模型。上游列表不可用时仍返回成员模型。
+- **从第三方卡打开终端**使用 `--gemini_dir` 指向卡片的私有目录，网关写在该目录的 `config/config.json`。启动时清理可能覆盖网关的环境变量。已运行的进程不会热切换。
 
-- **官方登录卡**：切换时只改真实 `settings.json` 的 `model`，并去掉 `modelProvider`，主题、受信工作区等其他配置保留。登录凭据由 agy 自己保管（不在 `~/.gemini` 里），CCS 不读也不碰。在哪个终端运行 `agy` 都生效。
-- **第三方 Key 卡**：只在卡片「打开终端」启动的 agy 里生效。启动命令是 `agy --gemini_dir=<私有目录>`，私有目录为 `~/.cc-switch/agy/<供应商 ID>/`：其中 `antigravity-cli/settings.json` 写 `modelProvider: "gemini"` 和模型（权限 `0600`，不含 Key），`config` 软链回 `~/.gemini/config`（Windows 先试符号链接，失败时用目录联接），MCP、Skills 和提示词照常共享。会话也存在私有目录里，删除供应商不会删掉它。切换到 Key 卡时，真实 `settings.json` 只去掉 `modelProvider`，模型不动，直接运行 `agy` 仍是官方登录。
-- **Key 怎么传**：macOS / Linux 的启动脚本先读入一个 `0600` 的临时文件，读完立即删除，再经 `env` 把 Key 和地址交给这一个 agy 进程；卡上没填地址时用 `env -u` 清掉用户 rc 里可能 export 的同名变量，以免被 rc 覆盖或误用。Windows 写进 `.bat` 的 `setlocal` 段，agy 退出后随 `endlocal` 撤掉；含非 ASCII 的路径按 #8034 的办法经环境变量转一手。Key 不出现在命令行参数里，也不写进任何常驻文件。
-- **不改 shell 启动文件，也不装包装脚本。** #8268 的测试版装过 `~/.gemini/antigravity-cli/bin/agy` 包装脚本、`env` 文件和 shell PATH 片段，新版启动时会清理：只删带 CCS 标记的脚本、`env` 文件和 PATH 片段（只剩该片段的文件整个删掉），然后按新规则把当前供应商重写一次，让 `modelProvider` 回到登录模式。没有标记的同名文件和用户的其他内容原样保留。
-- 真实 `agy` 的定位顺序（`get_agy_models` 用）：PATH（跳过旧版带标记的包装脚本）、`~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin`，最后用登录 shell 执行一次 `command -v agy`（限时 2 秒）。从 Dock / Finder 启动 CCS 时 PATH 只有系统目录，所以后几步不可省。「打开终端」按终端里的 PATH 找 agy，不用这个解析。
-- 已经运行的 agy 进程不会热切换。
-
-模型配置和当前供应商指针共用现有 `AppWrite` 操作日志。写入前验证 JSON；发布中断后使用已有恢复机制补完文件及指针。损坏配置不会按空文件重建；agy 还没写出 `settings.json` 时切到 Key 卡也不会替它创建空文件。
-
-新增供应商遵循 CCS 原有生命周期，前端不再无条件追加一次切换。原生 `settings.json` 不存在时返回配置缺失，启动导入不会生成虚构的 default/current。agy 首次启动自己会写出不含供应商信息的 `settings.json`，这样的配置也不会被导入：只有带模型的配置才会作为 `default` 导入。全量同步（配置导入、云同步）对没有真实内容的当前供应商不执行任何写入。官方模型按钮读取当前本机 agy 配置；目标供应商尚未启用或尚未登录时仍可手工填入模型。
+导入时先读取已启用且能还原密钥的网关，再回退到 `~/.gemini/antigravity-cli/settings.json` 里的模型显示名。旧版 `env.GEMINI_MODEL` 仍可读取。
 
 ## 数据持久化和兼容性
 
@@ -107,8 +115,8 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --lib agy -- --test-thr
 
 统一入口是 `ccswitch://v1/import`，agy 使用独立的 `app=agy` / `apps=agy`：
 
-- **供应商**：`resource=provider&app=agy`，支持 `name`、`apiKey`、`endpoint`、`model`、`config` 与 `apiFormat=gemini_native`。不支持 OpenAI/Anthropic 协议。深链接导入只保存供应商卡片，不因 `enabled` 自动切换 Antigravity 的原生登录配置。带 Key 的供应商导入后经卡片「打开终端」使用。
-- **内联配置**：`config` 是 Base64 编码 JSON，可用上文 CCS 的 `{env, config:{model:{name}}}` 结构，或扁平 `GEMINI_API_KEY`、`GOOGLE_GEMINI_BASE_URL`（兼容 `GEMINI_BASE_URL`）、`GEMINI_MODEL`。模型优先级为 URL 的 `model` > `config.model.name` > `GEMINI_MODEL`。只提取密钥、地址、模型，其他环境变量与原生选项不导入；预览中的密钥打码。远程 `configUrl` 仍不支持。
+- **供应商**使用 `resource=provider&app=agy`，需要密钥和端点。`apiFormat=gemini_native` 对应 Gemini 原生协议，`apiFormat=openai_chat` 对应 OpenAI 兼容协议。确认导入并指定 `enabled=true` 时会尝试切换到该供应商。只想保存卡片时使用 `enabled=false`。
+- **内联配置**使用 Base64 编码的 JSON。可在 `env` 内或顶层填写 `GEMINI_API_KEY`、`GOOGLE_GEMINI_BASE_URL`（兼容 `GEMINI_BASE_URL`）和 `GEMINI_MODEL`。`gateway.models`、`gateway.defaultModel` 和支持的 `gateway.modelOptions` 会导入。URL 的 `model` 优先，其次使用网关默认或首个有效 ID。没有网关模型时再读取 `config.model.name` 和 `GEMINI_MODEL`。协议由 `apiFormat` 指定，其他环境变量和自定义头不随链接导入。预览中的密钥会打码，远程 `configUrl` 仍不支持。
 - **MCP**：`resource=mcp&apps=agy`；`apps=agy,codex` 可同时指定多个应用。`config` 为 Base64 编码的 `{"mcpServers":{...}}`。同 ID 已存在时保留数据库中的服务器定义，仅合并应用开关，再走统一 MCP 同步；agy 不支持的 SSE 会报告导入失败。
 - **Prompt**：`resource=prompt&app=agy`，`content` 为 Base64 Markdown，确认后保存到 agy 提示词列表；启用时使用既有 Prompt 路径解析和写入逻辑。
 - **Skills**：`resource=skill&repo=owner/name&branch=main` 只添加所有应用共享的技能仓库，不下载或安装技能，也不会因附带 `app=agy` 自动启用。随后在 Skills 页面选择技能并为 agy 启用。
@@ -121,10 +129,8 @@ ccswitch://v1/import?resource=provider&app=agy&name=Antigravity&endpoint=https%3
 
 深链接供应商沿用现有 API Key 导入规则，需要密钥和端点；不通过链接导入或接管 OAuth 登录。会话预览、Token 统计和会话恢复不是导入资源，没有新增对应 `resource` 类型。
 
-### 原生登录与 API 凭据
+### 原生登录与网关的区别
 
-Key 和自定义地址均留空时保留 agy 自身登录；仅修改模型不要求 API Key。填写 Key 时可留空地址以使用 Google 默认端点；自定义地址需要非空 Key。编辑器中的设置只投影 agy 支持的字段，不会改动 Gemini CLI 全局配置。
+官方登录卡不需要 API Key。查询使用当前本机配置，手动写入草稿的密钥和地址不会用于官方查询或启用。保存登录模型时使用 `agy models` 第二列的显示名（如 `Gemini 3.8 Flash (Low)`）。第一列别名可传给 `--model`，写入原生登录设置可能回退到默认模型。
 
-### 原生登录模型名称
-
-原生登录模式应使用 `agy models` 输出第二列的显示名（例如 `Gemini 3.8 Flash (Low)`），模型列表会填入该值。第一列 CLI 别名适用于命令行 `--model`；直接把别名保存到原生 `settings.json.model` 会静默回退默认模型。API Key 模式同样写显示名，而且只能选 agy 内置清单里的 Gemini 模型（如 `gemini-2.5-flash` 会被拒绝）；agy 每次还会附带一个 `gemini-3.1-flash-lite-preview` 的辅助请求，第三方地址需要支持这些模型。
+网关卡使用 API 返回的 ID。Gemini 原生协议可只填 Key，OpenAI 兼容协议需要同时填写 Key 和端点。旧版通过环境变量启动的 Key 模式依赖内置 Gemini 模型清单，这项限制不适用于网关的模型表。

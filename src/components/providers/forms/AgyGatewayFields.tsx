@@ -1,10 +1,4 @@
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-} from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ArrowUp, ChevronDown, ChevronRight, Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -27,6 +21,11 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { toast } from "@/lib/toast";
+import {
+  isProtectedLocalProxyHeaderName,
+  isValidHttpHeaderName,
+  isValidHttpHeaderValue,
+} from "@/lib/requestOverrides";
 import { cn } from "@/lib/utils";
 import { useCommittableRef } from "@/hooks/useLatestRef";
 import { useModelMetadataFill } from "@/hooks/useModelMetadataFill";
@@ -41,7 +40,7 @@ import {
 } from "./FetchedModelPicker";
 import { fillAgyModel, metadataFilledAnything } from "./modelMetadataFill";
 import { RequestHeadersEditor } from "./RequestHeadersEditor";
-import { normalizeRequestHeaders } from "./helpers/requestHeaders";
+import { REQUEST_HEADER_DRAFT_PREFIX } from "./helpers/requestHeaders";
 import { ModelDropdown } from "./shared";
 import { ReasoningLevelsPicker } from "./shared/ReasoningLevelsPicker";
 
@@ -73,7 +72,7 @@ export interface AgyModelRow {
   displayName?: string;
   /** `maxTokens`：上下文总长（输入框的字符串） */
   maxTokens?: string;
-  /** `maxOutputTokens`：输出上限；agy 不认识的模型族不填只有 4096 */
+  /** `maxOutputTokens`：输出上限，留空时静态配置与动态目录的默认值可能不同 */
   maxOutputTokens?: string;
   /**
    * `effortVariants`：路由模式下发布成 `<模型>@effort-<档位>` 的档位（有档位时不再发布原模型），
@@ -112,7 +111,7 @@ function modelRow(
  */
 export interface AgyGatewayDraft {
   wireProtocol: AgyWireProtocol;
-  /** 模型 ID，第一行是默认模型 */
+  /** 模型 ID，首个非空 ID 是默认模型 */
   models: AgyModelRow[];
   /** `customHeaders`；genai 协议下后端自动补 `x-goog-api-key`，不在这里显示 */
   headers: Record<string, string>;
@@ -175,7 +174,7 @@ export function agyGatewayFromSettings(settings: unknown): AgyGatewayDraft {
     ids.unshift(primary);
   }
   const options = isRecord(modelOptions) ? modelOptions : {};
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = Object.create(null);
   if (isRecord(customHeaders)) {
     for (const [name, headerValue] of Object.entries(customHeaders)) {
       if (typeof headerValue === "string") headers[name] = headerValue;
@@ -303,11 +302,58 @@ export function agyGatewayToSettings(
       gateway.modelOptions = modelOptions;
     }
   }
-  const headers = normalizeRequestHeaders(draft.headers);
+  const { headers } = agyHeaders(draft.headers);
   if (Object.keys(headers).length > 0) gateway.customHeaders = headers;
   const caCertPath = draft.caCertPath.trim();
   if (caCertPath) gateway.caCertPath = caCertPath;
   return Object.keys(gateway).length > 0 ? gateway : undefined;
+}
+
+// 查询和保存共用同一份有效头。保留首次拼写，避免 IPC 排序改变重复头的取值。
+export function agyHeaders(raw: Record<string, string>) {
+  const headers: Record<string, string> = Object.create(null);
+  const names = new Map<string, string>();
+  for (const [original, text] of Object.entries(raw)) {
+    const name = original.trim();
+    const value = text.trim();
+    if (!name || original.startsWith(REQUEST_HEADER_DRAFT_PREFIX)) continue;
+    if (!isValidHttpHeaderName(name) || !isValidHttpHeaderValue(text)) {
+      return { headers, error: "provider.form.agy.invalidHeader", name };
+    }
+    if (!value) continue;
+    const key = name.toLowerCase();
+    const first = names.get(key);
+    if (first && headers[first] !== value) {
+      return { headers, error: "provider.form.agy.conflictingHeader", name };
+    }
+    if (!first) {
+      names.set(key, name);
+      headers[name] = value;
+    }
+  }
+  return { headers };
+}
+
+// 取模型和代理转发使用相同的保护头规则，不改写直连卡片。GenAI 允许用户指定 Google Key。
+function agyModelFetchHeaders(
+  headers: Record<string, string>,
+  wireProtocol: AgyWireProtocol,
+) {
+  const result: Record<string, string> = Object.create(null);
+  for (const [name, value] of Object.entries(headers)) {
+    const key = name.toLowerCase();
+    if (
+      key === "keep-alive" ||
+      key === "proxy-connection" ||
+      key === "x-cc-switch-token" ||
+      key === "copilot-session-token" ||
+      (isProtectedLocalProxyHeaderName(key) &&
+        !(wireProtocol === "genai" && key === "x-goog-api-key"))
+    )
+      continue;
+    result[name] = value;
+  }
+  return result;
 }
 
 interface AgyGatewayFieldsProps {
@@ -340,7 +386,22 @@ export function AgyGatewayFields({
   }, [hasAdvancedValue]);
   // 元数据补全可能晚到，补的时候按最新的草稿改；commit 先写 ref 再通知父组件
   const [valueRef, commit] = useCommittableRef(value, onChange);
-  const metadataBaseUrl = baseUrl.trim() || GOOGLE_GEMINI_API_URL;
+  const metadataBaseUrl =
+    baseUrl.trim() ||
+    (value.wireProtocol === "genai" ? GOOGLE_GEMINI_API_URL : "");
+  const checked = agyHeaders(value.headers);
+  const requestHeaders = agyModelFetchHeaders(
+    checked.headers,
+    value.wireProtocol,
+  );
+  // 等价改名、排序和空白草稿不影响已发出的请求及选择。
+  const headerSignature =
+    checked.error ??
+    JSON.stringify(
+      Object.entries(requestHeaders)
+        .map(([name, text]) => [name.toLowerCase(), text])
+        .sort(([a], [b]) => a.localeCompare(b)),
+    );
   const fetchGeneration = useRef(0);
   const [pickerVersion, setPickerVersion] = useState(0);
   useLayoutEffect(() => {
@@ -351,25 +412,26 @@ export function AgyGatewayFields({
     return () => {
       fetchGeneration.current += 1;
     };
-  }, [metadataBaseUrl, apiKey, value.wireProtocol]);
+  }, [metadataBaseUrl, apiKey, value.wireProtocol, headerSignature]);
 
-  const handleFetch = useCallback(() => {
-    if (!apiKey.trim()) {
-      showFetchModelsError(null, t, { hasApiKey: false, hasBaseUrl: true });
+  const handleFetch = () => {
+    if (checked.error) {
+      toast.error(t(checked.error, { name: checked.name }));
+      return;
+    }
+    if (!apiKey.trim() || !metadataBaseUrl) {
+      showFetchModelsError(null, t, {
+        hasApiKey: !!apiKey.trim(),
+        hasBaseUrl: !!metadataBaseUrl,
+      });
       return;
     }
     const generation = ++fetchGeneration.current;
     setIsFetching(true);
-    fetchModelsForConfig(
-      metadataBaseUrl,
-      apiKey,
-      false,
-      undefined,
-      undefined,
-      value.wireProtocol === "genai"
-        ? { apiFormat: "google-generative-ai" }
-        : undefined,
-    )
+    fetchModelsForConfig(metadataBaseUrl, apiKey, false, undefined, undefined, {
+      apiFormat: value.wireProtocol === "genai" ? "agy-genai" : "agy-openai",
+      requestHeaders,
+    })
       .then((result) => {
         if (generation !== fetchGeneration.current) return;
         const models = [
@@ -386,13 +448,12 @@ export function AgyGatewayFields({
       })
       .catch((err) => {
         if (generation !== fetchGeneration.current) return;
-        console.warn("[ModelFetch] Failed:", err);
         showFetchModelsError(err, t);
       })
       .finally(() => {
         if (generation === fetchGeneration.current) setIsFetching(false);
       });
-  }, [apiKey, metadataBaseUrl, value.wireProtocol, t]);
+  };
 
   const fillModelMetadata = useModelMetadataFill({
     baseUrl: metadataBaseUrl,
@@ -468,6 +529,7 @@ export function AgyGatewayFields({
     for (const row of added) fillRow(row.rowId, row.id, true);
   };
 
+  const defaultRow = value.models.find((row) => row.id.trim());
   return (
     <>
       <div className="space-y-2">
@@ -538,7 +600,8 @@ export function AgyGatewayFields({
           </p>
         ) : (
           <div className="space-y-2">
-            {value.models.map((row, index) => {
+            {value.models.map((row) => {
+              const isDefault = row === defaultRow;
               const isExpanded = expanded.has(row.rowId);
               const issue = agyModelRowIssue(row);
               return (
@@ -564,6 +627,9 @@ export function AgyGatewayFields({
                     </HoverTip>
                     <Input
                       value={row.id}
+                      aria-describedby={
+                        isDefault ? row.rowId + "-default" : undefined
+                      }
                       onChange={(event) =>
                         updateRow(row.rowId, { id: event.target.value })
                       }
@@ -585,11 +651,14 @@ export function AgyGatewayFields({
                         }}
                       />
                     )}
-                    {index === 0 ? (
-                      <span className="w-16 shrink-0 text-center text-xs font-medium text-fg-2">
+                    {isDefault ? (
+                      <span
+                        id={row.rowId + "-default"}
+                        className="w-16 shrink-0 text-center text-xs font-medium text-fg-2"
+                      >
                         {t("provider.form.agy.defaultModel")}
                       </span>
-                    ) : (
+                    ) : row.id.trim() ? (
                       <HoverTip
                         content={t("provider.form.agy.setDefaultModel")}
                       >
@@ -611,6 +680,8 @@ export function AgyGatewayFields({
                           <ArrowUp className="h-4 w-4" />
                         </Button>
                       </HoverTip>
+                    ) : (
+                      <span className="w-16 shrink-0" />
                     )}
                     <HoverTip content={t("common.delete")}>
                       <Button
@@ -691,11 +762,11 @@ export function AgyGatewayFields({
                           options={effortLevels}
                           levels={row.effortVariants}
                           defaultLevel={
-                            index === 0 ? row.defaultEffort : undefined
+                            isDefault ? row.defaultEffort : undefined
                           }
-                          // 默认档位只对默认模型（第一行）有用
+                          // 默认档位只对第一个非空模型有用
                           onDefaultLevelChange={
-                            index === 0
+                            isDefault
                               ? (level) =>
                                   updateRow(row.rowId, {
                                     defaultEffort: isEffortLevel(level)

@@ -2,6 +2,7 @@
 //!
 //! 提供本地HTTP代理服务，支持多Provider故障转移和请求透传
 
+mod agy_catalog;
 pub mod body_filter;
 pub mod browser_guard;
 pub mod cache_injector;
@@ -19,6 +20,7 @@ pub mod gemini_url;
 pub mod handler_config;
 pub mod handler_context;
 pub mod handlers;
+pub(crate) mod header_policy;
 pub mod http_client;
 pub mod hyper_client;
 pub mod json_canonical;

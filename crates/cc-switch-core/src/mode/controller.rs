@@ -103,9 +103,7 @@ enum LiveNow {
 impl LiveNow {
     fn agy_exclusive_owner(&self) -> Option<AgyProjection> {
         match self {
-            Self::Direct(provider) => provider
-                .as_ref()
-                .and_then(|provider| agy_direct::projection(provider).ok()),
+            Self::Direct(provider) => provider.as_ref().and_then(agy_direct::exclusive_owner),
             Self::Proxy { .. } => None,
         }
     }
@@ -342,34 +340,22 @@ fn with_member_switches(
     }
 }
 
-/// 这个应用已落定的 Stack 名单。
 fn agy_contract(
     route: &Provider,
     proxy_url: &str,
-    stack_models: &[Value],
+    state: &AppState,
+    stack: &StackState,
 ) -> Result<AgyProjection, String> {
-    if agy_direct::is_official(route) {
-        return Err(
-            "Antigravity 的官方登录不能走路由 (An Antigravity official login cannot be routed)"
-                .to_string(),
-        );
-    }
-    let projection = agy_direct::projection(route).map_err(err)?;
-    if projection.is_login() {
-        return Err(format!(
-            "「{}」没有 API Key，不能走路由 (\"{}\" has no API key and cannot be routed)",
-            route.name, route.name
-        ));
-    }
-    if projection.exclusive.contains_key("caCertPath") {
-        return Err(format!(
-            "「{}」用了自定义 CA 证书，只能直连 (\"{}\" uses a custom CA certificate and can only connect directly)",
-            route.name, route.name
-        ));
-    }
+    agy_direct::validate_route(route).map_err(err)?;
+    let projection = AgyProjection::of(&route.settings_config, false);
     let mut contract =
         AgyProjection::proxy_contract(&projection, proxy_url, PROXY_TOKEN_PLACEHOLDER);
-    contract.append_stack_models(stack_models);
+    if contract.top.contains_key("models") {
+        let entries =
+            stack::agy_stack_entries(&state.db, stack, Some(&route.id), contract.wire_protocol())
+                .map_err(err)?;
+        contract.append_stack_models(&entries);
+    }
     Ok(contract)
 }
 
@@ -619,10 +605,7 @@ async fn write_proxy_with_effects(
         }
 
         AppType::Agy => {
-            let members = published_members(state, app, &stack, route)?;
-            let route_protocol = agy_project::row_wire_protocol(&route.settings_config);
-            let stack_models = stack::agy_published(&members, Some(route_protocol));
-            let projection = agy_contract(route, &proxy_url, &stack_models)?;
+            let projection = agy_contract(route, &proxy_url, state, &stack)?;
             let contract = contract::agy(&projection);
             let unchanged = !force && live_now.has_contract(&contract.key);
             target.contract = Some(contract);
@@ -1576,8 +1559,8 @@ pub async fn set_route(
 
 /// 代理模式下不能切到不支持代理的官方供应商（Codex 官方账号走客户端自己的登录，除外）。
 pub fn reject_unsupported_official(app: &AppType, provider: &Provider) -> Result<(), String> {
-    if *app == AppType::Agy && !agy_direct::can_route(provider) {
-        return Err("Antigravity routing requires an API key provider without a custom CA; Google sign-in stays in native Antigravity".into());
+    if *app == AppType::Agy {
+        return agy_direct::validate_route(provider).map_err(err);
     }
     if provider.has_official_category()
         && !crate::services::provider::official_provider_supports_proxy_takeover(app, provider)
@@ -2813,6 +2796,176 @@ mod mode_tests {
             }
             let _ = crate::settings::reload_settings();
         }
+    }
+
+    #[test]
+    #[serial]
+    fn agy_regression_legacy_ca_preview_switch_and_takeover() {
+        let _home = Home::new();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let app = AppType::Agy;
+        let old = Provider::with_id(
+            "old".into(),
+            "Old".into(),
+            json!({
+                "env":{"GEMINI_API_KEY":"fixture"},
+                "gateway":{"caCertPath":" old.pem ","customHeaders":{"X-Team":"one","x-team":"two"}}
+            }),
+            None,
+        );
+        let next = Provider::with_id(
+            "next".into(),
+            "Next".into(),
+            json!({"env":{"GEMINI_API_KEY":"next"}}),
+            None,
+        );
+        assert!(agy_direct::projection(&old).is_err());
+        let path = crate::agy_config::gateway_config_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for (ca, action) in [
+            ("old.pem", "switch"),
+            ("mine.pem", "switch"),
+            ("old.pem", "route"),
+            ("old.pem", "edit"),
+        ] {
+            let state =
+                runtime.block_on(state_with(app.clone(), &[old.clone(), next.clone()], "old"));
+            fs::write(
+                &path,
+                json!({"gateway":{"enabled":true},"caCertPath":ca,"keep":1}).to_string(),
+            )
+            .unwrap();
+            let read = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+            let base =
+                ProviderService::editor_view(&state, app.clone(), &next.settings_config, None)
+                    .unwrap()
+                    .settings;
+            let expected = if ca == "old.pem" {
+                Value::Null
+            } else {
+                json!(ca)
+            };
+            assert_eq!(base["liveConfig"]["caCertPath"], expected);
+            assert_eq!(read()["caCertPath"], ca);
+            match action {
+                "route" => runtime
+                    .block_on(enter_with_route(&state, &app, false, Some("next")))
+                    .unwrap(),
+                "edit" => {
+                    let mut fixed = old.clone();
+                    fixed.settings_config = base.clone();
+                    let save = crate::services::provider::EditorSave {
+                        base,
+                        draft: None,
+                        on_conflict: Default::default(),
+                    };
+                    ProviderService::update_from_editor(
+                        &state,
+                        app.clone(),
+                        None,
+                        fixed,
+                        Some(save),
+                    )
+                    .unwrap();
+                }
+                _ => {
+                    ProviderService::switch(&state, app.clone(), "next").unwrap();
+                }
+            }
+            assert_eq!(read()["caCertPath"], expected);
+            assert_eq!(read()["keep"], 1);
+            if action == "route" {
+                runtime.block_on(exit(&state, &app)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn agy_reserved_models_are_direct_only_even_on_implicit_entry_edit_and_restore() {
+        let _home = Home::new();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let app = AppType::Agy;
+        let row = |id: &str, model: &str| {
+            Provider::with_id(
+                id.into(),
+                id.into(),
+                json!({
+                    "env":{"GEMINI_API_KEY":"fixture","GOOGLE_GEMINI_BASE_URL":"https://relay.test"},
+                    "gateway":{"wireProtocol":"openai","models":[model]}
+                }),
+                None,
+            )
+        };
+        let current = row("active", "main");
+        let state = runtime.block_on(state_with(
+            app.clone(),
+            &[row("direct", "m@high"), current.clone()],
+            "direct",
+        ));
+        let path = crate::agy_config::gateway_config_path();
+        ProviderService::update(&state, app.clone(), None, row("direct", "m@high")).unwrap();
+        let direct = fs::read(&path).unwrap();
+        for route in [None, Some("direct")] {
+            let error = runtime
+                .block_on(enter_with_route(&state, &app, false, route))
+                .unwrap_err();
+            assert!(error.contains("reserved"), "{error}");
+            assert!(!current::mode_state(&app).unwrap().is_proxy());
+            assert_eq!(fs::read(&path).unwrap(), direct);
+        }
+        runtime
+            .block_on(enter_with_route(&state, &app, false, Some("active")))
+            .unwrap();
+        let attached = fs::read(&path).unwrap();
+        let invalid = row("active", "ccs-foo");
+        let base =
+            ProviderService::editor_view(&state, app.clone(), &current.settings_config, None)
+                .unwrap()
+                .settings;
+        let mut edited = invalid.clone();
+        edited.settings_config["liveConfig"] = base["liveConfig"].clone();
+        edited.settings_config["liveConfig"]["userSettings"] = json!({"theme":"changed"});
+        let editor = crate::services::provider::EditorSave {
+            base,
+            draft: None,
+            on_conflict: Default::default(),
+        };
+        for result in [
+            ProviderService::update_from_editor(&state, app.clone(), None, edited, Some(editor)),
+            ProviderService::update(&state, app.clone(), None, invalid.clone()),
+        ] {
+            assert!(result.unwrap_err().to_string().contains("reserved"));
+        }
+        assert_eq!(
+            state
+                .db
+                .get_provider_by_id("active", &app)
+                .unwrap()
+                .unwrap()
+                .settings_config,
+            current.settings_config
+        );
+        assert_eq!(fs::read(&path).unwrap(), attached);
+        assert!(current::mode_state(&app).unwrap().routes_to("active"));
+        runtime.block_on(detach_app(&state, &app)).unwrap();
+        let detached = fs::read(&path).unwrap();
+        state.db.save_provider(&app, &invalid).unwrap();
+        assert!(runtime
+            .block_on(attach_files(&state, &app))
+            .unwrap_err()
+            .contains("reserved"));
+        assert!(!current::mode_state(&app).unwrap().attached);
+        assert_eq!(fs::read(&path).unwrap(), detached);
+        runtime.block_on(exit(&state, &app)).unwrap();
     }
 
     #[test]

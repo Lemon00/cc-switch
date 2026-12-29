@@ -6,9 +6,8 @@
 //!   Google 自己的 API 时只带 `x-goog-api-key`（[`key_only_in_goog_header`]）；
 //! - openai（Chat Completions）：只带 `Authorization: Bearer`。
 //!
-//! 地址按直连的规则处理：去掉末尾的 `/v1beta` 或 `/v1`，再拼 agy 请求里的 `/v1beta/...` 或
-//! `/v1/...`；没填地址用 Google 自己的 Gemini API。行里用户配的请求头由转发层另外加上
-//! （[`upstream_headers`]）。
+//! 代理保留卡片的完整地址，按协议在最终拼接时处理一次版本段。发现与生成共用版本规则，
+//! 未填地址时使用 Google Gemini API。转发层另加用户请求头（见 upstream_headers）。
 //!
 //! 唯一会改请求的是推理强度变体（[`rewrite_effort_variant`]）：只对用户主动选的
 //! `<模型>@effort-<档位>` 生效，去掉标记、覆盖一个生成参数，不碰对话内容，没选变体的请求一个
@@ -18,11 +17,12 @@ use serde_json::{json, Value};
 
 use super::{AuthInfo, AuthStrategy, ProviderAdapter};
 use crate::live::project::agy::{
-    gateway_url, key_only_in_goog_header, row_custom_headers, row_wire_protocol,
+    gateway_api_bases, key_only_in_goog_header, row_custom_headers, row_wire_protocol,
     split_effort_marker, GOOGLE_GEMINI_API_URL, GOOG_API_KEY_HEADER, WIRE_OPENAI,
 };
 use crate::provider::Provider;
 use crate::proxy::error::ProxyError;
+use crate::proxy::handler_context::split_gemini_method;
 
 pub struct AgyAdapter;
 
@@ -48,8 +48,7 @@ fn env_text<'a>(provider: &'a Provider, key: &str) -> Option<&'a str> {
         .filter(|text| !text.is_empty())
 }
 
-/// 行里用户配的请求头。路由模式下加到上游请求上，同名的盖过适配器发的（比如用户自己填的
-/// `x-goog-api-key`，直连时也是用户的为准）。
+/// 返回卡片中的自定义头。代理在插入上游请求前按协议检查保护头。
 pub fn upstream_headers(provider: &Provider) -> Vec<(String, String)> {
     row_custom_headers(&provider.settings_config)
 }
@@ -67,10 +66,7 @@ pub fn upstream_headers(provider: &Provider) -> Vec<(String, String)> {
 /// `%40`，两种都认。
 pub fn rewrite_effort_variant(path: &str, body: &mut Value) -> Option<(String, &'static str)> {
     if let Some(rest) = path.strip_prefix("/v1beta/models/") {
-        let (model, method) = match rest.split_once(':') {
-            Some((model, method)) => (model, Some(method)),
-            None => (rest, None),
-        };
+        let (model, method) = split_gemini_method(rest);
         let model = model.replace("%40", "@");
         let (base, level) = split_effort_marker(&model)?;
         let rewritten = match method {
@@ -110,8 +106,8 @@ pub fn request_model_id(path: &str, body: &Value) -> Option<String> {
 /// 改请求体的 `model`、路径不变。
 pub fn replace_request_model(path: &str, body: &mut Value, model: &str) -> String {
     if let Some(rest) = path.strip_prefix("/v1beta/models/") {
-        return match rest.split_once(':') {
-            Some((_, method)) => format!("/v1beta/models/{model}:{method}"),
+        return match split_gemini_method(rest).1 {
+            Some(method) => format!("/v1beta/models/{model}:{method}"),
             None => format!("/v1beta/models/{model}"),
         };
     }
@@ -183,9 +179,9 @@ impl ProviderAdapter for AgyAdapter {
     }
 
     fn extract_base_url(&self, provider: &Provider) -> Result<String, ProxyError> {
-        Ok(gateway_url(
-            env_text(provider, "GOOGLE_GEMINI_BASE_URL").unwrap_or(GOOGLE_GEMINI_API_URL),
-        ))
+        Ok(env_text(provider, "GOOGLE_GEMINI_BASE_URL")
+            .unwrap_or(GOOGLE_GEMINI_API_URL)
+            .to_string())
     }
 
     fn extract_auth(&self, provider: &Provider) -> Option<AuthInfo> {
@@ -202,11 +198,14 @@ impl ProviderAdapter for AgyAdapter {
     }
 
     fn build_url(&self, base_url: &str, endpoint: &str) -> String {
-        format!(
-            "{}/{}",
-            base_url.trim_end_matches('/'),
-            endpoint.trim_start_matches('/')
-        )
+        let endpoint = endpoint.trim_start_matches('/');
+        match endpoint.split_once('/') {
+            Some((version @ ("v1" | "v1beta"), path)) => {
+                let (root, _) = gateway_api_bases(base_url, version == "v1beta");
+                format!("{root}/{path}")
+            }
+            _ => format!("{}/{endpoint}", base_url.trim_end_matches('/')),
+        }
     }
 
     fn get_auth_headers(
@@ -267,6 +266,36 @@ mod tests {
         assert_eq!(body["model"], "deepseek-flash");
     }
 
+    #[test]
+    fn agy_tagged_models_preserve_the_tag_through_routing_and_effort_rewriting() {
+        let mut body = json!({});
+        let path = "/v1beta/models/ccs-team--mistral:latest%40effort-high:streamGenerateContent";
+        assert_eq!(
+            request_model_id(path, &body).as_deref(),
+            Some("ccs-team--mistral:latest@effort-high")
+        );
+        let routed = replace_request_model(path, &mut body, "mistral:latest@effort-high");
+        let (path, _) = rewrite_effort_variant(&routed, &mut body).unwrap();
+        assert_eq!(path, "/v1beta/models/mistral:latest:streamGenerateContent");
+        assert_eq!(
+            request_model_id(&path, &body).as_deref(),
+            Some("mistral:latest")
+        );
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "HIGH"
+        );
+        let info = "/v1beta/models/ccs-team--mistral:latest";
+        assert_eq!(
+            request_model_id(info, &body).as_deref(),
+            Some("ccs-team--mistral:latest")
+        );
+        assert_eq!(
+            replace_request_model(info, &mut body, "mistral:latest"),
+            "/v1beta/models/mistral:latest"
+        );
+    }
+
     fn row(settings: serde_json::Value) -> Provider {
         Provider::with_id("relay".into(), "Relay".into(), settings, None)
     }
@@ -305,6 +334,58 @@ mod tests {
             adapter.extract_base_url(&google).unwrap(),
             GOOGLE_GEMINI_API_URL
         );
+    }
+
+    #[test]
+    fn routes_reuse_the_gateway_version_without_changing_queries_or_hosts() {
+        let adapter = AgyAdapter::new();
+        for (base, endpoint, expected) in [
+            (
+                "https://relay.test/v4/v1/",
+                "/v1/chat/completions",
+                "https://relay.test/v4/v1/chat/completions",
+            ),
+            (
+                "https://relay.test/v1proxy",
+                "/v1/models?query=1",
+                "https://relay.test/v1proxy/v1/models?query=1",
+            ),
+            (
+                "https://relay.test/v2beta/v1beta",
+                "/v1beta/models/m:streamGenerateContent?alt=sse",
+                "https://relay.test/v2beta/v1beta/models/m:streamGenerateContent?alt=sse",
+            ),
+            (
+                "https://relay.test/api/paas/v4/",
+                "/v1/chat/completions",
+                "https://relay.test/api/paas/v4/chat/completions",
+            ),
+            (
+                "https://relay.test/v4",
+                "/v1/models?limit=10",
+                "https://relay.test/v4/models?limit=10",
+            ),
+            (
+                "https://relay.test/v2beta",
+                "/v1beta/models/m:streamGenerateContent?alt=sse",
+                "https://relay.test/v2beta/models/m:streamGenerateContent?alt=sse",
+            ),
+            ("https://v4", "/v1/models", "https://v4/v1/models"),
+            (
+                "https://relay.test/vendor",
+                "/v1/models",
+                "https://relay.test/vendor/v1/models",
+            ),
+            (
+                "https://relay.test/v4",
+                "/models",
+                "https://relay.test/v4/models",
+            ),
+        ] {
+            let card = row(json!({"env":{"GOOGLE_GEMINI_BASE_URL":base}}));
+            let base = adapter.extract_base_url(&card).unwrap();
+            assert_eq!(adapter.build_url(&base, endpoint), expected);
+        }
     }
 
     #[test]

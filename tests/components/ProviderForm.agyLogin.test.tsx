@@ -14,6 +14,7 @@ import { ProviderForm } from "@/components/providers/forms/ProviderForm";
 // 在收集阶段加载真实编辑器；迟到的 IPC 响应仍由测试控制，不依赖模块加载耗时。
 import "@/components/providers/forms/AgyConfigEditor";
 import { toast } from "@/lib/toast";
+import * as modelFetch from "@/lib/api/model-fetch";
 import { createTestQueryClient } from "../utils/testQueryClient";
 vi.mock("@/components/providers/forms/hooks", async (importOriginal) => {
   const actual =
@@ -32,7 +33,8 @@ vi.mock("@/components/providers/forms/hooks", async (importOriginal) => {
 function renderLogin(
   env: Record<string, string> = {},
   appId: "agy" = "agy",
-  category: "official" | "custom" = "custom",
+  category: "official" | "custom" | "cloud_provider" = "custom",
+  gateway?: Record<string, unknown>,
 ) {
   const onSubmit = vi.fn();
   render(
@@ -48,6 +50,7 @@ function renderLogin(
           category,
           settingsConfig: {
             env,
+            gateway,
             liveConfig: {},
             config: { model: { name: "Gemini 3.8 Flash (High)" } },
           },
@@ -82,6 +85,201 @@ const edit = (view: EditorView, insert: string) =>
   });
 
 describe("Antigravity login and API authentication", () => {
+  it("ignores an official CLI lookup that finishes after the source changes", async () => {
+    let finish!: (models: modelFetch.FetchedModel[]) => void;
+    const pending = new Promise<modelFetch.FetchedModel[]>((resolve) => {
+      finish = resolve;
+    });
+    const lookup = vi
+      .spyOn(modelFetch, "getAgyModels")
+      .mockReturnValueOnce(pending)
+      .mockResolvedValueOnce([{ id: "current", ownedBy: null }]);
+    const success = vi.spyOn(toast, "success");
+    try {
+      renderLogin({}, "agy", "official");
+      const button = screen.getByRole("button", {
+        name: "providerForm.fetchModels",
+      });
+      fireEvent.click(button);
+      expect(button).toBeDisabled();
+      edit(
+        await findEditor(".env"),
+        "GEMINI_API_KEY=fixture\nGOOGLE_GEMINI_BASE_URL=https://other.example",
+      );
+      await waitFor(() => expect(button).toBeEnabled());
+      await act(async () => finish([{ id: "stale", ownedBy: null }]));
+      expect(success).not.toHaveBeenCalled();
+      fireEvent.click(button);
+      await waitFor(() => expect(success).toHaveBeenCalledOnce());
+      expect(lookup.mock.calls).toEqual([[], []]);
+    } finally {
+      lookup.mockRestore();
+      success.mockRestore();
+    }
+  });
+
+  it.each(["custom", "cloud_provider"] as const)(
+    "requires the OpenAI endpoint before saving a %s card and accepts a corrected URL",
+    async (category) => {
+      const submit = renderLogin(
+        { GEMINI_API_KEY: "fixture" },
+        "agy",
+        category,
+        {
+          wireProtocol: "openai",
+        },
+      );
+      const error = vi.spyOn(toast, "error");
+      try {
+        const save = screen.getByRole("button", { name: "save-provider" });
+        fireEvent.click(save);
+        await waitFor(() =>
+          expect(error).toHaveBeenCalledWith(
+            "providerForm.fetchModelsNeedEndpoint",
+          ),
+        );
+        expect(submit).not.toHaveBeenCalled();
+        expect(document.getElementById("baseUrl")).toBeRequired();
+        fireEvent.change(document.getElementById("baseUrl")!, {
+          target: { value: "https://relay.example/v1" },
+        });
+        fireEvent.click(save);
+        await waitFor(() => expect(submit).toHaveBeenCalledOnce());
+        expect(
+          JSON.parse(submit.mock.calls[0][0].settingsConfig).env
+            .GOOGLE_GEMINI_BASE_URL,
+        ).toBe("https://relay.example/v1");
+      } finally {
+        error.mockRestore();
+      }
+    },
+  );
+
+  it.each([
+    ["X-Team", true],
+    ["x-team", true],
+    ["X-Region", false],
+  ] as const)(
+    "changes X-Team to %s while the lookup is pending",
+    async (next, equivalent) => {
+      let resolve!: (value: modelFetch.FetchedModel[]) => void;
+      const pending = new Promise<modelFetch.FetchedModel[]>((yes) => {
+        resolve = yes;
+      });
+      const stub = vi
+        .spyOn(modelFetch, "fetchModelsForConfig")
+        .mockReturnValueOnce(pending);
+      try {
+        renderLogin(
+          {
+            GEMINI_API_KEY: "test",
+            GOOGLE_GEMINI_BASE_URL: "https://example.test",
+          },
+          "agy",
+          "custom",
+          { wireProtocol: "openai", customHeaders: { "X-Team": "one" } },
+        );
+        const fetch = screen.getByRole("button", {
+          name: "providerForm.fetchModels",
+        });
+        fireEvent.click(fetch);
+        expect(fetch).toBeDisabled();
+        const header = screen.getByDisplayValue("X-Team");
+        fireEvent.change(header, { target: { value: next } });
+        fireEvent.blur(header);
+        expect(screen.getByDisplayValue(next)).toBeInTheDocument();
+        const stillPending = screen
+          .getByRole("button", { name: "providerForm.fetchModels" })
+          .hasAttribute("disabled");
+        await act(async () =>
+          resolve([{ id: "gpt-in-progress", ownedBy: null }]),
+        );
+        const candidateVisible = !!screen.queryByRole("checkbox", {
+          name: "gpt-in-progress",
+        });
+        expect(stillPending).toBe(equivalent);
+        expect(candidateVisible).toBe(equivalent);
+      } finally {
+        stub.mockRestore();
+      }
+    },
+  );
+  it("keeps hidden gateway settings intact when saving an official card", async () => {
+    const gateway = {
+      customHeaders: { "X-First": "one", "x-first": "two", "X-Last": "three" },
+      extension: "preserved",
+    };
+    const save = renderLogin({}, "agy", "official", gateway);
+    fireEvent.click(screen.getByRole("button", { name: "save-provider" }));
+    await waitFor(() => expect(save).toHaveBeenCalledOnce());
+    expect(JSON.parse(save.mock.calls[0][0].settingsConfig).gateway).toEqual(
+      gateway,
+    );
+  });
+
+  it("passes the saved gateway headers through the model discovery IPC boundary", async () => {
+    const seen = vi.fn();
+    server.use(
+      http.post(
+        "http://tauri.local/fetch_models_for_config",
+        async ({ request }) => {
+          seen(await request.json());
+          return HttpResponse.json([{ id: "gemini-fixture", ownedBy: null }]);
+        },
+      ),
+    );
+    renderLogin(
+      {
+        GEMINI_API_KEY: "fixture",
+        GOOGLE_GEMINI_BASE_URL: "https://relay.example/v1beta",
+      },
+      "agy",
+      "custom",
+      {
+        customHeaders: {
+          "User-Agent": "test-client/1",
+          "X-Team": " a ",
+          "x-team": "a",
+          Host: "other.test",
+        },
+      },
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "providerForm.fetchModels" }),
+    );
+    expect(
+      await screen.findByRole("checkbox", { name: "gemini-fixture" }),
+    ).toBeInTheDocument();
+    expect(seen).toHaveBeenCalledWith({
+      baseUrl: "https://relay.example/v1beta",
+      apiKey: "fixture",
+      isFullUrl: false,
+      apiFormat: "agy-genai",
+      requestHeaders: { "User-Agent": "test-client/1", "X-Team": "a" },
+    });
+  });
+
+  it("marks the first nonempty ID as default and saves the same model", async () => {
+    const submit = renderLogin({ GEMINI_API_KEY: "fixture" }, "agy", "custom", {
+      models: ["gemini-a", "gemini-b"],
+    });
+    const [first, second] = screen.getAllByPlaceholderText("gemini-3.8-flash");
+    fireEvent.change(first, { target: { value: " " } });
+    expect(second).toHaveAccessibleDescription(
+      "provider.form.agy.defaultModel",
+    );
+    expect(
+      screen.queryByRole("button", {
+        name: "provider.form.agy.setDefaultModel",
+      }),
+    ).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "save-provider" }));
+    await waitFor(() => expect(submit).toHaveBeenCalledOnce());
+    expect(
+      JSON.parse(submit.mock.calls[0][0].settingsConfig).gateway.defaultModel,
+    ).toBe("gemini-b");
+  });
+
   it("applies a late projection without resetting the edits made while loading", async () => {
     let release!: () => void;
     const pending = new Promise<void>((resolve) => {
@@ -274,14 +472,80 @@ describe("Antigravity login and API authentication", () => {
     ).toBeInTheDocument();
     expect(onSubmit).not.toHaveBeenCalled();
   });
-  it("still warns when a custom endpoint has no API key", async () => {
-    const onSubmit = renderLogin({
-      GOOGLE_GEMINI_BASE_URL: "https://relay.example",
-    });
-    fireEvent.click(screen.getByRole("button", { name: "save-provider" }));
-    expect(
-      await screen.findByRole("button", { name: "仍要保存" }),
-    ).toBeInTheDocument();
-    expect(onSubmit).not.toHaveBeenCalled();
-  });
+  it.each(["custom", "cloud_provider"] as const)(
+    "blocks a missing %s gateway key until corrected",
+    async (category) => {
+      const submit = renderLogin(
+        { GOOGLE_GEMINI_BASE_URL: "https://relay.example" },
+        "agy",
+        category,
+        { wireProtocol: "openai" },
+      );
+      const error = vi.spyOn(toast, "error");
+      try {
+        const save = screen.getByRole("button", { name: "save-provider" });
+        fireEvent.click(save);
+        await waitFor(() =>
+          expect(error).toHaveBeenCalledWith(
+            "providerForm.fetchModelsNeedApiKey",
+          ),
+        );
+        expect(submit).not.toHaveBeenCalled();
+        fireEvent.change(document.querySelector('input[type="password"]')!, {
+          target: { value: "fixture" },
+        });
+        fireEvent.click(save);
+        await waitFor(() => expect(submit).toHaveBeenCalledOnce());
+        expect(
+          JSON.parse(submit.mock.calls[0][0].settingsConfig).env.GEMINI_API_KEY,
+        ).toBe("fixture");
+      } finally {
+        error.mockRestore();
+      }
+    },
+  );
+
+  it.each([
+    { "X-Team": "one", "x-team": "two" },
+    { "x-team": "two", "X-Team": "one" },
+    { "Bad Name": "a" },
+    { "X-Team": "a\nb" },
+  ])(
+    "blocks invalid gateway headers for lookup and save, then accepts a correction %j",
+    async (customHeaders) => {
+      const submit = renderLogin(
+        { GEMINI_API_KEY: "fixture" },
+        "agy",
+        "custom",
+        { customHeaders },
+      );
+      const lookup = vi
+        .spyOn(modelFetch, "fetchModelsForConfig")
+        .mockResolvedValue([]);
+      const error = vi.spyOn(toast, "error");
+      try {
+        const fetch = screen.getByRole("button", {
+          name: "providerForm.fetchModels",
+        });
+        const save = screen.getByRole("button", { name: "save-provider" });
+        fireEvent.click(fetch);
+        fireEvent.click(save);
+        await waitFor(() => expect(error).toHaveBeenCalledTimes(2));
+        expect(lookup).not.toHaveBeenCalled();
+        expect(submit).not.toHaveBeenCalled();
+        fireEvent.click(
+          screen.getAllByRole("button", { name: "Remove header" })[0],
+        );
+        fireEvent.click(
+          screen.getByRole("button", { name: "providerForm.fetchModels" }),
+        );
+        fireEvent.click(save);
+        await waitFor(() => expect(submit).toHaveBeenCalledOnce());
+        expect(lookup).toHaveBeenCalledOnce();
+      } finally {
+        error.mockRestore();
+        lookup.mockRestore();
+      }
+    },
+  );
 });

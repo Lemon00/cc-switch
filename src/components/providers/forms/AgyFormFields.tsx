@@ -9,7 +9,7 @@ import {
 import { toast } from "@/lib/toast";
 import type { ProviderCategory } from "@/types";
 import { Download, Info, Loader2 } from "lucide-react";
-import { useCallback, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import EndpointSpeedTest from "./EndpointSpeedTest";
 import { ApiKeySection, EndpointField, ModelInputWithFetch } from "./shared";
@@ -19,6 +19,8 @@ interface EndpointCandidate {
 interface AgyFormFieldsProps {
   appId?: "agy";
   providerId?: string;
+  accountId?: string | null;
+  endpointRequired?: boolean;
   // API Key
   shouldShowApiKey: boolean;
   apiKey: string;
@@ -47,6 +49,8 @@ interface AgyFormFieldsProps {
 export function AgyFormFields({
   appId = "agy",
   providerId,
+  accountId,
+  endpointRequired = false,
   shouldShowApiKey,
   apiKey,
   onApiKeyChange,
@@ -71,12 +75,21 @@ export function AgyFormFields({
   const { t } = useTranslation();
   const [fetchedModels, setFetchedModels] = useState<FetchedModel[]>([]);
   const [isFetchingModels, setIsFetchingModels] = useState(false);
+  const fetchGeneration = useRef(0);
+  useLayoutEffect(() => {
+    setFetchedModels((models) => (models.length ? [] : models));
+    setIsFetchingModels(false);
+    return () => {
+      fetchGeneration.current += 1;
+    };
+  }, [providerId, accountId, shouldShowModelField, apiKey, baseUrl]);
   const handleFetchModels = useCallback(() => {
-    // agy 两种模式都只认它自己清单里的显示名，接口的模型 ID 对不上，所以一律问本机 agy。
-    const modelBaseUrl = baseUrl.trim();
+    // 官方卡使用本机 agy 当前的模型显示名，切换绑定不会在编辑期间切换 CLI 登录。
+    const generation = ++fetchGeneration.current;
     setIsFetchingModels(true);
-    getAgyModels({ apiKey, baseUrl: modelBaseUrl })
+    getAgyModels()
       .then((models) => {
+        if (generation !== fetchGeneration.current) return;
         setFetchedModels(models);
         if (models.length === 0) {
           toast.info(t("providerForm.fetchModelsEmpty"));
@@ -87,11 +100,13 @@ export function AgyFormFields({
         }
       })
       .catch((err) => {
-        console.warn("[ModelFetch] Failed:", err);
+        if (generation !== fetchGeneration.current) return;
         showFetchModelsError(err, t);
       })
-      .finally(() => setIsFetchingModels(false));
-  }, [appId, baseUrl, apiKey, t]);
+      .finally(() => {
+        if (generation === fetchGeneration.current) setIsFetchingModels(false);
+      });
+  }, [t]);
   // 检测是否为 Google 官方（使用 OAuth）
   const isGoogleOfficial =
     partnerPromotionKey?.toLowerCase() === "google-official";
@@ -137,7 +152,7 @@ export function AgyFormFields({
       {shouldShowSpeedTest && (
         <EndpointField
           id="baseUrl"
-          required={false}
+          required={endpointRequired}
           label={t("providerForm.apiEndpoint", { defaultValue: "API 端点" })}
           value={baseUrl}
           onChange={onBaseUrlChange}

@@ -170,7 +170,7 @@ impl AgyProjection {
     /// - 请求头、CA 证书是到上游的设置，由代理转发时加，不写进客户端，换路由时契约也就不跟着变。
     /// - genai 不写 `models`：agy 向网关取列表，代理现场返回路由那家的（实测 agy 1.5.20 的 genai
     ///   网关发现认显示名、上下文、输出上限和 `thinking`），同协议换路由永远不碰文件。
-    /// - openai 照写模型表（含推理强度变体）：实测它的网关发现只认 id，模型选项会丢。
+    /// - openai 配了模型时写入静态表（含推理强度变体），否则由代理合并上游目录和成员。
     pub fn proxy_contract(route: &Self, proxy_url: &str, token: &str) -> Self {
         let protocol = route.wire_protocol().unwrap_or(WIRE_GENAI);
         let mut gateway = Map::new();
@@ -195,9 +195,8 @@ impl AgyProjection {
         }
     }
 
-    /// 聚合模式：其余成员发布的模型条目接在契约模型表的后面（只有 openai 契约有模型表；genai
-    /// 的由代理现场返回，见 [`genai_model_list`]）。当默认路由本身未配置模型时，也要把成员模型
-    /// 作为 `models.list` 发布出去，避免面板计数与 `config.json` 不一致。
+    /// 仅向已有的 OpenAI 契约模型表追加成员。默认路由未配置模型时须留空，
+    /// 让 agy 请求代理，由代理合并上游与成员模型。GenAI 始终由代理处理。
     pub fn append_stack_models(&mut self, entries: &[Value]) {
         if entries.is_empty() || self.wire_protocol() != Some(WIRE_OPENAI) {
             return;
@@ -209,23 +208,7 @@ impl AgyProjection {
             .and_then(Value::as_array_mut)
         {
             list.extend(entries.iter().cloned());
-            return;
         }
-        let Some(default_id) = entries
-            .first()
-            .and_then(|entry| entry.get("modelId"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-        else {
-            return;
-        };
-        self.top.insert(
-            "models".into(),
-            json!({
-                "defaultModelId": default_id,
-                "list": entries,
-            }),
-        );
     }
 
     fn set_entries(&self) -> Vec<(KeyPath, Value)> {
@@ -278,17 +261,40 @@ fn wire_protocol(options: Option<&Map<String, Value>>) -> &'static str {
     }
 }
 
-/// agy 自己在地址后面拼 `/v1/chat/completions` 或 `/v1beta/models/...`：用户照中转文档
-/// 填了带版本的地址时去掉版本段，否则会拼成 `/v1/v1/...`。
+/// 只看 URL 的最后一个路径段，主机名 v4 和业务目录 v1proxy 都不是版本。
+pub(crate) fn gateway_version(base: &str) -> Option<&str> {
+    let (_, path) = base.split_once("://")?.1.split_once('/')?;
+    let version = path.trim_end_matches('/').rsplit('/').next()?;
+    let digits = version.strip_prefix('v')?;
+    let digits = digits.strip_suffix("beta").unwrap_or(digits);
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(version)
+}
+
+/// 原生直连会自行追加标准版本。只移除一个完整的标准版本段。
 pub fn gateway_url(raw: &str) -> String {
-    let mut url = raw.trim().trim_end_matches('/').to_string();
-    for suffix in ["/v1beta", "/v1"] {
-        if let Some(stripped) = url.strip_suffix(suffix) {
-            url = stripped.trim_end_matches('/').to_string();
-            break;
-        }
+    let base = raw.trim().trim_end_matches('/');
+    match gateway_version(base) {
+        Some("v1" | "v1beta") => base
+            .rsplit_once('/')
+            .unwrap()
+            .0
+            .trim_end_matches('/')
+            .to_string(),
+        _ => base.to_string(),
     }
-    url
+}
+
+/// 发现和代理共用的 API 根路径。非标准版本可在 GET 404/405 后再试标准子目录。
+pub(crate) fn gateway_api_bases(raw: &str, genai: bool) -> (String, Option<String>) {
+    let base = raw.trim().trim_end_matches('/');
+    let suffix = if genai { "v1beta" } else { "v1" };
+    match gateway_version(base) {
+        Some("v1" | "v1beta") => (format!("{}/{suffix}", gateway_url(base)), None),
+        Some(version) if genai || !version.ends_with("beta") => {
+            (base.to_string(), Some(format!("{base}/{suffix}")))
+        }
+        _ => (format!("{base}/{suffix}"), None),
+    }
 }
 
 /// Google 自己的 Gemini API 走 genai 时，Key 只能放在 `x-goog-api-key` 里，`apiKey` 写空串：它把
@@ -318,6 +324,77 @@ fn custom_headers(
     headers
 }
 
+pub(crate) const AGY_PREFIX: &str = "ccs-";
+
+/// 只检查上游原始 ID。成员前缀和推理档位由代理在过滤之后生成。
+/// GenAI 的模型在 URL 中，OpenAI JSON 里的 %40 则是字面值。
+pub(crate) fn routable_model_id(id: &str, genai: bool) -> bool {
+    // agy 会去掉所有前导 models/，无法无损还原，也可能暴露隐藏的成员前缀。
+    if id.starts_with(AGY_PREFIX) || id.starts_with("models/") {
+        return false;
+    }
+    if genai && id.contains("%40") {
+        return split_effort_marker(&id.replace("%40", "@")).is_none();
+    }
+    split_effort_marker(id).is_none()
+}
+
+/// 静态名单全被保留标记占用时，禁止静默切换成不受限制的动态目录。
+pub(crate) fn has_routable_catalog(settings: &Value) -> bool {
+    let genai = row_wire_protocol(settings) == WIRE_GENAI;
+    let mut configured = false;
+    for id in settings
+        .pointer("/gateway/models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        configured = true;
+        if routable_model_id(id, genai) {
+            return true;
+        }
+    }
+    !configured
+}
+
+/// agy 对话至少需要给输入留一半上下文。静态配置拒绝超限，动态目录只收紧输出。
+pub(crate) fn max_output_for_context(context: u64) -> u64 {
+    context / 2
+}
+
+/// agy 1.5.31 在 40000 和 54000 的窗口可以生成，但中间的多个窗口（包括 48000）
+/// 即使将输出降至 4096 也会在发送前失败。只在下发时取较小的已验证窗口，
+/// 不提高上游限额，不修改卡片原值。原生客户端修复后可以移除此兼容分支。
+fn published_limits(context: u64, output: Option<u64>) -> (u64, Option<u64>) {
+    let window = match context {
+        40_001..54_000 => 40_000,
+        _ => context,
+    };
+    (
+        window,
+        output
+            .map(|n| n.min(max_output_for_context(window)))
+            .filter(|n| *n > 0),
+    )
+}
+
+/// agy 1.6.4 的动态目录缺少输出上限时会占满中小窗口，导致生成请求发不出去。
+/// 只为这些窗口补一个保守值，保留大窗口的原生默认值和单独下发的输出上限。
+pub(crate) fn dynamic_limits(
+    context: Option<u64>,
+    output: Option<u64>,
+) -> (Option<u64>, Option<u64>) {
+    let Some(context) = context else {
+        return (None, output);
+    };
+    let output = output.or_else(|| (context < 80_000).then_some((context / 8).min(4096)));
+    let (window, output) = published_limits(context, output);
+    (Some(window), output)
+}
+
 /// 返回展开推理强度变体前的基础模型 ID。默认模型无效时取目录首项，空目录返回 None。
 pub fn gateway_default_model(settings: &Value) -> Option<String> {
     gateway_catalog(settings.get("gateway").and_then(Value::as_object)).map(|(_, id)| id)
@@ -342,9 +419,15 @@ fn gateway_catalog(
 /// 选了推理强度档位的模型换成它的变体。`route` 决定发布哪些档位、ID 怎么写（见
 /// [`AgyProjection::route_models`]）。
 fn models_block(options: Option<&Map<String, Value>>, route: bool) -> Option<Value> {
-    let (ids, default) = gateway_catalog(options)?;
+    let (mut ids, mut default) = gateway_catalog(options)?;
     let per_model = options.and_then(|options| options.get("modelOptions"));
     let openai = wire_protocol(options) == WIRE_OPENAI;
+    if route {
+        ids.retain(|id| routable_model_id(id, !openai));
+        if !ids.contains(&default) {
+            default = ids.first()?.clone();
+        }
+    }
     let mut list: Vec<Value> = Vec::new();
     let mut default_id = default.clone();
     for id in &ids {
@@ -476,6 +559,7 @@ pub fn row_custom_headers(settings: &Value) -> Vec<(String, String)> {
 }
 
 fn user_headers(options: Option<&Map<String, Value>>) -> Vec<(String, String)> {
+    let mut names = std::collections::HashSet::new();
     options
         .and_then(|options| options.get("customHeaders"))
         .and_then(Value::as_object)
@@ -484,26 +568,29 @@ fn user_headers(options: Option<&Map<String, Value>>) -> Vec<(String, String)> {
         .filter_map(|(name, value)| {
             let name = name.trim();
             let value = trimmed(value)?;
-            (!name.is_empty()).then(|| (name.to_string(), value))
+            (!name.is_empty() && names.insert(name.to_ascii_lowercase()))
+                .then(|| (name.to_string(), value))
         })
         .collect()
 }
 
 /// 路由模式下代理代答 genai 的 `GET /v1beta/models`。路由那家限定了模型时，用直连模型表的
-/// 同一份数据加上推理强度变体现场返回（默认模型和它的变体在最前，agy 没有默认模型字段可读）；
+/// 同一份数据加上推理强度变体现场返回。agy 默认选首项，所以默认档位排第一，同模型的其他档位紧随其后。
 /// 没限定返回 `None`，由代理转给上游自己取。字段按 Gemini API 的 `models.list` 写，实测 agy
 /// 认 `displayName`、`inputTokenLimit`、`outputTokenLimit`、`thinking`。
 pub fn genai_model_list(settings: &Value) -> Option<Value> {
+    fn base_of(id: &str) -> &str {
+        split_effort_marker(id).map_or(id, |(base, _)| base)
+    }
+
     let block = models_block(settings.get("gateway").and_then(Value::as_object), true)?;
-    let base_of =
-        |id: &'_ str| split_effort_marker(id).map_or(id.to_string(), |(base, _)| base.to_string());
-    let default = block
-        .get("defaultModelId")
-        .and_then(Value::as_str)
-        .map(base_of);
+    let default_id = block["defaultModelId"].as_str()?;
+    let default_base = base_of(default_id);
     let mut entries: Vec<&Value> = block.get("list")?.as_array()?.iter().collect();
-    entries
-        .sort_by_key(|entry| entry.get("modelId").and_then(Value::as_str).map(base_of) != default);
+    entries.sort_by_key(|entry| {
+        let id = entry["modelId"].as_str().unwrap_or_default();
+        (base_of(id) != default_base, id != default_id)
+    });
     Some(json!({ "models": genai_models_of(entries.into_iter()) }))
 }
 
@@ -521,13 +608,21 @@ pub fn genai_models_of<'a>(entries: impl Iterator<Item = &'a Value>) -> Vec<Valu
             );
             for (from, to) in [
                 ("displayName", "displayName"),
-                ("maxTokens", "inputTokenLimit"),
-                ("maxOutputTokens", "outputTokenLimit"),
                 ("supportsThinking", "thinking"),
             ] {
                 if let Some(value) = entry.get(from) {
                     model.insert(to.into(), value.clone());
                 }
+            }
+            let (window, output) = dynamic_limits(
+                entry["maxTokens"].as_u64(),
+                entry["maxOutputTokens"].as_u64(),
+            );
+            if let Some(n) = window {
+                model.insert("inputTokenLimit".into(), json!(n));
+            }
+            if let Some(n) = output {
+                model.insert("outputTokenLimit".into(), json!(n));
             }
             Some(Value::Object(model))
         })
@@ -559,10 +654,11 @@ fn model_entry(id: &str, options: Option<&Value>, images: bool) -> Value {
             .filter(|value| *value > 0)
     };
     if let Some(context) = positive("maxTokens") {
-        entry.insert("maxTokens".into(), json!(context));
-        if let Some(output) = positive("maxOutputTokens") {
+        let (window, output) = published_limits(context, positive("maxOutputTokens"));
+        if let Some(output) = output {
             entry.insert("maxOutputTokens".into(), json!(output));
         }
+        entry.insert("maxTokens".into(), json!(window));
     }
     if options
         .and_then(|options| options.get("supportsThinking"))
@@ -599,6 +695,79 @@ mod tests {
         let mut doc = doc;
         patch.apply_to(Path::new("config.json"), &mut doc).unwrap();
         doc
+    }
+
+    #[test]
+    fn agy_published_limits_keep_working_windows_and_preserve_card_values() {
+        for (window, output, expected) in [
+            (32768, 16384, (32768, 16384)),
+            (40000, 20000, (40000, 20000)),
+            (40001, 8192, (40000, 8192)),
+            (48000, 24000, (40000, 20000)),
+            (53334, 8192, (40000, 8192)),
+            (54000, 8192, (54000, 8192)),
+            (64000, 32000, (64000, 32000)),
+        ] {
+            let settings = relay(
+                json!({"models":["main"],"modelOptions":{"main":{"maxTokens":window,"maxOutputTokens":output}}}),
+            );
+            let projection = AgyProjection::of(&settings, false);
+            for block in [
+                &projection.top["models"],
+                projection.route_models.as_ref().unwrap(),
+            ] {
+                assert_eq!(block["list"][0]["maxTokens"], expected.0);
+                assert_eq!(block["list"][0]["maxOutputTokens"], expected.1);
+            }
+            assert_eq!(
+                settings["gateway"]["modelOptions"]["main"]["maxTokens"],
+                window
+            );
+        }
+    }
+
+    #[test]
+    fn agy_context_only_members_get_an_output_budget_in_dynamic_catalogs() {
+        let settings = relay(json!({"models":["a","b","c"],"modelOptions":{
+            "a":{"maxTokens":48000},"b":{"maxTokens":64000},"c":{"maxTokens":96000}
+        }}));
+        let projection = AgyProjection::of(&settings, false);
+        assert_eq!(projection.top["models"]["list"][0]["maxTokens"], 40000);
+        assert_eq!(
+            projection.top["models"]["list"][1],
+            json!({"modelId":"b","maxTokens":64000})
+        );
+        let list = genai_model_list(&settings).unwrap();
+        assert_eq!(list["models"][0]["inputTokenLimit"], 40000);
+        assert_eq!(list["models"][1]["outputTokenLimit"], 4096);
+        assert!(list["models"][2].get("outputTokenLimit").is_none());
+        assert_eq!(
+            settings["gateway"]["modelOptions"]["a"],
+            json!({"maxTokens":48000})
+        );
+    }
+
+    #[test]
+    fn agy_route_filters_raw_markers_before_creating_real_variants() {
+        for protocol in [WIRE_OPENAI, WIRE_GENAI] {
+            let settings = relay(json!({"wireProtocol":protocol,
+                "models":["ccs-legit","models/ccs-team--m","main@effort-high","other@low","main","plain@20250514"],
+                "defaultModel":"ccs-legit", "modelOptions":{"main":{"effortVariants":["high"],"displayName":"Main"}}}));
+            let projection = AgyProjection::of(&settings, false);
+            assert_eq!(
+                projection.top["models"]["list"].as_array().unwrap().len(),
+                6
+            );
+            let route = projection.route_models.unwrap();
+            assert_eq!(route["defaultModelId"], "main@effort-high");
+            assert_eq!(route["list"].as_array().unwrap().len(), 2);
+            assert_eq!(route["list"][0]["displayName"], "Main (High)");
+            assert_eq!(route["list"][1]["modelId"], "plain@20250514");
+            assert_eq!(
+                genai_model_list(&settings).unwrap()["models"][0]["name"],
+                "models/main@effort-high"
+            );
+        }
     }
 
     #[test]
@@ -1061,6 +1230,37 @@ mod tests {
     }
 
     #[test]
+    fn genai_lists_the_default_effort_first_and_keeps_model_groups_together() {
+        let row = relay(json!({
+            "wireProtocol": "genai",
+            "models": ["a", "b", "c"],
+            "defaultModel": "b",
+            "modelOptions": {
+                "a": {"effortVariants": ["low", "high"]},
+                "b": {"effortVariants": ["low", "medium", "high"], "defaultEffort": "high"}
+            }
+        }));
+        let list = genai_model_list(&row).unwrap();
+        let names: Vec<_> = list["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| model["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "models/b@effort-high",
+                "models/b@effort-low",
+                "models/b@effort-medium",
+                "models/a@effort-low",
+                "models/a@effort-high",
+                "models/c",
+            ]
+        );
+    }
+
+    #[test]
     fn variant_names_share_the_stem_of_a_level_named_model() {
         // 原名带档位：变体沿用主干，桌面版把三档收成一行
         let row = json!({"gateway": {
@@ -1076,7 +1276,8 @@ mod tests {
             .iter()
             .map(|model| model["displayName"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(names, ["Gemini 4 Argon (Low)", "Gemini 4 Argon (High)"]);
+        // 未指定默认档且没有 Medium 时，优先 High。
+        assert_eq!(names, ["Gemini 4 Argon (High)", "Gemini 4 Argon (Low)"]);
     }
 
     #[test]
@@ -1139,7 +1340,7 @@ mod tests {
     }
 
     #[test]
-    fn openai_proxy_contract_publishes_stack_models_when_route_has_no_models() {
+    fn openai_stack_keeps_discovery_unless_the_route_declares_models() {
         let route = AgyProjection::of(&relay(json!({ "wireProtocol": "openai" })), false);
         let mut contract =
             AgyProjection::proxy_contract(&route, "http://127.0.0.1:15721", "PROXY_MANAGED");
@@ -1148,12 +1349,17 @@ mod tests {
             "displayName": "Member GPT-4o"
         })];
         contract.append_stack_models(&member_entries);
-        assert_eq!(
-            contract.top.get("models"),
-            Some(&json!({
-                "defaultModelId": "member/gpt-4o",
-                "list": member_entries,
-            }))
+        assert!(!contract.top.contains_key("models"));
+
+        let route = AgyProjection::of(
+            &relay(json!({"wireProtocol":"openai", "models":["gpt-main"]})),
+            false,
         );
+        let mut contract =
+            AgyProjection::proxy_contract(&route, "http://127.0.0.1:15721", "PROXY_MANAGED");
+        contract.append_stack_models(&member_entries);
+        assert_eq!(contract.top["models"]["defaultModelId"], "gpt-main");
+        assert_eq!(contract.top["models"]["list"][0]["modelId"], "gpt-main");
+        assert_eq!(contract.top["models"]["list"][1], member_entries[0]);
     }
 }

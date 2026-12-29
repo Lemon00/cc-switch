@@ -72,7 +72,8 @@ pub fn view(
     let (mut doc, _) = patch_json::parse(&file.path, pre.as_deref())?;
     // 上一家带进来的独有字段（CA 证书路径）切走时会删掉，预览也一样。
     let prev = crate::mode::current::direct_provider(&state.db, &crate::app_config::AppType::Agy)?
-        .and_then(|prev| agy_direct::projection(&prev).ok());
+        .as_ref()
+        .and_then(agy_direct::exclusive_owner);
     direct_patch(prev.as_ref(), &target).apply_to(&file.path, &mut doc)?;
 
     let mut shown = row.as_object().cloned().unwrap_or_default();

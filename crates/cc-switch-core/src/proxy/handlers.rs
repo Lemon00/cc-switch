@@ -4841,6 +4841,532 @@ mod stack_tests {
         assert_eq!(body["payload"]["contents"], payload["contents"]);
     }
 
+    async fn agy_test_catalog(state: &ProxyState, path: &str, stack: bool) -> Value {
+        let response = if stack {
+            let headers = http::HeaderMap::new();
+            let ctx = RequestContext::new(
+                state,
+                &Value::Null,
+                &headers,
+                AppType::Agy,
+                "AGY",
+                "agy",
+                None,
+            )
+            .await
+            .unwrap();
+            agy_upstream_model_list_with(
+                state,
+                ctx,
+                path,
+                headers,
+                http::Extensions::new(),
+                vec![json!({"modelId":"ccs-t--m"})],
+            )
+            .await
+            .unwrap()
+        } else {
+            let req = http::Request::builder()
+                .uri(format!("/agy{path}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            handle_agy(State(state.clone()), req.uri().clone(), req)
+                .await
+                .unwrap()
+        };
+        let (status, body) = json_of(response).await;
+        assert_eq!(status, StatusCode::OK);
+        body
+    }
+
+    #[tokio::test]
+    async fn agy_regression_paged_primary_precedes_members_even_after_empty_pages() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let api = axum::Router::new().fallback(|uri: http::Uri| async move {
+            let body = match (uri.path(), uri.query().unwrap_or_default()) {
+                ("/v1beta/models", "pageSize=1") => json!({
+                    "models":[{"name":"vector","supportedGenerationMethods":["embedContent"]}],
+                    "nextPageToken":"a+b="
+                }),
+                ("/v1beta/models", "pageSize=1&pageToken=a%2Bb%3D") => {
+                    json!({"models":[{"name":"main"}],"nextPageToken":"last"})
+                }
+                ("/v1beta/models", "pageSize=1&pageToken=last") => {
+                    json!({"models":[{"name":"last"}]})
+                }
+                ("/v1beta/models", "pageToken=empty") => json!({"models":[]}),
+                ("/v1beta/models", "pageToken=failed") => {
+                    return StatusCode::UNAUTHORIZED.into_response()
+                }
+                ("/v1beta/models", "pageSize=3") => json!({"models":[],"nextPageToken":"gone"}),
+                ("/v1beta/models", _) => return StatusCode::NOT_FOUND.into_response(),
+                ("/v1/models", "pageSize=2&pageToken=a%2Bb%3D") => {
+                    json!({"data":[{"id":"compat"}],"nextPageToken":"a+b="})
+                }
+                ("/v1/models", "pageSize=2") => {
+                    json!({"data":[{"id":"first"}],"nextPageToken":"a+b="})
+                }
+                ("/v1/models", "slow=1") => {
+                    tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+                    json!({"data":[{"id":"slow"}]})
+                }
+                _ => json!({"data":[{"id":"wrong-query"}]}),
+            };
+            Json(body).into_response()
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+        let state = proxy_state();
+        let provider = crate::provider::Provider::with_id(
+            "p".into(),
+            "Test".into(),
+            json!({"env":{"GEMINI_API_KEY":"fixture","GOOGLE_GEMINI_BASE_URL":base}}),
+            None,
+        );
+        state.db.save_provider(&AppType::Agy, &provider).unwrap();
+        state.db.set_current_provider(&AppType::Agy, "p").unwrap();
+        for stack in [true, false] {
+            let first = agy_test_catalog(&state, "/v1beta/models?pageSize=1", stack).await;
+            assert_eq!(first["models"], json!([{"name":"models/main"}]));
+            assert_eq!(first["nextPageToken"], "last");
+            let last =
+                agy_test_catalog(&state, "/v1beta/models?pageSize=1&pageToken=last", stack).await;
+            assert_eq!(last["models"][0]["name"], "models/last");
+            assert_eq!(
+                last["models"].as_array().unwrap().len(),
+                if stack { 2 } else { 1 }
+            );
+            if stack {
+                assert_eq!(last["models"][1]["name"], "models/ccs-t--m");
+            }
+        }
+        for query in ["pageToken=empty", "pageToken=failed", "pageSize=3"] {
+            let page = agy_test_catalog(&state, &format!("/v1beta/models?{query}"), true).await;
+            assert_eq!(page["models"][0]["name"], "models/ccs-t--m");
+        }
+        let first = agy_test_catalog(&state, "/v1beta/models?pageSize=2&extra=1", true).await;
+        assert_eq!(first["models"], json!([{"name":"models/first"}]));
+        assert_eq!(first["nextPageToken"], "a+b=");
+        for (path, stack) in [
+            ("/v1beta/models?pageSize=2&pageToken=a%2Bb%3D&extra=1", true),
+            ("/v1/models?pageSize=2&pageToken=a%2Bb%3D", false),
+        ] {
+            let page = agy_test_catalog(&state, path, stack).await;
+            assert_eq!(page["models"][0]["name"], "models/compat");
+            assert!(page.get("nextPageToken").is_none());
+            if stack {
+                assert_eq!(page["models"][1]["name"], "models/ccs-t--m");
+            }
+        }
+        let slow = agy_test_catalog(&state, "/v1/models?slow=1", true).await;
+        assert_eq!(slow["data"][0]["id"], "slow");
+        assert_eq!(slow["data"][1]["id"], "ccs-t--m");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn agy_openai_stack_combines_discovery_with_members_and_keeps_them_on_failure() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/api/v4", listener.local_addr().unwrap());
+        let api = axum::Router::new().route(
+            "/api/v4/models",
+            axum::routing::get(|uri: axum::http::Uri, headers: http::HeaderMap| async move {
+                if headers["authorization"] != "Bearer test" || headers.contains_key("x-api-key") || headers["x-team"] != "team" {
+                    return Json(json!({"data":[{"id":"wrong-credentials"}]}));
+                }
+                match uri.query() {
+                    Some("limit=2") => Json(
+                        json!({"data":[{"id":1},{"id":"main","owned_by":"test"}],"next":"cursor"}),
+                    ),
+                    Some("gemini=1") => {
+                        Json(json!({"models":[{"name":"models/main"},{"name":false}], "data":[]}))
+                    }
+                    _ => Json(json!({"error":"invalid list"})),
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+        let state = proxy_state();
+        let provider = crate::provider::Provider::with_id(
+            "agy-list".into(),
+            "List".into(),
+            json!({"env":{"GEMINI_API_KEY":"test","GOOGLE_GEMINI_BASE_URL":base},"gateway":{"wireProtocol":"openai","customHeaders":{"Authorization":"Bearer stale","x-api-key":"stale","X-Team":"team"}}}),
+            None,
+        );
+        state.db.save_provider(&AppType::Agy, &provider).unwrap();
+        state
+            .db
+            .set_current_provider(&AppType::Agy, &provider.id)
+            .unwrap();
+        for query in ["limit=2", "gemini=1", "invalid=1"] {
+            let headers = axum::http::HeaderMap::new();
+            let ctx = RequestContext::new(
+                &state,
+                &Value::Null,
+                &headers,
+                AppType::Agy,
+                "AGY",
+                "agy",
+                None,
+            )
+            .await
+            .unwrap();
+            let path = format!("/v1/models?{query}");
+            let key = |member: &str| {
+                super::super::agy_catalog::query_key(
+                    &ctx,
+                    &path,
+                    &headers,
+                    &[json!({"modelId":member})],
+                )
+            };
+            assert_ne!(key("ccs-other--a"), key("ccs-other--b"));
+            let response = agy_upstream_model_list_with(
+                &state,
+                ctx,
+                &path,
+                headers,
+                http::Extensions::new(),
+                vec![json!({"modelId":"ccs-other--gpt","displayName":"Pretty","maxTokens":120000,"maxOutputTokens":8192,"supportsThinking":true})],
+            )
+            .await
+            .unwrap();
+            let (status, body) = json_of(response).await;
+            assert_eq!(status, StatusCode::OK);
+            let member = body["models"].as_array().unwrap().last().unwrap();
+            assert_eq!(member["inputTokenLimit"], 120000);
+            assert_eq!(member["outputTokenLimit"], 8192);
+            assert_eq!(member["displayName"], "Pretty");
+            assert_eq!(member["thinking"], true);
+            assert_eq!(member["name"], "models/ccs-other--gpt");
+            match query {
+                "limit=2" => {
+                    assert_eq!(body["models"][0]["name"], "models/main");
+                    assert_eq!(body["next"], "cursor");
+                    assert_eq!(
+                        body["data"],
+                        json!([{"id":"main","owned_by":"test"},{"id":"ccs-other--gpt","object":"model"}])
+                    );
+                }
+                "gemini=1" => {
+                    assert_eq!(body["models"][0]["name"], "models/main");
+                    assert_eq!(body["models"][1]["name"], "models/ccs-other--gpt");
+                }
+                _ => {
+                    assert_eq!(body["object"], "list");
+                    assert_eq!(
+                        body["data"],
+                        json!([{"id":"ccs-other--gpt","object":"model"}])
+                    );
+                }
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn agy_late_discovery_does_not_change_new_route_or_count_probes() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let old_started = Arc::new(tokio::sync::Notify::new());
+        let release_old = Arc::new(tokio::sync::Notify::new());
+        let api = axum::Router::new().fallback({
+            let started = old_started.clone();
+            let release = release_old.clone();
+            move |uri: http::Uri| {
+                let started = started.clone();
+                let release = release.clone();
+                async move {
+                    match uri.path() {
+                        "/old/v4/v1/models" => {
+                            started.notify_one();
+                            release.notified().await;
+                            Json(json!({"data":[{"id":"old"}]})).into_response()
+                        }
+                        "/new/v4/v1/models" => {
+                            Json(json!({"data":[{"id":"main"}]})).into_response()
+                        }
+                        "/new/v4/v1/chat/completions" => {
+                            Json(json!({"choices":[]})).into_response()
+                        }
+                        _ => StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+        let state = proxy_state();
+        state.config.write().await.enable_logging = true;
+        let select = |name: &str| {
+            let provider = crate::provider::Provider::with_id(
+                "same-card".into(),
+                "Test".into(),
+                json!({"env":{"GEMINI_API_KEY":"test","GOOGLE_GEMINI_BASE_URL":format!("{base}/{name}/v4")},"gateway":{"wireProtocol":"openai"}}),
+                None,
+            );
+            state.db.save_provider(&AppType::Agy, &provider).unwrap();
+        };
+        let lookup = || {
+            let req = http::Request::builder()
+                .uri("/agy/v1/models")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            handle_agy(State(state.clone()), req.uri().clone(), req)
+        };
+        select("old");
+        state
+            .db
+            .set_current_provider(&AppType::Agy, "same-card")
+            .unwrap();
+        let old = tokio::spawn(lookup());
+        tokio::time::timeout(std::time::Duration::from_secs(5), old_started.notified())
+            .await
+            .unwrap();
+        select("new");
+        assert_eq!(
+            json_of(lookup().await.unwrap()).await.1["data"][0]["id"],
+            "main"
+        );
+        release_old.notify_one();
+        assert_eq!(
+            json_of(old.await.unwrap().unwrap()).await.1["data"][0]["id"],
+            "old"
+        );
+        let req = post("/agy/v1/chat/completions", "main");
+        let result = handle_agy(State(state.clone()), req.uri().clone(), req).await;
+        server.abort();
+        assert_eq!(result.unwrap().status(), 200);
+        assert_eq!(
+            state
+                .db
+                .get_usage_summary(None, None, Some("agy"), None, None)
+                .unwrap()
+                .total_requests,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn agy_genai_compat_catalog_recovers_after_server_error_without_usage() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let api = axum::Router::new()
+            .route(
+                "/v1beta/models",
+                axum::routing::get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+            )
+            .route(
+                "/v1/models",
+                axum::routing::get(|| async { Json(json!({"data":[{"id":"main"}]})) }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+        let state = proxy_state();
+        state.config.write().await.enable_logging = true;
+        let provider = crate::provider::Provider::with_id(
+            "p".into(),
+            "Test".into(),
+            json!({"env":{"GEMINI_API_KEY":"fixture","GOOGLE_GEMINI_BASE_URL":base}}),
+            None,
+        );
+        state.db.save_provider(&AppType::Agy, &provider).unwrap();
+        state.db.set_current_provider(&AppType::Agy, "p").unwrap();
+        let headers = http::HeaderMap::new();
+        let ctx = RequestContext::new(
+            &state,
+            &Value::Null,
+            &headers,
+            AppType::Agy,
+            "AGY",
+            "agy",
+            None,
+        )
+        .await
+        .unwrap();
+        let result = agy_upstream_model_list_with(
+            &state,
+            ctx,
+            "/v1beta/models",
+            headers,
+            http::Extensions::new(),
+            vec![json!({"modelId":"ccs-t--m"})],
+        )
+        .await
+        .unwrap();
+        let (_, body) = json_of(result).await;
+        assert_eq!(body["models"][0]["name"], "models/main");
+        assert_eq!(body["models"][1]["name"], "models/ccs-t--m");
+        // 普通路由由 CLI 自行回退，失败和成功也都只进入尝试明细。
+        let get = |path: &str| {
+            let req = http::Request::builder()
+                .uri(path)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            handle_agy(State(state.clone()), req.uri().clone(), req)
+        };
+        let error = get("/agy/v1beta/models").await.unwrap_err();
+        assert_eq!(map_proxy_error_to_status(&error), 500);
+        let response = get("/agy/v1/models").await.unwrap();
+        assert_eq!(json_of(response).await.1["data"][0]["id"], "main");
+        server.abort();
+        assert_eq!(
+            state
+                .db
+                .get_usage_summary(None, None, Some("agy"), None, None)
+                .unwrap()
+                .total_requests,
+            0
+        );
+        let attempts = state
+            .db
+            .get_request_logs(
+                &crate::database::usage::LogFilters {
+                    attempts: true,
+                    ..Default::default()
+                },
+                0,
+                10,
+            )
+            .unwrap();
+        assert_eq!(attempts.total, 4);
+        assert_eq!(
+            attempts
+                .data
+                .iter()
+                .filter(|a| a.http_status == Some(500) && a.outcome.as_deref() == Some("failed"))
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn agy_get_fallback_selects_the_generation_path_without_replaying_posts() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/strict/v4", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls = seen.clone();
+        let api = axum::Router::new().fallback(move |uri: http::Uri| {
+            calls.lock().unwrap().push(uri.to_string());
+            async move {
+                match uri.path() {
+                    "/strict/v4/v1/models" => {
+                        let catalog = json!({
+                            "data":[{"id":"ccs-bad"},{"id":"main"}], "next":"page2",
+                            "models":[{"name":"models/main","inputTokenLimit":48000,"outputTokenLimit":32000}]
+                        });
+                        ([("x-page","next")],Json(catalog)).into_response()
+                    }
+                    "/strict/v4/v1/chat/completions" => Json(json!({"choices":[]})).into_response(),
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+        let state = proxy_state();
+        state.config.write().await.enable_logging = true;
+        let mut provider = crate::provider::Provider::with_id(
+            "test".into(),
+            "Test".into(),
+            json!({"env":{"GEMINI_API_KEY":"test","GOOGLE_GEMINI_BASE_URL":base},"gateway":{"wireProtocol":"openai"}}),
+            None,
+        );
+        let mut overrides = crate::provider::LocalProxyRequestOverrides::default();
+        for i in 0..5 {
+            overrides
+                .headers
+                .insert(format!("x-tenant-{i}"), "team".into());
+        }
+        provider.meta = Some(crate::provider::ProviderMeta {
+            local_proxy_request_overrides: Some(overrides),
+            ..Default::default()
+        });
+        state.db.save_provider(&AppType::Agy, &provider).unwrap();
+        state
+            .db
+            .set_current_provider(&AppType::Agy, &provider.id)
+            .unwrap();
+        let send = |method: &str, path: &str| {
+            let req = http::Request::builder()
+                .uri(path)
+                .method(method)
+                .body(axum::body::Body::from(if method == "GET" {
+                    ""
+                } else {
+                    r#"{"model":"main","messages":[]}"#
+                }))
+                .unwrap();
+            handle_agy(State(state.clone()), req.uri().clone(), req)
+        };
+        let response = send("GET", "/agy/v1/models?limit=5").await.unwrap();
+        assert_eq!(response.headers()["x-page"], "next");
+        let (status, list) = json_of(response).await;
+        assert_eq!(status, 200);
+        assert_eq!(list["next"], "page2");
+        assert_eq!(list["data"], json!([{"id":"main"}]));
+        assert_eq!(list["models"][0]["inputTokenLimit"], 40000);
+        assert_eq!(list["models"][0]["outputTokenLimit"], 20000);
+        assert_eq!(
+            send("POST", "/agy/v1/chat/completions")
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            state
+                .db
+                .get_usage_summary(None, None, Some("agy"), None, None)
+                .unwrap()
+                .total_requests,
+            0
+        );
+        let mut other = provider.clone();
+        other.id = "other".into();
+        state.db.save_provider(&AppType::Agy, &other).unwrap();
+        state
+            .db
+            .update_provider_sort_indexes(&AppType::Agy, &[(other.id.clone(), 1)])
+            .unwrap();
+        assert_eq!(
+            send("POST", "/agy/v1/chat/completions")
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        let mut changed = provider.clone();
+        changed
+            .meta
+            .as_mut()
+            .unwrap()
+            .local_proxy_request_overrides
+            .as_mut()
+            .unwrap()
+            .headers
+            .insert("x-tenant-0".into(), "other".into());
+        state.db.save_provider(&AppType::Agy, &changed).unwrap();
+        assert!(send("POST", "/agy/v1/chat/completions").await.is_err());
+        provider.settings_config["env"]["GEMINI_API_KEY"] = json!("updated");
+        state.db.save_provider(&AppType::Agy, &provider).unwrap();
+        assert!(send("POST", "/agy/v1/chat/completions").await.is_err());
+        server.abort();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "/strict/v4/models?limit=5",
+                "/strict/v4/v1/models?limit=5",
+                "/strict/v4/v1/chat/completions",
+                "/strict/v4/v1/chat/completions",
+                "/strict/v4/chat/completions",
+                "/strict/v4/chat/completions"
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn agy_model_list_cancel_during_body_read_closes_attempt() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -4958,7 +5484,7 @@ mod stack_tests {
 ///
 /// 路由那家限定了模型时，genai 的 `GET /v1beta/models` 由代理按那家的模型表现场回答：
 /// 契约里不写 `models`（写了 agy 不再问上游，换一家就得改客户端文件），换路由时 agy
-/// 下次刷新模型就看到新的一份。openai 协议的模型表写在契约里，不走这里。
+/// 下次刷新模型就看到新的一份。OpenAI 未配置模型表时，agy 会请求 /v1/models。
 pub async fn handle_agy(
     State(state): State<ProxyState>,
     uri: axum::http::Uri,
@@ -5040,12 +5566,20 @@ pub async fn handle_agy(
             .set_usage_identity(crate::proxy::providers::agy::session_usage_id(path, &body));
     }
 
-    if genai && method == http::Method::GET && path == "/v1beta/models" {
+    if method == http::Method::GET
+        && (path == "/v1beta/models"
+            || (path == "/v1/models"
+                && agy_project::row_wire_protocol(&ctx.provider.settings_config)
+                    == agy_project::WIRE_OPENAI
+                && agy_project::gateway_default_model(&ctx.provider.settings_config).is_none()))
+    {
         // 聚合模式下其余成员的模型接在后面。路由那家没限定模型时，先照常取上游的列表再接。
-        let stack_models = agy_stack_model_list(&state);
-        if let Some(mut list) = agy_project::genai_model_list(&ctx.provider.settings_config) {
-            append_genai_models(&mut list, stack_models);
-            return Ok(Json(list).into_response());
+        let stack_models = agy_stack_model_entries(&state);
+        if genai {
+            if let Some(mut list) = agy_project::genai_model_list(&ctx.provider.settings_config) {
+                super::agy_catalog::append(&mut list, &stack_models);
+                return Ok(Json(list).into_response());
+            }
         }
         if !stack_models.is_empty() {
             return agy_upstream_model_list_with(
@@ -5060,10 +5594,15 @@ pub async fn handle_agy(
         }
     }
 
+    if method == http::Method::GET && matches!(path, "/v1/models" | "/v1beta/models") {
+        return agy_route_catalog(&state, &mut ctx, endpoint, &headers, &extensions).await;
+    }
     let is_stream = super::handler_context::is_stream_request(&AppType::Agy, path, &body);
-
-    let forwarder = ctx.create_forwarder(&state);
-    let mut result = match forwarder
+    let providers = state
+        .agy_catalog
+        .generation_providers(ctx.get_providers(), genai);
+    let forwarded = ctx
+        .create_forwarder(&state)
         .forward_with_retry(
             &AppType::Agy,
             method,
@@ -5071,10 +5610,10 @@ pub async fn handle_agy(
             &body,
             headers,
             extensions,
-            ctx.get_providers(),
+            &providers,
         )
-        .await
-    {
+        .await;
+    let mut result = match forwarded {
         Ok(result) => result,
         Err(mut err) => {
             if let Some(provider) = err.provider.take() {
@@ -5153,76 +5692,209 @@ fn resolve_agy_stack_target(
     }
 }
 
-/// 聚合模式下其余成员的模型，已换成 genai `models.list` 的形状。不在聚合模式时为空。
-fn agy_stack_model_list(state: &ProxyState) -> Vec<Value> {
-    let entries = crate::mode::stack::agy_published_now(&state.db).unwrap_or_else(|error| {
+/// 先保留成员的契约条目，拿到默认供应商的响应后按其格式追加。
+fn agy_stack_model_entries(state: &ProxyState) -> Vec<Value> {
+    crate::mode::stack::agy_published_now(&state.db).unwrap_or_else(|error| {
         log::warn!("[agy] 读取聚合模型失败，只返回默认供应商的: {error}");
         Vec::new()
-    });
-    crate::live::project::agy::genai_models_of(entries.iter())
+    })
 }
 
-fn append_genai_models(list: &mut Value, models: Vec<Value>) {
-    if models.is_empty() {
-        return;
+/// 只给单路由的非标准版本地址试一次标准子目录，保留原始配置和查询串。
+fn agy_nested_provider(ctx: &RequestContext, genai: bool) -> Option<crate::provider::Provider> {
+    if ctx.get_providers().len() != 1 {
+        return None;
     }
-    if let Some(list) = list.get_mut("models").and_then(Value::as_array_mut) {
-        list.extend(models);
+    let base = ctx
+        .provider
+        .settings_config
+        .pointer("/env/GOOGLE_GEMINI_BASE_URL")?
+        .as_str()?;
+    let nested = crate::live::project::agy::gateway_api_bases(base, genai).1?;
+    let mut provider = ctx.provider.clone();
+    provider.settings_config["env"]["GOOGLE_GEMINI_BASE_URL"] = json!(nested);
+    Some(provider)
+}
+
+fn reset_agy_lookup_trace(state: &ProxyState, ctx: &mut RequestContext) {
+    ctx.trace =
+        super::request_trace::RequestTrace::new(state.db.clone(), usage_logging_enabled(state));
+    if ctx.session_client_provided {
+        ctx.trace.set_session_id(ctx.session_id.clone());
     }
 }
 
-/// 聚合模式下向默认那家取模型列表的总时限。agy 1.5.25 总共只等 15 秒，留出余量把成员的模型
-/// 返回给它。
-const AGY_MODEL_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// 路由那家没限定模型、聚合模式又有成员时：向上游取模型列表，把成员的模型接在后面。
-///
-/// 取法和 agy 直连时一样：先问 `/v1beta/models`，失败、为空或读不懂再问 `/v1/models`，两种
-/// 返回形状都认。都取不到时只返回成员的模型：成员和这家的上游无关，不该跟着一起消失（agy
-/// 拿不到列表会退回自带的 Gemini 3，#10238）。
-async fn agy_upstream_model_list_with(
+/// 普通路由和聚合都只在模型 GET 返回 404/405 时尝试标准子路径。
+async fn agy_get_models(
     state: &ProxyState,
-    mut ctx: RequestContext,
+    ctx: &mut RequestContext,
     endpoint: &str,
-    headers: axum::http::HeaderMap,
-    extensions: http::Extensions,
-    stack_models: Vec<Value>,
-) -> Result<axum::response::Response, ProxyError> {
-    let deadline = tokio::time::Instant::now() + AGY_MODEL_LIST_TIMEOUT;
-    let mut list = json!({ "models": [] });
-    for (index, endpoint) in [endpoint, "/v1/models"].into_iter().enumerate() {
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        // These are separate upstream requests. A failed first lookup must not
-        // set the terminal state of a successful fallback.
-        if index != 0 {
-            ctx.trace = super::request_trace::RequestTrace::new(
-                state.db.clone(),
-                usage_logging_enabled(state),
-            );
-            if ctx.session_client_provided {
-                ctx.trace.set_session_id(ctx.session_id.clone());
-            }
-        }
-        let forwarder = ctx.create_forwarder(state);
-        let result = tokio::time::timeout_at(
-            deadline,
-            forwarder.forward_with_retry(
+    headers: &http::HeaderMap,
+    extensions: &http::Extensions,
+) -> Result<(super::forwarder::ForwardResult, bool), super::forwarder::ForwardError> {
+    let mut nested = None;
+    loop {
+        let result = ctx
+            .create_forwarder(state)
+            .forward_with_retry(
                 &AppType::Agy,
                 http::Method::GET,
                 endpoint,
                 &Value::Null,
                 headers.clone(),
                 extensions.clone(),
-                ctx.get_providers(),
-            ),
+                nested
+                    .as_ref()
+                    .map(std::slice::from_ref)
+                    .unwrap_or_else(|| ctx.get_providers()),
+            )
+            .await;
+        match result {
+            Ok(result) => return Ok((result, nested.is_some())),
+            Err(err) => {
+                if nested.is_some() || !matches!(map_proxy_error_to_status(&err.error), 404 | 405) {
+                    return Err(err);
+                }
+                let Some(provider) = agy_nested_provider(ctx, endpoint.starts_with("/v1beta/"))
+                else {
+                    return Err(err);
+                };
+                // 内部目录探测只保留尝试明细，不能增加正式请求数。
+                ctx.trace
+                    .finish_attempt_with_status(map_proxy_error_to_status(&err.error))
+                    .await;
+                reset_agy_lookup_trace(state, ctx);
+                nested = Some(provider);
+            }
+        }
+    }
+}
+
+/// 普通路由保留上游状态、分页和非目录正文。成功解析后才记住生成地址。
+async fn agy_route_catalog(
+    state: &ProxyState,
+    ctx: &mut RequestContext,
+    mut endpoint: String,
+    request_headers: &http::HeaderMap,
+    extensions: &http::Extensions,
+) -> Result<axum::response::Response, ProxyError> {
+    let genai = endpoint.starts_with("/v1beta/");
+    let mut pages = crate::services::model_fetch::CatalogPages::new(&endpoint);
+    let timeout = if ctx.app_config.auto_failover_enabled {
+        std::time::Duration::from_secs(ctx.app_config.non_streaming_timeout as u64)
+    } else {
+        std::time::Duration::ZERO
+    };
+    loop {
+        let (result, nested) =
+            match agy_get_models(state, ctx, &endpoint, request_headers, extensions).await {
+                Ok(result) => result,
+                Err(err) => {
+                    ctx.trace
+                        .finish_attempt_with_status(map_proxy_error_to_status(&err.error))
+                        .await;
+                    return Err(err.error);
+                }
+            };
+        let (mut headers, status, bytes) = ctx
+            .trace
+            .response_result(read_decoded_body(result.response, ctx.tag, timeout))
+            .await?;
+        strip_hop_by_hop_response_headers(&mut headers);
+        let mut response = if let Some(mut list) =
+            super::agy_catalog::normalize_catalog(&bytes, genai)
+                .filter(|_| status.is_success() && get_content_encoding(&headers).is_none())
+        {
+            if let Some(next) =
+                super::agy_catalog::skip_empty_page(&mut pages, &endpoint, &mut list)
+            {
+                ctx.trace.finish_attempt_with_status(status.as_u16()).await;
+                reset_agy_lookup_trace(state, ctx);
+                endpoint = next;
+                continue;
+            }
+            state.agy_catalog.remember_base(ctx, genai, nested);
+            strip_entity_headers_for_rebuilt_body(&mut headers);
+            headers.remove(http::header::ETAG);
+            headers.remove("content-md5");
+            headers.insert(
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static("application/json"),
+            );
+            Json(list).into_response()
+        } else {
+            axum::response::Response::new(axum::body::Body::from(bytes))
+        };
+        *response.status_mut() = status;
+        *response.headers_mut() = headers;
+        ctx.trace.finish_attempt_with_status(status.as_u16()).await;
+        return Ok(response);
+    }
+}
+
+async fn agy_upstream_model_list_with(
+    state: &ProxyState,
+    ctx: RequestContext,
+    endpoint: &str,
+    headers: http::HeaderMap,
+    extensions: http::Extensions,
+    stack_models: Vec<Value>,
+) -> Result<axum::response::Response, ProxyError> {
+    let key = super::agy_catalog::query_key(&ctx, endpoint, &headers, &stack_models);
+    let proxy = state.clone();
+    let endpoint = endpoint.to_owned();
+    let bytes = state
+        .agy_catalog
+        .lookup(key, async move {
+            let mut list = agy_fetch_catalog(proxy, ctx, endpoint, headers, extensions).await;
+            // agy 未指定模型时会选跨页第一项。所有上游模型之后只追加一次成员。
+            if list.get("nextPageToken").is_none() {
+                super::agy_catalog::append(&mut list, &stack_models);
+            }
+            Bytes::from(serde_json::to_vec(&list).expect("serializable model catalog"))
+        })
+        .await;
+    Ok(([(http::header::CONTENT_TYPE, "application/json")], bytes).into_response())
+}
+
+/// 过早降级会改变客户端默认选中的供应商。候选、跳过空页和读取正文共用时限。
+const AGY_MODEL_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn agy_fetch_catalog(
+    state: ProxyState,
+    mut ctx: RequestContext,
+    endpoint: String,
+    headers: http::HeaderMap,
+    extensions: http::Extensions,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + AGY_MODEL_LIST_TIMEOUT;
+    let genai = endpoint.starts_with("/v1beta/");
+    let mut compat = genai.then(|| super::agy_catalog::compat_endpoint(&endpoint));
+    let mut pages = crate::services::model_fetch::CatalogPages::new(&endpoint);
+    let mut pending_page = Some(endpoint);
+    let mut first = true;
+    while let Some(path) = pending_page.take().or_else(|| compat.take()) {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        if !first {
+            reset_agy_lookup_trace(&state, &mut ctx);
+        }
+        first = false;
+        let result = tokio::time::timeout_at(
+            deadline,
+            agy_get_models(&state, &mut ctx, &path, &headers, &extensions),
         )
         .await;
-        let response = match result {
+        let (response, nested) = match result {
             Ok(Ok(result)) => result,
             Ok(Err(err)) => {
-                log_forward_error(state, &ctx, false, &err.error).await;
+                let status = map_proxy_error_to_status(&err.error);
+                ctx.trace.finish_attempt_with_status(status).await;
+                // GenAI 的 OpenAI 兼容目录独立于标准版本子路径。鉴权和限流错误不再探测。
+                if !matches!(status, 404 | 405 | 500..=599) {
+                    break;
+                }
                 continue;
             }
             Err(_) => break, // Cancellation before headers is handled by the forwarder.
@@ -5238,38 +5910,35 @@ async fn agy_upstream_model_list_with(
                 .map_err(|_| ProxyError::Timeout("Model list body timeout".into()))?
             })
             .await;
-        match decoded {
-            Ok((_, status, bytes)) => {
-                if let Some(models) =
-                    genai_list_from_upstream(&bytes).filter(|_| status.is_success())
-                {
-                    ctx.trace.finish_attempt().await;
-                    list = models;
-                    break;
-                }
-                ctx.trace.fail("failed", 502, "Invalid upstream model list");
-                ctx.trace.finish_attempt_with_status(502).await;
+        // response_result 已经结算读取失败的尝试。
+        let Ok((_, status, bytes)) = decoded else {
+            continue;
+        };
+        let models = if pages.is_continuation() {
+            super::agy_catalog::normalize_catalog(&bytes, genai)
+        } else {
+            super::agy_catalog::normalize(&bytes, genai)
+        };
+        if let Some(mut models) = models.filter(|_| status.is_success()) {
+            ctx.trace.finish_attempt().await;
+            if let Some(next) = super::agy_catalog::skip_empty_page(&mut pages, &path, &mut models)
+            {
+                // 已从有效目录开始翻页，后续失败也不能回到另一目录的首页。
+                compat = None;
+                pending_page = Some(next);
+                continue;
             }
-            Err(_) => {
-                // `response_result` already recorded the terminal status/error and finished the attempt.
+            if path.starts_with("/v1beta/") == genai {
+                state.agy_catalog.remember_base(&ctx, genai, nested);
             }
+            return models;
         }
+        ctx.trace.fail("failed", 502, "Invalid upstream model list");
+        ctx.trace.finish_attempt_with_status(502).await;
     }
-    append_genai_models(&mut list, stack_models);
-    Ok(Json(list).into_response())
-}
-
-/// 上游的模型列表：Gemini 的 `models` 原样用，OpenAI 的 `data[].id` 换成 Gemini 的形状。
-/// 空列表和别的形状返回 `None`。
-fn genai_list_from_upstream(bytes: &[u8]) -> Option<Value> {
-    let list: Value = serde_json::from_slice(bytes).ok()?;
-    let non_empty = |key| list.get(key)?.as_array().filter(|items| !items.is_empty());
-    if non_empty("models").is_some() {
-        return Some(list);
+    if genai {
+        json!({"models":[]})
+    } else {
+        json!({"object":"list","data":[],"models":[]})
     }
-    let models: Vec<Value> = non_empty("data")?
-        .iter()
-        .filter_map(|entry| Some(json!({"name": format!("models/{}", entry.get("id")?.as_str()?)})))
-        .collect();
-    (!models.is_empty()).then(|| json!({ "models": models }))
 }

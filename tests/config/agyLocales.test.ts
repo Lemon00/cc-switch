@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
+import en from "@/i18n/locales/en.json";
 import zh from "@/i18n/locales/zh.json";
 describe("Antigravity locale parity", () => {
-  const locales = { zh } as Record<string, unknown>;
   const collect = (node: unknown, path: string, out: string[]) => {
     if (node && typeof node === "object") {
       for (const [key, value] of Object.entries(node)) {
@@ -22,8 +22,15 @@ describe("Antigravity locale parity", () => {
       ]),
     );
   });
-  it.each([])("%s defines every agy key", (lng) => {
-    const own = new Set(collect(locales[lng], "", []));
-    expect(reference.filter((key) => !own.has(key))).toEqual([]);
+  it("defines the same agy keys in English and Chinese", () => {
+    const own = new Set(collect(en, "", []));
+    expect(own).toEqual(new Set(reference));
+    for (const locale of [en, zh]) {
+      expect(locale.providerForm.fetchModelsAccessDenied).toContain(
+        "{{status}}",
+      );
+      expect(locale.provider.form.agy.invalidHeader).toContain("{{name}}");
+      expect(locale.provider.form.agy.conflictingHeader).toContain("{{name}}");
+    }
   });
 });

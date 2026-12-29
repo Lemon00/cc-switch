@@ -184,6 +184,9 @@ pub async fn handle_streaming(
 
     let mut response_headers = response.headers().clone();
     strip_hop_by_hop_response_headers(&mut response_headers);
+    // 让 HTTP 层轮询到 EOF，透传流才能处理最后的事件并完成用量记录。
+    // 否则 Hyper 发送满 Content-Length 就会释放流，触发取消保护。
+    response_headers.remove(http::header::CONTENT_LENGTH);
 
     // Claude /v1/messages 透传：把响应 model 回写为客户端请求 model。rewrite 会改变
     // SSE 字节数，必须剥掉 Content-Length 等实体头，否则下游按旧长度截断/挂起。
@@ -2904,6 +2907,85 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn agy_fixed_length_sse_finishes_before_http_releases_the_stream() {
+        use super::super::handler_config::OPENAI_PARSER_CONFIG;
+        use http_body_util::BodyExt;
+        for fixed in [true, false] {
+            let (state, ctx) = non_streaming_fixture(AppType::Agy, true).await;
+            ctx.trace
+                .attempt(
+                    ctx.trace.next_attempt(),
+                    "agy",
+                    &ctx.provider.id,
+                    "m",
+                    "m",
+                    200,
+                    None,
+                    1,
+                    true,
+                )
+                .await;
+            let bytes=Bytes::from_static(b"data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n");
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", "text/event-stream".parse().unwrap());
+            if fixed {
+                headers.insert("content-length", bytes.len().to_string().parse().unwrap());
+            }
+            let upstream = ProxyResponse::buffered(http::StatusCode::OK, headers, bytes.clone());
+            let response =
+                handle_streaming(upstream, &ctx, &state, &OPENAI_PARSER_CONFIG, None).await;
+            // HTTP consumers may stop polling as soon as the advertised byte count is reached.
+            let end = response
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
+            let mut body = response.into_body();
+            let mut received = Vec::new();
+            while Some(received.len()) != end {
+                let Some(frame) = body.frame().await else {
+                    break;
+                };
+                received.extend_from_slice(frame.unwrap().data_ref().unwrap());
+            }
+            drop(body);
+            assert_eq!(received, bytes);
+            assert_eq!(ctx.trace.status(200), 200);
+            let id = format!("attempt:{}:0001", ctx.trace.id);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if state
+                        .db
+                        .get_request_detail(&id)
+                        .unwrap()
+                        .unwrap()
+                        .outcome
+                        .as_deref()
+                        == Some("completed")
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let count: i64 = state
+                .db
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM proxy_request_logs", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(
+                count, 0,
+                "the native transcript owns successful OpenAI usage"
+            );
+        }
     }
 
     #[tokio::test]

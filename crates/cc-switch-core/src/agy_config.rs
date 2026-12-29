@@ -1,20 +1,9 @@
 //! Antigravity CLI (`agy`) 的 live 配置。
 //!
-//! `agy` 只从进程环境读取 `GEMINI_API_KEY` 和 `GOOGLE_GEMINI_BASE_URL`，`settings.json`
-//! 只负责 `modelProvider` 和 `model`（只认显示名）。CC Switch 管不到用户自己敲的 `agy`，
-//! 所以卡片没有「启用」，只有「打开终端」，每张卡只作用于它打开的那个终端：
-//!
-//! - **官方登录卡**：`agy --model=<显示名>`（没设模型就是 `agy`），模型只对这次会话生效。
-//!   登录凭据由 agy 自己保管（不在 `~/.gemini` 里）。
-//! - **第三方 Key 卡**：`agy --gemini_dir=<私有目录>`，私有目录在
-//!   `~/.cc-switch/agy/<供应商>/`，它的 `antigravity-cli/settings.json` 写
-//!   `modelProvider: gemini` 和模型，`config` 软链回 `~/.gemini/config`（MCP、Skills、
-//!   提示词照常共享）；Key 和地址只经子进程环境传入。
-//!
-//! 真实的 `~/.gemini/antigravity-cli/settings.json` 一律不写，直接敲 `agy` 永远是官方登录，
-//! 模型由 agy 自己的 `/model` 管。唯一的例外是撤掉 #8268 测试版留下的 `modelProvider`：
-//! 测试版还装过包装脚本、改过 shell 启动文件，启动时由 [`remove_legacy_launcher`] 只删带
-//! 标记的内容。
+//! 启用第三方卡时，网关和模型由 `live::project::agy` 投影到全局 `config/config.json`。
+//! 直连文件可能含密钥。路由和聚合使用本地代理地址和占位密钥。
+//! 从第三方卡打开终端时另用私有目录的网关文件，见 [`prepare_launch`]。
+//! #8268 测试版留下的包装脚本和 PATH 片段由 [`remove_legacy_launcher`] 清理。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -81,7 +70,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     })
 }
 
-/// 从 live 读回编辑器用的 `{ env, config }`。Key 不在任何文件里，所以 `env` 恒为空。
+/// 优先还原已启用的网关。回退到官方模型设置时 `env` 为空。
 pub fn read_live_settings() -> Result<Value, AppError> {
     if let Some(settings) = read_gateway_settings()? {
         return Ok(settings);

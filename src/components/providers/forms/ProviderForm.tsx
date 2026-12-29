@@ -82,6 +82,7 @@ import {
   agyGatewayFromSettings,
   agyGatewayToSettings,
   agyGatewayIssue,
+  agyHeaders,
   AGY_MODEL_ISSUE_KEYS,
 } from "./AgyGatewayFields";
 import { AgyFormFields } from "./AgyFormFields";
@@ -1053,8 +1054,23 @@ function ProviderFormFull({
   ]);
   const shouldApplyLocalProxyRequestOverrides =
     (appId === "claude" || appId === "codex") && category !== "official";
+  const agyEndpointRequired =
+    category !== "official" && agyGateway.wireProtocol === "openai";
   const parseAgySettings = () => {
     if (category !== "official") {
+      if (agyEndpointRequired && !agyBaseUrl.trim()) {
+        toast.error(t("providerForm.fetchModelsNeedEndpoint"));
+        return null;
+      }
+      if (agyBaseUrl.trim() && !agyApiKey.trim()) {
+        toast.error(t("providerForm.fetchModelsNeedApiKey"));
+        return null;
+      }
+      const checked = agyHeaders(agyGateway.headers);
+      if (checked.error) {
+        toast.error(t(checked.error, { name: checked.name }));
+        return null;
+      }
       const issue = agyGatewayIssue(agyGateway);
       if (issue) {
         toast.error(`${issue.model}: ${t(AGY_MODEL_ISSUE_KEYS[issue.issue])}`);
@@ -1286,7 +1302,10 @@ function ProviderFormFull({
     }
     // 非官方供应商端点 / API Key 空：A 类
     // cloud_provider（如 Bedrock）通过模板变量处理认证，跳过通用校验
-    if (category !== "official" && category !== "cloud_provider") {
+    if (
+      category !== "official" &&
+      (category !== "cloud_provider" || usesAgyForm(appId))
+    ) {
       if (appId === "claude") {
         if (!isClaudeCodexOauthProvider && !submitBaseUrl.trim()) {
           issues.push(
@@ -1336,8 +1355,7 @@ function ProviderFormFull({
         }
       }
       if (usesAgyForm(appId)) {
-        // agy 只填 Key 不填地址是合法用法（走 Google 默认 API）；不填 Key 的登录模式就是官方卡，
-        // 不该再存一张非官方的。
+        // GenAI 只填 Key 走 Google 默认 API。OpenAI 地址已在 parseAgySettings 校验。
         if (!agyApiKey.trim()) {
           issues.push(
             t("providerForm.apiKeyRequired", {
@@ -1435,7 +1453,9 @@ function ProviderFormFull({
       settingsConfig = JSON.stringify({
         ...asRecord(initialData?.settingsConfig),
         env: envStringToObj(agyEnv),
-        gateway: agyGatewayToSettings(agyGateway),
+        ...(category === "official"
+          ? {}
+          : { gateway: agyGatewayToSettings(agyGateway) }),
         ...settings,
       });
     } else if (
@@ -2150,10 +2170,10 @@ function ProviderFormFull({
             <AgyFormFields
               appId="agy"
               providerId={providerId}
-              shouldShowApiKey={shouldShowApiKey(
-                form.getValues("settingsConfig"),
-                isEditMode,
-              )}
+              shouldShowApiKey={
+                category === "cloud_provider" ||
+                shouldShowApiKey(form.getValues("settingsConfig"), isEditMode)
+              }
               apiKey={agyApiKey}
               onApiKeyChange={handleAgyApiKeyChange}
               category={category}
@@ -2161,8 +2181,10 @@ function ProviderFormFull({
               websiteUrl={agyWebsiteUrl}
               isPartner={isAgyPartner}
               partnerPromotionKey={agyPartnerPromotionKey}
-              shouldShowSpeedTest={shouldShowSpeedTest}
+              shouldShowSpeedTest={shouldShowSpeedTest || agyEndpointRequired}
               baseUrl={agyBaseUrl}
+              endpointRequired={agyEndpointRequired}
+              accountId={selectedAgyAccountId}
               onBaseUrlChange={handleAgyBaseUrlChange}
               isEndpointModalOpen={isEndpointModalOpen}
               onEndpointModalToggle={setIsEndpointModalOpen}

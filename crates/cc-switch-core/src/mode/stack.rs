@@ -18,6 +18,7 @@ use crate::provider::{ClaudeStackModel, Provider};
 use crate::services::provider::codex_client_catalog::StaleClients;
 
 use super::state::{self, StackState};
+use crate::live::project::agy::AGY_PREFIX;
 
 /// Claude Code 的 Stack 模型 id：`ccs-claude-<key>--<model>`。id 里要有 `claude` 才进
 /// `/model` 选择器，不以 `claude-` 开头 MAX 窗口才生效。
@@ -26,7 +27,6 @@ const CLAUDE_SEPARATOR: &str = "--";
 /// Codex 的 Stack 模型 id：`ccs-<key>/<model>`。
 const CODEX_PREFIX: &str = "ccs-";
 const CODEX_SEPARATOR: char = '/';
-const AGY_PREFIX: &str = "ccs-";
 const AGY_SEPARATOR: &str = "--";
 /// key 的最大长度：只是为了模型 id 不至于太长。
 const KEY_MAX_LEN: usize = 24;
@@ -410,15 +410,7 @@ pub fn members(
     route: Option<&str>,
 ) -> Result<Vec<Member>, AppError> {
     let mut members = Vec::with_capacity(stack.members.len());
-    for id in &stack.members {
-        let Some(key) = stack.key_of(id) else {
-            log::warn!("{} 的 Stack 模型成员 {id} 没有登记 key，跳过", app.as_str());
-            continue;
-        };
-        let Some(provider) = db.get_provider_by_id(id, app)? else {
-            continue;
-        };
-        let route = route == Some(id.as_str());
+    for_each_member(db, app, stack, route, |key, provider, route| {
         let model_ids = model_ids_of(app, key, &provider);
         members.push(Member {
             key: key.to_string(),
@@ -426,8 +418,27 @@ pub fn members(
             route,
             model_ids,
         });
-    }
+    })?;
     Ok(members)
+}
+
+fn for_each_member(
+    db: &Database,
+    app: &AppType,
+    stack: &StackState,
+    route: Option<&str>,
+    mut visit: impl FnMut(&str, Provider, bool),
+) -> Result<(), AppError> {
+    for id in &stack.members {
+        let Some(key) = stack.key_of(id) else {
+            log::warn!("{} 的 Stack 模型成员 {id} 没有登记 key，跳过", app.as_str());
+            continue;
+        };
+        if let Some(provider) = db.get_provider_by_id(id, app)? {
+            visit(key, provider, route == Some(id.as_str()));
+        }
+    }
+    Ok(())
 }
 
 /// 有模型的默认账号也参与公共模型池；官方原生目录继续走专用路径。
@@ -1640,6 +1651,30 @@ pub fn agy_published(members: &[Member], route_protocol: Option<&str>) -> Vec<Va
         .collect()
 }
 
+/// 直接投影成员，避免先为面板构造一遍模型 ID，再展开同一批完整条目。
+pub(super) fn agy_stack_entries(
+    db: &Database,
+    stack: &StackState,
+    route: Option<&str>,
+    protocol: Option<&str>,
+) -> Result<Vec<Value>, AppError> {
+    let mut entries = Vec::new();
+    if stack.enabled {
+        for_each_member(
+            db,
+            &AppType::Agy,
+            stack,
+            route,
+            |key, provider, is_route| {
+                if !is_route {
+                    entries.extend(agy_models(key, &provider, protocol));
+                }
+            },
+        )?;
+    }
+    Ok(entries)
+}
+
 pub fn agy_published_now(db: &Database) -> Result<Vec<Value>, AppError> {
     let app = AppType::Agy;
     let store = DeviceStore::for_device();
@@ -1655,8 +1690,5 @@ pub fn agy_published_now(db: &Database) -> Result<Vec<Value>, AppError> {
     let protocol = provider
         .as_ref()
         .map(|p| crate::live::project::agy::row_wire_protocol(&p.settings_config));
-    Ok(agy_published(
-        &members(db, &app, &view.stack, route)?,
-        protocol,
-    ))
+    agy_stack_entries(db, &view.stack, route, protocol)
 }

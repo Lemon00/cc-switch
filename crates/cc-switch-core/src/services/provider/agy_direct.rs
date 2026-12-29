@@ -9,7 +9,8 @@ use crate::error::AppError;
 use crate::live::engine::LiveFile;
 use crate::live::patch::LivePatch;
 use crate::live::project::agy::{
-    direct_patch, AgyProjection, EFFORT_LEVELS, WIRE_GENAI, WIRE_OPENAI,
+    direct_patch, has_routable_catalog, max_output_for_context, AgyProjection, EFFORT_LEVELS,
+    WIRE_GENAI, WIRE_OPENAI,
 };
 use crate::mode::operation::{AppWrite, FileChange, OperationReport};
 use crate::mode::state::{op, PendingTarget};
@@ -30,6 +31,10 @@ fn live_settings(provider: &Provider) -> Result<std::borrow::Cow<'_, Value>, App
     let mut settings = std::borrow::Cow::Borrowed(&provider.settings_config);
     if is_official(provider) {
         let settings = settings.to_mut();
+        // 官方卡的隐藏网关保留在原始行，登录时既不校验也不下发。
+        if let Some(object) = settings.as_object_mut() {
+            object.remove("gateway");
+        }
         if let Some(env) = settings.get_mut("env").and_then(Value::as_object_mut) {
             env.remove("GEMINI_API_KEY");
             env.remove("GOOGLE_GEMINI_BASE_URL");
@@ -219,21 +224,27 @@ pub fn validate_gateway_options(
     match options.get("customHeaders") {
         None | Some(Value::Null) => {}
         Some(Value::Object(headers)) => {
+            let mut seen = std::collections::HashMap::new();
             for (name, value) in headers {
-                if name.chars().any(|c| c.is_control() || c == ':') || !value.is_string() {
-                    return Err(invalid("customHeaders"));
+                let name = name.trim();
+                if name.is_empty() {
+                    continue;
                 }
-                single_line(value, "customHeaders")?;
+                let value = value.as_str().ok_or_else(|| invalid("customHeaders"))?;
+                let key = http::HeaderName::from_bytes(name.as_bytes())
+                    .map_err(|_| invalid(&format!("customHeaders.{name}")))?;
+                http::HeaderValue::from_str(value)
+                    .map_err(|_| invalid(&format!("customHeaders.{name}")))?;
+                let value = value.trim();
+                if !value.is_empty() && seen.insert(key, value).is_some_and(|old| old != value) {
+                    return Err(invalid(&format!("conflicting customHeaders.{name}")));
+                }
             }
         }
         Some(_) => return Err(invalid("customHeaders must be an object")),
     }
     Ok(())
 }
-
-/// agy 收到的输出上限超过上下文的一半时，每次对话都报 `maxMessageTokens must be positive`
-/// （实测 agy 1.5.20：64000 / 32000 能用，48000 / 32000 不行）；只给输出上限也一样报错。
-const AGY_MIN_CONTEXT_TO_OUTPUT_RATIO: u64 = 2;
 
 /// 行里 `gateway.modelOptions`：模型 ID → agy `models.list[]` 条目上的选项。
 fn validate_model_options(value: Option<&Value>) -> Result<(), AppError> {
@@ -297,7 +308,7 @@ fn validate_model_options(value: Option<&Value>) -> Result<(), AppError> {
                         "set the context window too; agy fails with an output limit alone",
                     ))
                 }
-                Some(context) if context < output.saturating_mul(AGY_MIN_CONTEXT_TO_OUTPUT_RATIO) => {
+                Some(context) if output > max_output_for_context(context) => {
                     return Err(invalid(
                         model,
                         "上下文窗口至少要是输出上限的 2 倍，否则 agy 每次对话都会报错",
@@ -363,18 +374,57 @@ pub fn projection(provider: &Provider) -> Result<AgyProjection, AppError> {
     ))
 }
 
+/// 只用于清理离开的直连卡。旧行的头或模型可能不再通过校验，仍可核对原有 CA。
+/// 不读取其他网关字段，也不允许将这份投影作为新卡写入。
+pub(crate) fn exclusive_owner(provider: &Provider) -> Option<AgyProjection> {
+    let text = |path: &str| {
+        let raw = provider.settings_config.pointer(path)?.as_str()?;
+        (!raw.chars().any(char::is_control) && !raw.trim().is_empty()).then(|| raw.trim())
+    };
+    if is_official(provider) {
+        return None;
+    }
+    text("/env/GEMINI_API_KEY")?;
+    let path = text("/gateway/caCertPath")?;
+    let mut owner = AgyProjection::default();
+    owner.exclusive.insert("caCertPath".into(), json!(path));
+    Some(owner)
+}
+
+/// 接管、保存当前路由和实际转发共用同一校验，转发时无需构造两份模型表。
+pub(crate) fn validate_route(provider: &Provider) -> Result<(), AppError> {
+    if is_official(provider) {
+        return Err(AppError::InvalidInput(
+            "Antigravity 的官方登录不能走路由 (An Antigravity official login cannot be routed)"
+                .into(),
+        ));
+    }
+    let settings = live_settings(provider)?;
+    let present = |path: &str| {
+        settings
+            .pointer(path)
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty())
+    };
+    if !present("/env/GEMINI_API_KEY") {
+        return Err(AppError::InvalidInput(format!(
+            "「{}」没有 API Key，不能走路由 (\"{}\" has no API key and cannot be routed)",
+            provider.name, provider.name
+        )));
+    }
+    if present("/gateway/caCertPath") {
+        return Err(AppError::InvalidInput(format!(
+            "「{}」用了自定义 CA 证书，只能直连 (\"{}\" uses a custom CA certificate and can only connect directly)", provider.name, provider.name
+        )));
+    }
+    if !has_routable_catalog(&settings) {
+        return Err(AppError::InvalidInput("Antigravity 模型 ID 全部与代理保留标记冲突，请更换模型或使用直连 (All configured model IDs conflict with reserved route or effort markers)".into()));
+    }
+    Ok(())
+}
+
 pub fn can_route(provider: &Provider) -> bool {
-    // 路由选择和转发都会检查；保留完整校验，但无需构造直连和聚合两份模型表。
-    !is_official(provider)
-        && live_settings(provider).is_ok_and(|settings| {
-            let present = |path: &str| {
-                settings
-                    .pointer(path)
-                    .and_then(Value::as_str)
-                    .is_some_and(|text| !text.trim().is_empty())
-            };
-            present("/env/GEMINI_API_KEY") && !present("/gateway/caCertPath")
-        })
+    validate_route(provider).is_ok()
 }
 
 pub fn config_file() -> LiveFile {
@@ -421,7 +471,7 @@ fn write(
     pointer: Option<&str>,
 ) -> Result<OperationReport, AppError> {
     let target = projection(target)?;
-    let prev = prev.and_then(|provider| projection(provider).ok());
+    let prev = prev.and_then(exclusive_owner);
     let patch = direct_patch(prev.as_ref(), &target);
     let untouched = target.is_login() && !config_file().path.exists();
     run(
@@ -447,6 +497,58 @@ mod tests {
             None,
         )
     }
+    #[test]
+    fn agy_exclusive_owner_ignores_login_cards_and_invalid_paths() {
+        let mut row = provider("test");
+        row.settings_config =
+            json!({"env":{"GEMINI_API_KEY":"fixture"},"gateway":{"caCertPath":" old.pem "}});
+        assert_eq!(
+            exclusive_owner(&row).unwrap().exclusive,
+            projection(&row).unwrap().exclusive
+        );
+        row.category = Some("official".into());
+        assert!(exclusive_owner(&row).is_none());
+        row.category = None;
+        for bad in [json!(false), json!(" "), json!("bad\npath"), Value::Null] {
+            row.settings_config["gateway"]["caCertPath"] = bad;
+            assert!(exclusive_owner(&row).is_none());
+        }
+        row.settings_config["gateway"]["caCertPath"] = json!("old.pem");
+        row.settings_config["env"] = json!({});
+        assert!(exclusive_owner(&row).is_none());
+    }
+
+    #[test]
+    fn agy_only_reserved_models_cannot_fall_back_to_unrestricted_discovery() {
+        let mut row = provider("route");
+        row.settings_config["gateway"] = json!({"models":["ccs-team--m","m@high","m%40max"]});
+        assert!(projection(&row).unwrap().top.contains_key("models"));
+        assert!(!can_route(&row));
+        row.settings_config["gateway"]["wireProtocol"] = json!("openai");
+        assert!(can_route(&row));
+    }
+
+    #[test]
+    fn agy_gateway_rejects_invalid_and_ambiguous_headers_before_activation() {
+        for headers in [
+            json!({"Bad Name":"bad"}),
+            json!({"X-Test":"x\ny"}),
+            json!({"X-Team":"one","x-team":"two"}),
+            json!({"x-team":"two","X-Team":"one"}),
+        ] {
+            let mut row = provider("gateway");
+            row.settings_config =
+                json!({"env":{"GEMINI_API_KEY":"test"},"gateway":{"customHeaders":headers}});
+            assert!(projection(&row).is_err());
+            assert!(!can_route(&row));
+        }
+        assert!(validate_gateway_options(
+            Some(&json!({"customHeaders":{"X-Team":" one ","x-team":"one"}})),
+            true
+        )
+        .is_ok());
+    }
+
     #[test]
     fn agy_gateway_limits_survive_a_javascript_round_trip() {
         let valid = |context: u64, output: u64| {
@@ -500,7 +602,14 @@ mod tests {
         );
         let mut official = row;
         official.category = Some("official".into());
+        official.settings_config["gateway"] =
+            json!({"customHeaders":{"X-First":"a","x-first":"b","X-Last":"last"}});
         let config = live_settings(&official).unwrap();
+        assert!(config.get("gateway").is_none());
+        assert_eq!(
+            official.settings_config["gateway"]["customHeaders"]["X-Last"],
+            "last"
+        );
         assert!(config["env"].get("GEMINI_API_KEY").is_none());
         assert!(config["env"].get("GOOGLE_GEMINI_BASE_URL").is_none());
         assert_eq!(config["config"]["model"]["name"], "test-model");

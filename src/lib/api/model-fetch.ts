@@ -130,7 +130,17 @@ export function showFetchModelsError(
     return;
   }
   // 解析后端错误字符串
-  const msg = String(err);
+  const msg = err instanceof Error ? err.message : String(err);
+  // 网关访问策略可能以 HTML、JSON 或纯文本返回。只展示状态，不回显响应正文。
+  const status = msg.match(/^HTTP (401|403)\b/i)?.[1];
+  if (
+    status &&
+    (/^HTTP [^:]+:\s*<(?:!doctype\s+html|html|head|body|title)\b/i.test(msg) ||
+      (status === "403" && !msg.includes("API_KEY_INVALID")))
+  ) {
+    toast.error(t("providerForm.fetchModelsAccessDenied", { status }));
+    return;
+  }
   // Google 对无效的 AI Studio Key 回 400 + reason API_KEY_INVALID，而不是 401
   if (
     msg.includes("HTTP 401") ||

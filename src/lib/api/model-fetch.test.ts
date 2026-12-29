@@ -1,11 +1,45 @@
 import { describe, expect, it, vi } from "vitest";
+import { toast } from "@/lib/toast";
+import type { TFunction } from "i18next";
 import {
   claudeModelFetchApiFormat,
   fetchModelsForConfig,
   modelFetchRequestHeaders,
+  showFetchModelsError,
 } from "./model-fetch";
 const invoke = vi.hoisted(() => vi.fn().mockResolvedValue([]));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+vi.mock("@/lib/toast", () => ({ toast: { error: vi.fn() } }));
+describe("model discovery access errors", () => {
+  it.each([
+    [new Error("HTTP 401 Unauthorized: \n<!DOCTYPE html><html>private"), "401"],
+    ["HTTP 403 Forbidden: <html lang='zh'>private", "403"],
+    ['HTTP 403 Forbidden: {"error":"restricted client"}', "403"],
+    ["HTTP 403 Forbidden: private", "403"],
+  ] as const)(
+    "reports access restrictions without showing response content: %s",
+    (error, status) => {
+      const t = vi.fn((key: string) => key);
+      showFetchModelsError(error, t as unknown as TFunction);
+      expect(t).toHaveBeenCalledWith("providerForm.fetchModelsAccessDenied", {
+        status,
+      });
+      expect(toast.error).toHaveBeenLastCalledWith(
+        "providerForm.fetchModelsAccessDenied",
+      );
+    },
+  );
+  it.each([
+    "HTTP 401 Unauthorized: Invalid key",
+    "HTTP 400 Bad Request: API_KEY_INVALID",
+    "HTTP 403 Forbidden: API_KEY_INVALID",
+  ])("keeps explicit authentication errors: %s", (error) => {
+    showFetchModelsError(error, ((key: string) => key) as TFunction);
+    expect(toast.error).toHaveBeenLastCalledWith(
+      "providerForm.fetchModelsAuthFailed",
+    );
+  });
+});
 describe("model discovery requests", () => {
   it("leaves automatic catalog URL resolution to the backend", async () => {
     const baseUrl = "https://example.com/v1";

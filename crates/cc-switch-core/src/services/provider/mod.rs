@@ -5309,12 +5309,15 @@ impl ProviderService {
             agy_editor::plan_save(&provider.settings_config, &editor.base, editor.on_conflict)?;
         provider.settings_config = plan.row_settings;
         Self::validate_provider_settings(&app, &provider)?;
-        let target = agy_direct::projection(&provider)?;
         let mode = crate::mode::current::mode_state(&app)?;
+        if mode.routes_to(&provider.id) {
+            agy_direct::validate_route(&provider)?;
+        }
+        let target = agy_direct::projection(&provider)?;
         let key_fields = kind.writes_key_fields(state, &app, &mode, &provider.id)?;
         let previous = crate::mode::current::direct_provider(&state.db, &app)?
             .as_ref()
-            .and_then(|provider| agy_direct::projection(provider).ok());
+            .and_then(agy_direct::exclusive_owner);
         let patch = crate::live::project::agy::direct_patch(previous.as_ref(), &target);
         let patch = agy_editor::ConfigWrite {
             edits: Some(&plan.edits),
@@ -5875,6 +5878,9 @@ impl ProviderService {
             );
         }
         if app_type == AppType::Agy {
+            if mode.routes_to(&provider.id) {
+                agy_direct::validate_route(&provider)?;
+            }
             state
                 .db
                 .save_provider_checked(&app_type, &provider, expected)?;

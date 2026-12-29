@@ -44,6 +44,7 @@ pub struct ProxyState {
     pub provider_router: Arc<ProviderRouter>,
     /// Gemini Native shadow state，用于 thoughtSignature / tool call 回放
     pub gemini_shadow: Arc<GeminiShadowStore>,
+    pub(super) agy_catalog: Arc<super::agy_catalog::Catalog>,
     /// Codex Chat bridge history，用于恢复 previous_response_id 指向的 tool call
     pub codex_chat_history: Arc<CodexChatHistoryStore>,
     /// 前端钩子（OAuth、事件、托盘刷新、故障转移状态）
@@ -95,6 +96,7 @@ impl ProxyServer {
             current_providers: Arc::new(RwLock::new(std::collections::HashMap::new())),
             provider_router,
             gemini_shadow: Arc::new(GeminiShadowStore::default()),
+            agy_catalog: Default::default(),
             codex_chat_history: Arc::new(CodexChatHistoryStore::default()),
             hooks,
             failover_manager,

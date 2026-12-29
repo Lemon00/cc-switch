@@ -368,6 +368,24 @@ impl RequestContext {
     }
 }
 
+/// 模型本身也能带冒号（如 mistral:latest），只剥离末尾的 API 方法。
+pub(super) fn split_gemini_method(rest: &str) -> (&str, Option<&str>) {
+    match rest.rsplit_once(':') {
+        Some((
+            model,
+            method @ ("generateContent"
+            | "streamGenerateContent"
+            | "countTokens"
+            | "embedContent"
+            | "batchEmbedContents"
+            | "batchGenerateContent"
+            | "predict"
+            | "predictLongRunning"),
+        )) => (model, Some(method)),
+        _ => (rest, None),
+    }
+}
+
 /// Pull the Gemini model name out of an API path.
 ///
 /// Accepts forms like `/v1beta/models/gemini-pro:generateContent`,
@@ -379,7 +397,7 @@ pub fn extract_gemini_model_from_path(endpoint: &str) -> Option<String> {
         .strip_prefix("models/")
         .or_else(|| path.split_once("/models/").map(|(_, rest)| rest))?;
     // AGY 的中转模型可以带 vendor/ 前缀，档位标记也可能写成 %40。
-    let model = rest.split(':').next()?;
+    let (model, _) = split_gemini_method(rest);
     (!model.is_empty()).then(|| model.replace("%40", "@"))
 }
 

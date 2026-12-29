@@ -2564,23 +2564,16 @@ impl RequestForwarder {
         }
 
         if *app_type == AppType::Agy {
-            if !crate::services::provider::agy_direct::can_route(provider) {
-                return Err(ProxyError::AuthError(
-                    "Antigravity native sign-in cannot be routed".into(),
-                ));
-            }
+            crate::services::provider::agy_direct::validate_route(provider)
+                .map_err(|error| ProxyError::AuthError(error.to_string()))?;
+            let protocol = crate::live::project::agy::row_wire_protocol(&provider.settings_config);
             for (name, value) in super::providers::agy::upstream_headers(provider) {
-                // Connection/framing and local router credentials cannot be overridden.
                 let name = http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
                     ProxyError::InvalidRequest("Invalid gateway header name".into())
                 })?;
-                if matches!(
-                    name.as_str(),
-                    "host"
-                        | "content-length"
-                        | "connection"
-                        | "transfer-encoding"
-                        | "x-cc-switch-token"
+                if !super::header_policy::agy_allows_override(
+                    &name,
+                    protocol == crate::live::project::agy::WIRE_GENAI,
                 ) {
                     continue;
                 }
@@ -2589,10 +2582,7 @@ impl RequestForwarder {
                 })?;
                 ordered_headers.insert(name, value);
             }
-            if crate::live::project::agy::key_only_in_goog_header(
-                crate::live::project::agy::row_wire_protocol(&provider.settings_config),
-                &base_url,
-            ) {
+            if crate::live::project::agy::key_only_in_goog_header(protocol, &base_url) {
                 ordered_headers.remove(http::header::AUTHORIZATION);
             }
         }
